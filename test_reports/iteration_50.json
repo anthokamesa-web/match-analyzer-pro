@@ -1,0 +1,40 @@
+{
+  "summary": "Iter 275h live tracker verified end-to-end on Schedule Top 20 / x5 / Easy Wins tabs for 2026-08-06. Backend fixture_id enrichment on /api/picks/snapshot/{type}/{date} works (20/20, 11/11, 9/9 picks populated). Frontend renders trackers ONLY for live fixtures (Top 20: 4 trackers over 20 rows, x5: 2/11, Easy Wins: 4/9). All required data-testids present (top20-live-{fid}, top20-live-score-{fid}, top20-live-pick-status-{fid}, x5-live-*, easywin-live-*). Score button click navigates to /live-ai/{fixture_id}; row-body click (team name area) navigates to /match/{match_id} for both live and non-live rows — stopPropagation on score button works correctly. One HTML-validity issue detected: nested <button> inside <button> triggers React hydration warning.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "LivePickTracker inside Top20/x5/EasyWin pick rows",
+        "issue": "Nested <button> inside <button>: pick row is <button data-testid=top20-pick-N> and LivePickTracker score is a nested <button data-testid=top20-live-score-{fid}>. React logs 'In HTML, <button> cannot be a descendant of <button>. This will cause a hydration error.' The behaviour still works because stopPropagation is called on the inner button, but the DOM is invalid HTML5 and can break hydration/SSR. Fix by changing the outer row from <button> to <div role='button' tabIndex=0> OR by moving <LivePickTracker> out of the outer <button> and rendering it as a sibling element positioned inline.",
+        "selector": "[data-testid^=\"top20-pick-\"] [data-testid^=\"top20-live-score-\"]",
+        "priority": "MEDIUM"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/.screenshots/top20.png",
+    "/app/.screenshots/x5.png",
+    "/app/.screenshots/easywin.png"
+  ],
+  "action_items": [
+    "Refactor ScheduleSubViews.js pick-row from <button> to <div role='button'> (or hoist LivePickTracker out of the outer button) to eliminate the nested-button hydration warning in Top 20 / x5 / Easy Wins rows (lines 658, 995, 1212)."
+  ],
+  "critical_code_review_comments": [
+    "Nested-button HTML violation (see UI bug above) is the only material concern; every acceptance criterion in the review request is met.",
+    "LivePickTracker uses a single module-scoped 25s poller shared by every mounted ticker via useLiveSnapshot — good design, avoids N-fanout on /api/live/snapshot.",
+    "Backend picks_snapshot_routes.py enrichment resolves fixture_id via db.matches lookup with a single bulk $in query — efficient and idempotent."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "100%", "frontend": "100% (functional); 1 HTML-validity warning"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (also seeded testuser1@ndakubet.com / strongpass123)",
+  "seed_data_creation": "None — used existing 2026-08-06 snapshots and live /api/live/snapshot data.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "For today (2026-08-06) at ~19:52 UTC, /api/live/snapshot returned 28 live fixtures; overlaps with locked lists: Top 20 = 4 (fids 1514249, 1605372, 1567390, 1607593), x5 = 2 (1605372, 1607593), Easy Wins = 4 (1567390, 1607593, 1514249, 1607596). Data-testids used: top20-live-{fid}, top20-live-score-{fid}, top20-live-pick-status-{fid}, x5-live-*, easywin-live-*. Pick rows use data-testid=top20-pick-{index}. Row click routes to /match/{match_id}; score click routes to /live-ai/{fixture_id} — this pattern is stable.",
+  "rca of the issue": "N/A — no bug reproduced. User's original 'I dont see it' complaint was addressed by main agent by promoting tracker from inline pill row to full-width row; trackers are now visible on all 3 tabs and confirmed via DOM inspection."
+}

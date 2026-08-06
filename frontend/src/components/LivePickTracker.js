@@ -213,16 +213,21 @@ export const LivePickTracker = ({
 
   return (
     <div
-      className="inline-flex items-center gap-1.5 flex-wrap"
+      className="w-full mt-1.5 flex items-center gap-2 rounded-md border border-rose-500/40 bg-gradient-to-r from-rose-500/[0.08] via-rose-500/[0.04] to-transparent px-2 py-1 shadow-[0_0_16px_-6px_rgba(244,63,94,0.6)]"
       data-testid={`${testidPrefix}-${fixtureId}`}
     >
-      {/* Minute — red dot pulses while live */}
+      {/* LIVE prefix */}
+      <span className="text-[9px] font-black uppercase tracking-[0.18em] text-rose-300 shrink-0">
+        {isLive ? "● LIVE" : "FT"}
+      </span>
+
+      {/* Minute pill — red dot pulses while live */}
       <span
         className={[
-          "inline-flex items-center gap-1 rounded-full border px-1.5 py-0 text-[10px] font-mono tabular-nums",
+          "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-mono tabular-nums font-bold",
           isLive
-            ? "border-rose-500/60 bg-rose-500/10 text-rose-200"
-            : "border-slate-500/40 bg-slate-500/10 text-slate-300",
+            ? "border-rose-500/70 bg-rose-500/20 text-rose-100"
+            : "border-slate-500/40 bg-slate-500/15 text-slate-200",
         ].join(" ")}
         title={isLive ? "In play" : "Final"}
       >
@@ -234,20 +239,21 @@ export const LivePickTracker = ({
       <button
         type="button"
         onClick={openLive}
-        className="rounded-full border border-white/20 bg-black/30 px-1.5 py-0 text-[10px] font-mono tabular-nums font-bold text-white hover:border-cyan-400/70 hover:text-cyan-100 transition"
+        className="inline-flex items-center gap-1 rounded-full border-2 border-cyan-400/60 bg-black/40 px-2.5 py-0.5 text-sm font-mono tabular-nums font-black text-white hover:border-cyan-300 hover:bg-cyan-500/20 hover:text-cyan-100 transition shadow-[0_0_12px_-4px_rgba(34,211,238,0.5)]"
         data-testid={`${testidPrefix}-score-${fixtureId}`}
         title="Open live view"
       >
         {scoreStr}
+        <span className="text-[8px] text-cyan-300 opacity-80">↗</span>
       </button>
 
       {/* Red card notch */}
       {redCards > 0 && (
         <span
-          className="inline-flex items-center gap-0.5 rounded-full border border-rose-500/40 bg-rose-600/20 px-1 py-0 text-[9px] font-bold text-rose-200"
+          className="inline-flex items-center gap-1 rounded-full border border-rose-500/50 bg-rose-600/25 px-1.5 py-0.5 text-[10px] font-bold text-rose-100"
           title={`${redCards} red card${redCards > 1 ? "s" : ""}`}
         >
-          <span className="inline-block w-1.5 h-2 bg-rose-500 rounded-sm" />
+          <span className="inline-block w-1.5 h-2.5 bg-rose-500 rounded-sm" />
           {redCards}
         </span>
       )}
@@ -256,7 +262,7 @@ export const LivePickTracker = ({
       {status && !compact && (
         <span
           className={[
-            "inline-flex items-center rounded-full border px-1.5 py-0 text-[9px] font-bold uppercase tracking-wider",
+            "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-black uppercase tracking-widest ml-auto",
             toneMap[status.tone] || toneMap.slate,
           ].join(" ")}
           data-testid={`${testidPrefix}-pick-status-${fixtureId}`}
