@@ -108,6 +108,10 @@ const easyScore = (m) => {
 const buildTop20 = (allMarkets, filters) => {
   // 1. Apply filters
   const pool = allMarkets.filter((m) => {
+    // Iter 275c — early-stage Betway league gate (same rule as x5):
+    // Top 20 Picks are marketed as "the day's best BETS", so every
+    // fixture must be placeable on Betway.
+    if (m.betway_eligible === false) return false;
     if (filters.minConfidence != null && m.confidence < filters.minConfidence) return false;
     if (filters.easyOnly && !(m.risk_level === "Low" && m.confidence >= 80)) return false;
     if (filters.markets?.size && !filters.markets.has(m.market_type)) return false;
@@ -1048,6 +1052,9 @@ const isHomeWinPick = (m) => {
 const buildEasyWins = (allMarkets) => {
   // 1. Pool: home-win picks meeting the easy band.
   const pool = allMarkets
+    // Iter 275c — early-stage Betway league gate (same rule as x5 and
+    // Top 20): Easy Wins must all be placeable on Betway.
+    .filter((m) => m.betway_eligible !== false)
     .filter(isHomeWinPick)
     .filter((m) => (m.confidence || 0) >= EASY_WIN_MIN_CONFIDENCE)
     .filter((m) => m.risk_level !== "High");

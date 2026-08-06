@@ -139,34 +139,35 @@ async def settle_snapshots_for_date_range(
 
 
 async def purge_future_x5_snapshots(db, *, keep_from: Optional[str] = None) -> Dict[str, Any]:
-    """Iter 275 — Delete locked x5 snapshots for `date > today (UTC)`.
+    """Iter 275 — Delete locked x5/top20/easywin snapshots for `date > today (UTC)`.
 
-    Required after enabling the Betway-only league filter so tomorrow's
-    accumulator rebuilds under the new filter (locked snapshots take
-    priority over live rebuilds, per the client contract).
+    Required after enabling the Betway-only league filter on the x5,
+    Top 20 Picks and Easy Wins sub-views so tomorrow's slates rebuild
+    under the new filter (locked snapshots take priority over live
+    rebuilds, per the client contract).
 
     `keep_from` (YYYY-MM-DD) is the earliest date that will be purged —
     defaults to (today UTC + 1) so already-locked past days stay intact.
-    Idempotent — runs once, marks completion in `system_config`
-    (`x5_betway_filter_purge_v1`) to avoid re-purging on every restart.
+    Idempotent per snapshot-type: uses a per-type marker in
+    `system_config` so a re-purge only fires when a new type is added.
     """
-    marker_key = "x5_betway_filter_purge_v1"
-    try:
-        marker = await db.system_config.find_one({"key": marker_key})
-        if marker and marker.get("done"):
-            return {"skipped": "already_purged", "purge_marker": marker_key}
-    except Exception:
-        # If system_config lookup fails we still proceed — the delete is
-        # cheap and safe to repeat.
-        marker = None
-
     if keep_from is None:
         tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         tomorrow = keep_from
 
+    types_to_purge = ["x5", "top20", "easywin"]
+    marker_key = "picks_betway_filter_purge_v2"
+
+    try:
+        marker = await db.system_config.find_one({"key": marker_key})
+        if marker and marker.get("done") and set(marker.get("types") or []) >= set(types_to_purge):
+            return {"skipped": "already_purged", "purge_marker": marker_key}
+    except Exception:
+        marker = None
+
     res = await db[PICKS_COL].delete_many({
-        "type": "x5",
+        "type": {"$in": types_to_purge},
         "date": {"$gte": tomorrow},
     })
 
@@ -176,6 +177,7 @@ async def purge_future_x5_snapshots(db, *, keep_from: Optional[str] = None) -> D
             {"$set": {
                 "key": marker_key,
                 "done": True,
+                "types": types_to_purge,
                 "purged_from": tomorrow,
                 "purged_count": res.deleted_count,
                 "purged_at": datetime.now(timezone.utc).isoformat(),
@@ -188,5 +190,6 @@ async def purge_future_x5_snapshots(db, *, keep_from: Optional[str] = None) -> D
     return {
         "purged_from": tomorrow,
         "purged_count": res.deleted_count,
+        "purged_types": types_to_purge,
         "purge_marker": marker_key,
     }

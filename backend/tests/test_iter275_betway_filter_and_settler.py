@@ -119,18 +119,22 @@ async def _purge_scenario():
         {"date": yesterday, "type": "x5", "list_key": "default", "picks": []},
         {"date": tomorrow, "type": "x5", "list_key": "default", "picks": []},
         {"date": day_after, "type": "x5", "list_key": "default", "picks": []},
+        # top20 and easywin for tomorrow — now also purged (Iter 275c).
         {"date": tomorrow, "type": "top20", "list_key": "default", "picks": []},
+        {"date": tomorrow, "type": "easywin", "list_key": "default", "picks": []},
+        # gold — must never be purged.
+        {"date": tomorrow, "type": "gold", "list_key": "default", "picks": []},
     ])
 
     first = await purge_future_x5_snapshots(db)
-    assert first["purged_count"] == 2
+    assert first["purged_count"] == 4  # 2 x5 + 1 top20 + 1 easywin
 
     remaining = set()
     async for s in db.daily_picks_snapshots.find({}):
         remaining.add((s["type"], s["date"]))
     assert ("x5", yesterday) in remaining
-    assert ("top20", tomorrow) in remaining
-    assert not any(t == "x5" and d >= tomorrow for t, d in remaining)
+    assert ("gold", tomorrow) in remaining
+    assert not any(t in {"x5", "top20", "easywin"} and d >= tomorrow for t, d in remaining)
 
     # Second call is a no-op.
     second = await purge_future_x5_snapshots(db)

@@ -3490,3 +3490,18 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - `GET /api/schedule/day?date=2026-08-06` returns 45 leagues with `betway_eligible` split 19 / 26. Non-eligible examples: Friendlies Clubs, Copa Chile, Regionalliga Nordost. Eligible examples: UEFA Europa League, MLS/USL, Copa do Brasil, Liga Profesional Argentina.
 - `GET /api/picks/performance?type=x5&days=60` — was 44W · 0L · 102 pending, now 122W · 10L · 14 pending (remaining pending are genuinely non-gradable, e.g. Draw No Bet with a draw refund).
 - Screenshot: `/schedule` → x5 tab renders 11-leg locked accumulator, all legs from Betway leagues (Primera División Peru, Liga Pro Serie B Ecuador, Primera B Colombia).
+
+## Iter 275c (2026-08-06) — Extend Betway-only filter to Top 20 Picks + Easy Wins
+
+**User request**: "and apply the betway league filter on both Top 20 Picks and Easy wins as well"
+
+### Frontend (`ScheduleSubViews.js`)
+- `buildTop20` — early-stage `betway_eligible !== false` gate, ahead of the existing confidence / risk / market / league filters. Round-robin selection unchanged.
+- `buildEasyWins` — same gate at the top of the home-win pool.
+
+### Backend (`picks_snapshot_settler.py`)
+- `purge_future_x5_snapshots` extended to cover `top20` and `easywin` snapshot types (single delete pass, new marker `picks_betway_filter_purge_v2`). Startup fires once → future dates rebuild under the filter.
+
+### Verified
+- All 3 pytest cases pass with `mongomock_motor` installed (filter + settler + multi-type purge).
+- `/schedule` → Top 20 & Easy Wins tabs render; today's locked snapshots keep pre-filter picks (correct, "starting from tomorrow" semantics); tomorrow onwards is filtered.
