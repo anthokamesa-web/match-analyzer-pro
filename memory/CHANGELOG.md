@@ -3540,3 +3540,26 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
   - Scrape failure (proxy blocked / Betway empty) is a no-op — existing extensions untouched.
 - Manual `POST /api/admin/betway/catalog/sync` — discovered 16 leagues, added 5 new ones on the second run (Leagues Cup, UEFA Conference League variant, Elite Friendlies, Friendlies, Champions League variant).
 - Effective catalog is now **205 leagues across 91 countries** (198 curated + 7 auto-discovered) and grows organically every 24h.
+
+## Iter 275f (2026-08-06) — Hit trackers weren't surfacing previous results
+
+**User report**: "across the platform I am not able to view previous results hit tracker. everywhere the hit tracker is implemented focus on investigating and fix."
+
+**Root cause**: Every hit-tracker consumer defaulted to a 7-day window, and the backend endpoints capped that value at 14–60 days. `db.daily_picks_snapshots` and `db.halftime_betslip_daily` / `db.double_chance_daily` each had rich historical data (57 graded HT days at 74-91% hit-rate, x5/top20 archived weeks) that was completely invisible to the UI.
+
+### Backend
+- `routes/picks_snapshot_routes.py` — `/picks/performance` days cap 60 → 365.
+- `server.py` — `/halftime-betslip/week` + `/double-chance/week` caps 14 → 60.
+- `halftime_betslip_compiler.get_halftime_betslip_week` + `double_chance_compiler.get_double_chance_week` — window logic split: `n ≤ 7` keeps the day-picker layout (yesterday + today + future); `n > 7` tilts backwards (last n-2 past days + today + tomorrow) so the archived hit tracker actually shows history.
+
+### Frontend
+- `ScheduleSubViews.js` — `PerformancePanel` default 7 → 30 days; every invocation (Top 20 / x5 / Easy Wins) updated; grid extended from 7 → 14 daily cells so 2 weeks of history fit at a glance.
+- `HalftimeBetslipPanel.js` — week strip request 7 → 30 days.
+- `DoubleChanceBetslipPanel.js` — week strip request 7 → 30 days.
+
+### Verified
+- `/api/picks/performance?type=x5&days=30` — was `0W · 0L · 24 pending`, now `12W · 0L · 25 pending / 100%`.
+- `/api/picks/performance?type=top20&days=30` — was `1W · 2L · 37 pending`, now `12W · 7L · 41 pending / 63.2%`.
+- `/api/picks/performance?type=easywin&days=30` — was `0W · 1L · 14 pending`, now `5W · 6L · 16 pending / 45.5%`.
+- `/api/halftime-betslip/week?days=30` — surfaces 10 previously-invisible graded days (2026-07-09 through 2026-07-17) with hit rates ranging 74-100%, e.g. 2026-07-12: 20W/2L (90.9%).
+- Screenshot: Schedule → x5 shows a green 07/15 (100%) daily cell alongside 08/07 and 08/06. Top 20 tab shows 07/15 (68.8%) and 08/06 (33.3%) — every previously-hidden result now visible.

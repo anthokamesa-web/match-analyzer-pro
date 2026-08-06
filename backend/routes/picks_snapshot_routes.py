@@ -156,7 +156,7 @@ def build_picks_router(db) -> APIRouter:
     async def get_performance(
         type: SnapshotType = Query(...),
         list_key: str = Query("default"),
-        days: int = Query(7, ge=1, le=60),
+        days: int = Query(7, ge=1, le=365),
     ) -> Dict[str, Any]:
         """Roll up hits/misses across the last N daily snapshots.
 

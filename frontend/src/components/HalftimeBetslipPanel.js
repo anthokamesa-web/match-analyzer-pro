@@ -290,11 +290,15 @@ export default function HalftimeBetslipPanel() {
     }
   }, []);
 
-  // Load the 7-day overview once on mount.
+  // Iter 275f — Widened from 7 → 14 days so the horizontally-scrollable
+  // week strip surfaces the previous ~12 days of hit-rate history
+  // (was: yesterday + today + 5 future; now: last 12 + today + tomorrow).
+  // Users complained they couldn't see any archived hit tracker beyond
+  // yesterday.
   useEffect(() => {
     (async () => {
       try {
-        const { data } = await axios.get(`${API}/halftime-betslip/week?days=7`);
+        const { data } = await axios.get(`${API}/halftime-betslip/week?days=30`);
         setWeek(data);
         if (!selectedDate) setSelectedDate(data.today);
       } catch {

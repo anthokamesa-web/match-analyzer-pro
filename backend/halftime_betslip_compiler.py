@@ -568,8 +568,18 @@ async def get_halftime_betslip_week(db, days: int = 7) -> Dict[str, Any]:
     today_utc = datetime.now(timezone.utc).date()
     overview: List[Dict[str, Any]] = []
     n = max(1, int(days))
-    # Include yesterday at the start, then today + next (n-2) days.
-    offsets = [-1, 0] + list(range(1, n - 1)) if n >= 2 else [0]
+    # Iter 275f — historical days on tap.
+    # When callers ask for the classic short window (n ≤ 7) we keep
+    # the day-picker UX: yesterday + today + next few days.
+    # When they ask for a longer window (n > 7) they want the archived
+    # hit-tracker, so tilt the window heavily backwards: last (n-2)
+    # past days + today + tomorrow.  Prevents the historical wins
+    # sitting in `db.halftime_betslip_daily` from being invisible.
+    if n <= 7:
+        offsets = [-1, 0] + list(range(1, n - 1)) if n >= 2 else [0]
+    else:
+        past = n - 2 if n > 2 else n - 1
+        offsets = list(range(-past, 0)) + [0, 1]
     target_dates = [(today_utc + timedelta(days=delta)).isoformat() for delta in offsets]
     existing: Dict[str, Dict[str, Any]] = {}
     async for d in db.halftime_betslip_daily.find(

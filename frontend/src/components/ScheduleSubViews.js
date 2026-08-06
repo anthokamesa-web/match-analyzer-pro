@@ -179,7 +179,14 @@ const HitMissBar = ({ picks, testid }) => {
 };
 
 // Rolling N-day performance (server-side snapshots).
-const PerformancePanel = ({ type, days = 7 }) => {
+// Iter 275f — Default lookback bumped from 7 → 30 days.  Users
+// complained they couldn't see any "previous results" — the old
+// 7-day window hid every archived hit older than a week (the vast
+// majority of the archive on rolling weeks after a pause in
+// compilation).  30 days keeps the panel visually compact but
+// surfaces the historical hit-rate that was already sitting in
+// `db.daily_picks_snapshots`.
+const PerformancePanel = ({ type, days = 30 }) => {
   const [perf, setPerf] = useState(null);
   const [err, setErr] = useState(null);
 
@@ -226,8 +233,11 @@ const PerformancePanel = ({ type, days = 7 }) => {
             </span>
           </div>
         </div>
+        {/* Iter 275f — Show up to 14 recent daily cells (grid auto-flows on
+            narrower viewports).  Previously slice(0,7) which hid all
+            archived days older than a week. */}
         <div className="grid grid-cols-7 gap-1.5">
-          {perf.rows.slice(0, 7).map((row) => {
+          {perf.rows.slice(0, 14).map((row) => {
             const tone =
               row.hit_rate_pct == null
                 ? "bg-white/[0.04]"
@@ -587,7 +597,7 @@ export const Top20PicksList = ({ data, date, onPickFixture }) => {
 
   return (
     <div data-testid="schedule-top20-list">
-      <PerformancePanel type="top20" days={7} />
+      <PerformancePanel type="top20" days={30} />
       <FilterBar
         allMarketTypes={allMarketTypes}
         allLeagues={allLeagues}
@@ -862,7 +872,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
     // flashing the "no picks" empty state for ~200ms.
     return (
       <div data-testid="schedule-x5-loading">
-        <PerformancePanel type="x5" days={7} />
+        <PerformancePanel type="x5" days={30} />
         <Card className="border-white/10">
           <CardContent className="p-6 text-center text-muted-foreground text-sm">
             Loading locked accumulator…
@@ -875,7 +885,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
   if (!legs.length) {
     return (
       <div>
-        <PerformancePanel type="x5" days={7} />
+        <PerformancePanel type="x5" days={30} />
         <Card className="border-white/10" data-testid="schedule-x5-empty">
           <CardContent className="p-6 text-center text-muted-foreground">
             Not enough Double-Chance / Halftime picks for this day to build a 5x parlay.
@@ -894,7 +904,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
 
   return (
     <div data-testid="schedule-x5-builder" className="space-y-3">
-      <PerformancePanel type="x5" days={7} />
+      <PerformancePanel type="x5" days={30} />
       <Card className={summaryTone} data-testid="schedule-x5-summary">
         <CardContent className="p-4">
           <div className="flex items-start gap-3 flex-wrap">
@@ -1116,7 +1126,7 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
   if (!resolved) {
     return (
       <div data-testid="schedule-easywin-loading">
-        <PerformancePanel type="easywin" days={7} />
+        <PerformancePanel type="easywin" days={30} />
         <Card className="border-white/10">
           <CardContent className="p-6 text-center text-muted-foreground text-sm">
             Loading locked Easy Wins…
@@ -1129,7 +1139,7 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
   if (!picks.length) {
     return (
       <div>
-        <PerformancePanel type="easywin" days={7} />
+        <PerformancePanel type="easywin" days={30} />
         <Card className="border-white/10" data-testid="schedule-easywin-empty">
           <CardContent className="p-6 text-center text-muted-foreground">
             No easy home-win picks for this day. (Need confidence ≥ {EASY_WIN_MIN_CONFIDENCE}% and non-High risk.)
@@ -1141,7 +1151,7 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
 
   return (
     <div data-testid="schedule-easywin-list">
-      <PerformancePanel type="easywin" days={7} />
+      <PerformancePanel type="easywin" days={30} />
 
       <div className="flex items-center justify-between gap-2 flex-wrap mb-2 text-sm text-muted-foreground">
         <div className="flex items-center gap-2 flex-wrap">

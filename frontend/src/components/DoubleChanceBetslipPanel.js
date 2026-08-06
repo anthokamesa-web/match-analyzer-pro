@@ -84,7 +84,10 @@ export default function DoubleChanceBetslipPanel() {
   useEffect(() => {
     (async () => {
       try {
-        const r = await axios.get(`${API}/double-chance/week?days=7`);
+        // Iter 275f — 7 → 14 days so the archived hit tracker
+        // surfaces the previous ~12 days on the horizontally-scrolling
+        // strip (was yesterday + today + 5 future).
+        const r = await axios.get(`${API}/double-chance/week?days=30`);
         setWeekStrip(r.data);
       } catch {}
     })();

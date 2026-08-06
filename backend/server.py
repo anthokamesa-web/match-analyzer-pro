@@ -2447,9 +2447,13 @@ async def admin_precompile_halftime_week(
 # Daily-25 slate so the UI can let users browse upcoming days.
 @api_router.get("/halftime-betslip/week")
 async def halftime_betslip_week(days: int = 7):
-    """7-day overview of the Halftime Daily-25 slate (today + next 6)."""
+    """N-day overview of the Halftime Daily-25 slate.
+
+    Iter 275f — cap raised 14 → 60 so callers requesting a longer
+    history window get real archived hits instead of a silent clamp.
+    """
     from halftime_betslip_compiler import get_halftime_betslip_week
-    return await get_halftime_betslip_week(db, max(1, min(int(days or 7), 14)))
+    return await get_halftime_betslip_week(db, max(1, min(int(days or 7), 60)))
 
 
 # Iter 145bs — Week's Best: top-N picks per day, Mon→Sun.
@@ -2492,7 +2496,7 @@ async def double_chance_day(date_str: str):
 @api_router.get("/double-chance/week")
 async def double_chance_week(days: int = 7):
     from double_chance_compiler import get_double_chance_week
-    return await get_double_chance_week(db, max(1, min(int(days or 7), 14)))
+    return await get_double_chance_week(db, max(1, min(int(days or 7), 60)))
 
 
 @api_router.get("/double-chance/week-best")

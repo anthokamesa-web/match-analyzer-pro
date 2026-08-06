@@ -384,10 +384,20 @@ async def compile_dc_week_best(
 
 
 async def get_double_chance_week(db, days: int = 7) -> Dict[str, Any]:
-    """N-day overview strip (yesterday + today + next N-2 days)."""
+    """N-day overview strip.
+
+    Iter 275f — mirrors the halftime week window logic: short
+    requests (≤7d) keep the day-picker layout (yesterday + today +
+    upcoming); longer requests tilt backwards so the archived hit-
+    tracker shows real history.
+    """
     today_utc = datetime.now(timezone.utc).date()
     n = max(1, int(days))
-    offsets = [-1, 0] + list(range(1, n - 1)) if n >= 2 else [0]
+    if n <= 7:
+        offsets = [-1, 0] + list(range(1, n - 1)) if n >= 2 else [0]
+    else:
+        past = n - 2 if n > 2 else n - 1
+        offsets = list(range(-past, 0)) + [0, 1]
     target_dates = [(today_utc + timedelta(days=delta)).isoformat() for delta in offsets]
 
     existing: Dict[str, Dict[str, Any]] = {}
