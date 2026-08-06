@@ -123,6 +123,11 @@ class LeagueGroupDTO(BaseModel):
     league_country: Optional[str] = None
     league_logo: Optional[str] = None
     league_flag: Optional[str] = None
+    # Iter 275 — True when the league is listed on Betway.  Used by the
+    # Schedule x5 Odds (DC + HT) builder to keep the accumulator
+    # restricted to leagues the user can actually bet on.  Other
+    # sub-views (All Leagues / Top 20 / Easy Wins) ignore this flag.
+    betway_eligible: bool = False
     fixtures: List[FixtureDTO]
 
 
@@ -831,9 +836,22 @@ async def get_day_schedule(db, date_iso: str, engine: str = "standard") -> Sched
         ))
 
     # Sort fixtures within each league by kickoff; sort leagues by name.
+    # Iter 275 — Attach Betway-eligible flag per league (used by the
+    # Schedule x5 Odds (DC + HT) builder as an early-stage filter).
+    try:
+        from betway_league_filter import is_league_betway_eligible
+    except Exception:
+        is_league_betway_eligible = lambda *_a, **_kw: False  # noqa: E731
+
     leagues_out: List[LeagueGroupDTO] = []
     for lid, g in groups.items():
         g["fixtures"].sort(key=lambda f: f.kickoff_iso or "")
+        try:
+            g["betway_eligible"] = bool(is_league_betway_eligible(
+                g.get("league_name"), g.get("league_country"),
+            ))
+        except Exception:
+            g["betway_eligible"] = False
         leagues_out.append(LeagueGroupDTO(**g))
     leagues_out.sort(key=lambda lg: (lg.league_country or "ZZ", lg.league_name.lower()))
 

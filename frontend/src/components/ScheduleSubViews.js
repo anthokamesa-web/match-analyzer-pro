@@ -59,6 +59,11 @@ const flattenMarkets = (data) => {
           league_id: lg.league_id,
           league_name: lg.league_name,
           league_country: lg.league_country,
+          // Iter 275 — flows through so <X5OddsBuilder> can enforce
+          // the Betway-only league gate before ranking picks.  Absent
+          // on payloads from older backend builds → defaults to true
+          // so behaviour on stale servers is unchanged.
+          betway_eligible: lg.betway_eligible !== false,
           home: f.home_team?.name,
           away: f.away_team?.name,
           kickoff_iso: f.kickoff_iso,
@@ -689,6 +694,12 @@ const MAX_LEGS = 25;
 
 const buildX5Parlay = (allMarkets) => {
   const pool = allMarkets
+    // Iter 275 — early-stage Betway league gate: keep only fixtures
+    // whose league is available on Betway so the accumulator is
+    // actually placeable.  Runs BEFORE any ranking / selection so
+    // the prediction, confidence and odds logic downstream is
+    // untouched.
+    .filter((m) => m.betway_eligible !== false)
     .filter((m) => X5_MARKETS.has(m.market_type))
     .filter((m) => m.outcome !== false)
     .sort((a, b) => (b.confidence || 0) - (a.confidence || 0));

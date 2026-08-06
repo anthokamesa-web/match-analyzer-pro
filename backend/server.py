@@ -7194,6 +7194,31 @@ try:
             )
         except Exception as ie:
             logger.warning("[picks] index create skipped: %s", ie)
+
+    # Iter 275 — On startup: (1) purge x5 snapshots for date > today
+    # so tomorrow's list rebuilds under the new Betway-only filter,
+    # and (2) settle the pending outcomes on existing snapshots so
+    # the Last 7d panel reflects both hits AND misses.  Fire-and-
+    # forget so the app can keep booting even if one of the passes
+    # errors out.
+    @app.on_event("startup")
+    async def _picks_snapshot_backfill():
+        import asyncio as _asyncio
+
+        async def _run():
+            try:
+                from picks_snapshot_settler import (
+                    purge_future_x5_snapshots,
+                    settle_snapshots_for_date_range,
+                )
+                purged = await purge_future_x5_snapshots(db)
+                logger.info("[picks] x5-purge %s", purged)
+                settled = await settle_snapshots_for_date_range(db, lookback_days=90)
+                logger.info("[picks] snapshot-backfill %s", settled)
+            except Exception as e:
+                logger.exception("[picks] startup backfill failed: %s", e)
+
+        _asyncio.create_task(_run())
 except Exception as _picks_err:
     logger.exception("[picks] failed to mount routes: %s", _picks_err)
 

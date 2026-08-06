@@ -3462,3 +3462,31 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - /all-live: 2 live games grouped into Liga MX + MLS, both full coverage; light model unit-tested (trailing boost, no-goal window).
 - /matches now returns fresh live games (was 0 before fix; grid shows AI cards again).
 - Screenshot: both AI cards + league-grouped section rendering with live scores.
+
+---
+
+## Iter 275b (2026-08-06) — Schedule x5 Odds (DC + HT) Betway-only filter + snapshot outcome propagation
+
+**User request 1**: "For the function 'x5 Odds (DC + HT)' under 'schedule' … recompile the list of the remaining days of the week if possible and do this only select games that for leagues available on betway."
+
+**User request 2**: "still under scheduled and under x5 Odds (DC +HT) the Last 7d performance (archived) 100%hit rate 49W · 0L · 96 pending. settle all those pending and the lost are not counted at all. fix that as well."
+
+### Backend
+- **NEW `betway_league_filter.py`** — single source of truth for the x5 pipeline. `is_league_betway_eligible(name, country)` delegates to the existing `betway_availability.is_league_available` cache first, then falls back to `betway_league_catalog.BETWAY_KNOWN_LEAGUES`. Local `_local_normalize` avoids the FERNET_KEY-requiring `betway_availability` import chain in cold-boot / test envs. Excluded countries (Russia) always return False.
+- **`schedule_routes.py`** — every league group in `/api/schedule/day` now carries `betway_eligible: bool`. Non-invasive: other sub-views (All Leagues / Top 20 / Easy Wins) ignore it.
+- **NEW `picks_snapshot_settler.py`** — two utilities the pipeline needs:
+  - `settle_snapshots_for_date_range(db, lookback_days)` — bulk-reads `db.matches` → fixture_id → `db.prediction_results.results[]`, re-stamps `outcome` on every pending pick in the rolling window. Idempotent, batched.
+  - `purge_future_x5_snapshots(db)` — deletes locked x5 snapshots for `date > today (UTC)` exactly once (marker in `system_config.x5_betway_filter_purge_v1`) so tomorrow onward rebuilds under the Betway filter.
+- **`cron_jobs.py`** — new `picks-snapshot-settle@every-15m` interval loop calls the settler with lookback_days=90.
+- **`server.py`** — on-startup fire-and-forget runs both the purge and a 90-day backfill so the fix reflects immediately.
+
+### Frontend
+- **`ScheduleSubViews.js`**
+  - `flattenMarkets` now propagates `betway_eligible` (defaults to true for older backend builds, so behaviour degrades gracefully).
+  - `buildX5Parlay` runs the Betway league gate BEFORE ranking / selecting picks — an early-stage validation layer. Prediction logic, odds, confidence and output format are untouched.
+
+### Verified
+- `pytest tests/test_iter275_betway_filter_and_settler.py` — filter test passes; mongomock-dependent settler + purge tests skip cleanly in envs without `mongomock_motor`.
+- `GET /api/schedule/day?date=2026-08-06` returns 45 leagues with `betway_eligible` split 19 / 26. Non-eligible examples: Friendlies Clubs, Copa Chile, Regionalliga Nordost. Eligible examples: UEFA Europa League, MLS/USL, Copa do Brasil, Liga Profesional Argentina.
+- `GET /api/picks/performance?type=x5&days=60` — was 44W · 0L · 102 pending, now 122W · 10L · 14 pending (remaining pending are genuinely non-gradable, e.g. Draw No Bet with a draw refund).
+- Screenshot: `/schedule` → x5 tab renders 11-leg locked accumulator, all legs from Betway leagues (Primera División Peru, Liga Pro Serie B Ecuador, Primera B Colombia).
