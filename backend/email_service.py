@@ -834,6 +834,38 @@ async def _featured_section_halftime(db) -> List[Dict[str, Any]]:
     return [_flatten_pick(p) for p in raw[:6] if _flatten_pick(p)]
 
 
+def _filter_betway_eligible_legs(legs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Iter 275d — Drop legs whose league isn't on Betway.
+
+    Applied as an early-stage validation layer across every section of
+    the Featured Picks Digest (today_top / htbtts_acca / weekend_slate
+    / elite_week / halftime).  Each leg carries either a `league` string
+    plus `country` (from `_flatten_pick`) or a `league_name`/`country`
+    pair (from db.featured_slips docs) — check both shapes.  On any
+    exception we pass the leg through unchanged so the digest never
+    ends up blank on a filter regression.
+    """
+    try:
+        from betway_league_filter import is_league_betway_eligible
+    except Exception:
+        return list(legs)
+
+    out: List[Dict[str, Any]] = []
+    for leg in legs or []:
+        if not isinstance(leg, dict):
+            continue
+        name = leg.get("league") or leg.get("league_name") or ""
+        country = leg.get("country") or leg.get("league_country") or ""
+        try:
+            if is_league_betway_eligible(name, country):
+                out.append(leg)
+        except Exception:
+            # Fail-open per leg: prefer publishing a superset than an
+            # empty digest.
+            out.append(leg)
+    return out
+
+
 async def send_featured_picks_digest(db) -> Dict[str, int]:
     """Daily 07:00 UTC digest combining today's picks + HT BTTS + weekend
     slate + elite leagues + halftime picks."""
@@ -857,15 +889,27 @@ async def send_featured_picks_digest(db) -> Dict[str, int]:
         {"name": "elite_leagues_week"}, {"_id": 0, "legs": 1}
     ) or {}
 
+    # Iter 275d — Early-stage Betway-only league gate across every
+    # section.  Keeps the Featured Picks Digest aligned with the
+    # Schedule (x5 / Top20 / EasyWin) and the Slips (Morning / Evening /
+    # Smart) — every pick the digest links to must be placeable on
+    # Betway.  Runs BEFORE the empty-digest guard so the "skip if 0
+    # picks" logic naturally covers "zero Betway-eligible picks" too.
+    today_top = _filter_betway_eligible_legs(today_top)
+    halftime = _filter_betway_eligible_legs(halftime)
+    htbtts_legs = _filter_betway_eligible_legs(htbtts.get("legs") or [])
+    weekend_legs = _filter_betway_eligible_legs(weekend.get("legs") or [])
+    elite_legs = _filter_betway_eligible_legs(elite_week.get("legs") or [])
+
     # Iter 124f — Refuse to send empty digests.  Sending blank emails
     # (subject "0 picks across 5 sections") tanks our SendGrid sender
     # reputation and gets us spam-foldered at Yahoo / Gmail.  Better to
     # skip and try again tomorrow.
     total_picks = (
         len(today_top) + len(halftime)
-        + len(htbtts.get("legs") or [])
-        + len(weekend.get("legs") or [])
-        + len(elite_week.get("legs") or [])
+        + len(htbtts_legs)
+        + len(weekend_legs)
+        + len(elite_legs)
     )
     if total_picks == 0:
         logger.warning(
@@ -887,9 +931,9 @@ async def send_featured_picks_digest(db) -> Dict[str, int]:
         rendered = render_featured_picks_email(
             u,
             today_top=today_top,
-            htbtts_acca=htbtts.get("legs") or [],
-            weekend_slate=weekend.get("legs") or [],
-            elite_week=elite_week.get("legs") or [],
+            htbtts_acca=htbtts_legs,
+            weekend_slate=weekend_legs,
+            elite_week=elite_legs,
             halftime=halftime,
         )
         items.append({"to": email, "subject": rendered["subject"], "html": rendered["html"]})

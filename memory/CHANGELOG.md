@@ -3505,3 +3505,17 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 ### Verified
 - All 3 pytest cases pass with `mongomock_motor` installed (filter + settler + multi-type purge).
 - `/schedule` → Top 20 & Easy Wins tabs render; today's locked snapshots keep pre-filter picks (correct, "starting from tomorrow" semantics); tomorrow onwards is filtered.
+
+## Iter 275d (2026-08-06) — Betway filter extended to Slips (Morning/Evening/Smart) + Featured Picks Digest, filter tightened
+
+**User request**: "do the same for Smart 5-Leg Slip, Morning Curated (20-leg), Evening Bonus, Featured Picks Digest"
+
+### Backend
+- **`daily_slip_compiler.py`** — `_collect_candidate_picks` now runs the Betway league gate right after the country blocklist, so Morning (20-leg), Evening Bonus, and Smart 5-Leg all admit only Betway-supported fixtures. Prediction/scoring/admission logic downstream is untouched.
+- **`email_service.py`** — new `_filter_betway_eligible_legs(legs)` helper applied to all 5 sections of `send_featured_picks_digest` (today_top, halftime, HT BTTS Acca, Weekend Big Slate, Elite Leagues Week). Empty-digest guard now naturally covers "zero Betway-eligible picks".
+- **`betway_league_filter.py` — tightened** to use ONLY the curated `BETWAY_KNOWN_LEAGUES` catalog with strict prefix/suffix matching (delta ≤ 6 chars) and country gating. Previous version delegated to `betway_availability.is_league_available`, which does aggressive URL-map substring matching (e.g., "Reserve League" was matching "league", "ASEAN Championship" was matching "championship") — those false positives are gone. Handles "country embedded in league name" (e.g., "Liga Profesional Argentina" → catalog "Liga Profesional").
+
+### Verified
+- 5/5 pytest cases pass with `mongomock_motor` installed. New assertions lock down the false-positive regressions (Reserve League Argentina, K League 2, ASEAN Championship, NPL 2, Norway 3. Division, Regionalliga Nordost all confirmed → False).
+- `/api/schedule/day` — 45 leagues today; 13 eligible (all real Betway: Liga Profesional Argentina, Copa Do Brasil, Copa Chile, Copa Colombia, Copa Ecuador, Liechtenstein Cup, Liga de Expansión MX, NWSL, USL Championship, Primera División Venezuela, Africa Cup of Nations Women, UEFA Europa Conference League, UEFA Europa League). Down from 19 (with false-positive matches) → 13 (strict).
+- `daily_slip_compiler._collect_candidate_picks` — went from 49 candidates (Reserve League Argentina, K League 2, WK-League, ASEAN Championship, NPL 2, etc.) → 17 candidates, all from confirmed Betway leagues (Liga de Expansión MX, Primera División Venezuela, Liga Profesional Argentina).

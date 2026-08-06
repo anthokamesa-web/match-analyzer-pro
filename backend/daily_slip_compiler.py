@@ -212,6 +212,19 @@ async def _collect_candidate_picks(
             country_name = (league.get("country") or "").strip().lower()
             if country_name in country_blocklist:
                 continue
+            # Iter 275d — Betway-only league gate (same rule that
+            # Schedule x5 / Top20 / EasyWin apply).  All curated slips
+            # (Morning 20-leg / Evening Bonus / Smart 5-Leg) must be
+            # placeable on Betway.  Runs BEFORE any admission / scoring
+            # step so prediction logic is untouched.
+            try:
+                from betway_league_filter import is_league_betway_eligible
+                if not is_league_betway_eligible(
+                    league.get("name"), league.get("country"),
+                ):
+                    continue
+            except Exception:
+                pass
             for mk in entry.get("top_predictions") or []:
                 mt = mk.get("market_type") or ""
                 if mt in MARKET_BLOCKLIST:

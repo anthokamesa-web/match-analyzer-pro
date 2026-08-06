@@ -45,6 +45,9 @@ def test_betway_filter_catalog_positives_and_negatives():
     assert is_league_betway_eligible("Serie A", "Italy") is True
     assert is_league_betway_eligible("Bundesliga", "Germany") is True
     assert is_league_betway_eligible("UEFA Europa League", "World") is True
+    assert is_league_betway_eligible("Liga Profesional", "Argentina") is True
+    # Country embedded in the league name — must still match its catalog entry.
+    assert is_league_betway_eligible("Liga Profesional Argentina", "Argentina") is True
 
     # Negatives.
     assert is_league_betway_eligible("Made Up League 2026", "Nowhere") is False
@@ -53,6 +56,16 @@ def test_betway_filter_catalog_positives_and_negatives():
 
     # Excluded country — never eligible.
     assert is_league_betway_eligible("Premier League", "Russia") is False
+
+    # Regression: obscure / lower-division fixtures that must NOT sneak
+    # through via URL-map substring hits (Iter 275d).
+    assert is_league_betway_eligible("Reserve League", "Argentina") is False
+    assert is_league_betway_eligible("K League 2", "South-Korea") is False
+    assert is_league_betway_eligible("ASEAN Championship", "World") is False
+    assert is_league_betway_eligible("New South Wales NPL 2", "Australia") is False
+    assert is_league_betway_eligible("WK-League", "South-Korea") is False
+    assert is_league_betway_eligible("3. Division - Girone 5", "Norway") is False
+    assert is_league_betway_eligible("Regionalliga Nordost", "Germany") is False
 
 
 # ── 2) Snapshot settler propagates outcomes ─────────────────────────
@@ -145,3 +158,79 @@ def test_purge_future_x5_snapshots_idempotent():
     if not _HAS_MOCK:
         pytest.skip("mongomock_motor not installed")
     _run(_purge_scenario())
+
+
+
+# ── 4) Digest filter helper (Featured Picks Digest) ─────────────────
+
+def test_featured_digest_filter_drops_non_betway_legs():
+    from email_service import _filter_betway_eligible_legs
+
+    legs = [
+        {"league": "Premier League", "country": "England", "market_type": "1X2 Match Result"},
+        {"league": "Serie A", "country": "Italy"},
+        {"league": "Some Rubbish Sunday League", "country": "Nowhere"},
+        {"league_name": "Bundesliga", "league_country": "Germany"},  # alt shape
+        {"league": "Premier League", "country": "Russia"},  # excluded country
+    ]
+    kept = _filter_betway_eligible_legs(legs)
+    kept_names = [l.get("league") or l.get("league_name") for l in kept]
+    assert "Premier League" in kept_names
+    assert "Serie A" in kept_names
+    assert "Bundesliga" in kept_names
+    assert "Some Rubbish Sunday League" not in kept_names
+    # Russia Premier League must be dropped even though catalog has "Premier League".
+    assert not any(
+        (l.get("country") == "Russia" or l.get("league_country") == "Russia")
+        for l in kept
+    )
+
+
+# ── 5) daily_slip_compiler admits only Betway leagues ───────────────
+
+async def _slip_scenario():
+    from daily_slip_compiler import _collect_candidate_picks
+
+    client = AsyncMongoMockClient()
+    db = client["test_ndakubet_iter275d"]
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    await db.prediction_cache.insert_one({
+        "cache_key": f"predictions_today_{today}",
+        "predictions": [
+            {
+                "match": {
+                    "fixture_id": 111, "date": f"{today}T18:00:00+00:00",
+                    "home_team": {"name": "A"}, "away_team": {"name": "B"},
+                    "league": {"name": "Premier League", "country": "England"},
+                },
+                "top_predictions": [
+                    {"market_type": "Double Chance", "prediction": "1X",
+                     "confidence": 80.0, "risk_level": "Low"},
+                ],
+            },
+            {
+                "match": {
+                    "fixture_id": 222, "date": f"{today}T18:00:00+00:00",
+                    "home_team": {"name": "C"}, "away_team": {"name": "D"},
+                    "league": {"name": "Some Rubbish League", "country": "Nowhere"},
+                },
+                "top_predictions": [
+                    {"market_type": "Double Chance", "prediction": "1X",
+                     "confidence": 85.0, "risk_level": "Low"},
+                ],
+            },
+        ],
+    })
+
+    candidates = await _collect_candidate_picks(db, today, slot="morning")
+    fixture_ids = [c["fixture_id"] for c in candidates]
+    # Only the Betway-eligible fixture survives.
+    assert 111 in fixture_ids
+    assert 222 not in fixture_ids
+
+
+def test_daily_slip_compiler_applies_betway_filter():
+    if not _HAS_MOCK:
+        pytest.skip("mongomock_motor not installed")
+    _run(_slip_scenario())
