@@ -1,0 +1,257 @@
+"""Iter 275e — Daily Betway league catalog monitor.
+
+Runs once every 24h.  Scrapes betway.com/sports/cat/soccer via the
+existing Playwright infrastructure (`betway_availability._discover_betway_leagues`),
+diffs the discovered {country, league} pairs against the curated
+`BETWAY_KNOWN_LEAGUES` catalog + already-stored extensions, and
+**appends** any new entries to `db.betway_league_extensions`.
+
+Contract (per user request):
+  • ADD-ONLY.  Never delete or overwrite catalog entries — even if
+    Betway temporarily stops listing a league we already know about.
+  • Idempotent.  Running the sync twice in a row is a no-op.
+  • Additions are read by `betway_league_filter` at match time so the
+    x5 / Top20 / EasyWin / Slips / Digest pipelines pick them up
+    without a redeploy.
+
+DB shape (`db.betway_league_extensions`):
+    { _id: ObjectId,
+      country: "France",
+      country_slug: "france",
+      name: "Coupe de la Ligue",
+      slug: "coupe-de-la-ligue",
+      normalized: "coupedelaligue",
+      country_normalized: "france",
+      first_seen_at: <iso datetime>,
+      last_seen_at: <iso datetime>,
+      source: "auto-scrape" }
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple
+
+logger = logging.getLogger(__name__)
+
+EXT_COLLECTION = "betway_league_extensions"
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower()).strip()
+
+
+def _country_from_slug(slug: str) -> str:
+    """Convert a Betway URL country slug (`en-gb`, `argentina`,
+    `south-korea`) into a human-readable country name (`England`,
+    `Argentina`, `South Korea`).  Uses a hand-picked map for the
+    handful of shortened forms Betway uses and title-cases the rest.
+    """
+    if not slug:
+        return ""
+    manual = {
+        "en-gb": "England",
+        "en-ca": "Canada",
+        "usa": "USA",
+        "uae": "UAE",
+        "world": "World",
+        "international": "World",
+        "international-club": "World",
+        "uefa-club-competitions": "World",
+        "concacaf-club-competitions": "World",
+        "afc-club-competitions": "World",
+        "caf-club-competitions": "World",
+        "conmebol-club-competitions": "World",
+        "fifa-club-competitions": "World",
+        "south-korea": "South Korea",
+        "north-macedonia": "North Macedonia",
+        "bosnia-and-herzegovina": "Bosnia and Herzegovina",
+        "northern-ireland": "Northern Ireland",
+    }
+    key = slug.lower()
+    if key in manual:
+        return manual[key]
+    return " ".join(part.capitalize() for part in key.split("-"))
+
+
+def _prettify_league(slug_or_name: str) -> str:
+    """Turn a Betway URL slug (`copa-do-brasil`) or anchor text into a
+    title-cased league name.  Anchor text already looks like a real
+    name; slugs need de-hyphenation.
+    """
+    if not slug_or_name:
+        return ""
+    s = slug_or_name.strip()
+    if "-" in s and s.islower():
+        s = " ".join(part.capitalize() for part in s.split("-"))
+    return s
+
+
+def _existing_keys() -> set:
+    """{(country_norm, league_norm)} from the built-in catalog."""
+    try:
+        from betway_league_catalog import BETWAY_KNOWN_LEAGUES
+    except Exception:
+        return set()
+    return {
+        (_norm(e.get("country") or ""), _norm(e.get("name") or ""))
+        for e in BETWAY_KNOWN_LEAGUES
+        if e.get("name")
+    }
+
+
+async def _existing_extension_keys(db) -> set:
+    keys = set()
+    try:
+        async for doc in db[EXT_COLLECTION].find({}, {
+            "_id": 0, "country_normalized": 1, "normalized": 1,
+        }):
+            keys.add((doc.get("country_normalized") or "", doc.get("normalized") or ""))
+    except Exception as e:
+        logger.warning("[catalog-sync] failed to read extensions: %s", e)
+    return keys
+
+
+async def sync_betway_catalog(db) -> Dict[str, Any]:
+    """Discover Betway leagues, add any new (country, league) pairs.
+
+    Returns a summary dict — safe to log.  Never raises: the caller is
+    a cron loop that must survive a Playwright / proxy blip.
+    """
+    started_at = datetime.now(timezone.utc)
+    summary: Dict[str, Any] = {
+        "started_at": started_at.isoformat(),
+        "discovered": 0,
+        "already_known": 0,
+        "added": 0,
+        "seen_touched": 0,
+        "additions": [],
+        "error": None,
+    }
+
+    # Discover via the existing Playwright helper.  This does its own
+    # proxy / browser lifecycle handling.
+    try:
+        from betway_availability import _launch, _scrub_overlays, _discover_betway_leagues
+    except Exception as e:
+        summary["error"] = f"import: {e}"
+        return summary
+
+    discovered_raw: Dict[str, str] = {}
+    try:
+        pw, browser, page = await _launch(headless=True, slowmo_ms=0)
+        try:
+            try:
+                await page.goto(
+                    "https://betway.com/g/en-ca/sports",
+                    wait_until="domcontentloaded", timeout=25000,
+                )
+                await _scrub_overlays(page)
+            except Exception:
+                pass
+            discovered_raw = await _discover_betway_leagues(page) or {}
+        finally:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+    except Exception as e:
+        summary["error"] = f"scrape: {e}"
+        return summary
+
+    if not discovered_raw:
+        summary["error"] = "no leagues discovered (proxy blocked / betway empty)"
+        return summary
+
+    # discovered_raw is {normalized_anchor_text: "/grp/soccer/{country}/{league}"}.
+    # Build our canonical (country, name) pairs.
+    parsed: List[Tuple[str, str, str, str]] = []
+    for anchor_norm, path in discovered_raw.items():
+        m = re.search(r"/grp/soccer/([^/]+)/([^/]+)", path or "")
+        if not m:
+            continue
+        country_slug, league_slug = m.group(1), m.group(2)
+        country_name = _country_from_slug(country_slug)
+        # Prefer the anchor text if it looks reasonable, else the slug.
+        # `anchor_norm` is the already-normalised anchor text — we need
+        # to recover a display-friendly variant.  Fall back to the slug.
+        league_name = _prettify_league(league_slug)
+        parsed.append((country_name, league_name, country_slug, league_slug))
+
+    summary["discovered"] = len(parsed)
+
+    catalog_keys = _existing_keys()
+    ext_keys = await _existing_extension_keys(db)
+    now = datetime.now(timezone.utc)
+
+    additions: List[Dict[str, Any]] = []
+    seen_touched = 0
+    for country, name, country_slug, league_slug in parsed:
+        cn = _norm(country)
+        ln = _norm(name)
+        if not cn or not ln:
+            continue
+        key = (cn, ln)
+        if key in catalog_keys or key in ext_keys:
+            # Already known — just bump last_seen_at when it's an
+            # extension so we know the sync is still confirming it.
+            if key in ext_keys:
+                try:
+                    await db[EXT_COLLECTION].update_one(
+                        {"country_normalized": cn, "normalized": ln},
+                        {"$set": {"last_seen_at": now}},
+                    )
+                    seen_touched += 1
+                except Exception:
+                    pass
+            summary["already_known"] += 1
+            continue
+
+        additions.append({
+            "country": country,
+            "country_slug": country_slug,
+            "name": name,
+            "slug": league_slug,
+            "normalized": ln,
+            "country_normalized": cn,
+            "first_seen_at": now,
+            "last_seen_at": now,
+            "source": "auto-scrape",
+        })
+        # Track locally so we don't insert duplicates within the same
+        # sync pass (a single Betway hub occasionally lists the same
+        # league under two anchor variants).
+        ext_keys.add(key)
+
+    if additions:
+        try:
+            await db[EXT_COLLECTION].insert_many(additions, ordered=False)
+        except Exception as e:
+            logger.warning("[catalog-sync] insert_many partial: %s", e)
+
+    # Ensure a helpful index exists so filter-time lookups are cheap.
+    try:
+        await db[EXT_COLLECTION].create_index(
+            [("country_normalized", 1), ("normalized", 1)],
+            unique=True,
+            name="betway_ext_country_league_unique",
+        )
+    except Exception:
+        pass
+
+    summary["added"] = len(additions)
+    summary["seen_touched"] = seen_touched
+    summary["additions"] = [
+        {"country": a["country"], "name": a["name"], "slug": a["slug"]}
+        for a in additions
+    ]
+    logger.info(
+        "[catalog-sync] discovered=%d, already_known=%d, added=%d",
+        summary["discovered"], summary["already_known"], summary["added"],
+    )
+    return summary

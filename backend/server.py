@@ -7219,6 +7219,30 @@ try:
                 logger.exception("[picks] startup backfill failed: %s", e)
 
         _asyncio.create_task(_run())
+
+    # Iter 275e — Wire the Betway league filter to Mongo so it can
+    # honour the auto-discovered `betway_league_extensions` collection
+    # (populated daily by the `betway-catalog-sync@every-24h` cron).
+    # Warm the in-memory cache once on boot so filter checks that
+    # happen before the first cron tick already see the extensions.
+    @app.on_event("startup")
+    async def _betway_filter_attach_and_warm():
+        import asyncio as _asyncio
+        try:
+            import betway_league_filter
+            betway_league_filter.attach_db(db)
+        except Exception as e:
+            logger.warning("[betway-filter] attach failed: %s", e)
+            return
+
+        async def _warm():
+            try:
+                n = await betway_league_filter.refresh_extensions(force=True)
+                logger.info("[betway-filter] extensions cache warmed: %d entries", n)
+            except Exception as e:
+                logger.warning("[betway-filter] cache warm failed: %s", e)
+
+        _asyncio.create_task(_warm())
 except Exception as _picks_err:
     logger.exception("[picks] failed to mount routes: %s", _picks_err)
 

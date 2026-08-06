@@ -3519,3 +3519,24 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - 5/5 pytest cases pass with `mongomock_motor` installed. New assertions lock down the false-positive regressions (Reserve League Argentina, K League 2, ASEAN Championship, NPL 2, Norway 3. Division, Regionalliga Nordost all confirmed → False).
 - `/api/schedule/day` — 45 leagues today; 13 eligible (all real Betway: Liga Profesional Argentina, Copa Do Brasil, Copa Chile, Copa Colombia, Copa Ecuador, Liechtenstein Cup, Liga de Expansión MX, NWSL, USL Championship, Primera División Venezuela, Africa Cup of Nations Women, UEFA Europa Conference League, UEFA Europa League). Down from 19 (with false-positive matches) → 13 (strict).
 - `daily_slip_compiler._collect_candidate_picks` — went from 49 candidates (Reserve League Argentina, K League 2, WK-League, ASEAN Championship, NPL 2, etc.) → 17 candidates, all from confirmed Betway leagues (Liga de Expansión MX, Primera División Venezuela, Liga Profesional Argentina).
+
+## Iter 275e (2026-08-06) — Daily Betway catalog monitor (add-only)
+
+**User request**: "everyday monitor betway league list if there is a new league or country you can do. you edit this list only to add a new one that already in the list but not to remove anything"
+
+### Backend
+- **NEW `betway_catalog_sync.py`** — `sync_betway_catalog(db)` runs the existing Playwright discovery (`betway_availability._discover_betway_leagues`) via the residential proxy, parses `/grp/soccer/{country}/{league}` URLs, normalises Betway-specific country slugs (`uefa-club-competitions` → `World`, `international-club` → `World`, `en-gb` → `England`, etc.), and appends any new `(country, league)` pairs to `db.betway_league_extensions`. **Never removes** existing extensions even when Betway drops a league — the last_seen_at timestamp updates but the row stays. Idempotent (unique index on `country_normalized + normalized`).
+- **`betway_league_filter.py`** — new `attach_db()` + `refresh_extensions()` hooks. In-memory cache (10-min TTL) so filter checks stay cheap while still picking up newly-added extensions between restarts. Match rules mirror the catalog rules (country gate + prefix/suffix match).
+- **`cron_jobs.py`** — new `betway-catalog-sync@every-24h` interval loop calls the sync + refreshes the filter cache in-process, so newly-added leagues are effective immediately (no restart needed).
+- **`server.py`** — startup wires the filter to Mongo and warms the extensions cache.
+- **`routes/admin_routes.py`** — new admin endpoints:
+  - `GET /api/admin/betway/catalog` → returns totals + full catalog + auto-discovered extensions with `first_seen_at` / `last_seen_at`.
+  - `POST /api/admin/betway/catalog/sync` → on-demand trigger of the same sync used by the daily cron.
+
+### Verified
+- 7/7 pytest cases pass, including new tests for:
+  - Filter honours extensions once `attach_db` + `refresh_extensions` are called.
+  - Country still gates extension matches (same league name, wrong country → False).
+  - Scrape failure (proxy blocked / Betway empty) is a no-op — existing extensions untouched.
+- Manual `POST /api/admin/betway/catalog/sync` — discovered 16 leagues, added 5 new ones on the second run (Leagues Cup, UEFA Conference League variant, Elite Friendlies, Friendlies, Champions League variant).
+- Effective catalog is now **205 leagues across 91 countries** (198 curated + 7 auto-discovered) and grows organically every 24h.

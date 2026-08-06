@@ -217,6 +217,17 @@ async def _slip_scenario():
                 },
                 "top_predictions": [
                     {"market_type": "Double Chance", "prediction": "1X",
+                     "confidence": 80.0, "risk_level": "Low"},
+                ],
+            },
+            {
+                "match": {
+                    "fixture_id": 222, "date": f"{today}T18:00:00+00:00",
+                    "home_team": {"name": "C"}, "away_team": {"name": "D"},
+                    "league": {"name": "Some Rubbish League", "country": "Nowhere"},
+                },
+                "top_predictions": [
+                    {"market_type": "Double Chance", "prediction": "1X",
                      "confidence": 85.0, "risk_level": "Low"},
                 ],
             },
@@ -234,3 +245,92 @@ def test_daily_slip_compiler_applies_betway_filter():
     if not _HAS_MOCK:
         pytest.skip("mongomock_motor not installed")
     _run(_slip_scenario())
+
+
+# ── 6) Catalog sync + extensions-honouring filter (Iter 275e) ───────
+
+async def _catalog_sync_scenario():
+    """Simulate the discovery step directly by pre-seeding
+    `betway_league_extensions` and verifying the filter picks up the
+    new (country, league) via the extensions cache.
+    """
+    import betway_league_filter as blf
+
+    client = AsyncMongoMockClient()
+    db = client["test_ndakubet_iter275e"]
+
+    # Seed a made-up league Betway added last night — not in the
+    # curated catalog and not otherwise matchable.
+    await db.betway_league_extensions.insert_one({
+        "country": "Iceland",
+        "country_slug": "iceland",
+        "name": "Icelandic Fjord Cup",
+        "slug": "icelandic-fjord-cup",
+        "normalized": "icelandicfjordcup",
+        "country_normalized": "iceland",
+        "first_seen_at": datetime.now(timezone.utc),
+        "last_seen_at": datetime.now(timezone.utc),
+        "source": "auto-scrape",
+    })
+
+    # Reset the in-memory extension cache (previous test may have populated it).
+    blf._EXT_CACHE = set()
+    blf._EXT_UPDATED_AT = 0.0
+    blf._DB = None
+
+    # Before wiring the DB the filter has no way to see extensions.
+    assert blf.is_league_betway_eligible("Icelandic Fjord Cup", "Iceland") is False
+
+    blf.attach_db(db)
+    loaded = await blf.refresh_extensions(force=True)
+    assert loaded >= 1
+
+    # Now the filter honours the new extension.
+    assert blf.is_league_betway_eligible("Icelandic Fjord Cup", "Iceland") is True
+
+    # Country still gates: same league name with a wrong country stays False.
+    assert blf.is_league_betway_eligible("Icelandic Fjord Cup", "Faroe Islands") is False
+
+
+def test_filter_honours_betway_extensions():
+    if not _HAS_MOCK:
+        pytest.skip("mongomock_motor not installed")
+    _run(_catalog_sync_scenario())
+
+
+async def _sync_add_only_scenario():
+    """`sync_betway_catalog` must never delete/overwrite existing
+    extensions.  Simulate a run where the scraper returns 0 leagues
+    (proxy blocked / Betway empty) and confirm nothing is dropped.
+    """
+    from betway_catalog_sync import sync_betway_catalog
+
+    client = AsyncMongoMockClient()
+    db = client["test_ndakubet_iter275e_add_only"]
+
+    await db.betway_league_extensions.insert_one({
+        "country": "France",
+        "country_slug": "france",
+        "name": "Coupe de la Ligue",
+        "slug": "coupe-de-la-ligue",
+        "normalized": "coupedelaligue",
+        "country_normalized": "france",
+        "first_seen_at": datetime.now(timezone.utc),
+        "last_seen_at": datetime.now(timezone.utc),
+        "source": "auto-scrape",
+    })
+
+    # Discovery will fail (no Playwright available in test env) — that
+    # branch returns an error summary but MUST NOT touch existing docs.
+    summary = await sync_betway_catalog(db)
+    assert summary.get("error")  # scrape failed
+    assert summary.get("added") == 0
+
+    remaining = await db.betway_league_extensions.count_documents({})
+    assert remaining == 1
+
+
+def test_sync_never_removes_existing_extensions():
+    if not _HAS_MOCK:
+        pytest.skip("mongomock_motor not installed")
+    _run(_sync_add_only_scenario())

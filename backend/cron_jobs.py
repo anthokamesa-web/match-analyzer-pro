@@ -523,6 +523,28 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         "picks-snapshot-settle@every-15m", 15 * 60, picks_snapshot_settle_job,
     )))
 
+    # Iter 275e — Daily Betway catalog monitor.  Scrapes betway.com
+    # once every 24h, appends any newly-listed leagues to
+    # `db.betway_league_extensions`.  Add-only — never removes an
+    # entry even if Betway temporarily stops listing a league we
+    # already know about, so the filter stays permissive of leagues we
+    # have already confirmed.  Also refreshes the in-memory filter
+    # cache so the new leagues are honoured immediately (no restart
+    # required).
+    async def betway_catalog_sync_job():
+        from betway_catalog_sync import sync_betway_catalog
+        import betway_league_filter
+        summary = await sync_betway_catalog(db)
+        try:
+            await betway_league_filter.refresh_extensions(force=True)
+        except Exception:
+            pass
+        return summary
+
+    tasks.append(asyncio.create_task(_interval_loop(
+        "betway-catalog-sync@every-24h", 24 * 60 * 60, betway_catalog_sync_job,
+    )))
+
     # Iter 145bi — Auto-tune parallel_sample_rate based on Quantum's
     # recent ROI vs Classic.  Runs every 6h so daily settle accrues
     # before each decision.

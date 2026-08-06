@@ -436,4 +436,67 @@ def build_admin_router(db) -> APIRouter:
         )
         return {"ok": True, "setting": updated}
 
+    # ── Iter 275e — Betway catalog monitor endpoints ────────────────
+    #
+    # `/betway/catalog` returns the full effective league list: the
+    # curated `BETWAY_KNOWN_LEAGUES` catalog plus the auto-discovered
+    # extensions.  `/betway/catalog/sync` runs the discovery on demand
+    # (in addition to the daily cron).
+
+    @router.get("/betway/catalog", dependencies=[Depends(get_current_admin)])
+    async def get_betway_catalog() -> Dict[str, Any]:
+        from betway_league_catalog import BETWAY_KNOWN_LEAGUES
+
+        # Curated catalog.
+        catalog = [
+            {"country": e.get("country"), "name": e.get("name"), "source": "catalog"}
+            for e in BETWAY_KNOWN_LEAGUES
+        ]
+        # Auto-discovered extensions.
+        extensions: List[Dict[str, Any]] = []
+        async for doc in db.betway_league_extensions.find(
+            {}, {"_id": 0, "country": 1, "name": 1, "slug": 1,
+                 "first_seen_at": 1, "last_seen_at": 1, "source": 1},
+        ).sort([("country", 1), ("name", 1)]):
+            extensions.append({
+                "country": doc.get("country"),
+                "name": doc.get("name"),
+                "slug": doc.get("slug"),
+                "first_seen_at": (doc.get("first_seen_at").isoformat()
+                                  if doc.get("first_seen_at") else None),
+                "last_seen_at": (doc.get("last_seen_at").isoformat()
+                                 if doc.get("last_seen_at") else None),
+                "source": doc.get("source") or "auto-scrape",
+            })
+
+        by_country: Dict[str, int] = {}
+        for e in catalog + extensions:
+            c = e.get("country") or "Unknown"
+            by_country[c] = by_country.get(c, 0) + 1
+        return {
+            "totals": {
+                "catalog": len(catalog),
+                "extensions": len(extensions),
+                "combined": len(catalog) + len(extensions),
+                "countries": len(by_country),
+            },
+            "by_country_count": dict(sorted(by_country.items())),
+            "catalog": catalog,
+            "extensions": extensions,
+        }
+
+    @router.post("/betway/catalog/sync", dependencies=[Depends(get_current_admin)])
+    async def run_betway_catalog_sync() -> Dict[str, Any]:
+        """On-demand Betway league discovery.  Same code path as the
+        daily `betway-catalog-sync@every-24h` cron — safe to call
+        repeatedly (idempotent, add-only)."""
+        from betway_catalog_sync import sync_betway_catalog
+        import betway_league_filter
+        summary = await sync_betway_catalog(db)
+        try:
+            await betway_league_filter.refresh_extensions(force=True)
+        except Exception:
+            pass
+        return summary
+
     return router
