@@ -1,0 +1,53 @@
+{
+  "summary": "Iter 127 backend regression complete — daily-slip bulk-fetch refactor + earnings endpoints validated. 10/10 tests passing.",
+  "iteration": 17,
+  "test_focus": "Performance + response-shape regression for /api/account/daily-slip/{today,history,roi} after Iter 127 bulk-fetch refactor + earnings endpoint regression.",
+  "perf_results": {
+    "today": "0.50s (budget <5s)",
+    "history_30d": "0.17s (budget <6s cold) count=16",
+    "history_180d": "0.25s (budget <8.5s; was 504 before refactor)",
+    "roi_30d": "0.14s (budget <5s)",
+    "roi_180d": "0.15s (budget <8.5s; was 504 before refactor)",
+    "parallel_6_concurrent": "all 200, p_max=0.90s under 6 concurrent /history+/roi requests"
+  },
+  "settlement_quality": "Sampled 25 legs across 3 past slips → 17 WON / 7 LOST / 1 VOID / 0 PENDING. Bulk enrichment path is correctly populating leg.settlement.status for finished matches (no regression vs old per-slip path).",
+  "response_shape_checks": {
+    "today": "has morning/evening, legs[], leg_rollup{won,lost,void,live,pending,total}, status — OK",
+    "history": "count + slips[] with legs + leg_rollup on every slip — OK",
+    "roi": "morning/evening/all blocks each have settled_slips, won_slips, lost_slips, pending_slips, stake_units, return_units, profit_units, roi_pct — OK"
+  },
+  "earnings_regression": {
+    "GET /api/me/earnings/monthly?year=2026&month=5": "200, has entries[], summary{pnl,roi_pct}, days_in_month, first_weekday",
+    "GET /api/me/earnings/summary": "200, has current_streak, best_streak, pnl, win_rate_pct, win_days, days_tracked, records (dict), cumulative[]",
+    "POST + GET + DELETE round-trip on date=2030-06-15": "create returns pnl=150 (250-100), appears in monthly, delete removes it. Field name is `return_amount` not `payout`."
+  },
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter127_daily_slip_perf.py",
+    "/app/test_reports/pytest/iter127_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "daily_slip_routes.py is now 567 lines — approaching 700 LoC threshold. Consider extracting the _fetch_settlement_caches + _apply_leg_settlement_with_caches helpers into a settlement_enricher.py module for better testability and to keep the routes file focused on HTTP wiring.",
+    "_attach_leg_settlement_bulk silently swallows per-slip exceptions with logger.debug — under prod, a single broken slip would not surface in logs. Consider logger.warning + a counter so partial enrichment failures are observable.",
+    "ROI computation in _roi_for() falls back to compile-time leg_rollup if the bulk settlement timeout fires; on cold cache this could produce stale ROI numbers if compile-time rollup was OPEN — worth a comment / metric so this is observable.",
+    "Earnings POST upserts on (user_id, date) which is correct, but the response doesn't indicate whether the operation was a create or update (HTTP 200 either way). Minor — consider returning a `created: true/false` flag for clarity."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter127_daily_slip_perf.py (new)"
+  ],
+  "success_rate": {"backend": "100% (10/10)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "Created + deleted single earnings entry on date 2030-06-15 (cleaned up).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 127 daily-slip refactor + earnings regression fully green. Bulk settlement enrichment path verified correct (17/25 sampled past legs WON, 7 LOST, 1 VOID, 0 PENDING). All endpoints sub-1s warm + sub-1s under 6× parallel load — well under the 8s timeouts. Earnings POST schema is `{date, stake, return_amount, note?, currency?}` (NOT `payout`). Earnings summary `records` is a dict {best_day, worst_day, biggest_comeback}, not a list."
+}

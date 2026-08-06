@@ -1,0 +1,57 @@
+{
+  "summary": "Broad E2E coverage pass per Iter 114 review request. Backend: 22/23 pytest passed (1 hard fail = missing /api/matches/tomorrow endpoint). Frontend: homepage, login, /account/betslips, PNG export, build chip all working. Rate limiter empirically verified (16/25 returned 429). WebSocket /api/ws/live-events opens and stays open. Daily slip morning has 20 legs with full league_edge/league_samples/score_shift/selection_score metadata. No React duplicate-key warnings. No 5xx during 20s soak across 6 endpoints. JWT expiry confirmed 30 days. NOTE: the review request referenced several endpoint paths that don't actually exist in the backend — actual routes are /api/me/* not /api/account/*; tests were adjusted to real routes.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "GET /api/matches/tomorrow", "issue": "Endpoint not implemented. Backend only has GET /api/matches/today and GET /api/matches/{match_id}; the literal path 'tomorrow' is matched by the {match_id} route and returns 404 'Match not found'. Tomorrow fixtures are reachable today only via /api/predictions/top15?day=tomorrow. Review request explicitly required this endpoint.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "GET /api/elite-leagues/week", "issue": "Requires `league` query param; without it returns 422. Review request implied the endpoint can be called with no args for an aggregated weekly view. Currently per-league only — confirm intentional or expose an /elite-leagues/week/all aggregate."},
+      {"endpoint": "Endpoint naming mismatch", "issue": "Review request referenced /api/account/teams, /api/account/language, /api/account/preferences. Actual implementation lives under /api/me/followed-teams, PATCH /api/me/language, GET/PATCH /api/me/preferences. Either rename in backend for consistency with daily-slip routes (/api/account/daily-slip/*), OR update documentation/CHANGELOG.md to declare /api/me/* as canonical."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "PNG export filename", "issue": "Downloaded slip PNG is named `ndakubet-slip-2026-05-11-2026-05-11.png` — the date is duplicated. Likely a string concat bug in /app/frontend/src/lib/slipToPng.js or the calling component (slip date appended twice).", "selector": "download button on slip card", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Homepage / app shell", "issues": ["External font CDN https://api.fontshare.com is blocked from sandbox (CORS / network) — 3 console errors at load. Page falls back to system font but spams the console. Consider self-hosting Clash Display + General Sans or moving to a CDN that allows wildcard CORS."]},
+      {"screen": "/account/betslips · evening slip", "issues": ["Pre-existing finding from iteration_15: morning slip shows full 20 legs with priority metadata, but the evening 'Tonight's Bonus Slip' slot still shows '0 legs · avg —%' card before the 16:00 UTC cron runs. Iter 113b added an EveningPlaceholder concept but the 0-leg auto-curated card still surfaces today. Considered LOW since iteration_15 already flagged."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter114_full_e2e.py",
+    "/app/test_reports/pytest/iteration_16_e2e.xml"
+  ],
+  "action_items": [
+    "[HIGH] Implement GET /api/matches/tomorrow (or document that callers must use /api/predictions/top15?day=tomorrow instead) — review request explicitly required this endpoint and it 404s today.",
+    "[MEDIUM] Reconcile endpoint namespace — review request and possibly older docs reference /api/account/{teams,language,preferences} but real routes are /api/me/{followed-teams,language,preferences}. Pick one and update the other.",
+    "[LOW] Fix duplicated date in PNG export filename (`ndakubet-slip-2026-05-11-2026-05-11.png`) in /app/frontend/src/lib/slipToPng.js or the slip card download handler.",
+    "[LOW] Self-host or proxy the Fontshare CSS (https://api.fontshare.com) so the homepage stops emitting 3 ERR_FAILED console errors per load.",
+    "[LOW] Carry over iteration_15 evening-slip UX item: replace '0 legs · avg —%' with a 'building tonight's slip…' placeholder until the 16:00 UTC cron has populated >=1 leg."
+  ],
+  "critical_code_review_comments": [
+    "Endpoint surface vs review request — three /api/account/* paths in the review request don't exist; tests rewritten to use the real /api/me/* paths and they all pass. Either docs are stale or backend should add aliases.",
+    "/api/matches/{match_id} swallows 'tomorrow' as a literal id and returns 404. Re-ordering routes (declare /api/matches/tomorrow BEFORE /api/matches/{match_id}) would fix the path collision if the endpoint is implemented.",
+    "Rate limiter (LOGIN_IP_MAX=20 / 60s) is enforced through preview ingress — empirical burst of 25 invalid logins yielded 16×429 + 9×401 mixed; the mix suggests the preview ingress fans the traffic across multiple upstream client IPs, but at least one IP bucket hit the cap. Working as designed.",
+    "Daily slip morning leg metadata (league_edge, league_samples, score_shift, selection_score) is present on every leg returned by /api/account/daily-slip/today. Iter 111 acceptance criteria still hold end-to-end.",
+    "JWT decoded from /api/auth/login has exp - iat = 30 days. JWT_EXPIRE_MINUTES=43200 in env overrides the 10080 default documented in test_credentials.md — env wins.",
+    "Match-analysis form data sanity: 5 fixtures from /api/matches/today were checked; none returned the legacy mock defaults (scored=6.0 conceded=7.0). Iter 110 regression fix is holding.",
+    "Daily slip history (30d) has zero duplicate slip_id values — Iter 113 dedupe in place.",
+    "WebSocket /api/ws/live-events opens within 1s and stays open ≥12s without disconnect (test ran for 12s; no goal event arrived during that window, but heartbeat held).",
+    "20s soak across /matches/today, /matches/tomorrow, /predictions/top15?day=today, /predictions/top15?day=tomorrow, /elite-leagues/week, /api/ produced zero 5xx (only the documented 404 on /matches/tomorrow and 422 on /elite-leagues/week without league)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter114_full_e2e.py"
+  ],
+  "success_rate": {
+    "backend": "95.6% (22/23 pytest passed; 1 hard fail = missing /api/matches/tomorrow endpoint)",
+    "frontend": "95% (homepage, auth, betslips, PNG export, build chip, language switcher all working; minor PNG-filename duplicate-date bug + Fontshare CDN console errors)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "Created one throwaway register account `TEST_throwaway_<timestamp>@ndakubet.com` per pytest run; not cleaned up (registration is irreversible without admin route). Volume is bounded by test cadence.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Regression suite: `pytest /app/backend/tests/test_iter114_full_e2e.py -v` (23 tests, ~55s). Covers auth + JWT decode, matches today/tomorrow, top15 today/tomorrow, deep match analysis, daily slip today+history+ROI 7d/30d + history dedupe + leg metadata, /api/me/language + /me/preferences + /me/followed-teams round-trips, elite-leagues/week (with and without param), team page, login rate-limit (skips gracefully if ingress fans IPs), 20s no-5xx soak, websocket /api/ws/live-events. Real endpoint paths are /api/me/* for user-scoped settings — do NOT use /api/account/{teams,language,preferences}; those 404. /api/account/daily-slip/* IS correct.",
+  "rca of the issue": "GET /api/matches/tomorrow returns 404 because server.py declares `/matches/{match_id}` (line 1535) but does NOT declare a sibling `/matches/tomorrow` endpoint. FastAPI matches path params greedily for the literal segment 'tomorrow', the lookup `db.matches.find_one({...id: 'tomorrow'})` returns None, and the route raises HTTPException(404, 'Match not found'). FIX: add `@api_router.get('/matches/tomorrow')` BEFORE the `/matches/{match_id}` declaration, returning `await db.matches.find({'match_day': 'tomorrow'}, {'_id': 0}).to_list(500)`. Existing usage already populates match_day='tomorrow' (verified — 165 docs at last cold-boot test in iteration_15)."
+}

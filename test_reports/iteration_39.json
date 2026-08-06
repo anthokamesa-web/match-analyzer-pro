@@ -1,0 +1,27 @@
+{
+  "summary": "Iter-151 — Daily-Double safety-first ranking + HT markets + real bookmaker odds verified. 28/28 pytest cases PASS plus full FE flow on /halftime. Live slip: status=live, combined_odds=2.18, target_band=[2.0, 3.0], min_leg_confidence=83.7, avg_confidence=84.7, 3 legs (KV Mechelen vs Club Brugge HT BTTS No @1.25 conf 86.3 | Moreton City vs Brisbane HT BTTS No @1.36 conf 84.1 | Ajax vs Groningen HT BTTS No @1.28 conf 83.7), bookmaker='10Bet'. Product 1.25×1.36×1.28=2.176 == 2.18 within 0.01. Admin RBAC (401/403/200) confirmed on regenerate + settle. Cron jobs daily-double-compile@06:55 UTC + daily-double-settle@every-15m registered. FE: DailyDoubleSlipPanel headline '2.18× Combined', $100→$218.00 tile, leg cards clickable→MatchAnalysisModal opens. Iter-37 regression endpoints all green.",
+  "backend_issues": { "critical": [], "minor": [] },
+  "frontend_issues": { "ui_bugs": [], "integration_issues": [], "design_issues": [] },
+  "test_report_links": [
+    "/app/backend/tests/test_iter151_daily_double_safety_first.py",
+    "/app/test_reports/pytest/iter151_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "daily_double_compiler.py — target_band correctly widened to (2.00, 3.00) and MIN_LEG_CONFIDENCE=65 enforced. _pick_combination ranking (-min_conf, -avg_conf, n_legs, distance_to_2) verified: live slip picked the highest min-conf trio (83.7%) over any greedy 2-leg combo, exactly matching the safety-first spec.",
+    "odds_fetcher.py — HT markets ('HT BTTS', 'HT Over 0.5', 'HT Over 1.5', 'HT Home/Draw/Away') now correctly resolve via API-Sports /odds. All three live legs are 'HT BTTS' with real bookmaker '10Bet' — confirms First Half BTTS parsing works.",
+    "API response includes auxiliary diagnostic fields (candidates_with_odds, compiled_at) which is helpful. min_leg_confidence + avg_confidence fields are exposed as required.",
+    "Leg odds are 1.25, 1.36, 1.28 — all inside [1.18, 1.80] MIN/MAX_LEG_ODDS band. No single-leg out-of-range cases observed.",
+    "Frontend DailyDoubleSlipPanel correctly renders 3-leg slip with proper data-testid per-leg (daily-double-leg-1537002 etc), and the modal integration works (Expert Analysis, prediction, where-to-watch shown)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter151_daily_double_safety_first.py (new — 28 test cases, all pass)"
+  ],
+  "success_rate": { "backend": "100% (28/28)", "frontend": "100% — panel renders, $218 returns, 3 legs clickable, modal opens" },
+  "test_credentials": "regular: testuser1@ndakubet.com / strongpass123, admin: admin@ndakubet.com / adminpass123. Login at /auth (data-testid=auth-email|auth-password|auth-submit).",
+  "seed_data_creation": "none — read-only against live preview. Admin regenerate + settle are idempotent (overwrite same date doc).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter151_daily_double_safety_first.py covers all iter-39 review items: (1) target_band=[2.0,3.0] exposure, (2) safety-first ranking via min_leg_confidence + avg_confidence fields with all legs conf>=65, (3) HT markets now allowed (live slip uses 3× HT BTTS), (4) real bookmaker='10Bet' (not 'API-Sports' fallback) with odds in [1.18, 1.80], (5) combined_odds==product invariant within 0.01, (6) RBAC 401/403/200 on regenerate+settle, (7) cron status registration with 06:55 + every-15m schedules, (8) iter-37 regression. Verified live values 2026-05-21 UTC: status=live, combined_odds=2.18, n_legs=3, min_leg_conf=83.7, avg_conf=84.7. FE: panel headline=2.18× Combined, RETURNS=$218.00, legs click→MatchAnalysisModal opens.",
+  "rca of the issue": "n/a — feature works as specified, no functional bugs detected."
+}

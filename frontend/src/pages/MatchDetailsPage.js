@@ -1,0 +1,489 @@
+import { useEffect, useState } from "react";
+import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import axios from "axios";
+import { API } from "../App";
+import { countryToFlag } from "../lib/countryFlag";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { ArrowLeft, TrendingUp, BarChart2, FileText, Radio } from "lucide-react";
+import { toast } from "sonner";
+import MatchAnalysisModal from "../components/MatchAnalysisModal";
+import LiveStreamModal from "../components/LiveStreamModal";
+import TopNav from "../components/TopNav";
+import TrustStars from "../components/TrustStars";
+import LiveInPlayPanel from "../components/LiveInPlayPanel";
+import FollowTeamButton from "../components/FollowTeamButton";
+import WhyPanel from "../components/WhyPanel";
+import EngineComparisonPanel from "../components/EngineComparisonPanel";
+import HitTrackerBadge from "../components/HitTrackerBadge";
+import { HelpCircle, Flame } from "lucide-react";
+
+const confTone = (c) =>
+  c >= 75 ? "text-success" : c >= 60 ? "text-warning" : "text-destructive";
+
+const riskTone = (risk) =>
+  risk === "Low" ? "bg-success/10 text-success border-success/30"
+  : risk === "High" ? "bg-destructive/10 text-destructive border-destructive/30"
+  : "bg-warning/10 text-warning border-warning/30";
+
+const MatchDetailsPage = () => {
+  const { matchId } = useParams();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [showAnalysisModal, setShowAnalysisModal] = useState(false);
+  const [showStream, setShowStream] = useState(false);
+  const [analysisData, setAnalysisData] = useState(null);
+  const [loadingAnalysis, setLoadingAnalysis] = useState(false);
+  const [livePayload, setLivePayload] = useState(null);
+  const [whyPanelMarket, setWhyPanelMarket] = useState(null);
+
+  useEffect(() => { fetchMatchDetails(); }, [matchId]);
+
+  // Poll live in-play data — the backend resolves is_live from the
+  // live snapshot (which is more current than db.matches.status), so
+  // we always poll for any match whose kickoff is within ±5h of now.
+  useEffect(() => {
+    if (!data?.match) return;
+    const fid = data.match.fixture_id;
+    if (!fid) return;
+    const koTs = data.match.timestamp ? data.match.timestamp * 1000 : null;
+    const now = Date.now();
+    const inLiveWindow = !koTs || (now - koTs > -60 * 60 * 1000 && now - koTs < 5 * 60 * 60 * 1000);
+    if (!inLiveWindow) return;
+
+    let cancelled = false;
+    const fetchLive = async () => {
+      try {
+        const { data: lv } = await axios.get(`${API}/live/match/${fid}`);
+        if (!cancelled) setLivePayload(lv);
+      } catch (_) {
+        // silent
+      }
+    };
+    fetchLive();
+    const id = setInterval(fetchLive, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [data]);
+
+  const fetchMatchDetails = async () => {
+    try { setData((await axios.get(`${API}/predictions/${matchId}`)).data); setLoading(false); }
+    catch { toast.error("Failed to load match details"); setLoading(false); }
+  };
+
+  const fetchDetailedAnalysis = async () => {
+    setLoadingAnalysis(true);
+    try {
+      setAnalysisData((await axios.get(`${API}/predictions/${matchId}/analysis`)).data);
+      setShowAnalysisModal(true);
+    } catch { toast.error("Failed to load detailed analysis"); }
+    finally { setLoadingAnalysis(false); }
+  };
+
+  // Iter 137 — when the user lands here from a TVBadge click (?tv=1),
+  // auto-fetch the analysis and jump straight to the "Where to Watch"
+  // section so they don't have to hunt for it.
+  useEffect(() => {
+    if (searchParams.get("tv") !== "1") return;
+    if (!data || loadingAnalysis || showAnalysisModal) return;
+    fetchDetailedAnalysis();
+  // eslint-disable-next-line
+  }, [data, searchParams]);
+
+  // Once the modal is open after a ?tv=1 deep-link, scroll the
+  // "Where to Watch" card into view.
+  useEffect(() => {
+    if (!showAnalysisModal || searchParams.get("tv") !== "1") return;
+    const t = setTimeout(() => {
+      const el = document.querySelector('[data-testid="where-to-watch-section"]');
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      // Strip the param so a manual close doesn't reopen on next render.
+      const sp = new URLSearchParams(searchParams);
+      sp.delete("tv");
+      setSearchParams(sp, { replace: true });
+    }, 350);
+    return () => clearTimeout(t);
+  // eslint-disable-next-line
+  }, [showAnalysisModal]);
+
+  const formatDate = (dateStr) =>
+    new Date(dateStr).toLocaleDateString("en-US", {
+      weekday: "long", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit",
+    });
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-foreground" />
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <div className="text-center">
+          <p className="font-display text-xl">Match not found</p>
+          <Button onClick={() => navigate("/")} className="mt-4 rounded-full" data-testid="back-home-btn">
+            Back to home
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const { match, predictions } = data;
+
+  return (
+    <div className="min-h-screen bg-background text-foreground">
+      <TopNav />
+
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+        <Button
+          variant="ghost"
+          onClick={() => navigate(-1)}
+          className="text-muted-foreground hover:text-foreground"
+          data-testid="back-btn"
+        >
+          <ArrowLeft className="w-4 h-4 mr-2" /> Back
+        </Button>
+      </div>
+
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-24">
+        {/* Match header */}
+        <section className="nd-card p-8 mb-8 nd-fade-up">
+          <div className="text-center mb-6">
+            <Badge variant="outline" className="border-border text-muted-foreground bg-transparent">
+              <span className="mr-1" aria-hidden>{countryToFlag(match.league?.country)}</span>
+              {match.league.name} · {match.league.country}
+            </Badge>
+            <p className="text-muted-foreground text-sm mt-3">{formatDate(match.date)}</p>
+          </div>
+
+          <div className="flex items-center justify-center gap-8 sm:gap-14 mb-6 flex-wrap">
+            <div className="text-center min-w-[180px]">
+              <img src={match.home_team.logo} alt={match.home_team.name}
+                   className="w-24 h-24 object-contain mx-auto mb-3" />
+              <h2 className="font-display text-2xl font-bold tracking-tight inline-flex items-center gap-1.5">
+                {match.home_team.name}
+                <FollowTeamButton teamId={match.home_team.id} teamName={match.home_team.name} size="lg" />
+              </h2>
+            </div>
+            <div className="font-display text-3xl font-bold text-muted-foreground">VS</div>
+            <div className="text-center min-w-[180px]">
+              <img src={match.away_team.logo} alt={match.away_team.name}
+                   className="w-24 h-24 object-contain mx-auto mb-3" />
+              <h2 className="font-display text-2xl font-bold tracking-tight inline-flex items-center gap-1.5">
+                {match.away_team.name}
+                <FollowTeamButton teamId={match.away_team.id} teamName={match.away_team.name} size="lg" />
+              </h2>
+            </div>
+          </div>
+
+          <div className="text-center text-sm text-muted-foreground mb-5">
+            <p>Venue: {match.venue}</p>
+          </div>
+
+          <div className="text-center">
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
+                onClick={fetchDetailedAnalysis}
+                disabled={loadingAnalysis}
+                className="h-11 rounded-full px-6 bg-foreground text-background hover:bg-foreground/90 font-semibold"
+              >
+                <FileText className="w-4 h-4 mr-2" />
+                {loadingAnalysis ? "Loading analysis…" : "View detailed analysis"}
+              </Button>
+              {/* Iter 124 — Watch 3D Tracker CTA.  Always visible on the
+                  match details page (we already have the fixture id from
+                  the URL); LiveStreamModal handles the "stream not
+                  available" message when aiscore has nothing to show. */}
+              <Button
+                onClick={() => setShowStream(true)}
+                data-testid="md-watch-3d-btn"
+                className="h-11 rounded-full px-6 bg-emerald-500 hover:bg-emerald-400 text-emerald-950 font-bold shadow-lg shadow-emerald-500/30"
+              >
+                <Radio className="w-4 h-4 mr-2" />
+                Watch 3D Tracker
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-xs mt-3">
+              Comprehensive breakdown with H2H, form, stats & expert commentary
+            </p>
+          </div>
+        </section>
+
+        {showAnalysisModal && analysisData && (
+          <MatchAnalysisModal analysis={analysisData} onClose={() => setShowAnalysisModal(false)} />
+        )}
+
+        <LiveStreamModal
+          open={showStream}
+          onOpenChange={setShowStream}
+          fixtureId={matchId}
+          homeTeam={match.home_team?.name || match.home_team}
+          awayTeam={match.away_team?.name || match.away_team}
+        />
+
+        {/* Iter 108 — Derby ribbon + hit-tracker summary */}
+        {(predictions.derby || predictions.tracker_summary) && (
+          <div className="flex flex-wrap items-center gap-2 mb-4" data-testid="md-meta-ribbon">
+            {predictions.derby && (
+              <div
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-r from-amber-500/15 to-rose-500/15 border border-amber-500/40 text-amber-500 text-xs font-bold uppercase tracking-[0.12em]"
+                data-testid="md-derby-badge"
+              >
+                <Flame className="w-3.5 h-3.5" />
+                {predictions.derby.name}
+              </div>
+            )}
+            {predictions.tracker_summary && predictions.tracker_summary.total > 0 && (
+              <div
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border bg-card text-xs font-semibold"
+                data-testid="md-tracker-summary"
+                title="Per-market hit/miss for our pre-match picks"
+              >
+                {predictions.tracker_status === "finished" ? (
+                  <>
+                    <span className="text-emerald-500">{predictions.tracker_summary.hit} hit</span>
+                    <span className="text-muted-foreground">·</span>
+                    <span className="text-rose-500">{predictions.tracker_summary.miss} miss</span>
+                    {predictions.tracker_summary.void > 0 && (
+                      <>
+                        <span className="text-muted-foreground">·</span>
+                        <span className="text-muted-foreground">{predictions.tracker_summary.void} void</span>
+                      </>
+                    )}
+                  </>
+                ) : predictions.tracker_status === "live" ? (
+                  <>
+                    <span className="relative flex w-1.5 h-1.5">
+                      <span className="absolute inline-flex w-full h-full rounded-full bg-amber-400 opacity-75 animate-ping" />
+                      <span className="relative inline-flex w-1.5 h-1.5 rounded-full bg-amber-400" />
+                    </span>
+                    <span>Live tracking · {predictions.tracker_summary.live} markets</span>
+                  </>
+                ) : (
+                  <span className="text-muted-foreground">{predictions.tracker_summary.pending} markets pending kickoff</span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Iter 81 — Live In-Play Panel (momentum, pressure, next-goal, more-goals) */}
+        {livePayload?.is_live && livePayload.in_play && (
+          <LiveInPlayPanel
+            inPlay={livePayload.in_play}
+            homeName={match.home_team?.name}
+            awayName={match.away_team?.name}
+          />
+        )}
+
+        {/* Iter 72 — Smart-bettor signals (xG trajectory + lineup alerts) */}
+        {(() => {
+          const xgt = predictions.xg_trajectory;
+          const alerts = predictions.lineup_alerts || [];
+          const showSignals =
+            (xgt && (xgt.home === "DUE" || xgt.home === "LUCKY" || xgt.away === "DUE" || xgt.away === "LUCKY")) ||
+            alerts.length > 0;
+          if (!showSignals) return null;
+          return (
+            <div
+              className="nd-card p-4 mb-6 flex flex-wrap items-center gap-2 border-amber-500/30 bg-amber-500/5"
+              data-testid="match-signals-bar"
+            >
+              <span className="text-[11px] uppercase tracking-[0.12em] font-bold text-muted-foreground/80 mr-1">
+                Smart-bettor signals
+              </span>
+              {xgt?.home === "DUE" && (
+                <span className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-500 text-xs font-bold" data-testid="xg-pill-home-due">
+                  🎯 {match.home_team?.name} DUE · xG diff {xgt.home_xg_diff}
+                </span>
+              )}
+              {xgt?.home === "LUCKY" && (
+                <span className="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs font-bold" data-testid="xg-pill-home-lucky">
+                  🎲 {match.home_team?.name} LUCKY · xG diff {xgt.home_xg_diff}
+                </span>
+              )}
+              {xgt?.away === "DUE" && (
+                <span className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-500 text-xs font-bold" data-testid="xg-pill-away-due">
+                  🎯 {match.away_team?.name} DUE · xG diff {xgt.away_xg_diff}
+                </span>
+              )}
+              {xgt?.away === "LUCKY" && (
+                <span className="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-500 text-xs font-bold" data-testid="xg-pill-away-lucky">
+                  🎲 {match.away_team?.name} LUCKY · xG diff {xgt.away_xg_diff}
+                </span>
+              )}
+              {alerts.map((a, i) => (
+                <span
+                  key={`alert-${i}`}
+                  className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-500 text-xs font-bold"
+                  data-testid={`lineup-alert-${a.team_side}-${i}`}
+                >
+                  🚨 {a.team_name} —{" "}
+                  {a.missing_players.map((p) => `${p.name} (${p.role.replace("_", " ")}) out`).join(", ")}
+                </span>
+              ))}
+            </div>
+          );
+        })()}
+
+        {/* Predictions grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
+          {predictions.markets.map((pred, index) => (
+            <article
+              key={index}
+              className="nd-card nd-card-hover p-5 nd-fade-up"
+              style={{ animationDelay: `${index * 0.04}s` }}
+              data-testid={`prediction-card-${index}`}
+            >
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="eyebrow truncate">{pred.market_type}</span>
+                  <button
+                    onClick={() => setWhyPanelMarket(pred.market_type)}
+                    aria-label={`Why ${pred.confidence}% confidence`}
+                    data-testid={`md-why-btn-${index}`}
+                    className="p-0.5 rounded-full text-muted-foreground hover:text-amber-500 hover:bg-amber-500/10 transition-colors shrink-0"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
+                  <TrustStars
+                    score={pred.trust_score}
+                    components={pred.trust_components}
+                    size="sm"
+                    testId={`md-trust-score-${index}`}
+                  />
+                  {pred.tracker && <HitTrackerBadge tracker={pred.tracker} />}
+                </div>
+                <span className={`text-[10px] font-bold tracking-[0.06em] uppercase px-2 py-0.5 rounded-md border ${riskTone(pred.risk_level)}`}>
+                  {pred.risk_level} risk
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between mb-3 gap-3">
+                <span className="font-display text-xl sm:text-2xl font-bold truncate">{pred.prediction}</span>
+                <span className={`font-display text-3xl font-bold font-tabular ${confTone(pred.confidence)}`}>
+                  {pred.confidence}%
+                </span>
+              </div>
+              <div className="confidence-track mb-3">
+                <div className="confidence-fill" style={{ width: `${pred.confidence}%` }} />
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">{pred.rationale}</p>
+              {pred.derby_note && (
+                <div className="mt-3 px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/5 text-amber-500 text-[11px] leading-relaxed flex items-start gap-1.5" data-testid={`md-derby-note-${index}`}>
+                  <Flame className="w-3 h-3 shrink-0 mt-0.5" />
+                  <span>{pred.derby_note}</span>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {predictions.form_analysis && (
+            <section className="nd-card p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <TrendingUp className="w-4 h-4" />
+                <h2 className="font-display text-lg font-semibold">Team form analysis</h2>
+              </div>
+              {["home", "away"].map((side, i) => {
+                const f = predictions.form_analysis[side];
+                const teamName = match[`${side}_team`].name;
+                return (
+                  <div key={side} className={i > 0 ? "border-t border-border pt-4 mt-4" : ""}>
+                    <p className="eyebrow mb-2">{teamName}</p>
+                    <div className="grid grid-cols-2 gap-3 text-sm">
+                      <div><span className="text-muted-foreground">Form: </span><span className="font-semibold">{f?.form_string || "N/A"}</span></div>
+                      <div><span className="text-muted-foreground">Points: </span><span className="font-semibold font-tabular">{f?.points || 0}/15</span></div>
+                      <div><span className="text-muted-foreground">Scored: </span><span className="font-semibold text-success font-tabular">{f?.goals_scored || 0}</span></div>
+                      <div><span className="text-muted-foreground">Conceded: </span><span className="font-semibold text-destructive font-tabular">{f?.goals_conceded || 0}</span></div>
+                    </div>
+                  </div>
+                );
+              })}
+              <div className="border-t border-border pt-4 mt-4 flex items-center justify-between">
+                <span className="eyebrow">Form differential</span>
+                <span
+                  className="font-display text-lg font-bold font-tabular"
+                  style={{
+                    color:
+                      (predictions.form_analysis.differential || 0) > 0 ? "hsl(var(--success))"
+                      : (predictions.form_analysis.differential || 0) < 0 ? "hsl(var(--destructive))"
+                      : "hsl(var(--warning))",
+                  }}
+                >
+                  {(predictions.form_analysis.differential || 0) > 0 ? "+" : ""}
+                  {predictions.form_analysis.differential || 0}
+                </span>
+              </div>
+            </section>
+          )}
+
+          {predictions.h2h_analysis && (
+            <section className="nd-card p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <BarChart2 className="w-4 h-4" />
+                <h2 className="font-display text-lg font-semibold">Head-to-head</h2>
+              </div>
+              <div className="grid grid-cols-3 gap-4 text-center">
+                <div>
+                  <p className="font-display text-2xl font-bold font-tabular text-success">{predictions.h2h_analysis.home_wins || 0}</p>
+                  <p className="eyebrow mt-1">Home wins</p>
+                </div>
+                <div>
+                  <p className="font-display text-2xl font-bold font-tabular text-muted-foreground">{predictions.h2h_analysis.draws || 0}</p>
+                  <p className="eyebrow mt-1">Draws</p>
+                </div>
+                <div>
+                  <p className="font-display text-2xl font-bold font-tabular text-destructive">{predictions.h2h_analysis.away_wins || 0}</p>
+                  <p className="eyebrow mt-1">Away wins</p>
+                </div>
+              </div>
+              <div className="space-y-3 border-t border-border pt-4 mt-4 text-sm">
+                <div className="flex justify-between items-center">
+                  <span className="text-muted-foreground">Matches played</span>
+                  <span className="font-semibold font-tabular">{predictions.h2h_analysis.matches_played || 0}</span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-muted-foreground">Avg goals / match</span>
+                  <span className="font-semibold font-tabular">{predictions.h2h_analysis.avg_goals?.toFixed(1) || "N/A"}</span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-muted-foreground">BTTS rate</span>
+                  <span className="font-semibold font-tabular">
+                    {predictions.h2h_analysis.btts_rate ? (predictions.h2h_analysis.btts_rate * 100).toFixed(0) : "0"}%
+                  </span>
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+
+        {/* Iter 145bd — Side-by-side Classic vs Quantum comparison */}
+        {data?.match?.fixture_id && (
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 pb-8">
+            <EngineComparisonPanel fixtureId={parseInt(data.match.fixture_id, 10)} />
+          </div>
+        )}
+      </main>
+      {whyPanelMarket && (
+        <WhyPanel
+          fixtureId={parseInt(matchId, 10)}
+          marketType={whyPanelMarket}
+          onClose={() => setWhyPanelMarket(null)}
+        />
+      )}
+    </div>
+  );
+};
+
+export default MatchDetailsPage;

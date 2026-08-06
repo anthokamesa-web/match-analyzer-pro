@@ -1,0 +1,34 @@
+{
+  "summary": "Iter-149 — Halftime betslip yesterday-include + past-date refresh-today verified. 18/18 pytest cases PASS against the public preview URL. All four user-reported bug fixes confirmed live for 2026-05-20: 25 picks restored, summary.hit_rate=78.3%, week strip starts at yesterday, days[0].summary.hit_rate populated. New /api/admin/fixtures/refresh-today?date=YYYY-MM-DD endpoint works for past dates and is admin-only. Algorithm parity preserved (every pick: league_factor==team_factor==1.0, adjusted==base). All iter-36 regression endpoints still 200.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter149_halftime_yesterday_and_refresh_past.py",
+    "/app/test_reports/pytest/iter149_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "halftime_betslip_compiler.py line 412 uses a one-liner ternary `offsets = [-1, 0] + list(range(1, n - 1)) if n >= 2 else [0]` — fine for n>=2 but for n==1 returns [0] (today only, no yesterday). The week endpoint default is days=7 so this is fine, but if a caller ever passes days=1 they will silently lose yesterday. Consider always prepending -1 if n>=1, or documenting the n>=2 contract.",
+    "server.py POST /api/admin/fixtures/refresh-today now accepts optional ?date= query param. When date<today it auto-sets insert_missing=True. Verified working: returns 200 with refresh counts (processed/inserted) for 2026-05-20. RBAC verified — regular user gets 403.",
+    "fixtures_sync.py exposes refresh_statuses_for_date(db, api_key, date_str, insert_missing=True) — clean generalisation of the today-only refresh. Static grep confirms the function + insert_missing kwarg exist.",
+    "Cron registration confirmed: /api/cron/status lists `fixtures-today-refresh@every-60min` among 23 jobs. (Could not directly verify last_run_at as it was null at test time — cron likely hadn't fired yet in the test window.)",
+    "Frontend HalftimeBetslipPanel.js line 40 has `if (delta === -1) return 'Yesterday';` — FE label change confirmed via static grep, as the review request stated FE testing was trivial."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter149_halftime_yesterday_and_refresh_past.py (new)"
+  ],
+  "success_rate": {"backend": "100% (18/18)", "frontend": "n/a — not in scope"},
+  "test_credentials": "regular: testuser1@ndakubet.com / strongpass123, admin: admin@ndakubet.com / adminpass123 — login endpoint returns access_token (not token).",
+  "seed_data_creation": "none — all assertions are read-only against the live May-20 slate (which was already rebuilt manually per agent-to-agent context). The admin refresh-today test for past date is idempotent (uses upsert).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter149 verifies the 4 review-request bug fixes + new admin refresh-today endpoint + iter-36 regression. Verified live values (2026-05-21 UTC): /api/halftime-betslip/today?date=2026-05-20 → {date:'2026-05-20', n_picks:25, summary:{hit:18, miss:5, pending:2, graded:23, hit_rate:78.3}}. /api/halftime-betslip/week?days=7 → days[0].date='2026-05-20' (yesterday) hit_rate=78.3, days[1].date='2026-05-21' (today), then 5 future dates strictly increasing. Algorithm parity preserved on all 25 yesterday picks: league_factor==1.0, team_factor==1.0, adjusted_confidence==base_confidence. Admin /api/admin/fixtures/refresh-today?date=2026-05-20 → 200 with refresh.processed > 0; regular user → 403. /api/predictions/{fid}/analysis returns the 7-section modal shape (match_info, head_to_head, home_team_analysis, away_team_analysis, league_standings, attack_defense_matchup, key_factors, injuries_suspensions, weather_impact, expert_commentary, data_provenance.sources=['api-sports/teams-statistics','api-sports/headtohead','api-sports/standings']). Notes on test endpoints: /api/whatsapp/status is POST and requires a phone field; admin shock-games flip-cutout returns 403 for regular users (RBAC works). 3 test-script bugs fixed during the first run (analysis payload shape, whatsapp method/body, compiler regex pattern) — all real product behaviour is correct.",
+  "rca of the issue": "n/a — no functional bug detected. The user's original complaint ('half time of 20/05/2026 should settle but still nothing and 21/05/2026 still not yet compiled') has been resolved by the main agent: (a) compiler now auto-detects past day and keeps past kickoffs (was the root cause of 0 picks), (b) daily_archive fallback prevents picks from disappearing when prediction_cache rotates out, (c) week endpoint offset shifted from [0..6] to [-1..5] so yesterday's settled slate is visible in the UI strip. All four behaviours verified by live HTTP assertions."
+}

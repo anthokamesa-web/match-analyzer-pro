@@ -1,0 +1,65 @@
+{
+  "summary": "Iter 134 → 134e full regression. 22/22 backend pytest pass (100%). Frontend: /admin/nudge-ab and /admin/sponsors render cleanly; zero validateDOMNesting and zero missing-key console warnings on / and /accuracy. Non-admin properly redirected from admin routes (403 on API). Add sponsor modal opens with full field set. Multi-sponsor CRUD, beacon counters, and UTM-preserved redirect_url all verified end-to-end (impression beacon increments, click beacon increments + returns utm_source/medium/campaign/content=sponsor_<id8>, pre-existing query params on click_url preserved, bogus id → 404, weight-sorted public sponsors[] + legacy sponsor field present).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "PUT /api/admin/shock-games/sponsors/{id}",
+        "issue": "PUT requires the FULL ShockSponsorPayload (name/click_url mandatory). True partial-update (PATCH-style) would be friendlier — current behaviour returns 422 if a caller sends just {weight, tagline}. Document or add a PATCH alias."
+      },
+      {
+        "endpoint": "GET /api/predictions/top15",
+        "issue": "Cold-cache compile path returns [] for ~2 minutes after a refresh while predictions rebuild in background. Sometimes both day=today and day=tomorrow are simultaneously empty during rebuild. Carry-over note from iter 20/21 — consider stale-while-revalidate."
+      },
+      {
+        "endpoint": "GET /api/account/daily-slip/today",
+        "issue": "Returns 503 'Slip compile in progress' on first request after server start/refresh. Test mitigated with retry. Could surface a Retry-After header."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "AdminSponsorsPage aggregate CTR tile",
+        "issue": "Aggregate CTR displays 200.00% (clicks/impressions = 2/1). CTR should logically be capped at 100% or computed against unique impression sessions — currently can exceed 100% any time clicks > impressions (e.g. cached page, multi-tab clicks).",
+        "selector": "[data-testid='sponsor-aggregate-ctr'] (Aggregate CTR card)",
+        "priority": "LOW"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "/admin/nudge-ab",
+        "issues": ["Backend exposes `missing` bucket but frontend label is 'Pre-Iter134 (no nudge metadata)' — inconsistent terminology (spec/backend says `missing`). Cosmetic only."]
+      }
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter134_full_regression.py",
+    "/app/test_reports/pytest/iter134_full_regression.xml"
+  ],
+  "action_items": [
+    "Consider PATCH variant for sponsor updates (partial payloads currently rejected with 422).",
+    "Investigate why Aggregate CTR can exceed 100% on /admin/sponsors; cap or change formula.",
+    "(carry-over) Stale-while-revalidate for /api/predictions/top15 cold-cache returns.",
+    "(carry-over) team_statistics WARN 'API request failed: 200' confirmed already demoted to DEBUG (zero offending lines in backend.err.log)."
+  ],
+  "critical_code_review_comments": [
+    "server.py still 5993 lines (grew from 5602 last iter). Iter 134e added ~250 lines for sponsor CRUD + nudge A/B. Split into routes/ submodules is overdue.",
+    "AiscoreDataProvider's empty-payload cache write is a foot-gun: when API-Sports returns 0 rows transiently (or RAPIDAPI_KEY isn't loaded), `_fetch_standings` returns None which is then cached as `payload: None` with `key: 'la liga'`. Tests had to delete the cache row to recover. Recommend: do NOT write to db.aiscore_cache when payload is falsy.",
+    "Frontend /admin/sponsors aggregate CTR formula doesn't bound to [0,100] — observed 200% in live data due to click-beacon being callable multiple times per session.",
+    "Sponsor click beacon doesn't rate-limit or dedupe per session — easy to inflate clicks counter from a single user double-clicking."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter134_full_regression.py (NEW comprehensive suite, 22 tests)"
+  ],
+  "success_rate": {
+    "backend": "100% (22/22 pytest passed in 115s — includes context-nudge surface ≥50% verification, ±6pp cap, Aiscore La Liga RM=pos2 OV=pos20+near_relegation, halftime 200, log hygiene, nudge-ab payload schema + non-admin 403, sponsor CRUD + beacons + UTM redirect + bogus 404 + weight-sorted public sponsors[] + legacy sponsor)",
+    "frontend": "95% (admin/nudge-ab + admin/sponsors render correctly, zero console warnings on / and /accuracy, non-admin properly redirected, Add sponsor form opens with 7/8 expected field labels. Single cosmetic issue: Aggregate CTR can exceed 100%)"
+  },
+  "test_credentials": "admin@ndakubet.com/adminpass123 ; testuser1@ndakubet.com/strongpass123",
+  "seed_data_creation": "Test creates and deletes TEST_Sponsor_Regression in each run — no residue.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter134_full_regression.py is the canonical regression suite covering Iter 134 → 134e. Run with: pytest /app/backend/tests/test_iter134_full_regression.py -v. Notes: (1) The Aiscore test calls load_dotenv() then creates Mongo client inside asyncio.run so the loop binding is correct. (2) If cache row {key:'la liga'} has empty rows, the test deletes it first to force a fresh fetch. (3) Predictions cold-compile after refresh takes 90-120s; if tests hit a fresh cache miss the top15 nudge test will report total=0 — re-run after ~2min for stable signal. (4) PUT /sponsors/{id} requires full payload, not partial."
+}

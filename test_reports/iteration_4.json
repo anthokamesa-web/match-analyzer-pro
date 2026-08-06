@@ -1,0 +1,35 @@
+{
+  "summary": "Iteration 4 retest — Corners & Cards variance is FIXED. /api/predictions/top15?day=today returns 25 matches with Corners showing 22 distinct confidence values (range 67.4–95.5) and Cards showing 24 distinct values (range 32.4–93.3). Both well over the ≥10-distinct-values bar; no clipping at 0/100; ranges within sensible 50–99 (Corners) and 30–99 (Cards) bounds. Regressions all green: 11 markets per match (max), last 3 prefixed 'Enhanced •' (75 'Enhanced •' tokens visible on the rendered dashboard = 25×3), BTTS varied (17 distinct), all 25 kickoffs in the future, /api/accuracy/track_record (30d/7d/out-of-range) OK, /api/predictions/compile returns job_id immediately and /api/predictions/compile/jobs lists past jobs sorted desc, /api/halftime-live/{id} returns full LMI structure, all four export formats (csv/xlsx/json/pdf) return >50B, /api/predictions/tiered?day=today&tier=diamond returns predictions after compile. Frontend: TrackRecordBadge renders with '0 settled • 30-day track record building'; 25 match cards visible; markets list visibly populated. 21 of 22 pytest cases pass; the one failure is /api/halftime/{id} (NOT /halftime-live, which passes) returning 500 intermittently for some match_ids — pre-existing/out-of-scope issue, see RCA below.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/halftime/{match_id}", "issue": "Returns 500 intermittently. Confirmed working for some match_ids (e.g. 83204c8e-…) but failing for others (e.g. eac97cf5-…) on the same /top15 list. /api/halftime-live/{match_id} is rock-solid for the same ids — so the 500 is in the pre-match path of the dual-mode handler, not the live path. Not in iteration-4 scope but worth fixing."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iteration3_features.py",
+    "/app/test_reports/pytest/iteration4_results.xml"
+  ],
+  "action_items": [
+    "(Optional, out-of-scope) Investigate /api/halftime/{match_id} 500 path. The endpoint chooses live vs pre-match internally; /halftime-live works for the failing ids, so the bug is in the pre-match branch (likely a model/data lookup that can return None for some fixtures and isn't guarded). Add a try/except + log; return a graceful empty halftime_predictions or 422 instead of 500."
+  ],
+  "critical_code_review_comments": [
+    "extended_markets.corners_market / cards_market sigmoid + capped lambdas + fixture jitter is now producing healthy variance — the form_home/form_away contract fix in server.py around line 1051 (avg_goals_scored / avg_goals_conceded / win_percentage now populated) is the right root-cause fix. Recommend adding a unit test in /app/backend/tests/test_extended_markets.py that calls corners_market with a couple of synthetic forms to lock in this contract going forward.",
+    "/api/halftime/{id} 500 leaks raw 'Internal Server Error' to the client — wrap with HTTPException + structured detail so the UI can show a friendly fallback.",
+    "Earlier iteration-3 review comments still stand: server.py >2k lines (continue extracting compile/predictions/halftime routers), halftime_lmi sync requests inside async route, compile_jobs has no TTL."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration3_features.py (tightened test_corners_variance and test_cards_variance from ≥3 distinct values to ≥10, plus min/max sanity bounds Corners 50–99 and Cards 30–99)"
+  ],
+  "success_rate": {"backend": "95% (21/22 — only /api/halftime/{id} 500 fails, out of iteration-4 scope)", "frontend": "100% (badge + 25 cards + 75 'Enhanced •' markers all verified)"},
+  "test_credentials": "Not applicable — no auth in this app",
+  "seed_data_creation": "None — live API-Sports data via running backend",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iteration 4 closes the Corners/Cards variance bug. Sample distinct values seen on this run: Corners=[67.4,71.4,74.0,74.3,76.2,77.3,78.1,78.4,80.4,81.4,83.3,84.1,…] (22 distinct), Cards=[32.4,75.3,76.7,77.8,78.1,81.8,81.9,82.9,83.1,83.3,…] (24 distinct). Cold /top15 ~60-70s, then cached; --max-time 180 for first call. The lone remaining backend failure (/api/halftime/{id} 500 for some ids) is intermittent and unrelated to this iteration's scope; track in next iteration if main agent wants to fix it. Test file /app/backend/tests/test_iteration3_features.py is the canonical regression suite — keep it and re-run with `pytest /app/backend/tests/test_iteration3_features.py -v`. Frontend selectors verified: track-record-badge, track-record-badge-loading. 'Enhanced •' is rendered as plain text in pick rows (not a data-testid) — counting occurrences = 3×match_count is a reliable check.",
+  "rca_of_the_issue": {
+    "corners_cards_variance_fix_verified": "Iteration-3 root cause was form_home / form_away dicts arriving at extended_markets.corners_market / cards_market without per-team keys, so .get() always hit defaults and every match collapsed to league_avg-only → identical 58.0 / 74.0 across 25 matches. Iteration-4 fix verified: server.py now populates avg_goals_scored, avg_goals_conceded, win_percentage in form_{home,away} (line ~1051); extended_markets switched the piecewise buckets to continuous sigmoids around each line, capped lambdas at 3.5, and added fixture-id-derived deterministic jitter (~±0.6) to break ties when team-form is cached identically. Reproduction-of-fix: GET /api/predictions/top15?day=today → corners distinct=22, cards distinct=24 across 25 matches; ranges 67.4–95.5 and 32.4–93.3 both well inside 50–99 / 30–99 sanity bands.",
+    "halftime_500_open_issue": "/api/halftime/{match_id} returns 500 for some match_ids (e.g. eac97cf5-…) while the live counterpart /api/halftime-live/{match_id} returns 200 for the same ids. Likely cause: pre-match branch dereferences a None/empty model output without guarding. Mitigation: wrap the pre-match path in try/except, log full traceback, and return a 200 with empty halftime_predictions or a 422 with a structured detail."
+  }
+}

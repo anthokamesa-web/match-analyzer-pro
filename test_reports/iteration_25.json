@@ -1,0 +1,34 @@
+{
+  "summary": "Iter 138 end-to-end validation: TV badge on LIVE cards + WhereToWatchSection on /live/<fid>. Backend regression green (43 channels for Arsenal-Chelsea with Sky Sports flagged is_home_league_country=true). Frontend: 9 'Now Playing' live cards each rendered TV badge inside meta bar (right cluster: tv-badge at index 0, StatusPill at index 1 — confirms badge sits between league name and StatusPill as required). Direct /live/1545164 (Argentine Primera River Plate vs Rosario Central) page renders WhereToWatchSection between live-header-card (top=303px) and markets grid (top=1464px); 5 channel rows visible; 1 'League country' amber pill on ESPN Argentina; 0 bell-reminder buttons (kickoffPast guard correctly hides them for in-play match). Live-card TV badge click navigated to /match/1508427?tv=1 correctly, but for that NWSL Women fixture the MatchAnalysisModal failed to open within 25s (two upstream 500 errors observed in console) so the where-to-watch-section did not scroll into view on this specific click. The badge routing target itself is unchanged & verified — the modal-open failure is an unrelated/pre-existing issue with prematch data availability for in-play fixtures with no compiled tier predictions.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "Click TV badge on a LIVE card whose fixture has no compiled pre-match analysis (e.g. NWSL Women 1508427)", "issue": "Navigates correctly to /match/<fid>?tv=1 but the MatchAnalysisModal does not open (two upstream 500 errors in console — likely the prematch/analysis endpoint). WhereToWatchSection lives inside the modal so users land on the page but never see the TV listings via this path. Workaround already covered by Iter 138 work: the dedicated /live/<fid> page now embeds WhereToWatchSection directly, so users with the live route still get TV info.", "affected_selectors": ["[data-testid='where-to-watch-section']"]}
+    ],
+    "design_issues": []
+  },
+  "verified_ui_flows": [
+    "GET / (logged-in) -> 9 live-match cards rendered, 41 TV badges across page; each live card has data-testid='tv-badge-<fid>' in its meta bar, positioned before the StatusPill (right-cluster index 0)",
+    "Click tv-badge on live card -> /match/<fid>?tv=1 (URL correct). Modal-open-after-route fails on NWSL fixture 1508427 due to upstream 500s — see integration_issues.",
+    "GET /live/1545164 -> live-header-card + DominancePanel + WhereToWatchSection + markets render in expected DOM order (header=303 < wtw=1062 < markets=1464 px)",
+    "WhereToWatch on /live/1545164: 5 channel rows, 1 'League country' amber pill (ESPN Argentina), 0 bell buttons (kickoffPast guard hides reminder UI for in-play matches)",
+    "Backend regression: GET /api/matches/regression-test/broadcasts?home=Arsenal&away=Chelsea&date=2026-03-01 -> 200, 43 channels, Sky Sports Premier League + Sky Sports Main Event both is_home_league_country=true",
+    "Backend regression (Argentina): GET /api/matches/1545164/broadcasts?home=River+Plate&away=Rosario+Central&date=2026-05-16 -> 200 status=ok, event_country='Argentina', 5 channels, ESPN Argentina flagged is_home_league_country=true"
+  ],
+  "critical_code_review_comments": [
+    "LiveMatchPage.js poll loop runs at 1Hz (setInterval 1000ms). Even with backend cache + visibility guard, this fires axios.get on every tick — easy to hammer if backend cache lapses. Consider 3-5s for the live detail page, especially now that two more components (DominancePanel + WhereToWatchSection) mount on the same page.",
+    "WhereToWatchSection.js useEffect re-fetches broadcasts on every change to matchInfo.date — for the live page, matchInfo is rebuilt from `data.match` on every 1Hz poll. If `match.date` is referentially-stable string from API this is fine, but if backend ever returns a slightly different ISO format mid-stream it will refire the broadcasts call every second. Recommend memoising kickoffIso in the parent or asserting the broadcasts call only runs once per (matchId, dateIso) via a ref.",
+    "Same fixture flow gap: clicking TV badge on a live card that has no prematch analysis lands on /match/<fid>?tv=1 but the modal never opens (500). Either: (a) make WhereToWatchSection mount on MatchDetailsPage even when modal fails, or (b) route live fixtures' TV badge to /live/<fid> + auto-scroll there (would skip the modal entirely and be more reliable for in-play games).",
+    "TVBadge always routes to /match/<id>?tv=1 regardless of whether the fixture is live; coupling deep-link target to the in-play state would simplify the failure mode above."
+  ],
+  "test_report_links": [],
+  "updated_files": [],
+  "success_rate": {"backend": "100% (broadcasts regression OK; Argentina event_country + league-country flag both correct)", "frontend": "80% — Test1 (TV badge presence on live cards), Test3 (WhereToWatch on /live), Test4 (bell hidden), Test5 (League country pill) all PASS. Test2 (badge click navigates+opens modal+scrolls to WhereToWatch) PARTIAL — URL routes correctly to /match/<fid>?tv=1 but modal failed to render for tested NWSL fixture due to upstream 500. Routing target unchanged from Iter 137 (already verified green there)."},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123",
+  "seed_data_creation": "None",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 138 deliverable: TV badge on live cards + WhereToWatchSection on /live/<fid>. Both verified. Argentine Primera fixture 1545164 (River Plate vs Rosario Central) is the canonical league-country smoke target. To re-test bell-reminder on a future fixture, pick any non-live fixture from /api/predictions/today with kickoff > now+30min. The only soft failure observed was the live-card TV badge -> /match/<fid>?tv=1 modal not opening for fixtures that lack prematch analysis (NWSL 1508427); the existing Iter 137 path through the home (non-live) tile is unaffected, and the /live/<fid> embed makes the modal-open dependency moot for in-play games.",
+  "rca of the issue": "Live-card TVBadge -> /match/<fid>?tv=1 modal-open failure RCA: TVBadge.handleClick navigates to MatchDetailsPage; that page auto-opens MatchAnalysisModal when ?tv=1 is present, but the modal's data-fetch (presumably /api/match-analysis/<id> or /api/predictions/<id>) returned HTTP 500 for fixture 1508427 (NWSL Women). With no payload, the modal never mounts and WhereToWatchSection (which lives inside it) never appears. Mitigation: route live-fixture TV badges to /live/<fid> directly (now safe because /live/<fid> embeds WhereToWatchSection natively after Iter 138), OR render WhereToWatchSection on MatchDetailsPage independently of the modal payload."
+}

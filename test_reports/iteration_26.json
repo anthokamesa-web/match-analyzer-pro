@@ -1,0 +1,40 @@
+{
+  "summary": "Iter 142 — /schedule page e2e validation. Backend (pytest 11/11 pass) and Frontend (full Playwright flow as logged-in testuser1) both green. Schedule shows 19 fixtures across 15 leagues for 2026-05-18, Premier League (id=39) expansion renders 3 real-form-backed fixtures, 'Show markets' reveals all 7 markets (DNB, Double Chance, BTTS, HT O/U 0.5, etc.), and the lazy league-accuracy fetch correctly surfaces the green best-market pill 'Double Chance · 90.9% (22)' — exact match to the user-confirmed spec. Click-tracking fire-and-forget POST /api/schedule/click confirmed via network observation, anonymous and authenticated paths both 200. TTL index schedule_clicks_ttl_90d (expireAfterSeconds=7776000) plus match_id + league_id indexes all present in Mongo.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "verified_backend_endpoints": [
+    "GET /api/schedule/day?date=2026-05-18 -> 200, 19 fixtures / 15 leagues, every fixture has non-empty markets (real-form filter holds)",
+    "GET /api/schedule/day?date=2026/05/18 -> 400 with detail containing 'YYYY-MM-DD'",
+    "GET /api/schedule/day (no date param) -> 422 (FastAPI Query required)",
+    "GET /api/schedule/league-accuracy?league_id=39&days=90 -> 200, by_market all settled>=5, best_market matches by_market[0], hit_rate within [0,100]",
+    "GET /api/schedule/league-accuracy?days=0 -> 422; days=400 -> 422 (FastAPI Query ge=1 le=365 — note this is 422 from validator, not the 400 the route's manual check would emit, since validators run first)",
+    "POST /api/schedule/click {match_id,league_id} -> 200 {ok:true} anonymous AND with JWT both work; missing match_id -> 422",
+    "Mongo db.schedule_clicks indexes: schedule_clicks_ttl_90d (TTL 7776000s = 90d), schedule_clicks_match (match_id), schedule_clicks_league (league_id) — all present"
+  ],
+  "verified_ui_flows": [
+    "Login /auth -> /account -> nav to /schedule loads schedule-page-title",
+    "Top-nav has data-testid=schedule-nav-btn",
+    "9 day-strip chips (data-testid=day-strip-<iso>); chip click updates URL to ?d=YYYY-MM-DD and re-renders",
+    "schedule-goto-date-btn opens Calendar popover (rdp present)",
+    "schedule-summary text reads '19 fixtures · 15 leagues · Real-form-backed only'",
+    "15 schedule-league-toggle-<id> buttons; expanding Premier League (id=39) reveals 3 fixtures",
+    "schedule-fixture-markets-toggle-<match_id> reveals 7 schedule-market-<match_id>-<idx> cards with market_type, prediction text, confidence %, optional rationale",
+    "Best-market pill rendered: data-testid=schedule-best-market-39 text='Double Chance · 90.9% (22)' (lazy fetch fired on expand only — verified)",
+    "schedule-fixture-open click navigates to /match/<match_id> AND fires POST /api/schedule/click (1 request observed)"
+  ],
+  "critical_code_review_comments": [
+    "schedule_routes.get_league_accuracy() has a manual `if days<=0 or days>365: raise 400` (line 231-232) but the router uses Query(ge=1, le=365) which makes Pydantic reject first with 422 — the manual 400 check is dead code at the API surface. Service-level callers (if any) still benefit. Not a bug, just dead-code at the route level.",
+    "groups dict in get_day_schedule uses `lid = league.get('id') or 0` which collapses ALL fixtures with null/0 league_id into a single 'Unknown' group keyed by 0 — fine for grouping, but the LeagueGroupDTO's league_id is then set to None for that group. The frontend's toggleLeague() bails on null league_id (line 129 `if (!lid) return;`) so that 'Unknown' bucket is non-expandable. If any day has fixtures-with-predictions but missing league_id (uncommon but possible), the user will see the league header without ability to expand it. Consider keying the synthetic Unknown bucket on a stable sentinel or showing a non-expandable variant with fixtures inlined.",
+    "SchedulePage.js useEffect dependency array for the accuracy-lazy-fetch includes `accuracyByLeague` (line 126), and the effect calls `setAccuracyByLeague` inside its `.then`. This creates a benign re-run cycle: setState -> dep changed -> effect runs again -> `toLoad` filters out already-loaded ids -> length 0 -> early return. Works but slightly wasteful; consider using a ref for the loaded set or removing accuracyByLeague from the deps.",
+    "Click tracking — record_click swallows insert exceptions silently (line 290-293) and still returns ok:true. Acceptable for fire-and-forget analytics, but if `schedule_clicks` ever loses its TTL index due to a Mongo restore, clicks will accumulate forever with no signal. Consider an alert on the warning log.",
+    "TODAY_UTC()/dayStripDates is computed once via useMemo([]) on SchedulePage mount — if a user keeps the tab open across a UTC midnight boundary, the 'Today' chip remains anchored to yesterday's date until reload."
+  ],
+  "test_report_links": ["/app/backend/tests/test_iter142_schedule.py", "/app/test_reports/pytest/iter142_results.xml"],
+  "updated_files": ["/app/backend/tests/test_iter142_schedule.py"],
+  "success_rate": {"backend": "100% (11/11 pytest including TTL index verification)", "frontend": "100% (all 13 review_request UI checkpoints PASS)"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123",
+  "seed_data_creation": "Two anonymous + one authenticated schedule_clicks rows with match_id prefixed TEST_pytest_iter142_*. Will auto-expire via 90-day TTL.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 142 /schedule page is feature-complete and green end-to-end. Premier League (league_id=39) is the canonical league for best-market pill smoke testing — currently shows 'Double Chance · 90.9% (22)'. The lazy accuracy fetch only fires for expanded leagues; if you need to force the pill, click the league toggle and wait ~3s. The 'days' validator on /api/schedule/league-accuracy uses FastAPI Query(ge=1,le=365) which returns 422 (not 400) for out-of-range values — the in-function manual 400 check is dead code. db.schedule_clicks has TTL index schedule_clicks_ttl_90d plus secondary indexes on match_id and league_id."
+}

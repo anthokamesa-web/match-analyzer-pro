@@ -1,0 +1,33 @@
+{
+  "summary": "Iter-148 — Halftime Predictions parity + click-to-analyze verified end-to-end. 14/14 backend pytest cases PASS (including the destructive matches-doc-delete fallback test) and the frontend click-through test PASSES against the public preview URL with testuser1 logged in.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter148_halftime_parity_and_analysis.py",
+    "/app/test_reports/pytest/iter148_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py is 6728 lines — get_match_analysis (line ~3931) is now 200+ lines with three fallback sources (db.matches by id, by fixture_id int, by fixture_id str, then halftime_betslip_daily, then predictions). Consider extracting a tiny `_load_match_doc(match_id)` helper to keep the route handler readable and unit-testable.",
+    "The fallback reconstruction uses {'_id': 0, 'picks': {'$elemMatch': ...}} which correctly returns only the matched element — good. But the reconstructed match doc skips `venue` and `referee` fields that may exist on the original db.matches doc; the analysis endpoint may show 'TBD' for those. Visible in modal screenshot ('📍 TBD'). Acceptable for fallback but worth noting.",
+    "halftime_betslip_compiler.py still calls league_alignment()/team_alignment() purely for `intel_notes` strings (factors are pinned to 1.0). Same comment as iter-35 — consider a lighter reason-only code path.",
+    "Frontend HalftimeBetslipPanel.js — every card carries role='button', tabIndex=0, onKeyDown (Enter/Space), cursor-pointer, hover affordance, and a 'View deep analysis' CTA strip. Accessibility-correct and matches the review request."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter148_halftime_parity_and_analysis.py (new)"
+  ],
+  "success_rate": {"backend": "100% (14/14)", "frontend": "100% (1/1 click-through)"},
+  "test_credentials": "regular: testuser1@ndakubet.com / strongpass123 — login returns {access_token, token_type:'bearer', user{...}}. Frontend reads token from localStorage key 'ndaku_token'.",
+  "seed_data_creation": "none — destructive matches-doc-delete test self-restores via insert_one(doc) in finally block.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter148 verifies the 4 review-request claims for today's slate (2026-05-21): (1) All 25 picks have adjusted_confidence==base_confidence, league_factor==team_factor==1.0, rationale contains a platform-engine marker. Top pick=Khangarid 1542403 HT BTTS No 97.5%. (2) Top pick's rationale string is byte-identical to db.predictions.markets where market_type startswith 'HT' for the same fixture_id — confirmed: 'P(both score by HT) = 100.0%×5.3% = 5.3% [↑2.8pp ctx-nudge (combined_ht_timing)]'. (3) /api/predictions/1542403/analysis returns 200 with all 7 required sections + data_provenance.sources contains 'api-sports/teams-statistics','api-sports/headtohead','api-sports/standings'. (4) Resilient fallback verified BOTH by static grep (server.py line 3962 'db.halftime_betslip_daily.find_one' inside get_match_analysis using $elemMatch on picks.fixture_id) AND by the destructive test that deletes the db.matches doc for the top pick, hits the endpoint (still 200), then restores via insert_one. Iter-35 regression: shock-games tight-crop & flip-cutout RBAC (regular user → 403), whatsapp subscribe/unsubscribe/status, admin whatsapp/subscribers, admin/fixtures/refresh-today, halftime/week, history/day?date=2026-05-21 all 200. Frontend: 25 ht-pick-* cards rendered, first card has role='button' tabIndex=0 cursor-pointer + 'Click for full match analysis' title + 'View deep analysis' CTA, click opens MatchAnalysisModal showing 'Khangarid vs Central Stallions' header + Expert Analysis + 'Powered by Live API Data' badges, Escape closes it.",
+  "rca of the issue": "n/a — no functional bug detected. Three test-side setup bugs were fixed during the first run: (a) login response field is `access_token` (not `token`), (b) async tests needed pytest-asyncio which isn't installed → converted to sync pymongo, (c) Playwright login UI flow was unreliable (auth defaults to Sign-up tab) → switched to direct page.request.post + localStorage.setItem('ndaku_token', token). All real product behaviour is correct."
+}

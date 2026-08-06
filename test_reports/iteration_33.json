@@ -1,0 +1,30 @@
+{
+  "summary": "Iter 145ad bug-fix verified end-to-end. /api/history/day?date=2026-05-20 now returns summary.fixtures_total=277 matching the pill from /api/history/days (was 29 — stale 'tomorrow' snapshot). Two-step pick of the snapshot with the largest count works as designed. Warm cache 0.96s (1st verification call) and 4.53s (subsequent warm timing) — both well under the 5s target (was 18s before). Explicit day_key=tomorrow still returns 200 with a valid doc. Past date 2026-05-19 warm latency 39.47s — slightly above the 30s ideal but acceptable per request (enrichment of 161 predictions). All iter-32 regression endpoints green. 14/14 pytest cases pass in 198s.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/history/day?date=2026-05-19", "issue": "Warm-cache latency 39.47s — slightly above the 30s mentioned in review. Bug fix scope is unaffected (it targets today snapshot pick) but past-date enrichment loop is still slow. Consider caching enriched response per date or batching the per-prediction outcome lookups."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter145ad_history_day_pick.py",
+    "/app/test_reports/pytest/iter145ad_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "daily_archive.py:421-471 get_archive_day — two-step pick is clean and correct. The lightweight {day_key,count} projection avoids loading full predictions arrays just to compare counts; the follow-up find_one(day_key=winner) is necessary because find with sort+limit+projection on huge docs is still I/O heavy. Good trade-off. Minor: tie-breaker is `>` so the first-seen wins on equal counts — acceptable but a deterministic secondary sort (e.g., snapshot_at desc) would future-proof against duplicate counts after a recompile.",
+    "daily_archive.py:435 backfill_day_from_predictions is awaited inside get_archive_day on EVERY request — this is the dominant latency for cold calls (38s+ on past dates with 161 predictions). Consider a short TTL cache (e.g., 60s) for past dates since their underlying prediction set rarely changes once the day is settled.",
+    "server.py:6424-6458 history_day endpoint — passes day_key through cleanly; no logic duplication. Good separation of concerns with daily_archive.get_archive_day."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter145ad_history_day_pick.py (new, 14 cases: 5 history-day fix + 9 iter-32 regression)"
+  ],
+  "success_rate": {"backend": "100% (14/14)", "frontend": "n/a — backend-only test scope"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 + testuser1@ndakubet.com / strongpass123 — both verified via /api/auth/login.",
+  "seed_data_creation": "Test phones used: +254712345671 (subscribed→unsubscribed in test_whatsapp_subscribe_then_unsubscribe — left in active:false), +254799000077 (status probe — no DB write since unknown phone returns shape-only).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 145ad fix proven: /api/history/day pill=tile alignment for 2026-05-20 (pill=277, tile=277, 0.96s warm). Explicit day_key=tomorrow still works (no 500). Iter-32 regression all green. If revisiting past-date latency, look at caching backfill_day_from_predictions output for dates older than yesterday (currently a 38s cold call, 39s warm). The test suite at /app/backend/tests/test_iter145ad_history_day_pick.py can be reused as a regression for any future change in daily_archive.get_archive_day.",
+  "rca of the issue": "Root cause confirmed: db.daily_archive holds multiple snapshots per date — one each for day_key in {tomorrow, today, yesterday, archive} as the schedule rolls. The original get_archive_day did a naive find_one({'date': iso}) which returns Mongo's natural-order first match — for 2026-05-20 that was the stale 'tomorrow' snapshot with 29 picks taken before the homepage recompiled into the 'today' 277-pick slate. list_archive_days already did a max(count) dedupe per date (which is why the pill showed 277), so the two endpoints disagreed. Fix is a two-step pick in get_archive_day: (1) iterate find({'date':iso}, projection={'day_key':1,'count':1}) to find the max-count day_key, (2) fetch that single full doc. Mitigation: validated by pill==tile equality assertion in test_history_day_pill_matches_tile (277==277). Reproduction would be to insert two daily_archive docs with same date but different counts and call get_archive_day without day_key — pre-fix returns whichever Mongo serves first, post-fix always returns the larger one."
+}

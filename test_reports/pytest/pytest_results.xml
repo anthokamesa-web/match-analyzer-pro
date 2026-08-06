@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="6" skipped="2" tests="31" time="282.007" timestamp="2026-04-28T23:54:33.405700+00:00" hostname="agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde"><testcase classname="backend.tests.test_ndakubet_backend" name="test_health_root" time="0.203" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_fixtures_status_has_data" time="0.122" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_fixtures_sync_endpoint" time="0.835" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_top15_today" time="4.886"><failure message="AssertionError: today: markets {None}&#10;assert False&#10; +  where False = &lt;built-in method issubset of set object at 0xfca70cee3920&gt;({None})&#10; +    where &lt;built-in method issubset of set object at 0xfca70cee3920&gt; = {'1X2', 'BTTS', 'DNB', 'Double Chance'}.issubset">backend/tests/test_ndakubet_backend.py:66: in test_top15_today
+    data = _fetch_top15("today", timeout=120)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/tests/test_ndakubet_backend.py:61: in _fetch_top15
+    assert expected.issubset(markets), f"{day}: markets {markets}"
+E   AssertionError: today: markets {None}
+E   assert False
+E    +  where False = &lt;built-in method issubset of set object at 0xfca70cee3920&gt;({None})
+E    +    where &lt;built-in method issubset of set object at 0xfca70cee3920&gt; = {'1X2', 'BTTS', 'DNB', 'Double Chance'}.issubset</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_top15_tomorrow" time="60.118"><failure message="AssertionError: tomorrow: 502 The preview environment is not responding. It may be starting up.&#10;  &#10;assert 502 == 200&#10; +  where 502 = &lt;Response [502]&gt;.status_code">backend/tests/test_ndakubet_backend.py:74: in test_top15_tomorrow
+    data = _fetch_top15("tomorrow", timeout=180)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/tests/test_ndakubet_backend.py:46: in _fetch_top15
+    assert r.status_code == 200, f"{day}: {r.status_code} {r.text[:300]}"
+E   AssertionError: tomorrow: 502 The preview environment is not responding. It may be starting up.
+E     
+E   assert 502 == 200
+E    +  where 502 = &lt;Response [502]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_btts_uniformity_fix_today" time="1.101"><failure message="AssertionError: today: markets {None}&#10;assert False&#10; +  where False = &lt;built-in method issubset of set object at 0xfca70cf30820&gt;({None})&#10; +    where &lt;built-in method issubset of set object at 0xfca70cf30820&gt; = {'1X2', 'BTTS', 'DNB', 'Double Chance'}.issubset">backend/tests/test_ndakubet_backend.py:91: in test_btts_uniformity_fix_today
+    data = state["today_top15"] or _fetch_top15("today", 120)
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/tests/test_ndakubet_backend.py:61: in _fetch_top15
+    assert expected.issubset(markets), f"{day}: markets {markets}"
+E   AssertionError: today: markets {None}
+E   assert False
+E    +  where False = &lt;built-in method issubset of set object at 0xfca70cf30820&gt;({None})
+E    +    where &lt;built-in method issubset of set object at 0xfca70cf30820&gt; = {'1X2', 'BTTS', 'DNB', 'Double Chance'}.issubset</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_btts_uniformity_fix_tomorrow" time="60.115"><failure message="AssertionError: tomorrow: 502 The preview environment is not responding. It may be starting up.&#10;  &#10;assert 502 == 200&#10; +  where 502 = &lt;Response [502]&gt;.status_code">backend/tests/test_ndakubet_backend.py:99: in test_btts_uniformity_fix_tomorrow
+    data = state["tomorrow_top15"] or _fetch_top15("tomorrow", 180)
+                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/tests/test_ndakubet_backend.py:46: in _fetch_top15
+    assert r.status_code == 200, f"{day}: {r.status_code} {r.text[:300]}"
+E   AssertionError: tomorrow: 502 The preview environment is not responding. It may be starting up.
+E     
+E   assert 502 == 200
+E    +  where 502 = &lt;Response [502]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_predictions_compile" time="60.240"><failure message="AssertionError: The preview environment is not responding. It may be starting up.&#10;  &#10;assert 502 == 200&#10; +  where 502 = &lt;Response [502]&gt;.status_code">backend/tests/test_ndakubet_backend.py:109: in test_predictions_compile
+    assert r.status_code == 200, r.text[:400]
+E   AssertionError: The preview environment is not responding. It may be starting up.
+E     
+E   assert 502 == 200
+E    +  where 502 = &lt;Response [502]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[diamond-today]" time="5.009" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[diamond-tomorrow]" time="3.515" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[platinum-today]" time="2.893" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[platinum-tomorrow]" time="2.684" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[gold-today]" time="4.887" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[gold-tomorrow]" time="2.685" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[silver-today]" time="2.699" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[silver-tomorrow]" time="2.953" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[bronze-today]" time="3.217" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_tiered_endpoint[bronze-tomorrow]" time="2.795" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_csv" time="5.402" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_json" time="2.862" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_xlsx" time="17.838" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_pdf" time="3.919" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_csv_diamond_tier" time="3.028" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_export_invalid_fmt" time="1.824" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_big_leagues_predictions" time="2.837" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_big_leagues_status" time="2.749" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_cache_status" time="3.862" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_cache_sync_24h" time="3.600"><failure message="AssertionError: {&quot;detail&quot;:&quot;Cache sync failed: 0&quot;}&#10;assert 500 == 200&#10; +  where 500 = &lt;Response [500]&gt;.status_code">backend/tests/test_ndakubet_backend.py:196: in test_cache_sync_24h
+    assert r.status_code == 200, r.text[:300]
+E   AssertionError: {"detail":"Cache sync failed: 0"}
+E   assert 500 == 200
+E    +  where 500 = &lt;Response [500]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_predictions_for_match" time="0.000"><skipped type="pytest.skip" message="no match_id captured">/app/backend/tests/test_ndakubet_backend.py:205: no match_id captured</skipped></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_match_analysis" time="0.000"><skipped type="pytest.skip" message="no match_id captured">/app/backend/tests/test_ndakubet_backend.py:215: no match_id captured</skipped></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_no_objectid_leak" time="13.008" /></testsuite></testsuites>

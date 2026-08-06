@@ -1,0 +1,1124 @@
+"""Betway CA match-availability cache.
+
+Runs in the background every ~5 minutes: opens a single Playwright
+browser, walks through every whitelisted league hub
+(`/grp/soccer/{country}/{league}`), scrapes the fixture cards, and
+stores a per-league list of available fixtures keyed by league.
+
+`is_match_available(home, away, league)` then answers the simple
+question "will the bet placement bot find this fixture on Betway?"
+WITHOUT spinning up a fresh browser per check — answers in O(µs) from
+the in-memory cache.
+
+Surfaced via `GET /api/betway/availability` so the frontend can paint
+a ✓ / — badge next to every prediction.  Stale cache (>15 min) returns
+`{stale: true}` so the UI can fall back gracefully.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Dict, List, Optional, Any, Tuple
+
+from betway_automation import (
+    _launch,
+    _scrub_overlays,
+    _normalize_team,
+    _score_card_for_match,
+    _LEAGUE_URL_MAP,
+)
+
+logger = logging.getLogger(__name__)
+
+# Cache layout:
+#   _CACHE["leagues"][normalised_league_name] = [
+#       { home, away, event_href, card_text_norm }, ...
+#   ]
+#   _CACHE["updated_at"] = epoch seconds of last successful refresh
+#   _CACHE["refreshing"] = bool lock
+_CACHE: Dict[str, Any] = {
+    "leagues": {},
+    "updated_at": 0.0,
+    "refreshing": False,
+    "last_error": None,
+}
+
+# How often the scheduled loop refreshes (seconds).  5 minutes balances
+# freshness against Playwright load.
+REFRESH_INTERVAL_S = 300
+# After this much staleness, `is_match_available` returns None (unknown)
+# instead of False so the UI doesn't show misleading ✗ icons during an
+# outage.  Bumped to 1h so reloads/restarts using the persisted snapshot
+# can still serve badges before the first in-process refresh finishes.
+STALENESS_UNKNOWN_S = 3600  # 1 hour
+
+# Stale-while-revalidate persistence — every successful refresh dumps
+# the snapshot to MongoDB so a backend reload (which wipes the in-
+# memory `_CACHE`) immediately re-hydrates from the persisted copy
+# while the next live refresh runs in the background.  The collection
+# holds a single doc keyed by `_id="latest"`.
+_db = None
+_PERSIST_COLLECTION = "betway_availability_cache"
+
+
+def attach_db(db):
+    """Wire the Mongo handle.  Call once during FastAPI startup."""
+    global _db
+    _db = db
+
+
+async def load_persisted_cache():
+    """Re-hydrate the in-memory `_CACHE` from the last persisted
+    snapshot.  Idempotent — fast no-op if there's nothing stored yet
+    or the in-memory cache is already populated."""
+    if _db is None or _CACHE["updated_at"] > 0:
+        return
+    try:
+        doc = await _db[_PERSIST_COLLECTION].find_one({"_id": "latest"})
+    except Exception as e:
+        logger.warning(f"availability persisted-load failed: {e}")
+        return
+    if not doc:
+        return
+    leagues = doc.get("leagues") or {}
+    updated_at = float(doc.get("updated_at") or 0.0)
+    age = time.time() - updated_at
+    # Don't bother re-hydrating from a snapshot older than the staleness
+    # window — it'd just show null (unknown) anyway.
+    if age > STALENESS_UNKNOWN_S:
+        logger.info(
+            f"availability persisted snapshot too old ({int(age)}s) — "
+            f"discarding"
+        )
+        return
+    _CACHE["leagues"] = leagues
+    _CACHE["updated_at"] = updated_at
+    total = sum(len(v) for v in leagues.values())
+    logger.info(
+        f"availability re-hydrated from MongoDB: {len(leagues)} leagues, "
+        f"{total} fixtures, age {int(age)}s"
+    )
+
+
+async def _persist_cache():
+    """Dump the current `_CACHE` to MongoDB so the next reload can
+    re-hydrate without a 60s gap of empty badges.
+
+    Uses a SYNCHRONOUS pymongo client because the refresh loop runs
+    in a separate threading.Thread with its own asyncio loop, while
+    the motor `_db` handle was created on the main FastAPI loop.
+    Awaiting motor coroutines on the wrong loop raises "attached to
+    a different loop".
+    """
+    if _db is None or _CACHE["updated_at"] == 0:
+        return
+    try:
+        import os
+        from pymongo import MongoClient
+        mongo_url = os.environ.get("MONGO_URL")
+        db_name = os.environ.get("DB_NAME")
+        if not mongo_url or not db_name:
+            return
+        sync_client = MongoClient(mongo_url, serverSelectionTimeoutMS=5000)
+        try:
+            sync_client[db_name][_PERSIST_COLLECTION].update_one(
+                {"_id": "latest"},
+                {"$set": {
+                    "leagues": _CACHE["leagues"],
+                    "updated_at": _CACHE["updated_at"],
+                }},
+                upsert=True,
+            )
+        finally:
+            sync_client.close()
+    except Exception as e:
+        logger.warning(f"availability persist failed: {e}")
+
+
+async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str, str]]:
+    """Navigate to a single league hub and extract every event-card's
+    text + href.  Returns a list of normalised cards.  Resilient — any
+    exception returns an empty list so one broken league doesn't kill
+    the whole refresh.  Retries once on network timeouts to dodge
+    transient proxy flakiness."""
+    url = f"https://betway.com/g/en-ca/sports{path}"
+    last_exc = None
+    for attempt in (1, 2):
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            break
+        except Exception as e:
+            last_exc = e
+            if attempt == 2:
+                logger.warning(
+                    f"availability scrape: goto failed twice for {url}: {e}"
+                )
+                return []
+            # Brief backoff before retry
+            await asyncio.sleep(1.5)
+    # Give odds buttons time to lazy-render before scraping.  Betway
+    # paints team names quickly but odds populate ~3-4s later.
+    await asyncio.sleep(3.0)
+    await _scrub_overlays(page)
+    # League pages are usually short — one scroll pass reveals everything
+    for _ in range(5):
+        try:
+            await page.evaluate("window.scrollBy(0, 1500)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+    # Wait for odds buttons to lazy-render after scrolling.
+    await asyncio.sleep(1.5)
+
+    try:
+        cards = await page.evaluate(
+            """() => {
+                const out = [];
+                const seen = new Set();
+                // Match BOTH American odds (+115, -130) and decimal
+                // odds (1.87, 4.00).  Betway switches between formats
+                // based on the user's region/preferences.
+                const AMERICAN_RE = /^[+-]\\d+$/;
+                const DECIMAL_RE  = /^\\d+\\.\\d{1,3}$/;
+                const isOdd = (t) => AMERICAN_RE.test(t) || DECIMAL_RE.test(t);
+
+                // Phase 1 — collect every element whose text is an
+                // odds value (American or decimal).  We'll later pair
+                // each with the nearest event link by DOM position.
+                const allOddsBtns = [];
+                const oddsCandidates = document.querySelectorAll(
+                    "button, [role='button'], [data-testid*='odds' i], " +
+                    "[data-testid*='price' i], span, div"
+                );
+                for (const el of oddsCandidates) {
+                    const txt = (el.innerText || el.textContent || '').trim();
+                    if (txt.length <= 7 && isOdd(txt)) {
+                        // Skip nested duplicates — only keep elements
+                        // whose parent's text isn't ALSO just this odd.
+                        const pTxt = (el.parentElement?.innerText || '').trim();
+                        if (pTxt === txt) continue;
+                        allOddsBtns.push(el);
+                    }
+                }
+
+                // Helper: DOM order index for an element
+                const allEls = Array.from(document.querySelectorAll('*'));
+                const idxOf = (el) => allEls.indexOf(el);
+
+                const eventLinks = Array.from(
+                    document.querySelectorAll("a[href*='/event/']")
+                );
+                const eventIdx = eventLinks.map(idxOf);
+
+                for (let li = 0; li < eventLinks.length; li++) {
+                    const a = eventLinks[li];
+                    const h = a.getAttribute('href');
+                    if (seen.has(h)) continue;
+                    seen.add(h);
+
+                    // Walk up to find the per-event card container.
+                    let p = a;
+                    let lastGood = null;
+                    for (let i = 0; i < 8; i++) {
+                        p = p.parentElement;
+                        if (!p) break;
+                        const links = p.querySelectorAll("a[href*='/event/']").length;
+                        if (links > 1) break;
+                        const raw = (p.innerText || '').slice(0, 500).trim();
+                        if (raw.length < 20 || raw.length > 500) continue;
+                        const hasOdds = /[+-]?\\d/.test(raw);
+                        const sepCount = (raw.match(/\\n/g) || []).length;
+                        if ((raw.length >= 30 && hasOdds && sepCount >= 1) ||
+                            sepCount >= 2) {
+                            lastGood = { href: h, raw: raw.replace(/\\n+/g, ' | ') };
+                        }
+                    }
+                    if (!lastGood) continue;
+
+                    // Phase 2 — pick the 3 odds tokens that lie in the
+                    // DOM between this event link and the NEXT event link.
+                    // That's the home/draw/away triple specific to this card.
+                    const thisIdx = eventIdx[li];
+                    const nextIdx = li + 1 < eventLinks.length ? eventIdx[li + 1] : 1e9;
+                    // Look BEFORE the event link too — Betway sometimes
+                    // renders the odds as a sibling row that comes
+                    // before the More-Bets link in DOM order.  Look up
+                    // to ~250 elements behind the link, capped at the
+                    // PREVIOUS event link's index.
+                    const prevIdx = li > 0 ? eventIdx[li - 1] : -1e9;
+                    const odds = [];
+                    for (const ob of allOddsBtns) {
+                        const oi = idxOf(ob);
+                        if (
+                            oi > prevIdx &&
+                            oi >= thisIdx - 250 &&
+                            oi < nextIdx
+                        ) {
+                            const txt = (ob.innerText || '').trim();
+                            if (!odds.includes(txt)) {
+                                odds.push(txt);
+                                if (odds.length >= 3) break;
+                            }
+                        }
+                    }
+                    if (odds.length > 0) {
+                        lastGood.raw = lastGood.raw + ' | ' + odds.join(' | ');
+                    }
+                    out.push(lastGood);
+                }
+                return out;
+            }"""
+        )
+    except Exception as e:
+        logger.warning(f"availability scrape: JS probe failed for {league_name}: {e}")
+        return []
+
+    # Parse a token that may be in American format (+150 / -130) OR
+    # decimal format (1.87 / 4.00).  Returns a (decimal, american_str)
+    # pair, with `None` for the side that wasn't supplied.
+    def _parse_odd_token(tok: str) -> Tuple[Optional[float], str]:
+        if not tok:
+            return None, ""
+        # Decimal — shape "X.Y..." with no sign
+        if "." in tok and tok.replace(".", "").isdigit():
+            try:
+                d = float(tok)
+                if d > 1.0:
+                    return round(d, 3), ""
+            except ValueError:
+                pass
+            return None, ""
+        # American — leading +/- with digits
+        try:
+            n = int(tok)
+        except ValueError:
+            return None, ""
+        if n == 0:
+            return None, ""
+        if n > 0:
+            return round(1 + (n / 100.0), 3), tok
+        return round(1 + (100.0 / abs(n)), 3), tok
+
+    parsed = []
+    for c in cards or []:
+        raw = c.get("raw") or ""
+        # First two pipe-separated chunks are the team names — Betway
+        # uses "Home Team | Away Team | -115 | +280 | +275 | ..." order
+        # for American or "Home Team | Away Team | 1.87 | 4.00 | 3.60"
+        # for decimal.
+        teams: List[str] = []
+        odds_tokens: List[str] = []
+        for chunk in raw.split("|"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if chunk.lower() in ("home", "draw", "away", "more bets"):
+                continue
+            # American odds — leading +/- and digits.
+            if (
+                len(chunk) <= 6
+                and chunk[0] in "+-"
+                and chunk[1:].lstrip("-+").isdigit()
+            ):
+                if len(teams) >= 2 and len(odds_tokens) < 3:
+                    odds_tokens.append(chunk)
+                continue
+            # Decimal odds — "X.YZ" with no sign.
+            if (
+                len(chunk) <= 7
+                and "." in chunk
+                and chunk.replace(".", "").isdigit()
+            ):
+                try:
+                    d = float(chunk)
+                except ValueError:
+                    d = 0.0
+                if d > 1.0 and len(teams) >= 2 and len(odds_tokens) < 3:
+                    odds_tokens.append(chunk)
+                    continue
+                # If we haven't seen teams yet OR it's < 1.0 (could be a
+                # score like "0.5"), skip without treating as a team.
+                continue
+            if " AM" in chunk or " PM" in chunk:
+                continue
+            # 24-hour kickoff time like "14:00" → skip
+            if (
+                ":" in chunk
+                and chunk.replace(":", "").isdigit()
+                and len(chunk) <= 5
+            ):
+                continue
+            # Plain integer (often a live-score "0" / "1") — skip
+            if chunk.isdigit() and len(chunk) <= 2:
+                continue
+            teams.append(chunk)
+
+        # Convert each token to (decimal, american-or-empty)
+        parsed_odds = [_parse_odd_token(t) for t in odds_tokens]
+        decimals = [p[0] for p in parsed_odds]
+        americans = [p[1] for p in parsed_odds]
+        while len(decimals) < 3:
+            decimals.append(None)
+        while len(americans) < 3:
+            americans.append("")
+        parsed.append({
+            "href": c.get("href") or "",
+            "raw": raw,
+            "norm": _normalize_team(raw),
+            "home": teams[0] if len(teams) > 0 else "",
+            "away": teams[1] if len(teams) > 1 else "",
+            "home_odds_decimal": decimals[0],
+            "draw_odds_decimal": decimals[1],
+            "away_odds_decimal": decimals[2],
+            "home_odds_american": americans[0],
+            "draw_odds_american": americans[1],
+            "away_odds_american": americans[2],
+        })
+    return parsed
+
+
+async def _discover_betway_leagues(page) -> Dict[str, str]:
+    """Scrape Betway's main soccer landing page to find every
+    `/grp/soccer/{country}/{league}` link currently published.
+
+    Returns {normalised_league_name: path}.  Used to auto-extend
+    `_LEAGUE_URL_MAP` so we cover EVERY league Betway lists, not just
+    the ones we hard-coded.
+
+    Resilient — returns {} on any exception.
+    """
+    discovered: Dict[str, str] = {}
+    hubs = [
+        "https://betway.com/g/en-ca/sports/cat/soccer",
+        "https://betway.com/g/en-ca/sports/cat/soccer/all",
+    ]
+    for hub in hubs:
+        try:
+            await page.goto(hub, wait_until="domcontentloaded", timeout=20000)
+            await asyncio.sleep(1.2)
+            await _scrub_overlays(page)
+            # Aggressively scroll — sidebar/list lazy-loads
+            for _ in range(8):
+                try:
+                    await page.evaluate("window.scrollBy(0, 1500)")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.25)
+            try:
+                links = await page.evaluate(
+                    """() => {
+                        const out = {};
+                        for (const a of document.querySelectorAll(
+                            "a[href*='/grp/soccer/']"
+                        )) {
+                            const h = a.getAttribute('href') || '';
+                            // Path looks like /g/en-ca/sports/grp/soccer/{country}/{league}
+                            const m = h.match(
+                                /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
+                            );
+                            if (!m) continue;
+                            const path = `/grp/soccer/${m[1]}/${m[2]}`;
+                            // Anchor text is usually the league name
+                            const txt = (a.innerText || '').trim();
+                            if (txt && txt.length > 1 && txt.length < 80) {
+                                out[txt] = path;
+                            } else {
+                                // Fallback: derive a name from the slug
+                                const slug = m[2].replace(/-/g, ' ');
+                                out[slug] = path;
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+            except Exception:
+                links = {}
+            for name, path in (links or {}).items():
+                key = _normalize_team(name)
+                if key and key not in discovered:
+                    discovered[key] = path
+        except Exception as e:
+            logger.warning(f"discover leagues from {hub} failed: {e}")
+            continue
+    if discovered:
+        logger.info(f"discovered {len(discovered)} Betway league paths")
+    return discovered
+
+
+# Concurrency limit when scraping per-league hubs.  Betway is generally
+# happy with 3-4 parallel proxy connections; higher tends to trigger
+# the WAF.  If proxy capacity is upgraded, raise.
+_LEAGUE_SCRAPE_CONCURRENCY = 3
+
+
+async def _scrape_one_league_with_own_page(
+    context, league_name: str, path: str
+) -> Tuple[str, List[Dict[str, str]]]:
+    """Open a fresh page from the shared context, scrape, close.
+    Used by the parallel scrape pool so each worker has its own page."""
+    page = None
+    try:
+        page = await context.new_page()
+        cards = await _scrape_one_league(page, league_name, path)
+        return league_name, cards
+    except Exception as e:
+        logger.warning(f"parallel scrape {league_name} failed: {e}")
+        return league_name, []
+    finally:
+        try:
+            if page is not None:
+                await page.close()
+        except Exception:
+            pass
+
+
+async def refresh_once() -> Dict[str, Any]:
+    """Perform a single refresh pass across every mapped league.  Safe
+    to call directly (e.g. from a cache-warming endpoint).  Returns a
+    summary dict of {league: card_count}."""
+    if _CACHE["refreshing"]:
+        logger.info("availability refresh already in progress — skipping")
+        return {"skipped": True}
+    _CACHE["refreshing"] = True
+    t0 = time.monotonic()
+    summary: Dict[str, int] = {}
+    new_leagues: Dict[str, List[Dict[str, str]]] = {}
+    try:
+        pw, browser, page = await _launch(headless=True, slowmo_ms=0)
+        context = page.context
+        try:
+            # Warm the domain once so cookies are set
+            try:
+                await page.goto(
+                    "https://betway.com/g/en-ca/sports",
+                    wait_until="domcontentloaded", timeout=25000,
+                )
+                await asyncio.sleep(1.2)
+                await _scrub_overlays(page)
+            except Exception:
+                pass
+
+            # Discover every league Betway lists right now (auto-extends
+            # the seed _LEAGUE_URL_MAP).  Cached implicitly because the
+            # whole loop runs every 5-min anyway.
+            try:
+                discovered = await _discover_betway_leagues(page)
+            except Exception:
+                discovered = {}
+
+            # Build the merged path-to-keys map: seed first, then
+            # discovered (lower priority — only adds NEW paths).
+            path_to_keys: Dict[str, List[str]] = {}
+            for key, path in _LEAGUE_URL_MAP.items():
+                path_to_keys.setdefault(path, []).append(key)
+            for key, path in discovered.items():
+                if path in path_to_keys:
+                    # Already mapped — just add the discovered alias
+                    if key not in path_to_keys[path]:
+                        path_to_keys[path].append(key)
+                else:
+                    path_to_keys[path] = [key]
+
+            # ── Parallel per-league scrape ──────────────────────────
+            sem = asyncio.Semaphore(_LEAGUE_SCRAPE_CONCURRENCY)
+
+            async def _worker(path, keys):
+                async with sem:
+                    primary = keys[0]
+                    return await _scrape_one_league_with_own_page(
+                        context, primary, path
+                    )
+
+            tasks = [_worker(path, keys) for path, keys in path_to_keys.items()]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for idx, res in enumerate(results):
+                if isinstance(res, Exception):
+                    continue
+                primary, cards = res
+                if not cards:
+                    continue
+                # Find the keys list for this primary
+                path_for_primary = None
+                for path, keys in path_to_keys.items():
+                    if keys and keys[0] == primary:
+                        path_for_primary = path
+                        for k in keys:
+                            new_leagues[k] = cards
+                        break
+                summary[primary] = len(cards)
+                if len(summary) <= 5 or len(summary) % 10 == 0:
+                    logger.info(
+                        f"availability: {primary}: {len(cards)} fixtures"
+                    )
+        finally:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+
+        # Only overwrite the cache if this pass matched or beat the
+        # previous snapshot's coverage.  A half-broken refresh (e.g.
+        # proxy rate-limited mid-run leaving EPL/La Liga out) should
+        # NOT evict a healthy cache — users keep seeing ✓ badges for
+        # the matches we already verified.
+        prev_count = sum(len(v) for v in _CACHE["leagues"].values())
+        new_count = sum(len(v) for v in new_leagues.values())
+        if _CACHE["updated_at"] > 0 and new_count < 0.5 * prev_count:
+            logger.warning(
+                f"availability refresh partial ({new_count} fixtures vs "
+                f"{prev_count} previously) — preserving previous snapshot"
+            )
+        else:
+            _CACHE["leagues"] = new_leagues
+            _CACHE["updated_at"] = time.time()
+            # Persist for next reload so the OLD snapshot serves
+            # badges while the in-process cache rebuilds.
+            await _persist_cache()
+        _CACHE["last_error"] = None
+        dt = time.monotonic() - t0
+        total = sum(summary.values())
+        logger.info(
+            f"availability refresh OK in {dt:.1f}s — {total} fixtures across "
+            f"{len(summary)} leagues"
+        )
+    except Exception as e:
+        _CACHE["last_error"] = str(e)
+        logger.exception("availability refresh failed")
+    finally:
+        _CACHE["refreshing"] = False
+    return summary
+
+
+async def _refresh_loop():
+    """Background task — runs forever, refreshing every REFRESH_INTERVAL_S.
+    Each refresh iteration runs in a separate THREAD with its own
+    asyncio loop so Playwright's heavy `page.goto` calls can't starve
+    the main FastAPI event loop.
+
+    Iter 115 — Adaptive backoff: when 3 refresh passes in a row return
+    0 fixtures (typical signal that the production network can't reach
+    betway.com), the next refresh is delayed to 60 min instead of 5
+    min.  Eliminates log spam in environments where Betway is firewall-
+    blocked.  Resets the counter as soon as a refresh succeeds.
+    """
+    import threading
+
+    consecutive_empty = 0
+
+    def _thread_body():
+        try:
+            asyncio.run(refresh_once())
+        except Exception:
+            logger.exception("refresh thread crashed")
+
+    while True:
+        t = threading.Thread(target=_thread_body, daemon=True, name="betway-refresh")
+        t.start()
+        deadline = time.time() + 240  # 4-min ceiling per refresh
+        while t.is_alive() and time.time() < deadline:
+            await asyncio.sleep(1)
+        if t.is_alive():
+            logger.warning("refresh thread exceeded 4min — moving on")
+        # Adaptive backoff after consecutive empty refreshes
+        total = sum(len(v) for v in _CACHE.get("leagues", {}).values())
+        if total == 0:
+            consecutive_empty += 1
+        else:
+            consecutive_empty = 0
+        sleep_for = REFRESH_INTERVAL_S
+        if consecutive_empty >= 3:
+            sleep_for = max(REFRESH_INTERVAL_S, 3600)  # 60 min
+            logger.warning(
+                f"availability refresh: {consecutive_empty} consecutive empty "
+                f"passes — backing off to {sleep_for}s (likely network-blocked from Betway)"
+            )
+        await asyncio.sleep(sleep_for)
+
+
+def start_background_refresh():
+    """Kick off the periodic refresh.  Idempotent — safe to call from
+    multiple FastAPI startup handlers."""
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    if getattr(start_background_refresh, "_started", False):
+        return
+    start_background_refresh._started = True
+    loop.create_task(_refresh_loop())
+    logger.info("Betway availability refresh loop started (5-min cadence)")
+
+
+def _country_scoped_league_key(
+    league_name: Optional[str], country: Optional[str]
+) -> Optional[str]:
+    """When both `league_name` and `country` are known, return the
+    normalized cache key that corresponds to the correct country-scoped
+    Betway URL.  Handles the "Brazil Serie A is not Italy Serie A" case
+    by going through `_league_url_path(..., country=...)` to pick the
+    right URL and then reverse-looking-up which `_LEAGUE_URL_MAP` key
+    owns that URL."""
+    if not league_name:
+        return None
+    from betway_automation import _league_url_path, _LEAGUE_URL_MAP
+    scoped_path = _league_url_path(league_name, country=country)
+    if not scoped_path:
+        return None
+    # Reverse lookup: find the first _LEAGUE_URL_MAP key whose URL
+    # equals `scoped_path` — the cache is populated under that key.
+    for key, path in _LEAGUE_URL_MAP.items():
+        if path == scoped_path:
+            return key
+    return None
+
+
+# Words common across many Betway league keys that don't help disambiguate.
+_LEAGUE_STOPWORDS = {
+    "league", "competitions", "competition", "betting", "uefa", "soccer",
+    "football", "the", "fc", "of",
+}
+
+
+def _tokenize_league(name: str) -> set:
+    """Split a normalised league name into a set of distinguishing tokens
+    (lowercased, stopwords removed)."""
+    return {
+        w for w in (name or "").split()
+        if len(w) >= 3 and w not in _LEAGUE_STOPWORDS
+    }
+
+
+def _token_overlap_lookup(norm_query: str) -> Optional[List[Dict[str, str]]]:
+    """Token-overlap fallback for when contiguous-substring matching
+    fails because the cache key has the same words in a different order.
+    e.g. query `"conmebol sudamericana"` matches cache key
+    `"copa sudamericana conmebol competitions"` because both contain
+    {conmebol, sudamericana}.
+
+    Returns the cards for the best-overlapping cache key (must share
+    at least 2 distinguishing tokens, or 1 if the query is short),
+    or None when no overlap is high enough.
+    """
+    qtok = _tokenize_league(norm_query)
+    if not qtok:
+        return None
+    min_overlap = 2 if len(qtok) >= 2 else 1
+    best_overlap = 0
+    best_cards = None
+    for key, cards in _CACHE["leagues"].items():
+        ktok = _tokenize_league(key)
+        if not ktok:
+            continue
+        # All distinguishing query tokens must be present in the cache
+        # key tokens — this prevents cross-matching unrelated leagues
+        # that happen to share a single common word.
+        if qtok.issubset(ktok):
+            overlap = len(qtok)
+            if overlap >= min_overlap and overlap > best_overlap:
+                best_overlap = overlap
+                best_cards = cards
+    return best_cards
+
+
+def is_league_available(league_name: Optional[str], country: Optional[str] = None) -> Optional[bool]:
+    """Iter 264 — check whether Betway currently lists ANY fixture for the
+    given league.  Returns True/False if the cache is fresh, None if the
+    cache is stale/empty (so callers can decide how to handle the
+    unknown state).  Used by the GOLD Daily Picks compiler to restrict
+    the pick universe to leagues we can actually place bets on.
+
+    Iter 264b — when the live cache is empty (cold boot / Betway
+    unreachable), fall back to the hard-coded `_LEAGUE_URL_MAP` seed
+    so admins still get a Betway-restricted pick universe.
+    """
+    if not league_name:
+        return False
+
+    norm_league = None
+    country_scoped = False
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    if not norm_league:
+        norm_league = _normalize_team(league_name)
+
+    # Prefer the live cache when it has content.
+    if _CACHE["updated_at"] > 0 and _CACHE.get("leagues"):
+        age = time.time() - _CACHE["updated_at"]
+        if age <= STALENESS_UNKNOWN_S:
+            cards = _CACHE["leagues"].get(norm_league)
+            if cards is None and not country_scoped:
+                for k, v in _CACHE["leagues"].items():
+                    if norm_league in k or k in norm_league:
+                        cards = v
+                        break
+                if cards is None:
+                    cards = _token_overlap_lookup(norm_league)
+            return bool(cards)
+
+    # Fallback — seed map (Betway's hard-coded whitelist).
+    # Iter 265 — check the extended catalog first (it's the fullest known
+    # list), then fall back to the Playwright seed map that only lists
+    # 43 URL-slugged leagues.
+    try:
+        from betway_league_catalog import BETWAY_KNOWN_LEAGUES
+        for entry in BETWAY_KNOWN_LEAGUES:
+            entry_country = (entry.get("country") or "").lower()
+            entry_name = _normalize_team(entry.get("name") or "")
+            if country and entry_country and entry_country != country.lower():
+                # Only compare when countries align — avoids ambiguous
+                # "Premier League" matches across many nations.
+                continue
+            if entry_name == norm_league:
+                return True
+            if entry_name and (entry_name in norm_league or norm_league in entry_name):
+                return True
+    except Exception:
+        pass
+
+    try:
+        from betway_automation import (
+            _LEAGUE_URL_MAP as _SEED_MAP,
+            _COUNTRY_LEAGUE_URL_MAP as _SEED_COUNTRY_MAP,
+        )
+    except Exception:
+        return None
+    if country and country.lower() in _SEED_COUNTRY_MAP:
+        if norm_league in _SEED_COUNTRY_MAP[country.lower()]:
+            return True
+    if norm_league in _SEED_MAP:
+        return True
+    for k in _SEED_MAP.keys():
+        if norm_league in k or k in norm_league:
+            return True
+    return False
+
+
+def get_betway_league_keys() -> List[str]:
+    """Iter 264 — return the normalised league keys Betway currently lists
+    live.  Empty when the cache is cold — use `get_betway_seed_leagues`
+    for the hard-coded whitelist in that case.
+    """
+    return list(_CACHE["leagues"].keys())
+
+
+def get_betway_seed_leagues() -> List[str]:
+    """Iter 264b — return the hard-coded Betway league whitelist so the
+    Daily Picks compiler + admin UI still work when the live Playwright
+    cache is cold / blocked.
+
+    Iter 265 — merges the extended `betway_league_catalog` (170+ entries)
+    with the URL-slug seed map (43 leagues) so admins see the union.
+    """
+    seeds: set = set()
+    try:
+        from betway_automation import _LEAGUE_URL_MAP as _SEED_MAP
+        seeds.update(_SEED_MAP.keys())
+    except Exception:
+        pass
+    try:
+        from betway_league_catalog import BETWAY_KNOWN_LEAGUES
+        for e in BETWAY_KNOWN_LEAGUES:
+            n = _normalize_team(e.get("name") or "")
+            if n:
+                seeds.add(n)
+    except Exception:
+        pass
+    return sorted(seeds)
+
+
+def get_betway_seed_league_pairs() -> List[Dict[str, str]]:
+    """Iter 265 — return (name, country) pairs from the extended
+    catalog for admin observability endpoints."""
+    try:
+        from betway_league_catalog import BETWAY_KNOWN_LEAGUES
+        return list(BETWAY_KNOWN_LEAGUES)
+    except Exception:
+        return []
+
+
+def get_betway_cache_meta() -> Dict[str, Any]:
+    """Iter 264 — small metadata blob for observability endpoints."""
+    seed_count = 0
+    try:
+        from betway_automation import _LEAGUE_URL_MAP as _SEED_MAP
+        seed_count = len(set(_SEED_MAP.values()))  # unique URLs
+    except Exception:
+        pass
+    return {
+        "updated_at": _CACHE.get("updated_at"),
+        "league_count": len(_CACHE.get("leagues") or {}),
+        "fixture_count": sum(len(v) for v in (_CACHE.get("leagues") or {}).values()),
+        "seed_league_count": seed_count,
+        "last_error": _CACHE.get("last_error"),
+    }
+
+
+
+def is_match_available(
+    home_team: str, away_team: str, league_name: Optional[str],
+    country: Optional[str] = None,
+) -> Optional[bool]:
+    """Return True/False if we have a fresh cache entry for the league,
+    or None when the league isn't in our map OR the cache is too stale
+    to trust.  The frontend treats None as "unknown — don't show a
+    badge" so users never see a wrongly-red ✗ during an outage."""
+    # Stale / empty cache → None (unknown)
+    if _CACHE["updated_at"] == 0:
+        return None
+    age = time.time() - _CACHE["updated_at"]
+    if age > STALENESS_UNKNOWN_S:
+        return None
+    if not (home_team and away_team and league_name):
+        return None
+
+    # Resolve which league key (if any) we'd use for lookup.
+    norm_league = None
+    country_scoped = False
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    if not norm_league:
+        norm_league = _normalize_team(league_name)
+
+    cards = _CACHE["leagues"].get(norm_league)
+    if cards is None and not country_scoped:
+        for k, v in _CACHE["leagues"].items():
+            if norm_league in k or k in norm_league:
+                cards = v
+                break
+        # Substring missed (e.g. "conmebol sudamericana" vs
+        # "copa sudamericana conmebol competitions") — try token overlap.
+        if cards is None:
+            cards = _token_overlap_lookup(norm_league)
+    # League genuinely not in our Betway map → None (don't show badge)
+    if not cards:
+        return None
+
+    # League is mapped — match the specific fixture against the cards.
+    href = get_match_href(home_team, away_team, league_name, country=country)
+    return href is not None
+
+
+def get_match_href(
+    home_team: str, away_team: str, league_name: Optional[str],
+    country: Optional[str] = None,
+) -> Optional[str]:
+    """Return the Betway event URL for a (home, away, league) tuple from
+    the in-memory cache, or None if not found / cache stale.
+
+    When `country` is provided, disambiguates same-named leagues across
+    countries (Brazil's "Serie A" vs Italy's "Serie A" both normalize to
+    `"serie a"` — without country-awareness we would return the wrong
+    country's fixtures).
+
+    Used by the placement bot to navigate STRAIGHT to the event page
+    (skipping the league-hub re-scrape + JS event-finder) — which
+    eliminates the green-badge-but-bot-fails inconsistency.
+    """
+    if not home_team or not away_team:
+        return None
+    age = time.time() - (_CACHE["updated_at"] or 0)
+    if _CACHE["updated_at"] == 0 or age > STALENESS_UNKNOWN_S:
+        return None
+    if not league_name:
+        return None
+    # Country-scoped exact cache key takes precedence.  When the
+    # country-scoped lookup yields a real key (e.g. Brazil Serie A
+    # disambiguates from Italy Serie A), we use that AND skip the
+    # substring fallback so we don't accidentally cross-match.
+    # Otherwise — when the country is generic ("World") or the league
+    # isn't in the country map — fall through to the plain normalised
+    # key with substring fallback enabled.
+    norm_league = None
+    country_scoped = False
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    if not norm_league:
+        norm_league = _normalize_team(league_name)
+    cards = _CACHE["leagues"].get(norm_league)
+    if cards is None:
+        # Substring fallback — only skipped when we DID get a real
+        # country-scoped key (so disambiguation actually mattered).
+        if not country_scoped:
+            for k, v in _CACHE["leagues"].items():
+                if norm_league in k or k in norm_league:
+                    cards = v
+                    break
+            if cards is None:
+                cards = _token_overlap_lookup(norm_league)
+    if not cards:
+        return None
+    best_score = 0
+    best_href = None
+    for card in cards:
+        score = _score_card_for_match(home_team, away_team, card["norm"])
+        if score > best_score:
+            best_score = score
+            best_href = card["href"]
+    return best_href if best_score > 0 else None
+
+
+def get_match_odds(
+    home_team: str, away_team: str, league_name: Optional[str],
+    country: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return cached 1X2 decimal odds for a fixture.
+
+    Format: `{home: 2.40, draw: 3.20, away: 2.85, href: "..."}`.
+    None when the fixture isn't in the cache or odds couldn't be parsed.
+    """
+    if not (home_team and away_team and league_name):
+        return None
+    age = time.time() - (_CACHE["updated_at"] or 0)
+    if _CACHE["updated_at"] == 0 or age > STALENESS_UNKNOWN_S:
+        return None
+    norm_league = None
+    country_scoped = False
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    if not norm_league:
+        norm_league = _normalize_team(league_name)
+    cards = _CACHE["leagues"].get(norm_league)
+    if cards is None:
+        if not country_scoped:
+            for k, v in _CACHE["leagues"].items():
+                if norm_league in k or k in norm_league:
+                    cards = v
+                    break
+            if cards is None:
+                cards = _token_overlap_lookup(norm_league)
+    if not cards:
+        return None
+    best_score = 0
+    best_card = None
+    for card in cards:
+        score = _score_card_for_match(home_team, away_team, card["norm"])
+        if score > best_score:
+            best_score = score
+            best_card = card
+    if not best_card or best_score == 0:
+        return None
+    return {
+        "home": best_card.get("home_odds_decimal"),
+        "draw": best_card.get("draw_odds_decimal"),
+        "away": best_card.get("away_odds_decimal"),
+        "home_american": best_card.get("home_odds_american") or "",
+        "draw_american": best_card.get("draw_odds_american") or "",
+        "away_american": best_card.get("away_odds_american") or "",
+        "href": best_card.get("href") or "",
+    }
+
+
+def cache_status() -> Dict[str, Any]:
+    age = int(time.time() - _CACHE["updated_at"]) if _CACHE["updated_at"] else None
+    # `stale_serving` = True when the in-memory snapshot is older than
+    # the normal refresh cadence, AND we're either refreshing right now
+    # or about to.  Tells the UI "you're seeing valid badges from a
+    # slightly-old snapshot while a fresh scrape runs in the background".
+    stale_serving = bool(
+        age is not None
+        and age > REFRESH_INTERVAL_S
+        and age <= STALENESS_UNKNOWN_S
+    )
+    return {
+        "updated_at": _CACHE["updated_at"],
+        "age_s": age,
+        "leagues": {k: len(v) for k, v in _CACHE["leagues"].items()},
+        "refreshing": _CACHE["refreshing"],
+        "last_error": _CACHE["last_error"],
+        "stale_serving": stale_serving,
+    }
+
+
+def cache_sample(n: int = 3) -> Dict[str, Any]:
+    """Debug — return first N cards per league for inspection."""
+    return {
+        k: [{"href": c["href"], "raw": c["raw"][:120], "norm": c["norm"][:120],
+             "home": c.get("home", ""), "away": c.get("away", "")}
+            for c in v[:n]]
+        for k, v in _CACHE["leagues"].items()
+    }
+
+
+def all_teams() -> Dict[str, List[str]]:
+    """Return every distinct team currently scraped on Betway, grouped
+    by league.  Used by the alias-learning UI to give the user the
+    canonical Betway-side names to map to."""
+    out: Dict[str, List[str]] = {}
+    for league, cards in _CACHE["leagues"].items():
+        names: List[str] = []
+        seen = set()
+        for c in cards:
+            for n in (c.get("home", ""), c.get("away", "")):
+                if n and n not in seen:
+                    seen.add(n)
+                    names.append(n)
+        if names:
+            out[league] = sorted(names)
+    return out
+
+
+def find_betway_match_for(
+    home: str, away: str, league_name: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Best-effort fuzzy lookup that returns the closest Betway card
+    for (home, away).  Used by the diff/alias-learning endpoints to
+    suggest "did you mean this Betway team?".  Different from
+    `get_match_href` which only returns a hit if BOTH teams already
+    score positively under the existing matcher."""
+    if not (home and away and league_name):
+        return None
+    age = time.time() - (_CACHE["updated_at"] or 0)
+    if _CACHE["updated_at"] == 0 or age > STALENESS_UNKNOWN_S:
+        return None
+    nl = _normalize_team(league_name)
+    cards = _CACHE["leagues"].get(nl)
+    if cards is None:
+        for k, v in _CACHE["leagues"].items():
+            if nl in k or k in nl:
+                cards = v
+                break
+    if not cards:
+        return None
+    try:
+        from team_aliases import teams_similar
+    except Exception:
+        return None
+    best = {"score": 0.0, "card": None, "home_score": 0.0, "away_score": 0.0}
+    for c in cards:
+        bh = c.get("home", "")
+        ba = c.get("away", "")
+        if not bh or not ba:
+            continue
+        _, hs = teams_similar(home, bh, threshold=0.0)
+        _, as_ = teams_similar(away, ba, threshold=0.0)
+        avg = (hs + as_) / 2
+        if avg > best["score"]:
+            best = {
+                "score": avg, "card": c,
+                "home_score": hs, "away_score": as_,
+            }
+    if best["card"]:
+        return {
+            "betway_home": best["card"].get("home", ""),
+            "betway_away": best["card"].get("away", ""),
+            "href": best["card"].get("href", ""),
+            "score": round(best["score"], 3),
+            "home_score": round(best["home_score"], 3),
+            "away_score": round(best["away_score"], 3),
+        }
+    return None

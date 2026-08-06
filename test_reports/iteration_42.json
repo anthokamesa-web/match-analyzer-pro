@@ -1,0 +1,49 @@
+{
+  "summary": "Iter 204d Daily 25 + Week strip verification (AH + Goal Timing). Backend: 10/12 pytest pass — health, daily, day/{date} for today & tomorrow, week with 7 entries (today first) and n_picks=25 for today and tomorrow all verified for BOTH /api/asian-handicap and /api/goal-timing. All required pick schema fields present. Idempotency FAILED for both endpoints — /daily endpoint unconditionally recompiles the slate on every call (compiled_at changes by ~180-310ms between back-to-back calls), instead of serving from the dated ah_daily_slate / goal_timing_daily_slate collections. Frontend: full e2e flow verified after login (testuser1@ndakubet.com) — AH and GT slate cards render with the correct testidPrefix ('ah-slate' and 'gt-slate'), 25 rows each, week strip with 7 day buttons, headline pick (side+line for AH, market+selection for GT), xGD line for AH, tier badge with confidence_pct. Day switching to tomorrow swaps slate, day with 0 picks shows the empty-state. TopNav Markets dropdown (click-to-open) exposes both /asian-handicap and /goal-timing links and navigates correctly.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "/api/asian-handicap/daily , /api/asian-handicap/day/{date}, /api/goal-timing/daily, /api/goal-timing/day/{date}",
+        "issue": "Idempotency broken — endpoints unconditionally call compile_ah_daily / compile_goal_timing_daily which always recomputes the slate and writes a new compiled_at, instead of first reading the cached doc from db.ah_daily_slate / db.goal_timing_daily_slate by date. Back-to-back calls produced different compiled_at values (e.g. 2026-06-10T18:13:21.251424+00:00 vs 2026-06-10T18:13:21.430538+00:00 for AH; similar for GT). n_picks itself stayed equal at 25, but the per-call recompute is wasted work and violates the spec's caching expectation.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "/asian-handicap and /goal-timing slate rows",
+        "issues": ["Every visible row in today's slate renders tier 'NO BET' with confidence 28-44%. Schema-wise this is valid and the badge surfaces correctly, but the engine isn't promoting any A+/A/B+/B picks today — worth a quick sanity check on the AH/GT engine thresholds and confidence_pct calculation in markets_value_compiler.py."]
+      }
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter204d_daily_slates.py",
+    "/app/test_reports/pytest/iter204d_results.xml"
+  ],
+  "action_items": [
+    "Fix /api/asian-handicap/{daily,day/{date}} and /api/goal-timing/{daily,day/{date}} to read the cached dated slate first (db.ah_daily_slate.find_one({'date': date}) / db.goal_timing_daily_slate.find_one({'date': date})) and only call compile_*_daily if the doc is missing. This is the same pattern get_ah_week / get_goal_timing_week already uses internally.",
+    "Sanity-check why every today's pick comes out as 'NO BET' (confidence 28-44%) — the slate compiles 25 picks but none reach a B-tier promote. Verify confidence_pct / risk_tier thresholds in markets_value_compiler.py and the underlying AH / Goal Timing engines."
+  ],
+  "critical_code_review_comments": [
+    "asian_handicap_routes.py L374-382 and goal_timing_routes.py equivalents: the /daily and /day/{date} handlers call compile_*_daily(db, date) unconditionally — should look up the dated collection first and only compile when missing. Right now every public hit triggers a full recompute (Monte Carlo + bivariate Poisson over every fixture).",
+    "markets_value_compiler.py compile_ah_daily / compile_goal_timing_daily both upsert into the dated collection at the end, but never read from it on entry — the cache write is effectively unused for the public endpoints.",
+    "DailyValueSlateCard.js fetches /{base}/week + /{base}/day/{date} on every mount with no Cache-Control / SWR layer; combined with the broken server-side cache this means each AH/GT page open triggers a full recompile of the day's slate."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter204d_daily_slates.py"
+  ],
+  "success_rate": {
+    "backend": "83% (10/12 pytest — idempotency for AH and GT failed)",
+    "frontend": "100% (slate cards, 25 rows, week strip, day switching, empty state, headlines, tier badges, TopNav Markets dropdown all verified)"
+  },
+  "test_credentials": "Used testuser1@ndakubet.com / strongpass123 from /app/memory/test_credentials.md to access /asian-handicap and /goal-timing (both routes require auth — redirect to /auth?next=...). No new seed data created.",
+  "seed_data_creation": "",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend has a clear idempotency bug only in /daily and /day/{date} handlers — they re-run compile_*_daily on every hit instead of reading the dated collection first. Pytest at /app/backend/tests/test_iter204d_daily_slates.py covers this — once fixed, all 12 should pass. Frontend was fully verified end-to-end after login (the AH/GT pages are auth-gated). Markets dropdown in TopNav is click-to-open (not hover). today=2026-06-10 and tomorrow=2026-06-11 both have 25 picks, days 2026-06-12..16 are empty (good for testing the ah-slate-empty / gt-slate-empty state).",
+  "rca of the issue": "Root cause: routes/asian_handicap_routes.py lines 374-382 and routes/goal_timing_routes.py equivalents call compile_*_daily(db, date_str) directly inside the GET handlers. compile_*_daily always recomputes from fresh fixtures and upserts a fresh document with datetime.now(timezone.utc) as compiled_at, so every public hit produces a new compiled_at. Reproduction: curl /api/asian-handicap/daily twice in a row → compare 'compiled_at' fields → they differ by hundreds of ms. Fix: in the handler, do `doc = await db.ah_daily_slate.find_one({'date': date_str}, {'_id': 0}); if doc: return doc; return await compile_ah_daily(db, date_str)`. Mirror for goal-timing. Optionally add a max-age TTL so stale slates are recompiled after N hours."
+}

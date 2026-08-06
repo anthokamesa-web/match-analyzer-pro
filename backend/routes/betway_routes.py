@@ -1,0 +1,808 @@
+"""
+Betway integration routes.
+
+Collections:
+  - betway_accounts { id, user_id, enc_username, enc_password, created_at, updated_at }
+  - betway_bets     { id, user_id, status, stake, bet_type, selections,
+                      stage, message, bet_id, screenshot_b64, created_at, updated_at }
+
+Endpoints (all JWT-protected):
+  POST   /api/betway/account          save/replace encrypted Betway creds
+  GET    /api/betway/account          { linked: bool, username_masked?: str }
+  DELETE /api/betway/account          remove stored creds
+  POST   /api/betway/parlay           submit a parlay (background) -> { bet_id }
+  GET    /api/betway/parlay/{bet_id}  poll status
+  GET    /api/betway/parlays          list recent parlays for this user
+
+A "selection" is just a dict of:
+  { match_id, home_team, away_team, market_label, pick, odds?, confidence? }
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional
+
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from auth import build_auth_deps
+from security_utils import decrypt_pair, encrypt_pair
+
+logger = logging.getLogger(__name__)
+
+
+# ---------- request / response models ----------------------------------------
+class BetwayCredsIn(BaseModel):
+    username: str = Field(min_length=2, max_length=128)
+    password: str = Field(min_length=4, max_length=256)
+    betway_url: Optional[str] = Field(default=None, max_length=256)
+
+
+class BetwaySelection(BaseModel):
+    match_id: Optional[str] = None
+    home_team: str
+    away_team: str
+    market_label: str
+    pick: str
+    odds: Optional[float] = None
+    confidence: Optional[float] = None
+    league: Optional[str] = None
+    country: Optional[str] = None
+    # True when this leg refers to a match that has already kicked off
+    # and the user is betting on the in-play market.  The placement bot
+    # jumps to Betway's IN-PLAY page rather than the pre-match hub.
+    is_live: bool = False
+
+
+class BetwayParlayIn(BaseModel):
+    stake: float = Field(gt=0, le=10000)
+    bet_type: str = Field(default="accumulator", pattern="^(single|accumulator|parlay)$")
+    selections: List[BetwaySelection] = Field(min_length=1, max_length=20)
+    accepted_disclaimer: bool
+    action: str = Field(default="place", pattern="^(place|booking_code)$")
+    # True iff every selection in this parlay is live.  Mixed slips are
+    # split client-side into two parallel requests (one pre-match, one
+    # live) because Betway regulates them into separate parlays.
+    is_live: bool = False
+
+
+class AvailabilityQuery(BaseModel):
+    matches: List[Dict[str, Optional[str]]] = Field(
+        default_factory=list, max_length=200,
+        description="List of {home_team, away_team, league} objects",
+    )
+
+
+class AliasConfirm(BaseModel):
+    source_name: str = Field(min_length=1, max_length=128)
+    betway_name: str = Field(min_length=1, max_length=128)
+    same: bool
+
+
+class BackfillIn(BaseModel):
+    auto_confirm_threshold: float = Field(default=0.95, ge=0.5, le=1.0)
+    min_review_score: float = Field(default=0.55, ge=0.0, le=1.0)
+    dry_run: bool = Field(default=False)
+
+
+def _mask(s: str) -> str:
+    s = s or ""
+    if len(s) <= 3:
+        return "***"
+    return s[0] + "*" * (len(s) - 2) + s[-1]
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def build_betway_router(db) -> APIRouter:
+    router = APIRouter(prefix="/betway", tags=["betway"])
+    get_current_user = build_auth_deps(db)
+
+    # ---- credentials --------------------------------------------------------
+    @router.post("/account")
+    async def save_account(payload: BetwayCredsIn, user=Depends(get_current_user)):
+        enc_u, enc_p = encrypt_pair(payload.username, payload.password)
+        now = _iso_now()
+        url_clean = (payload.betway_url or "").strip() or None
+        if url_clean and not url_clean.startswith(("http://", "https://")):
+            url_clean = "https://" + url_clean
+        existing = await db.betway_accounts.find_one({"user_id": user["id"]}, {"_id": 0, "id": 1})
+        update = {
+            "enc_username": enc_u,
+            "enc_password": enc_p,
+            "betway_url": url_clean,
+            "updated_at": now,
+        }
+        if existing:
+            await db.betway_accounts.update_one(
+                {"user_id": user["id"]},
+                {"$set": update},
+            )
+            return {"linked": True, "username_masked": _mask(payload.username), "betway_url": url_clean}
+        doc = {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "created_at": now,
+            **update,
+        }
+        await db.betway_accounts.insert_one(doc)
+        return {"linked": True, "username_masked": _mask(payload.username), "betway_url": url_clean}
+
+    @router.get("/account")
+    async def get_account(user=Depends(get_current_user)):
+        doc = await db.betway_accounts.find_one({"user_id": user["id"]}, {"_id": 0})
+        if not doc:
+            return {"linked": False}
+        try:
+            u, _ = decrypt_pair(doc["enc_username"], doc["enc_password"])
+            return {
+                "linked": True,
+                "username_masked": _mask(u),
+                "betway_url": doc.get("betway_url"),
+                "updated_at": doc.get("updated_at"),
+            }
+        except Exception:
+            return {
+                "linked": True,
+                "username_masked": "***",
+                "betway_url": doc.get("betway_url"),
+                "updated_at": doc.get("updated_at"),
+            }
+
+    @router.delete("/account")
+    async def delete_account(user=Depends(get_current_user)):
+        res = await db.betway_accounts.delete_one({"user_id": user["id"]})
+        return {"deleted": res.deleted_count > 0}
+
+    # ---- parlay placement ---------------------------------------------------
+    @router.post("/parlay")
+    async def place_parlay(
+        payload: BetwayParlayIn,
+        bg: BackgroundTasks,
+        user=Depends(get_current_user),
+    ):
+        if not payload.accepted_disclaimer:
+            raise HTTPException(status_code=400, detail="You must accept the betting disclaimer")
+
+        account = await db.betway_accounts.find_one({"user_id": user["id"]}, {"_id": 0})
+        if not account:
+            raise HTTPException(
+                status_code=400,
+                detail="No Betway account linked. Save credentials under Settings first.",
+            )
+
+        # Persist the bet in "pending" state immediately
+        bet_id = str(uuid.uuid4())
+        now = _iso_now()
+        doc = {
+            "id": bet_id,
+            "user_id": user["id"],
+            "status": "pending",
+            "stake": float(payload.stake),
+            "bet_type": payload.bet_type,
+            "action": payload.action,  # "place" or "booking_code"
+            "is_live": bool(payload.is_live),
+            "selections": [s.model_dump() for s in payload.selections],
+            "stage": "queued",
+            "message": "Bet queued for placement" if payload.action == "place" else "Building bet slip for booking code",
+            "bet_id_betway": None,
+            "booking_code": None,
+            "screenshot_b64": "",
+            "created_at": now,
+            "updated_at": now,
+        }
+        await db.betway_bets.insert_one(doc)
+
+        # Kick off in background
+        async def _worker(bet_id_: str, account_doc: Dict[str, Any], payload_: BetwayParlayIn):
+            from betway_automation import run_betway_parlay
+
+            try:
+                username, password = decrypt_pair(
+                    account_doc["enc_username"], account_doc["enc_password"]
+                )
+            except Exception as e:
+                await db.betway_bets.update_one(
+                    {"id": bet_id_},
+                    {"$set": {
+                        "status": "failed",
+                        "stage": "decrypt",
+                        "message": f"Could not decrypt stored credentials: {e}",
+                        "updated_at": _iso_now(),
+                    }},
+                )
+                return
+
+            await db.betway_bets.update_one(
+                {"id": bet_id_},
+                {"$set": {"status": "running", "stage": "starting",
+                          "message": "Launching browser...", "updated_at": _iso_now()}},
+            )
+
+            # Timeout scales with leg count.  Each selection needs
+            # ~10-12s end-to-end (navigate → score card → click odds →
+            # wait for slip entry).  Plus ~25s login + ~15s place-bet
+            # confirmation = 40s fixed cost.  For 20 legs (Betway's
+            # current cap) this lands around 4 min 20s — we give 6
+            # minutes as a safe upper bound so slow-responding event
+            # pages don't kill a nearly-complete parlay.
+            leg_count = max(1, len(payload_.selections))
+            timeout_s = 60 + (leg_count * 28)  # 88s (1-leg) → 420s (12-leg)
+            timeout_s = min(timeout_s, 420)
+
+            try:
+                result = await asyncio.wait_for(
+                    run_betway_parlay(
+                        username=username,
+                        password=password,
+                        stake=float(payload_.stake),
+                        selections=[s.model_dump() for s in payload_.selections],
+                        betway_url=account_doc.get("betway_url"),
+                        action=payload_.action,
+                    ),
+                    timeout=timeout_s,
+                )
+            except asyncio.TimeoutError:
+                minutes = timeout_s // 60
+                seconds = timeout_s % 60
+                human = f"{minutes}m {seconds}s" if seconds else f"{minutes} minutes"
+                result = {"success": False, "stage": "timeout",
+                          "message": f"Betway automation timed out after {human} ({leg_count}-leg parlay).",
+                          "bet_id": None, "booking_code": None, "screenshot_b64": ""}
+            except Exception as e:
+                logger.exception("betway worker crashed")
+                result = {"success": False, "stage": "worker_crash",
+                          "message": str(e), "bet_id": None, "booking_code": None, "screenshot_b64": ""}
+
+            await db.betway_bets.update_one(
+                {"id": bet_id_},
+                {"$set": {
+                    "status": "placed" if result.get("success") else "failed",
+                    "stage": result.get("stage", "unknown"),
+                    "message": result.get("message", ""),
+                    "bet_id_betway": result.get("bet_id"),
+                    "booking_code": result.get("booking_code"),
+                    "screenshot_b64": result.get("screenshot_b64", "") or "",
+                    "skipped_selections": result.get("skipped_selections", []) or [],
+                    "updated_at": _iso_now(),
+                }},
+            )
+
+        bg.add_task(_worker, bet_id, account, payload)
+        return {"bet_id": bet_id, "status": "pending", "action": payload.action}
+
+    @router.get("/parlay/{bet_id}")
+    async def get_parlay(bet_id: str, user=Depends(get_current_user)):
+        doc = await db.betway_bets.find_one(
+            {"id": bet_id, "user_id": user["id"]},
+            {"_id": 0},
+        )
+        if not doc:
+            raise HTTPException(status_code=404, detail="Bet not found")
+        return doc
+
+    @router.get("/parlay/{bet_id}/card.png")
+    async def get_parlay_card(bet_id: str, user=Depends(get_current_user)):
+        """Render the social-proof PNG for a parlay.
+
+        - Immediately available after Place Bet (shows PENDING badge).
+        - Auto-regenerates with a "WON" badge when the settlement job
+          flips `settlement.verdict=won`.
+        - Lost parlays return 410 Gone (frontend hides the share button).
+        """
+        from fastapi.responses import Response
+        from parlay_card import render_parlay_card
+
+        doc = await db.betway_bets.find_one(
+            {"id": bet_id, "user_id": user["id"]}, {"_id": 0}
+        )
+        if not doc:
+            raise HTTPException(status_code=404, detail="Bet not found")
+        if doc.get("status") not in ("placed", "running"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Parlay status='{doc.get('status')}' is not shareable",
+            )
+        try:
+            png = render_parlay_card(doc, user_handle=user.get("email") or "")
+        except ValueError:
+            # Lost parlay — respectful silence (loss asymmetry)
+            raise HTTPException(status_code=410, detail="Parlay settled as a loss — no card rendered")
+        except Exception as e:
+            logger.exception(f"card render failed for bet {bet_id}: {e}")
+            raise HTTPException(status_code=500, detail="Card render failed")
+
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "public, max-age=60, s-maxage=60",
+                "Content-Disposition": f'inline; filename="ndakubet-parlay-{bet_id[:8]}.png"',
+            },
+        )
+
+    @router.get("/parlay/{bet_id}/share")
+    async def get_parlay_share_links(bet_id: str, user=Depends(get_current_user), request=None):
+        """Return pre-composed share links (WhatsApp / Telegram / Twitter / native)."""
+        doc = await db.betway_bets.find_one(
+            {"id": bet_id, "user_id": user["id"]}, {"_id": 0}
+        )
+        if not doc:
+            raise HTTPException(status_code=404, detail="Bet not found")
+        if doc.get("status") not in ("placed", "running"):
+            raise HTTPException(status_code=409, detail="Not shareable in this state")
+
+        settlement = doc.get("settlement") or {}
+        if (settlement.get("verdict") or "").lower() == "lost":
+            raise HTTPException(status_code=410, detail="Lost — no share link")
+
+        stake = float(doc.get("stake") or 0)
+        legs = doc.get("selections") or []
+        combined = 1.0
+        for s in legs:
+            o = s.get("odds")
+            if isinstance(o, (int, float)) and o > 0:
+                combined *= float(o)
+        verdict = (settlement.get("verdict") or "").lower()
+        if verdict == "won":
+            headline = f"Just hit a {len(legs)}-leg parlay on NDAKUBET — won ${settlement.get('payout', stake*combined):.2f} off ${stake:.2f} 🏆"
+        else:
+            headline = f"Riding NDAKUBET's top-{len(legs)} parlay @ {combined:.2f}x — ${stake:.2f} to win ${stake*combined:.2f} 🎯"
+
+        # Public card URL that social crawlers can fetch (no auth)
+        import os as _os
+        public_base = _os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+        card_url = f"{public_base}/api/betway/public/card/{bet_id}.png" if public_base else None
+
+        body = headline + " ndakubet.com"
+        import urllib.parse as _u
+        q = _u.quote(body)
+        return {
+            "headline": headline,
+            "card_url": card_url,
+            "links": {
+                "whatsapp": f"https://wa.me/?text={q}",
+                "telegram": f"https://t.me/share/url?url={_u.quote('https://ndakubet.com')}&text={q}",
+                "twitter":  f"https://twitter.com/intent/tweet?text={q}",
+                "facebook": f"https://www.facebook.com/sharer/sharer.php?u={_u.quote('https://ndakubet.com')}&quote={q}",
+            },
+        }
+
+    @router.get("/public/card/{bet_id}.png")
+    async def public_parlay_card(bet_id: str):
+        """Unauthenticated card endpoint for social-media crawlers.
+
+        Safe: only `status='placed'` parlays that are NOT lost are served,
+        and the PNG embeds NO account identifiers — just stake, odds, picks.
+        """
+        from fastapi.responses import Response
+        from parlay_card import render_parlay_card
+
+        doc = await db.betway_bets.find_one({"id": bet_id}, {"_id": 0, "screenshot_b64": 0})
+        if not doc or doc.get("status") not in ("placed", "running"):
+            raise HTTPException(status_code=404, detail="Not shareable")
+        if ((doc.get("settlement") or {}).get("verdict") or "").lower() == "lost":
+            raise HTTPException(status_code=404, detail="Not shareable")
+        try:
+            png = render_parlay_card(doc, user_handle="a NDAKUBET user")
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not shareable")
+        except Exception as e:
+            logger.exception(f"public card render failed for {bet_id}: {e}")
+            raise HTTPException(status_code=500, detail="render failed")
+        return Response(
+            content=png, media_type="image/png",
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    @router.get("/parlays")
+    async def list_parlays(user=Depends(get_current_user), limit: int = 20):
+        limit = max(1, min(limit, 100))
+        cursor = db.betway_bets.find(
+            {"user_id": user["id"]},
+            {"_id": 0, "screenshot_b64": 0},  # strip heavy field for list
+        ).sort("created_at", -1).limit(limit)
+        return {"bets": await cursor.to_list(None)}
+
+    @router.post("/diagnostic")
+    async def run_diagnostic(bg: BackgroundTasks, user=Depends(get_current_user)):
+        """Credential-free probe of Betway reachability + selector health.
+
+        Fire-and-poll (same shape as /parlay) so long network waits never hit
+        the ingress timeout. Returns { diag_id } immediately; poll GET
+        /diagnostic/{diag_id}. Uses the user's saved Betway URL if present.
+        """
+        from betway_automation import run_betway_diagnostic
+
+        account = await db.betway_accounts.find_one(
+            {"user_id": user["id"]}, {"_id": 0, "betway_url": 1}
+        )
+        target_url = (account or {}).get("betway_url")
+
+        diag_id = str(uuid.uuid4())
+        now = _iso_now()
+        await db.betway_diagnostics.insert_one({
+            "id": diag_id,
+            "user_id": user["id"],
+            "status": "running",
+            "target_url": target_url,
+            "created_at": now,
+            "updated_at": now,
+            "report": None,
+        })
+
+        async def _worker(diag_id_: str, url_: Optional[str]):
+            try:
+                report = await asyncio.wait_for(
+                    run_betway_diagnostic(betway_url=url_), timeout=90
+                )
+            except asyncio.TimeoutError:
+                report = {
+                    "reachable": False,
+                    "target_url": url_,
+                    "final_url": None,
+                    "login_button_found": False,
+                    "username_input_found": False,
+                    "password_input_found": False,
+                    "submit_button_found": False,
+                    "captcha_detected": False,
+                    "dom_probe": None,
+                    "screenshot_b64": "",
+                    "message": "Diagnostic exceeded 90s — Betway is likely unreachable from this network.",
+                }
+            except Exception as e:
+                logger.exception("diagnostic worker crashed")
+                report = {
+                    "reachable": False,
+                    "target_url": url_,
+                    "final_url": None,
+                    "login_button_found": False,
+                    "username_input_found": False,
+                    "password_input_found": False,
+                    "submit_button_found": False,
+                    "captcha_detected": False,
+                    "dom_probe": None,
+                    "screenshot_b64": "",
+                    "message": f"Diagnostic crashed: {e}",
+                }
+            await db.betway_diagnostics.update_one(
+                {"id": diag_id_},
+                {"$set": {"status": "done", "report": report, "updated_at": _iso_now()}},
+            )
+
+        bg.add_task(_worker, diag_id, target_url)
+        return {"diag_id": diag_id, "status": "running", "target_url": target_url}
+
+    @router.get("/diagnostic/{diag_id}")
+    async def get_diagnostic(diag_id: str, user=Depends(get_current_user)):
+        doc = await db.betway_diagnostics.find_one(
+            {"id": diag_id, "user_id": user["id"]},
+            {"_id": 0},
+        )
+        if not doc:
+            raise HTTPException(status_code=404, detail="Diagnostic not found")
+        return doc
+
+    # ───────────────────────────────────────────────────────────────
+    # Availability cache — public (no auth) so the homepage can paint
+    # "✓ On Betway" badges without requiring a login.
+    # ───────────────────────────────────────────────────────────────
+    @router.get("/availability/status")
+    async def availability_status():
+        """Diagnostic — returns cache age + per-league fixture counts."""
+        from betway_availability import cache_status
+        return cache_status()
+
+    @router.post("/availability/refresh")
+    async def availability_refresh(background_tasks: BackgroundTasks):
+        """Manually trigger a Betway availability refresh in the
+        background.  Useful after seeding new aliases / URL paths so the
+        cache picks them up immediately instead of waiting for the next
+        5-minute scheduled cycle."""
+        import asyncio as _asyncio
+        from betway_availability import refresh_once, _CACHE
+        if _CACHE.get("refreshing"):
+            return {"queued": False, "reason": "already_refreshing"}
+
+        def _bg_run():
+            try:
+                _asyncio.run(refresh_once())
+            except Exception:
+                logger.exception("manual refresh_once failed")
+
+        background_tasks.add_task(_bg_run)
+        return {"queued": True}
+
+    @router.get("/availability/sample")
+    async def availability_sample():
+        """Debug — returns first 3 cards per league (raw + normalised text)."""
+        from betway_availability import cache_sample
+        return cache_sample(3)
+
+    @router.post("/availability/href")
+    async def availability_href(q: AvailabilityQuery = Body(...)):
+        """Diagnostic — returns the exact cached Betway event URL that
+        the placement bot would jump to for each (home, away, league)
+        tuple.  Lets us verify the cached-href routing path without
+        actually placing a real-money bet."""
+        from betway_availability import get_match_href
+        out = []
+        for m in q.matches:
+            href = get_match_href(
+                m.get("home_team") or "",
+                m.get("away_team") or "",
+                m.get("league"),
+                country=m.get("country"),
+            )
+            out.append({
+                "home_team": m.get("home_team"),
+                "away_team": m.get("away_team"),
+                "league": m.get("league"),
+                "href": href,
+                "absolute_url": (
+                    f"https://betway.com{href}" if href and href.startswith("/")
+                    else href
+                ),
+            })
+        return {"results": out}
+
+    @router.post("/availability/check")
+    async def availability_check(q: AvailabilityQuery = Body(...)):
+        """Batch-check a list of (home, away, league) tuples against the
+        availability cache.  Returns {results: [bool|null]} in the same
+        order — `null` means "cache doesn't know" (unmapped league or
+        stale cache) so the frontend should leave the badge off."""
+        from betway_availability import is_match_available
+        out = []
+        for m in q.matches:
+            out.append(is_match_available(
+                m.get("home_team") or "",
+                m.get("away_team") or "",
+                m.get("league"),
+                country=m.get("country"),
+            ))
+        return {"results": out}
+
+    @router.post("/availability/odds")
+    async def availability_odds(q: AvailabilityQuery = Body(...)):
+        """Batch-fetch 1X2 decimal odds for a list of (home, away,
+        league) tuples.  Returns:
+            {results: [{home, draw, away, href} | null]}
+        in the same order as the input.  `null` means the fixture
+        isn't in cache OR odds couldn't be parsed."""
+        from betway_availability import get_match_odds
+        out = []
+        for m in q.matches:
+            out.append(get_match_odds(
+                m.get("home_team") or "",
+                m.get("away_team") or "",
+                m.get("league"),
+                country=m.get("country"),
+            ))
+        return {"results": out}
+
+    # ───────────────────────────────────────────────────────────────
+    # Team-alias learning system — public so the homepage can prompt
+    # users to teach the matcher (PSG ≡ Paris Saint Germain etc.).
+    # ───────────────────────────────────────────────────────────────
+    @router.get("/availability/teams")
+    async def availability_teams():
+        """Return every team currently scraped on Betway, grouped by
+        league.  Used by the alias-diff UI."""
+        from betway_availability import all_teams
+        return all_teams()
+
+    @router.post("/aliases/diff")
+    async def aliases_diff(q: AvailabilityQuery = Body(...)):
+        """For each (home, away, league) tuple, return the best fuzzy
+        match found on Betway plus a similarity score.  Pairs scoring
+        below ~0.95 are candidates the user should TEACH the matcher
+        (e.g. "PSG" → "Paris Saint Germain").  Pairs below ~0.6 are
+        likely just not on Betway yet — flagged but not promoted."""
+        from betway_availability import find_betway_match_for, get_match_href
+        out = []
+        for m in q.matches:
+            h = m.get("home_team") or ""
+            a = m.get("away_team") or ""
+            lg = m.get("league")
+            href = get_match_href(h, a, lg)
+            best = find_betway_match_for(h, a, lg)
+            out.append({
+                "home_team": h,
+                "away_team": a,
+                "league": lg,
+                "matched": href is not None,
+                "best": best,
+            })
+        return {"results": out}
+
+    @router.get("/aliases/pending")
+    async def aliases_pending(home: str, away: str, league: str):
+        """Return the alias-confirmation prompts for a single fixture
+        that the matcher could not resolve.  Returns at most 2 questions
+        ({source_name, betway_name, score}) — one per side that didn't
+        match.  The frontend asks the user "is X the same as Y?" for
+        each, then POSTs back to /aliases/confirm."""
+        from betway_availability import find_betway_match_for, get_match_href
+        from team_aliases import teams_equal, is_negative
+        if get_match_href(home, away, league) is not None:
+            return {"prompts": []}
+        best = find_betway_match_for(home, away, league)
+        if not best:
+            return {"prompts": []}
+        prompts = []
+        for src, bw, score_key in (
+            (home, best["betway_home"], "home_score"),
+            (away, best["betway_away"], "away_score"),
+        ):
+            if not src or not bw:
+                continue
+            if teams_equal(src, bw):
+                continue
+            if is_negative(src, bw):
+                continue
+            sc = best.get(score_key, 0.0)
+            # Don't bother asking for very low confidence — likely just
+            # a different match that happens to be on the same league.
+            if sc < 0.45:
+                continue
+            prompts.append({
+                "source_name": src,
+                "betway_name": bw,
+                "league": league,
+                "score": sc,
+            })
+        return {"prompts": prompts, "betway_match": best}
+
+    @router.post("/aliases/confirm")
+    async def aliases_confirm(payload: AliasConfirm = Body(...)):
+        """Persist a user's "yes/no, these teams are the same/different"
+        decision.  `betway_name` becomes the canonical (it's the form
+        we'll be matching against in our own scrapes)."""
+        from team_aliases import add_alias, index_size, negative_count
+        await add_alias(
+            canonical=payload.betway_name,
+            alias=payload.source_name,
+            same=payload.same,
+        )
+        return {
+            "ok": True,
+            "index_size": index_size(),
+            "negative_count": negative_count(),
+        }
+
+    @router.get("/aliases/all")
+    async def aliases_all():
+        """Diagnostic — return every confirmed alias from MongoDB."""
+        cur = db.team_aliases.find({}, {"_id": 0}).sort("canonical", 1)
+        return {"aliases": [doc async for doc in cur]}
+
+    @router.post("/aliases/backfill")
+    async def aliases_backfill(payload: BackfillIn = Body(...)):
+        """One-shot diff of every distinct team in the predictions
+        collection against the live Betway team cache.
+
+        For each prediction-side team:
+        1. If it already canonicalises to a Betway team → skip.
+        2. If best fuzzy score ≥ `auto_confirm_threshold` (default 0.95)
+           → auto-confirm the alias and persist to MongoDB.
+        3. If best fuzzy score is between `min_review_score` and
+           `auto_confirm_threshold` → return as a "needs review" item
+           for the user to confirm via the popup.
+        4. Below `min_review_score` → ignored (likely just not on
+           Betway right now).
+
+        Returns:
+            {
+              auto_confirmed: [...],
+              needs_review:   [...],
+              skipped_unmatched_league: int,
+              total_predictions_teams: int,
+            }
+        """
+        from betway_availability import all_teams, _CACHE
+        from team_aliases import (
+            canonical_team, teams_similar, add_alias, is_negative,
+            _basic_norm,
+        )
+
+        if _CACHE["updated_at"] == 0:
+            raise HTTPException(503, "Betway availability cache empty — wait for first refresh")
+
+        # 1) Pull every distinct (team, league) pair from predictions
+        #    Note: predictions are stored by `match` referencing fixture
+        #    documents.  Easiest source is the fixtures/matches collection.
+        seen: Dict[str, Dict[str, str]] = {}
+        async for doc in db.matches.find(
+            {}, {"_id": 0, "home_team": 1, "away_team": 1, "league": 1}
+        ).limit(5000):
+            league = (doc.get("league") or {}).get("name") or ""
+            for side in ("home_team", "away_team"):
+                t = (doc.get(side) or {}).get("name") or ""
+                if not t or not league:
+                    continue
+                key = f"{t}::{league}"
+                if key not in seen:
+                    seen[key] = {"team": t, "league": league}
+
+        # 2) Build per-league lookup of Betway teams
+        betway_per_league = all_teams()  # league(normalised) -> [team names]
+
+        def _resolve_league_teams(lg: str) -> List[str]:
+            from betway_availability import _normalize_team
+            n = _normalize_team(lg)
+            if n in betway_per_league:
+                return betway_per_league[n]
+            for k, v in betway_per_league.items():
+                if n in k or k in n:
+                    return v
+            return []
+
+        auto_confirmed = []
+        needs_review = []
+        skipped_no_league = 0
+
+        for entry in seen.values():
+            src = entry["team"]
+            lg = entry["league"]
+            betway_teams = _resolve_league_teams(lg)
+            if not betway_teams:
+                skipped_no_league += 1
+                continue
+            # If already resolves via existing index, skip.
+            src_canon = canonical_team(src)
+            if any(_basic_norm(bt) == src_canon for bt in betway_teams):
+                continue
+            if any(canonical_team(bt) == src_canon for bt in betway_teams):
+                continue
+            # Find best fuzzy candidate among this league's Betway teams
+            best_score = 0.0
+            best_betway = ""
+            for bt in betway_teams:
+                if is_negative(src, bt):
+                    continue
+                _, score = teams_similar(src, bt, threshold=0.0)
+                if score > best_score:
+                    best_score = score
+                    best_betway = bt
+            if not best_betway:
+                continue
+            if best_score >= payload.auto_confirm_threshold:
+                if not payload.dry_run:
+                    await add_alias(
+                        canonical=best_betway,
+                        alias=src,
+                        same=True,
+                    )
+                auto_confirmed.append({
+                    "source_name": src,
+                    "betway_name": best_betway,
+                    "league": lg,
+                    "score": round(best_score, 3),
+                })
+            elif best_score >= payload.min_review_score:
+                needs_review.append({
+                    "source_name": src,
+                    "betway_name": best_betway,
+                    "league": lg,
+                    "score": round(best_score, 3),
+                })
+
+        # Sort needs_review highest score first — most-likely-correct
+        # questions get asked first.
+        needs_review.sort(key=lambda x: x["score"], reverse=True)
+
+        return {
+            "auto_confirmed": auto_confirmed,
+            "needs_review": needs_review,
+            "skipped_unmatched_league": skipped_no_league,
+            "total_predictions_teams": len(seen),
+            "dry_run": payload.dry_run,
+        }
+
+    return router

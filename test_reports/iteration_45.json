@@ -1,0 +1,49 @@
+{
+  "summary": "Iter248 Classic-math bug-fix pass verified. Backend-only regression: all 15 unit tests in test_classic_math_iter248.py passed, live math contract verified in-process, and 4 live endpoints returned 200 with no import errors and no 500s.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "/api/live/match/{id}",
+        "issue": "Endpoint serves cached predictions from Mongo — fixtures compiled before iter248 (e.g. 1562345 compiled 2026-06-26, 1499463 compiled 2026-06-07) still show the OLD BTTS/OU heuristic rationale ('avg X goals, Y% scoring consistency'). The new Poisson rationale only appears on fresh compiles. Not a bug in this iteration, but flag for smoke-testing after any future re-compile trigger."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_classic_math_iter248.py"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py is very large (~4000+ lines) — the O/U 2.5 and BTTS Poisson blocks at 1103-1240 are cleanly written and correctly wire to the new helpers in prediction_math.py.",
+    "Cached predictions in Mongo will retain the old BTTS/OU heuristic rationales until each fixture is re-compiled. Consider an optional admin endpoint or one-off migration script to re-run compile for pending (NS) fixtures so the new Poisson probabilities are actually served to users, otherwise the accuracy gain from the fix is not realised until each fixture is naturally re-processed. Highlight to main agent as a follow-up."
+  ],
+  "updated_files": [],
+  "success_rate": {
+    "backend": "100%",
+    "frontend": "N/A (skipped per request)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (not needed — endpoints tested are public)",
+  "seed_data_creation": "None",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iter248 math fix is verified at the code + unit + in-process levels. Public endpoints still return legacy cached predictions (compiled 2026-06-07..26). If main agent triggers a re-compile of any NS fixture, next agent can sanity-check that the resulting BTTS/OU market's 'rationale' field contains the phrase 'Poisson' (server.py line 1166, 1173, 1198, 1206). Regression suite: cd /app/backend && python -m pytest tests/test_classic_math_iter248.py -v.",
+  "verified_contract": {
+    "over_under_probs_1_5_1_2_2_5": [0.5052, 0.4948],
+    "btts_probs_1_5_1_2": [0.5429, 0.4571],
+    "compute_win_probs_p_home_market_anchored": 0.4918,
+    "sums_to_one": true
+  },
+  "endpoints_hit_ok": [
+    "GET /api/live/snapshot -> 200",
+    "GET /api/live/match/1562345 -> 200",
+    "GET /api/live/match/1525175 -> 200",
+    "GET /api/live/match/1526865 -> 200",
+    "GET /api/live/match/1544431 -> 200",
+    "GET /api/matches/today -> 200 (500 fixtures)"
+  ]
+}

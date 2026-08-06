@@ -1,0 +1,111 @@
+{
+  "common": {
+    "login": "Iniciar sesión",
+    "logout": "Cerrar sesión",
+    "register": "Registrarse",
+    "getStarted": "Empezar",
+    "createAccount": "Crear una cuenta gratuita",
+    "iHaveAccount": "Ya tengo una cuenta",
+    "save": "Guardar",
+    "cancel": "Cancelar",
+    "delete": "Eliminar",
+    "loading": "Cargando…",
+    "refresh": "Actualizar",
+    "tryAgain": "Reintentar",
+    "search": "Buscar…",
+    "open": "Abrir",
+    "close": "Cerrar",
+    "comingSoon": "Próximamente",
+    "live": "En vivo",
+    "today": "Hoy",
+    "tomorrow": "Mañana",
+    "free": "Gratis, sin tarjeta requerida",
+    "cancelAnytime": "Cancela cuando quieras",
+    "responsibleGambling": "+18, juega con responsabilidad"
+  },
+  "nav": {
+    "live": "En vivo",
+    "halftime": "Medio tiempo",
+    "tournaments": "Torneos",
+    "myTeams": "Mis Equipos",
+    "history": "Historial",
+    "accuracy": "Precisión",
+    "placeBestParlay": "Colocar mejor parlay",
+    "dailySlips": "Boletos del día"
+  },
+  "auth": {
+    "welcomeBack": "Bienvenido de nuevo.",
+    "createAnAccount": "Crear una cuenta.",
+    "secureSignIn": "Inicio de sesión seguro",
+    "subtitleLogin": "La colocación automática de parlay requiere una cuenta NDAKUBET verificada.",
+    "subtitleRegister": "Únete a NDAKUBET para desbloquear toda la cartelera, los boletos diarios y las señales en vivo.",
+    "email": "Correo electrónico",
+    "password": "Contraseña",
+    "loginCta": "Iniciar sesión",
+    "registerCta": "Crear cuenta",
+    "passwordMin": "La contraseña debe tener al menos 10 caracteres e incluir una letra y un dígito",
+    "authFailed": "Error de autenticación",
+    "welcomeToast": "Bienvenido de nuevo",
+    "accountCreatedToast": "Cuenta creada",
+    "rememberMe": "Recordarme",
+    "backToPredictions": "← Volver a las predicciones"
+  },
+  "landing": {
+    "eyebrow": "Inteligencia futbolística, sin ruido",
+    "headlinePart1": "Apuesta con el modelo que",
+    "headlineHighlight": "aprende solo",
+    "headlinePart2": "en cada partido.",
+    "subhead": "NDAKUBET combina ELO + Poisson bivariado con señales en vivo y una capa de calibración auto-aprendiente. Cada mercado lleva una Puntuación de Confianza 1-5★ para que sepas qué pronósticos el modelo realmente ha confirmado, no solo predicho.",
+    "samplePick": "Pronóstico de muestra",
+    "membersAreaTitle": "Todo dentro del área de miembros.",
+    "membersAreaSubtitle": "Sin niveles de pago — tu cuenta gratuita desbloquea toda la pila al registrarte.",
+    "features": {
+      "trust": "Puntuaciones de Confianza 1-5★",
+      "trustDesc": "Cada pronóstico lleva una calificación de estrellas ganada con datos de calibración de los últimos 30 días.",
+      "live": "Señales en vivo",
+      "liveDesc": "Momentum, presión, ataques peligrosos, probabilidad del próximo gol — actualizadas cada 30s.",
+      "weekend": "Gran Cartelera del Fin de Semana",
+      "weekendDesc": "Pronósticos élite 4-5★ ordenados entre sábado y domingo.",
+      "selfLearning": "Calibración auto-aprendiente",
+      "selfLearningDesc": "Cada partido cerrado reajusta las reglas por mercado — la precisión se acumula.",
+      "slips": "Boletos diarios curados",
+      "slipsDesc": "Acumuladas de mañana y tarde construidas con las apuestas de mayor confianza del día.",
+      "betway": "Enrutamiento Betway en un clic",
+      "betwayDesc": "Coloca el boleto en Betway directamente desde la tarjeta — sin copiar y pegar."
+    },
+    "ctaTitle": "¿Listo para ver la cartelera?",
+    "ctaSubtitle": "Regístrate gratis en menos de 30 segundos. Nunca vendemos tus datos."
+  },
+  "predictions": {
+    "topPicks": "Mejores pronósticos",
+    "loaded": "Predicciones cargadas",
+    "avgConfidence": "Confianza promedio",
+    "highConfidencePicks": "Pronósticos de alta confianza",
+    "weekendBigSlate": "Gran Cartelera del Fin de Semana",
+    "weekendEyebrow": "Sáb – Dom · pronósticos 4-5★",
+    "nowPlaying": "En Vivo",
+    "nowPlayingEyebrow": "En vivo · actualiza cada 60s",
+    "noLive": "No hay partidos en vivo en este momento",
+    "watchLive": "Ver en vivo",
+    "betLive": "Apostar en vivo"
+  },
+  "language": {
+    "label": "Idioma",
+    "english": "Inglés",
+    "french": "Francés",
+    "spanish": "Español",
+    "lingala": "Lingala"
+  },
+  "footer": {
+    "tagline": "Inteligencia futbolística IA — apuesta con el modelo que aprende solo en cada partido.",
+    "rights": "Todos los derechos reservados.",
+    "responsible": "Juega siempre de manera responsable. NDAKUBET es informativo y no realiza apuestas en tu nombre sin consentimiento explícito.",
+    "links": {
+      "predictions": "Pronósticos",
+      "tournaments": "Torneos",
+      "history": "Historial",
+      "accuracy": "Precisión",
+      "account": "Cuenta"
+    }
+  }
+}

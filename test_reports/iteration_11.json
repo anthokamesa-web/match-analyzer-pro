@@ -1,0 +1,47 @@
+{
+  "summary": "Iter 57 backend regression — 24/28 PASSED (4 skipped, 0 failed). All Iter 56 critical bugs are FIXED. Forebet integration now surfaces REAL data (not synthetic) on /api/predictions/top15: Arsenal vs Atletico Madrid shows H 39%/D 41%/A 20% (pick=Draw @ 41 conf) + Over 2.5 Goals @ 53.2 conf, with rationale 'Forebet (real): H 39% · D 41% · A 20%' and 'Forebet (real): P(Over 2.5) = 53%'. POST /api/forebet/warm returned matches_indexed=130 via Webshare CA proxy (real scrape). 1 of 13 top15 fixtures carries both Forebet markets — this is correct per spec since only top-tier matches are in Forebet's daily index (Arsenal vs Atletico is UCL; the other 12 top15 picks today are lower-tier youth/amateur matches not on Forebet). Elite-leagues/week 9-market baseline (DNB, OU 2.5, BTTS, Double Chance, Correct Score, HT BTTS, HT O/U 0.5, Corners, Cards) is fully intact for all 10 PL fixtures; no forbidden markets (1X2, Asian Handicap, HT Result) leaked anywhere. BTTS variance preserved on top15: 13 distinct (pick, conf) tuples across 13 fixtures with both Yes and No picks, confidences ranging 50.3-64.6. Admin endpoints /api/admin/calibration/status (underperforming_markets exact match, rebuilt_at iso-parseable) and /api/admin/health (watchdog, cron jobs, betway_availability cache, prediction_cache, last_settle, heal_history_24h all populated) work correctly with admin JWT.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "/api/admin/calibration/status",
+        "issue": "rebuilt_at field is still tz-naive ISO ('2026-05-05T13:37:50.870890') — calibration.py:446 writes datetime.utcnow().isoformat() without 'Z' suffix or +00:00. Other admin endpoints (e.g. watchdog.last_run_at) emit tz-aware ISO. Iso-parseable but inconsistent. Carry-over from Iter 56 — not a regression."
+      },
+      {
+        "endpoint": "/api/elite-leagues/week (Forebet not surfacing)",
+        "issue": "Forebet markets are absent on the elite-leagues/week PL fixtures because the in-memory Forebet cache is only warmed for today's date (2026-05-05) via POST /api/forebet/warm, while the next 7 PL fixture dates have no Forebet index loaded. The 9-market baseline holds on every fixture so this is acceptable per spec ('Forebet markets surfacing here is a bonus'), but if E1 wants Forebet on elite-week the warm endpoint needs a multi-day mode (e.g. POST /api/forebet/warm?days=7 or auto-warm on demand)."
+      },
+      {
+        "endpoint": "/api/elite-leagues/week (uniform OU 2.5)",
+        "issue": "All 10 PL fixtures show identical 'Under 2.5 @ 63.2' for Over/Under 2.5 market. BTTS shows only 2 distinct (Yes,55) / (Yes,50.5) values — limited variance compared to top15's 13 distinct values across 13 fixtures. Likely the elite-leagues path uses a simpler/less-personalized prediction pipeline. Not in scope of Iter 57 review_request, flagging for awareness."
+      }
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter56_features.py",
+    "/app/test_reports/pytest/iteration11_iter57.xml"
+  ],
+  "action_items": [
+    "(NONE BLOCKING — Iter 57 acceptance criteria all met.)",
+    "OPTIONAL: standardize calibration.py:446 rebuilt_at to datetime.now(timezone.utc).isoformat() for tz-aware consistency with watchdog/cron timestamps.",
+    "OPTIONAL: extend POST /api/forebet/warm to accept ?days=N (warm next-N daily indexes) so Forebet markets can surface on elite-leagues/week PL fixtures across the week, not just today.",
+    "OPTIONAL: investigate elite-leagues/week OU 2.5 + BTTS uniformity (all 10 PL fixtures show identical picks/confidence) — likely a different prediction pipeline than top15. Top15 BTTS variance is healthy (13 distinct values)."
+  ],
+  "critical_code_review_comments": [
+    "Iter 57 fixes verified against the 3 Iter 56 root causes: (1) Webshare CA proxy now activates correctly (forebet_scraper._build_proxies reads env lazily, 130 matches indexed via real scrape). (2) Brotli decode no longer requested (Accept-Encoding: gzip, deflate only). (3) get_top_predictions scope-leak fixed — Forebet block now uses match.date and the second loop re-binds home_team_name/away_team_name/form_home/form_away from item, so Arsenal vs Atletico's Forebet markets carry the team-specific 39/41/20 / 53% probabilities (not the previous identical synthetic 41/30/29).",
+    "server.py:2052-2095 inline Forebet markets in top15 path correctly emit only when source='forebet' — no synthetic fallback leaks. Confirmed by rationale prefix 'Forebet (real):' on the only fixture that carries them.",
+    "forebet_scraper.py:_normalize_team strip-diacritics + normalized comparison successfully matched 'Atletico Madrid' (no accent in our DB) against Forebet's accent-bearing 'Atlético Madrid' index key — verified via sample_keys in /api/forebet/warm response containing 'arsenal__atlético madrid'.",
+    "13 distinct BTTS (prediction, confidence) tuples across 13 top15 fixtures = healthy variance; smart-flip floor of ≥50 honored (lowest BTTS conf = 50.3).",
+    "/api/admin/health response shape: keys are 'cron' and 'betway_availability' (not 'cron_jobs' / 'betway_availability_cache' as in spec wording) — minor naming drift but data is fully populated and admin-gated. Includes watchdog (last_run_at, actions_total, running, interval_s), cron.jobs[] with next_run_at/last_run_at, betway_availability.leagues map (premier league=9, bundesliga=6, etc.), and prediction_cache stats.",
+    "calibration.py:446 still emits tz-naive rebuilt_at — carry-over Iter 56 minor; non-blocking."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter56_features.py"],
+  "success_rate": {"backend": "100% (24/24 executed passed; 4 skipped legitimately for need ≥3 Forebet-bearing fixtures or no-data conditions)", "frontend": "n/a (backend-only review)"},
+  "test_credentials": "Admin: admin@ndakubet.com / adminpass123 (POST /api/auth/login → access_token).",
+  "seed_data_creation": "None — exercised live data: POST /api/forebet/warm warmed 130 real matches into in-memory cache; POST /api/predictions/refresh?day=today triggered cache rebuild; read-only verification thereafter.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All Iter 56 Forebet bugs fixed. Test the Iter 57 Forebet flow as: (1) POST /api/forebet/warm — confirm matches_indexed > 0 (currently 130). (2) POST /api/predictions/refresh?day=today + sleep ~120s. (3) GET /api/predictions/top15?day=today — at least 1 fixture must have BOTH 'Forebet • Match Result' AND 'Forebet • Goals Total' with rationale starting 'Forebet (real):'. Today (2026-05-05) the only such fixture is Arsenal vs Atletico Madrid (UCL). 1/13 fixtures with Forebet is the EXPECTED pass condition because Forebet's daily index only covers ~130 top matches worldwide — most top15 picks today are lower-tier (Tabors II, Flora Tallinn, Hapoel Ramat Gan, etc.) and won't be in the index. Elite-leagues/week intentionally does NOT carry Forebet markets unless the warm endpoint is extended to cover the next 7 dates. /api/admin/health uses keys 'cron' and 'betway_availability' (not the 'cron_jobs'/'betway_availability_cache' wording in the spec); both populated.",
+  "rca of the issue": "N/A — no critical issues this iteration. Iter 56 RCA (uniform synthetic Forebet output) successfully resolved via the three E1 fixes: lazy proxy env load, brotli removal from Accept-Encoding, and scope-rebind of team_name/form variables in get_top_predictions second loop. Verified end-to-end: real proxy scrape → 130 indexed matches → Arsenal vs Atletico carries Forebet (real) markers with team-specific 39/41/20 H/D/A and 53% over 2.5 probabilities — exactly matching forebet.com's published values."
+}

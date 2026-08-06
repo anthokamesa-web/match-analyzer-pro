@@ -1,0 +1,53 @@
+{
+  "summary": "Iter 56 backend regression — 23/26 passed (88%). Confirmed: Open-Meteo weather provider works (real fetch + corners pace integration verified), per-team calibration v2 writes weighted_hit_rate on every team_market_calibration AND market_calibration row, recency weighting (1.0/0.7/0.4) is correct, underperforming_markets meta is exactly ['1X2 Match Result','Asian Handicap','HT Result'], Forebet markets surface on /api/elite-leagues/week with correct rationale source markers, and DNB/BTTS/Double Chance/HT BTTS still calibrate within ballparks. Three real failures: (1) FOREBET OUTPUT IS COMPLETELY UNIFORM — every fixture returns the IDENTICAL synthetic prediction (H 41% / D 30% / A 29%, P(Over 2.5)=20%) because home_form / away_form passed into get_forebet_prediction are empty/missing, so the synthetic fallback uses default constants for every match. (2) /api/predictions/top15 surfaces ZERO Forebet markets — likely stale prediction_cache (cache generated 2026-05-05T10:22 while calibration rebuilt at 11:40) AND/OR top15 generation path doesn't reach server.py:1086-1131 Forebet block. (3) Variation tests fail directly because of (1).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "/api/elite-leagues/week (Forebet markets)",
+        "issue": "Forebet • Match Result and Forebet • Goals Total are uniform across ALL 10 surveyed Premier League fixtures: every fixture returns prediction='Home Win' @ confidence=41.0 with rationale 'Forebet (synthetic): H 41% · D 30% · A 29%' AND Forebet • Goals Total = 'Under 2.5 Goals' @ 80.0 / 'P(Over 2.5)=20%'. Root cause: forebet_scraper._synthetic_prediction() falls back to hard-coded defaults (h_score=1.3, a_score=1.1, h_concede=1.2, a_concede=1.4) when home_form / away_form are empty dicts. server.py:1097-1098 passes home_form / away_form into get_forebet_prediction but those dicts are empty for the professional-prediction context (no avg_goals_scored / avg_goals_conceded keys). Result: every fixture shares the same probabilities and the same pick. Real money users will see the same Forebet pick on every match. This breaks the 'varied per-fixture predictions' acceptance criterion and is a credibility/regulatory risk.",
+        "priority": "CRITICAL"
+      },
+      {
+        "endpoint": "/api/predictions/top15",
+        "issue": "Endpoint returns 14 fixtures but ZERO Forebet markets across all of them. Market types observed: ['Both Teams to Score (BTTS)','Cards','Corners','Correct Score','Double Chance','Draw No Bet (DNB)','Enhanced • Prop/Special','HT BTTS','HT O/U 0.5'] — Forebet • Match Result and Forebet • Goals Total entirely absent. Two possible causes: (a) prediction_cache for 'predictions_today_2026-05-05' generated at 10:07:26 while calibration rebuilt at 11:40 — Forebet code went live AFTER the cache. Calling POST /api/predictions/refresh would rebuild. OR (b) top15 generation path does NOT pass through server.py:1086-1131 Forebet block (which only exists in generate_professional_prediction). If (b), top15 needs the same Forebet wiring to satisfy the 'top15 returns 11 markets including the two new Forebet markets' acceptance criterion.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "/api/admin/calibration/status",
+        "issue": "rebuilt_at field is naive (no timezone) — '2026-05-05T11:40:30.399713' — calibration.py:446 writes datetime.utcnow().isoformat() without 'Z' suffix or +00:00 offset. Iso-parseable but ambiguous. Recommend datetime.now(timezone.utc).isoformat() for consistency with settled_at."
+      },
+      {
+        "endpoint": "/api/elite-leagues/week (Over/Under 2.5 naming)",
+        "issue": "Market is exposed as 'Over/Under 2.5' (not 'Over/Under 2.5 Goals' as the review_request states). Same naming drift exists for 'Both Teams to Score (BTTS)' vs 'BTTS' and 'Draw No Bet (DNB)' vs 'DNB'. Spec drift between the review_request and the running implementation — the implementation is consistent with itself, but the spec should be updated."
+      }
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter56_features.py",
+    "/app/test_reports/pytest/iteration10_iter56.xml"
+  ],
+  "action_items": [
+    "FIX FOREBET UNIFORM OUTPUT: in server.py L1091-1099 the home_form/away_form variables passed to get_forebet_prediction must contain avg_goals_scored / avg_goals_conceded. Either populate them from team_statistics before the call, OR change forebet_scraper._synthetic_prediction to derive variation from the team NAMES (deterministic hash → small offset) so identical-form pairs still produce per-match variance. Currently every Forebet pick is 'Home Win @ 41%' which is unusable for real-money surfacing.",
+    "TRIGGER /api/predictions/refresh (admin) to invalidate stale top15 cache, OR confirm whether the top15 generation path executes server.py:1086-1131. If top15 path is separate, mirror the Forebet/HT-trio block there too. Until done, top15 will continue returning 9 markets per fixture instead of the 11 mandated by the spec.",
+    "Standardize rebuilt_at to use timezone-aware UTC ISO ('Z' or +00:00) in calibration.py:446.",
+    "Reconcile market-name nomenclature: spec says 'DNB / BTTS / Over/Under 2.5 Goals'; runtime emits 'Draw No Bet (DNB)' / 'Both Teams to Score (BTTS)' / 'Over/Under 2.5'. Pick one and update the other side."
+  ],
+  "critical_code_review_comments": [
+    "forebet_scraper.py:45-83 _synthetic_prediction has NO fallback variance when home_form/away_form are missing — it just uses defaults. For real-money users, returning identical 'Home Win @ 41%' on 10 different fixtures is worse than returning nothing. Add deterministic per-fixture jitter using a hash of (home_team, away_team, match_date) → ±5% probability swing. Or skip the Forebet market entirely when form dicts are empty.",
+    "server.py:1093-1099 passes home_form / away_form into get_forebet_prediction, but in the professional_prediction code path these dicts come from the surrounding scope and may be empty (the prediction engine's home_form/away_form are populated upstream of this call but only if get_team_form was successful). No guard — if both forms are empty, Forebet emits the uniform synthetic and we surface it anyway. Recommend: `if not (home_form and away_form): skip Forebet markets`.",
+    "server.py:1101-1129 — confidence cap of min(pick_prob*100, 90.0) interacts badly with the uniform synthetic: 'Under 2.5 Goals' with P(Over)=20% → max(0.20, 0.80) = 0.80 → conf=80 across every match. That 80% confidence is then served to users as a high-confidence pick, but it's based on no team-specific signal. Critical risk for real-money users.",
+    "calibration.py:446 datetime.utcnow().isoformat() should be datetime.now(timezone.utc).isoformat() — naive timestamps cause comparison bugs downstream when other code uses tz-aware iso.",
+    "weather_provider.py wiring at server.py:1046-1052 derives city from match.venue OR `match.league.name.split(' ')[0]` — for 'Premier League' that yields 'Premier' which is not a city. Result: most fixtures fall through to _unavailable for the wrong reason (geocode of 'Premier' returns no results, or returns the wrong place). The city derivation needs an actual venue→city map. Acceptable today (no-ops gracefully) but worth fixing for the weather feature to actually fire."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter56_features.py"],
+  "success_rate": {"backend": "88.5% (23/26 passed, 3 failed — all on Forebet variation/surfacing)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "Admin: admin@ndakubet.com / adminpass123 (via POST /api/auth/login → access_token).",
+  "seed_data_creation": "None — read-only verification against live MongoDB (team_market_calibration + market_calibration + calibration_meta + prediction_cache).",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Top15 path appears to NOT invoke generate_professional_prediction (or does but cache is stale — generated_at 10:07 vs calibration rebuilt_at 11:40 same day). Review request expected 11 markets per top15 fixture; runtime gives 9 (Forebet absent). The /api/elite-leagues/week path DOES surface Forebet markets but they are uniform across all fixtures because forebet_scraper._synthetic_prediction defaults are used when home_form/away_form are empty. weighted_hit_rate is correctly written on every team_market_calibration row. underperforming_markets is exactly the 3 expected. Open-Meteo wiring works for direct calls (London geocodes fine, 0.85≤pace_multiplier≤1.05) but production fixtures rarely have a real venue.city — server.py:1048 falls back to league.name.split(' ')[0] which is wrong (e.g. 'Premier' for Premier League). Test market names are 'Draw No Bet (DNB)' / 'Both Teams to Score (BTTS)' / 'Over/Under 2.5' (not the truncated names in the spec).",
+  "rca of the issue": "FOREBET UNIFORM OUTPUT — server.py:1093-1099 passes home_form / away_form into get_forebet_prediction(); these dicts come from generate_professional_prediction's scope. When they're empty (no avg_goals_scored / avg_goals_conceded keys) the synthetic fallback in forebet_scraper.py:45 uses (1.3, 1.1, 1.2, 1.4) defaults. The math then collapses to identical (H=41%, D=30%, A=29%, P(Over)=20%) for every fixture. Reproduction: GET /api/elite-leagues/week?league=premier-league&days=7 → all 10 fixtures show prediction='Home Win' @ 41.0 conf in their Forebet • Match Result market. Mitigation: (a) populate home_form/away_form before the Forebet call, OR (b) add per-fixture variance via deterministic team-name hash inside _synthetic_prediction, OR (c) skip surfacing Forebet markets when both forms are empty (preferred — don't surface unreliable picks to real-money users)."
+}

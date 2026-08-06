@@ -1,0 +1,37 @@
+{
+  "summary": "Iter 249 (Phase A+B+C adaptive ensemble) backend verification. All 23 regression unit tests pass (test_ensemble_engine_iter249.py + test_classic_math_iter248.py). 18-case admin-route/auth/non-regression suite created and 17/18 green — the sole failure is a pre-existing gold-cache staleness on /api/predictions/tiered (compiled 2026-06-10, today 2026-07-01), unrelated to Iter 249. All 9 admin ensemble endpoints work with admin bearer, all return 401/403 without. Feature flag toggle persists in db.system_config._id='ensemble.engine.enabled'. Preview endpoint on fixture 1499452 returns full ensemble contract (1X2 + _meta.elo + engine=adaptive_ensemble_v1).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/predictions/tiered", "issue": "Returns 404 'Stale gold cache for today (compiled for 2026-06-10, today is 2026-07-01). Awaiting recompile.' — PRE-EXISTING, NOT caused by Iter 249. Compile job needs to run."},
+      {"endpoint": "/api/predictions/today", "issue": "Route does NOT exist in server.py — reviewer's non-regression list references a non-existent endpoint. /api/predictions/{match_id} catch-all matches 'today' and returns 404 'Match not found'. Recommend the reviewer replace 'today' with /api/predictions/tiered or /api/predictions/top15 in future review requests."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_ensemble_engine_iter249.py",
+    "/app/backend/tests/test_classic_math_iter248.py",
+    "/app/backend/tests/test_ensemble_admin_routes_iter249.py",
+    "/app/test_reports/pytest/iter249_full.xml"
+  ],
+  "action_items": [
+    "OPTIONAL: trigger gold cache recompile (predictions_compile job) so /api/predictions/tiered returns 200 again. Not blocking Iter 249.",
+    "OPTIONAL: clarify or fix the non-existent /api/predictions/today route referenced in the review spec."
+  ],
+  "critical_code_review_comments": [
+    "server.py is very large (>6800 lines) — /predictions/{match_id} catch-all shadows any string path segment, e.g. 'today' returns 404 'Match not found'. Consider adding an explicit /predictions/today route or a path constraint on match_id to a numeric type to prevent silent capture.",
+    "Ensemble admin routes are properly factored into build_ensemble_admin_router with clean auth gating (all 6 GETs verified 401 unauth). Good separation.",
+    "Status endpoint schema is stable and includes all 6 spec-required keys.",
+    "team_ratings and league_weights are empty in Mongo — expected, they populate lazily on settled fixtures via accuracy_tracker hook. This is by design (additive, no backfill)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_ensemble_admin_routes_iter249.py (NEW — 18 pytest cases)"
+  ],
+  "success_rate": {"backend": "97.5% (40/41 tests pass; the single fail is a pre-existing data-staleness issue)", "frontend": "not tested"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (admin bearer verified working)",
+  "seed_data_creation": "none — tests use existing data (fixture 1499452 for preview)",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 249 backend infrastructure is fully verified. Feature flag left in default OFF state (post-toggle restore). Regression suite /app/backend/tests/test_ensemble_admin_routes_iter249.py can be reused. If /api/predictions/tiered still 404 next iteration, that's a compile-job/data staleness issue — not ensemble-related.",
+  "rca of the issue": "/api/predictions/tiered 404 root cause: gold cache staleness (last compiled 2026-06-10, current date 2026-07-01). This is a scheduled compile job failure predating Iter 249. Reproduce: GET /api/predictions/tiered → 404 with body 'Stale gold cache...'. Mitigation: run the predictions compile job for today. /api/predictions/today root cause: endpoint never existed; /predictions/{match_id} catches 'today' literal, tries lookup, returns 404 'Match not found'. Mitigation: reviewer to use /api/predictions/top15 (verified 200) as non-regression proxy, or main agent adds explicit /predictions/today route."
+}

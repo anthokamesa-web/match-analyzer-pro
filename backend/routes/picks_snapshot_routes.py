@@ -1,0 +1,279 @@
+"""
+Iter 233 — Daily picks snapshots + hit/miss performance tracker.
+
+Mounted at ``/api/picks/*``.  Persists the "Top 20 Picks" and
+"x5 Odds Accumulator" lists the user composes from the Schedule
+page so we can settle hit/miss outcomes against the live fixture
+data and roll up rolling N-day performance.
+
+Endpoints
+---------
+
+* ``POST /picks/snapshot``        — idempotent upsert of a single
+                                    daily list (top20 | x5).  Body:
+                                    {date, type, list_key, picks[]}.
+                                    Same (date, type, list_key) is
+                                    only ever stored once — repeat
+                                    POSTs return the existing snapshot
+                                    so the UI can call it cheaply on
+                                    every mount.
+* ``GET  /picks/snapshot/{type}/{date}``
+                                  — return the snapshot for a given
+                                    day + type (or {} when none).
+* ``GET  /picks/performance``     — rolling N-day hit/miss summary
+                                    based on persisted snapshots
+                                    cross-referenced against current
+                                    fixture outcomes.
+
+Schema
+------
+
+Collection ``daily_picks_snapshots``::
+
+    {
+      "_id"           : ObjectId,
+      "date"          : "2026-06-22",
+      "type"          : "top20" | "x5",
+      "list_key"      : "default" | sha256 of filter set,
+      "created_at"    : datetime (UTC),
+      "settled_at"    : datetime | None,
+      "picks"         : [
+        {
+          "match_id"      : str,
+          "league_id"     : int | str | None,
+          "league_name"   : str,
+          "home"          : str,
+          "away"          : str,
+          "kickoff_iso"   : str | None,
+          "market_type"   : str,
+          "prediction"    : str,
+          "confidence"    : float,
+          "risk_level"    : str,
+          "outcome"       : True | False | None,   # filled in by settle
+        }, ...
+      ]
+    }
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
+
+PICKS_COL = "daily_picks_snapshots"
+
+SnapshotType = Literal["top20", "x5", "easywin"]
+
+
+# ── Pydantic ───────────────────────────────────────────────────────────
+
+
+class PickIn(BaseModel):
+    match_id: str
+    league_id: Optional[int | str] = None
+    league_name: str = ""
+    league_country: Optional[str] = None
+    home: str = ""
+    away: str = ""
+    kickoff_iso: Optional[str] = None
+    market_type: str
+    prediction: str
+    confidence: float = Field(ge=0.0, le=100.0)
+    risk_level: Optional[str] = None
+    outcome: Optional[bool] = None  # Already-settled outcome, if any
+
+
+class SnapshotIn(BaseModel):
+    date: str = Field(min_length=8, max_length=10, description="YYYY-MM-DD")
+    type: SnapshotType
+    list_key: str = "default"
+    picks: List[PickIn]
+
+
+def _filters_to_list_key(filters: Optional[Dict[str, Any]]) -> str:
+    """Stable hash of a filter dict so the same filter set always
+    produces the same list_key.  None / empty / {} → 'default'."""
+    if not filters:
+        return "default"
+    canon = json.dumps(filters, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+
+
+def build_picks_router(db) -> APIRouter:
+    router = APIRouter(prefix="/picks", tags=["picks-snapshots"])
+
+    # ── POST /picks/snapshot ─────────────────────────────────────────
+
+    @router.post("/snapshot")
+    async def upsert_snapshot(body: SnapshotIn) -> Dict[str, Any]:
+        """Idempotent: same (date, type, list_key) tuple is stored at
+        most once.  Subsequent calls return the existing snapshot."""
+        existing = await db[PICKS_COL].find_one(
+            {"date": body.date, "type": body.type, "list_key": body.list_key}
+        )
+        if existing:
+            existing["_id"] = str(existing["_id"])
+            return {"snapshot": existing, "created": False}
+
+        doc = {
+            "date": body.date,
+            "type": body.type,
+            "list_key": body.list_key,
+            "created_at": datetime.now(timezone.utc),
+            "settled_at": None,
+            "picks": [p.model_dump() for p in body.picks],
+        }
+        ins = await db[PICKS_COL].insert_one(doc)
+        doc["_id"] = str(ins.inserted_id)
+        return {"snapshot": doc, "created": True}
+
+    # ── GET /picks/snapshot/{type}/{date} ────────────────────────────
+
+    @router.get("/snapshot/{snap_type}/{date}")
+    async def get_snapshot(
+        snap_type: SnapshotType,
+        date: str,
+        list_key: str = Query("default"),
+    ) -> Dict[str, Any]:
+        snap = await db[PICKS_COL].find_one(
+            {"date": date, "type": snap_type, "list_key": list_key}
+        )
+        if not snap:
+            return {"snapshot": None}
+        snap["_id"] = str(snap["_id"])
+        return {"snapshot": snap}
+
+    # ── GET /picks/performance ───────────────────────────────────────
+
+    @router.get("/performance")
+    async def get_performance(
+        type: SnapshotType = Query(...),
+        list_key: str = Query("default"),
+        days: int = Query(7, ge=1, le=60),
+    ) -> Dict[str, Any]:
+        """Roll up hits/misses across the last N daily snapshots.
+
+        We trust the ``outcome`` field on each pick (set by the
+        Schedule day endpoint based on actual fixture results — see
+        ``server.py:_compute_market_outcome``).  When a fresh snapshot
+        is requested for an in-progress day, picks with ``outcome ==
+        None`` are reported as ``pending``.
+
+        Returns daily rows + aggregate.
+        """
+        today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
+        cutoff_iso = cutoff_dt.strftime("%Y-%m-%d")
+
+        cursor = db[PICKS_COL].find({
+            "type": type,
+            "list_key": list_key,
+            "date": {"$gte": cutoff_iso},
+        }).sort("date", -1)
+
+        rows: List[Dict[str, Any]] = []
+        total_hits = total_misses = total_pending = 0
+
+        async for snap in cursor:
+            picks = snap.get("picks") or []
+            hits = sum(1 for p in picks if p.get("outcome") is True)
+            misses = sum(1 for p in picks if p.get("outcome") is False)
+            pending = sum(1 for p in picks if p.get("outcome") is None)
+            settled = hits + misses
+            hit_rate = round((hits / settled) * 100, 1) if settled else None
+
+            rows.append({
+                "date": snap["date"],
+                "is_today": snap["date"] == today_iso,
+                "total_picks": len(picks),
+                "hits": hits,
+                "misses": misses,
+                "pending": pending,
+                "hit_rate_pct": hit_rate,
+            })
+            total_hits += hits
+            total_misses += misses
+            total_pending += pending
+
+        settled_all = total_hits + total_misses
+        agg_hit_rate = round((total_hits / settled_all) * 100, 1) if settled_all else None
+        return {
+            "type": type,
+            "list_key": list_key,
+            "days": days,
+            "rows": rows,
+            "aggregate": {
+                "total_picks": total_hits + total_misses + total_pending,
+                "hits": total_hits,
+                "misses": total_misses,
+                "pending": total_pending,
+                "hit_rate_pct": agg_hit_rate,
+            },
+        }
+
+    # ── POST /picks/refresh-outcomes/{date} ──────────────────────────
+
+    @router.post("/refresh-outcomes/{date}")
+    async def refresh_outcomes(date: str) -> Dict[str, Any]:
+        """Re-stamp the ``outcome`` field on every snapshot pick for
+        ``date`` by re-reading the current /schedule/day payload.
+
+        Idempotent — safe to call as often as the UI wants.  Returns
+        a count of picks that flipped from pending → settled, so the
+        UI can decide whether to re-paint.
+        """
+        try:
+            from schedule_routes import get_day_schedule  # type: ignore
+        except Exception as imp_err:
+            logger.error(f"picks.refresh: schedule helper import failed — {imp_err}")
+            raise HTTPException(500, "Schedule helper unavailable")
+
+        # Build a lookup table {(match_id, market_type, prediction) → outcome}
+        try:
+            dto = await get_day_schedule(db, date)
+            # DTO → dict for uniform access (handles Pydantic v2)
+            day_payload = dto.model_dump() if hasattr(dto, "model_dump") else dict(dto)
+        except Exception as e:
+            logger.warning(f"picks.refresh: failed to fetch schedule for {date} — {e}")
+            raise HTTPException(502, f"Failed to fetch schedule for {date}")
+
+        outcome_map: Dict[tuple, Optional[bool]] = {}
+        for lg in day_payload.get("leagues", []):
+            for f in lg.get("fixtures", []):
+                mid = str(f.get("match_id") or "")
+                for m in f.get("markets", []):
+                    outcome_map[(mid, m.get("market_type"), m.get("prediction"))] = m.get("outcome")
+
+        # Update every snapshot for this date.
+        cursor = db[PICKS_COL].find({"date": date})
+        n_snapshots = n_flips = 0
+        async for snap in cursor:
+            n_snapshots += 1
+            flips = 0
+            for p in snap.get("picks", []):
+                key = (str(p.get("match_id") or ""), p.get("market_type"), p.get("prediction"))
+                new_oc = outcome_map.get(key)
+                if p.get("outcome") != new_oc:
+                    p["outcome"] = new_oc
+                    flips += 1
+            if flips:
+                await db[PICKS_COL].update_one(
+                    {"_id": snap["_id"]},
+                    {"$set": {"picks": snap["picks"], "settled_at": datetime.now(timezone.utc)}},
+                )
+                n_flips += flips
+
+        return {
+            "date": date,
+            "snapshots_scanned": n_snapshots,
+            "picks_updated": n_flips,
+        }
+
+    return router

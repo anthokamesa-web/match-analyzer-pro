@@ -1,0 +1,47 @@
+{
+  "summary": "Iter 136 (Where to Watch on TV) full end-to-end test. 8/8 backend pytest pass. Frontend: TVCountryPicker on Account → Profile works (dropdown opens, GB selected, toast confirmation, trigger updates to flag+code). WhereToWatchSection mounts inside MatchAnalysisModal on /match/:id with proper data-testid and renders 'No TV listings available' empty state when TheSportsDB returns no listings (strict no-fabrication confirmed). Cache badge surfaces when served from 24h cache.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter136_tv_broadcasts.py",
+    "/app/test_reports/pytest/iter136_results.xml"
+  ],
+  "verified_endpoints": [
+    "GET /api/tv/countries -> 200, 26 countries with code/name/flag",
+    "GET /api/matches/{any}/broadcasts?home=Arsenal&away=Chelsea&date=2026-03-01&country=GB -> status=ok, 43 channels; Sky Sports PL & Sky Sports Main Event flagged is_user_country=true",
+    "Negative path with bogus teams -> status=not_matched, channels=[]",
+    "Second identical call within seconds -> cached=true with same channel count",
+    "GET /api/me/tv-country without auth -> 401/403",
+    "PATCH /api/me/tv-country {country_code:'KE'} (auth) -> {ok:true,country_code:'KE'}; /api/auth/me reflects tv_country='KE'",
+    "PATCH /api/me/tv-country {country_code:'XX'} -> 400",
+    "Authenticated call without ?country uses profile tv_country=GB to highlight UK channels"
+  ],
+  "verified_ui_flows": [
+    "Login as testuser1@ndakubet.com on /auth -> redirected to /account",
+    "Profile tab shows data-testid='tv-country-card' with TV broadcaster country header",
+    "Click data-testid='tv-country-picker-trigger' -> menu opens with data-testid='tv-country-option-<CODE>' items",
+    "Select tv-country-option-GB -> toast 'TV country set to 🇬🇧 United Kingdom' and trigger label updates to '🇬🇧 GB'",
+    "/match/1538380 -> click 'View detailed analysis' -> MatchAnalysisModal opens with data-testid='where-to-watch-section'; shows data-testid='where-to-watch-empty' since TheSportsDB returned no listings for this Bolivian Primera División fixture; CACHED tag visible on second visit"
+  ],
+  "critical_code_review_comments": [
+    "WhereToWatchSection.js uses useMemo (line 104) AFTER an early-return on line 101 (if !matchId etc). React hook order is currently fine because the early return is conditional on stable props, but mixing useEffect/useMemo around an early return is fragile — consider moving the early-return after all hook calls to satisfy 'rules of hooks' strict-mode warnings.",
+    "tv_broadcasts.py /api/matches/{match_id}/broadcasts ignores match_id entirely (relies solely on home/away/date query params). Document this in OpenAPI description or accept match_id as authoritative for caching to avoid cross-pollination when two fixtures share the same teams on the same date."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter136_tv_broadcasts.py (new)"
+  ],
+  "success_rate": {"backend": "100% (8/8)", "frontend": "100%"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (also exercised PATCH /api/me/tv-country to GB and KE during tests; left at GB at end)",
+  "seed_data_creation": "None — relies on existing testuser1 + TheSportsDB premium key already in /app/backend/.env",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All Iter 136 endpoints and UI surfaces are green. /api/matches/{id}/broadcasts uses (home,away,date) as the real cache key, match_id is just routing sugar. Arsenal vs Chelsea 2026-03-01 is the canonical golden fixture (43 channels, Sky Sports PL+Main Event highlighted for GB). On /match/<api-sports id>, TheSportsDB may have no listings — UI correctly shows 'No TV listings available' (where-to-watch-empty) and caches the negative for 24h.",
+  "rca of the issue": "N/A — no bugs found."
+}

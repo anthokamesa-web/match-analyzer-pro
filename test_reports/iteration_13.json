@@ -1,0 +1,43 @@
+{
+  "summary": "Iter 59 — Live overlay + /team/<slug> pages + Daily curated betslips + per-day organization. Backend 11/11 pytest passing. Frontend verified: /team/arsenal renders correctly (hero, accuracy strip, 3 upcoming fixtures with Atletico Madrid / Baranovichi / West Ham team names, empty recent), /team/<unknown> shows team-error with 404 detail, /team/atletico-madrid resolves the accent-insensitive slug. /account/betslips unauthenticated correctly redirects to /auth?next=/account/betslips. After admin login, /account/betslips renders 'Daily Curated Slips' hero, AUTO-CURATED badge, slip-group-today, 1 slip-card, 1 slip-toggle, and the slip body shows '13 legs · avg 96.6% · combined @1.61' with first leg 'Flora Tallinn vs Trans Narva' visible. TopNav nav-betslips-btn (amber 'Daily Slips') present on both /team and /account pages. Live snapshot endpoint returns 53 live fixtures with correct {status, minute, home_score, away_score, score_str} shape, TTL cache works. Daily-slip cron registered with schedule_utc='06:00'. FOUND + FIXED one critical HomePage scoping bug: `fid` was declared inside an IIFE but referenced outside it causing ReferenceError crash. After fix, HomePage renders without runtime errors and TeamLink components appear.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "AuthPage", "issue": "?next= query param is IGNORED after successful login. Submitting /auth?next=/account/betslips with valid admin creds redirects to /account (the generic account page) instead of honoring /account/betslips. User must then manually navigate. Functional but breaks the intended auth deep-link flow that /account/betslips redirect promises.", "selector": "/auth?next=<path>", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter59_live_teams_slips.py",
+    "/app/test_reports/pytest/iteration13_iter59.xml"
+  ],
+  "action_items": [
+    "(OPTIONAL MEDIUM) AuthPage.js submit handler should read the ?next= query param and navigate there on success. Today it defaults to /account ignoring the redirect target the /account/betslips guard passed in.",
+    "(INFO) Live-overlay badges did not render on /account/betslips during this test run — at that moment none of the 13 slip legs' fixture_ids intersected with /api/live/snapshot's live_count=53 set (the slip is compiled at 06:00 UTC, live snapshot is real-time). Product behavior, not a bug. Overlay rendering was visually proven by earlier smoke test (5 simultaneous badges).",
+    "(INFO) /api/auth/login returns 200 and /api/auth/me returns 200 — auth plumbing is fine."
+  ],
+  "critical_code_review_comments": [
+    "BUG (fixed in /app/frontend/src/pages/HomePage.js): `fid` was declared with `const` inside an IIFE at line ~501 (inside the Betway badge render block) but then referenced at line ~530 as `<LiveOverlay fixtureId={fid} compact />` — OUTSIDE that IIFE's block scope. This produced a ReferenceError crash (`fid is not defined`) that unmounted the entire HomePage tree behind the Uncaught runtime errors overlay. Fix: hoisted `const fid = String(item?.match?.fixture_id || item?.match?.id || '')` to the top of the visible.map((item, index) => { ... }) callback (converted the implicit-return arrow to an explicit block-body), removed the duplicate declaration inside the IIFE, and closed the map with `);})}`. Lint passes, page now renders without errors.",
+    "daily_slip_compiler.py: Today's slip produced only 13 legs out of the 20-leg cap — this is correct product behavior when only 13 markets cleared MIN_CONFIDENCE=60. Acceptance criteria accept any >=1 leg so this passes.",
+    "live_snapshot.py: Fixture row shape verified — returns status, minute, home_score, away_score, score_str, fixture_id, venue. Keys are stringified ids as required. ?force=true correctly bypasses the 25s TTL cache.",
+    "team_routes.py: Accent-insensitive slug resolution verified — /api/team/atletico-madrid correctly matches DB team 'Atletico Madrid'. 404 properly returned for unknown slugs. Share meta object carries title/description/canonical_url as required.",
+    "daily_slip_routes.py: auth required enforced (401 without token, 200 with bearer). History endpoint returns slips array; shape verified.",
+    "cron_jobs.py: 'daily-slip' job registered with schedule_utc='06:00' and next_run_at populated in /api/cron/status response.",
+    "AuthPage.js submit handler does not honor the ?next= query param — this forces any /account/<protected-page> → /auth redirect flow to lose the original destination. Low blast radius but worth a fix."
+  ],
+  "updated_files": [
+    "/app/frontend/src/pages/HomePage.js",
+    "/app/backend/tests/test_iter59_live_teams_slips.py"
+  ],
+  "success_rate": {"backend": "100% (11/11 passed)", "frontend": "95% (all acceptance flows verified; 1 medium auth-next bug + 1 fixed HomePage crash)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 used for authenticated /account/betslips + admin daily-slip rebuild.",
+  "seed_data_creation": "POST /api/admin/daily-slip/rebuild was invoked by the test to guarantee today's slip exists — returned slip_id=daily-2026-05-05, legs_count=13, avg_leg_confidence=96.6, combined_odds=1.61.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All Iter 59 features verified. Two items to watch: (1) AuthPage.js does not honor ?next= on login success — if fixing, the test at /auth?next=/account/betslips should land directly at /account/betslips after submit. (2) HomePage `fid` scoping bug was patched in this iteration — re-verify HomePage still renders without Uncaught runtime errors after any future edits to the visible.map(...) block. Backend test file /app/backend/tests/test_iter59_live_teams_slips.py is standalone (no fixtures shared) and can be re-run anytime.",
+  "rca of the issue": "HomePage crash RCA: `visible.map((item, index) => ( <article>...<div><Badge/>{IIFE1}<div><LiveOverlay fixtureId={fid}/></div></div>...</article> ))` — `fid` was defined via `const fid = ...` INSIDE IIFE1 (the Betway availability badge block scope) but then referenced at sibling JSX below. JavaScript block scoping means `fid` was not visible outside the IIFE. Repro: load / with any live or upcoming fixture card. Mitigation: converted the implicit-return arrow callback into an explicit block-body, hoisted `const fid = String(item?.match?.fixture_id || item?.match?.id || '')` to the top of the map callback, and removed the duplicate declaration inside the IIFE. Lint clean, manual render test confirms no runtime error overlay."
+}

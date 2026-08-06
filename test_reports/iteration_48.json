@@ -1,0 +1,43 @@
+{
+  "summary": "Iter 251 GOLD Membership fully verified end-to-end. Backend: 30/30 pytest cases pass in test_gold_membership_iter251.py — access gating (401 no-bearer, 403 non-gold, 200 admin/gold), is_gold PATCH persistence (admin PATCH /api/admin/users/{id} → 200 with is_gold:true, subsequent /api/auth/me returns is_gold:true), all 20 layer endpoints return valid JSON with {layer,title}, layer 18 ML returns {sub_models_active, output}, layers 19+20 return league_weights snapshot + DEFAULT_WEIGHTS, /api/gold/accuracy/per-league + per-team both 200 with rows[], non-regression (/api/live/snapshot, /api/predictions/top15, /api/admin/users, /api/auth/me is_gold field) all green. Frontend: /gold renders gold-page for admin (is_gold=true), all 20 gold-layer-{N} cards present, L1/L19/L20 auto-load with real JSON payloads, ★ GOLD nav pill (gold-nav-btn) visible on /live route with text '★ GOLD' — clicking navigates to /gold. Non-gold user testuser1@ndakubet.com sees gold-locked screen with 'GOLD MEMBERSHIP' heading and no nav pill. Unauthenticated /gold redirects to /auth?next=%2Fgold (RequireAuth guard confirmed).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/gold/layer/2/league/{league_id}", "issue": "For league_id=39 in current DB, no settled fixtures cached → returns {status:no_data} without top-level 'title' field. All other 'no_data' responses (layers 4, 6, 14–16) also omit 'title'. Not blocking but response contract varies between full-data and no-data branches."},
+      {"endpoint": "/api/admin/users/", "issue": "Trailing-slash variant returns 307 redirect (auth header can be lost across redirect for requests session). Non-trailing-slash /api/admin/users returns 200 directly. Consider redirect_slashes=False or explicit both-slash routes."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_gold_membership_iter251.py",
+    "/app/test_reports/pytest/iter251_gold.xml"
+  ],
+  "action_items": [
+    "OPTIONAL: standardise Gold layer response schema so 'title' is always present, even in status:no_data/collecting/coming_soon branches (currently omitted in L2 no-data path).",
+    "OPTIONAL: for hydrate-batch + gold layers that depend on settled fixtures (L2/L4/L6/L7), seed more FT/AET/PEN matches in preview env so per-league analytics can be exercised — currently many leagues return status:no_data."
+  ],
+  "critical_code_review_comments": [
+    "gold_routes.py (~521 lines) is well organised, one router builder function with clear layer-by-layer comments. Auth gating via _require_gold is centralised and consistent.",
+    "Layer 2 has dead code on line 89: 'away_wins = sum(1 for r in rows - draws - home_wins if False)  # placeholder' — this is a no-op and immediately overwritten on line 90. Should be removed.",
+    "Layer 20 exception handler returns {error} without a status_code. If DEFAULT_WEIGHTS/LeagueWeights import ever fails at runtime, client sees 200 with error field — silent failure. Prefer raising HTTPException(500) or logging exception.",
+    "Full dossier fan-out (lines 458-473) swallows exceptions with a 80-char truncated str. Fine for MVP; consider structured error objects with layer+error+trace for debugging.",
+    "Layer 3 attack_rating and defense_rating are computed identically ((elo-1200)/10) — both cannot differ, so the 'attack vs defense' distinction is currently a placeholder. Consider computing from goals_for/goals_against in match_features when hydrated.",
+    "Layers 5,6,8-11,14-16 all return status:coming_soon or collecting — this is by design per problem statement (transparent 'no fake numbers' policy) and each returns the exact list of missing signals. Good.",
+    "Frontend GoldMembershipPage.js: L1/L19/L20 auto-load pattern is clean, other layers require manual load — reasonable UX. All data-testid selectors requested by the review are wired correctly (gold-page, gold-locked, gold-layer-{N}, gold-layer-{N}-data, gold-layer-{N}-fetch, gold-layer-{N}-input-{arg}, gold-layer-{N}-error).",
+    "TopNav ★ GOLD pill is conditionally rendered on user.is_gold — verified visible for admin (is_gold=true) and NOT rendered for testuser1 (is_gold=false)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_gold_membership_iter251.py (NEW — 30 pytest cases: 3 gating + 1 persistence + 20 layer + 2 accuracy + 4 non-regression)"
+  ],
+  "success_rate": {"backend": "100% (30/30 pass)", "frontend": "100% (all data-testid selectors + admin nav + non-gold lock + unauth redirect verified)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (is_admin=true, is_gold=true); testuser1@ndakubet.com / strongpass123 (regular user)",
+  "seed_data_creation": "None. is_gold PATCH test toggles testuser1 to true, verifies /auth/me, then reverts to original state.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 251 GOLD Membership is fully green backend + frontend. New regression suite at /app/backend/tests/test_gold_membership_iter251.py covers 20-layer contract + gating + persistence + accuracy + non-regression. Two skipped tests (L17/L18) were fixed to use /api/predictions/top15 for fixture_id extraction — both pass now. Minor cosmetic note: response schema varies between full-data and no-data branches (title field sometimes omitted). Layer 2 has a placeholder dead-code line that should be cleaned up. No blockers.",
+  "rca of the issue": "N/A — no bugs. Only cosmetic observations reported."
+}

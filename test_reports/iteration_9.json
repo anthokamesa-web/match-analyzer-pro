@@ -1,0 +1,34 @@
+{
+  "summary": "Iter 54 self-learning calibration regression — 13/14 passed, 1 skipped with documented reason. All platform-wide leak checks PASS: /api/predictions/top15, /api/big-leagues/predictions, and /api/elite-leagues/week (premier-league, 7d) contain ZERO instances of the three underperforming markets ('1X2 Match Result', 'Asian Handicap', 'HT Result'). Calibration status payload, hit-rate ballparks, upstream diagnose (215 fixtures, http 200, RapidAPI key set), confidence variance (≥5 distinct first-market confidences across 10 fixtures), and mock-data audit all green.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/predictions/top15", "issue": "Market 'Over/Under 2.5 Goals' does not appear in any fixture's top_predictions today (20 fixtures surveyed). Market types observed: BTTS, Cards, Corners, Correct Score, Double Chance, DNB, HT BTTS, HT O/U 0.5, Enhanced • Prop/Special. Likely intentional gating by calibration when OU 2.5 hit-rate (~30%) is far below threshold, but worth confirming OU 2.5 is suppressed by design, not by an unintended filter."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_calibration_iter54.py",
+    "/app/test_reports/pytest/iteration9_calibration.xml"
+  ],
+  "action_items": [
+    "Confirm whether 'Over/Under 2.5 Goals' market is intentionally suppressed (its 30% hit rate is below the underperforming threshold) — if so, document; if not, audit the surfacing logic. Currently OU 2.5 never appears on /api/predictions/top15.",
+    "test_smart_flip_mechanism_when_triggered was SKIPPED today because no binary market (BTTS / OU 2.5 / HT BTTS / HT O/U 0.5) had post-calibration confidence <50%, so the flip was never triggered. Wiring is confirmed at server.py L1030-1067 but cannot be live-verified without seed data. Recommend a unit test that constructs a Market with confidence=35 and asserts the flip rewrites prediction + sets confidence≥50 + rationale starts '[Flipped]'."
+  ],
+  "critical_code_review_comments": [
+    "server.py L1060: `flipped_conf = round(min(100.0 - m.confidence, 75.0), 1)` then `m.confidence = max(flipped_conf, 50.0)` — when raw conf is 49.0, flipped_conf=51.0, fine. When raw conf is 25.0, flipped_conf=75.0 (capped). When raw conf is 5.0, flipped_conf=75.0 (capped at 75 first, then floor 50). Cap-at-75 is sensible (avoids over-confident flipped picks), but means the floor of 50 in `max(flipped_conf, 50.0)` is dead code. Minor.",
+    "server.py L1051-1058: BINARY_FLIPS lookup uses `pred_lower` containment with the for-else idiom; if neither side substring matches (e.g. prediction text changed format), the flip is silently skipped (no log). Add a debug log when a binary market <50% fails to map so future format drift surfaces.",
+    "test_per_market_hit_rates_reasonable did pass with 15pp tolerance — observed values are within the spec'd ballparks (Double Chance ~70, HT BTTS ~80, HT O/U 0.5 ~70, DNB ~55, BTTS ~54, OU 2.5 ~30). The OU 2.5 hit rate of ~30% is itself the strongest signal that the market should be either suppressed (current behaviour) or aggressively flipped — calibration is doing the right thing.",
+    "/api/admin/upstream/diagnose response shape is nested: `{rapidapi_key_set, api_sports:{http_status, response_count, ...}}`. The review_request asserted the flat shape (http_status, response_count at top level). Spec drift — either spec or implementation should be aligned. Functional behaviour is correct (215 fixtures, http 200, RapidAPI key set, 146984/150000 quota remaining)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_calibration_iter54.py (new)"
+  ],
+  "success_rate": {"backend": "92.9% (13/14 passed, 1 skipped — no failures)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "Admin: admin@ndakubet.com / adminpass123. Non-admin: testuser1@ndakubet.com / strongpass123. Login via POST /api/auth/login returns access_token.",
+  "seed_data_creation": "None — read-only verification against live calibration tables (207 settled fixtures, 983 market_calibration buckets, calibration_meta._id=latest).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Top-prediction objects have field `market_type` (NOT `market`) and `confidence` (numeric pct). Underperforming filter ENFORCED on top15, big-leagues/predictions, and elite-leagues/week — verified zero leaks of '1X2 Match Result' / 'Asian Handicap' / 'HT Result'. Smart-flip is conditional (binary markets with calibrated conf <50%) — today no fixture met the trigger so test_smart_flip_mechanism_when_triggered was skipped (informational, not a failure). /api/admin/upstream/diagnose returns nested `api_sports` dict. /api/admin/upstream/diagnose is GET (not POST as the review_request stated).",
+  "rca of the issue": "N/A — Iter 54 calibration platform-wide enforcement verified working. No regressions found. Two informational notes: (1) OU 2.5 market doesn't surface today (likely correct given 30% hit rate); (2) smart-flip cannot be live-verified without a sub-50%-conf binary market — recommend a unit-level test."
+}

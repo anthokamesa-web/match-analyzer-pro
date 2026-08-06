@@ -1,0 +1,452 @@
+/* ---- NDAKUBET Design System (Geist / Fintech-premium) ---- */
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─────────────────────────────────────────────────────────────
+   Iter 204i — Terminal 2.0 design tokens, fonts, and overrides.
+   Activated by the `.terminal-mode` class on <html>.
+   ───────────────────────────────────────────────────────────── */
+
+@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+:root,
+[data-theme="light"] {
+    /* Terminal 2.0 — light variant (premium AI dashboard) */
+    --terminal-bg: #f4f1eb;
+    --terminal-panel: rgba(255, 255, 255, 0.82);
+    --terminal-panel-strong: #1a1c20;
+    --terminal-fg-strong: #f5f5f5;
+    --terminal-grid: rgba(20, 20, 25, 0.14);
+    --terminal-grid-strong: rgba(255, 255, 255, 0.10);
+    --terminal-fg: #15161a;
+    --terminal-neutral: #6b6f78;
+    --terminal-neutral-strong: #9ca3af;
+    --terminal-accent-amber: #b45309;
+    --terminal-accent-emerald: #047857;
+    --terminal-accent-rose: #b91c1c;
+    --terminal-accent-cyan: #0e7490;
+    --terminal-glow: 0 0 0 1px rgba(20, 20, 25, 0.04), 0 8px 32px -16px rgba(20, 20, 25, 0.12);
+}
+
+[data-theme="dark"] {
+    /* Terminal 2.0 — dark (premium AI dashboard, warm charcoal) */
+    --terminal-bg: #0c0d10;
+    --terminal-panel: rgba(22, 24, 28, 0.72);
+    --terminal-panel-strong: rgba(28, 30, 36, 0.96);
+    --terminal-fg-strong: #ecedef;
+    --terminal-grid: rgba(255, 255, 255, 0.06);
+    --terminal-grid-strong: rgba(255, 255, 255, 0.08);
+    --terminal-fg: #ecedef;
+    --terminal-neutral: #8b8f99;
+    --terminal-neutral-strong: #8b8f99;
+    --terminal-accent-amber: #f5a524;
+    --terminal-accent-emerald: #34d399;
+    --terminal-accent-rose: #fb7185;
+    --terminal-accent-cyan: #22d3ee;
+    --terminal-glow: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 24px 64px -32px rgba(0, 0, 0, 0.6);
+}
+
+/* Marquee animation for the ticker rail. */
+@keyframes nd-ticker {
+    from { transform: translateX(0); }
+    to   { transform: translateX(-50%); }
+}
+.ticker-track {
+    animation: nd-ticker 60s linear infinite;
+    will-change: transform;
+}
+.ticker-track:hover { animation-play-state: paused; }
+
+/* ─── Terminal-mode global overrides ───
+   When `.terminal-mode` is set on <html>, re-skin existing surfaces
+   without rewriting each page.  Card-like surfaces become flat
+   bordered panels in terminal colors; numbers go tabular monospace;
+   the body gets padded to clear the fixed command-bar + ticker (top
+   88px) and status bar (bottom 24px).
+*/
+html.terminal-mode {
+    background-color: var(--terminal-bg) !important;
+    color: var(--terminal-fg);
+    font-family: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+    font-feature-settings: 'ss01' 1, 'cv02' 1, 'cv03' 1, 'cv04' 1;
+}
+html.terminal-mode body {
+    background:
+      radial-gradient(ellipse 60% 40% at 80% 0%, rgba(245, 165, 36, 0.06), transparent 60%),
+      radial-gradient(ellipse 50% 30% at 0% 100%, rgba(34, 211, 238, 0.05), transparent 60%),
+      var(--terminal-bg) !important;
+}
+
+html.terminal-mode .App {
+    padding-top: 124px;    /* 56 cmd bar + 36 nav + 32 ticker */
+    padding-bottom: 40px;
+    min-height: 100vh;
+}
+
+html.terminal-mode [data-testid="top-nav"],
+html.terminal-mode nav.mobile-bottom-nav,
+html.terminal-mode [data-testid="mobile-bottom-nav"],
+html.terminal-mode footer.nd-footer,
+html.terminal-mode #nd-footer { display: none !important; }
+
+/* Glass-morphism panels — dark warm panel with hairline border + soft glow. */
+html.terminal-mode .nd-card,
+html.terminal-mode .bg-card,
+html.terminal-mode [class*="bg-card/"],
+html.terminal-mode .card,
+html.terminal-mode .nd-section-card {
+    background: var(--terminal-panel) !important;
+    border: 1px solid var(--terminal-grid) !important;
+    border-radius: 14px !important;
+    box-shadow: var(--terminal-glow) !important;
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+}
+
+html.terminal-mode .bg-background,
+html.terminal-mode .nd-page {
+    background: transparent !important;
+}
+
+html.terminal-mode .tabular-nums,
+html.terminal-mode .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-feature-settings: 'tnum' 1, 'zero' 1; }
+html.terminal-mode .font-display,
+html.terminal-mode .font-heading {
+    font-family: 'IBM Plex Sans', ui-sans-serif, sans-serif;
+    letter-spacing: -0.02em;
+    font-weight: 600;
+    text-transform: none;
+}
+
+html.terminal-mode .text-emerald-300,
+html.terminal-mode .text-emerald-400,
+html.terminal-mode .text-emerald-500,
+html.terminal-mode .text-success { color: var(--terminal-accent-emerald) !important; }
+html.terminal-mode .text-amber-300,
+html.terminal-mode .text-amber-400,
+html.terminal-mode .text-amber-500,
+html.terminal-mode .text-warning { color: var(--terminal-accent-amber) !important; }
+html.terminal-mode .text-rose-300,
+html.terminal-mode .text-rose-400,
+html.terminal-mode .text-rose-500,
+html.terminal-mode .text-destructive { color: var(--terminal-accent-rose) !important; }
+
+html.terminal-mode .border-border,
+html.terminal-mode .border { border-color: var(--terminal-grid) !important; }
+
+html.terminal-mode button,
+html.terminal-mode .btn {
+    border-radius: 10px;
+    letter-spacing: -0.005em;
+    font-weight: 500;
+}
+
+/* Primary buttons get a soft amber glow */
+html.terminal-mode .bg-primary,
+html.terminal-mode [class*="bg-primary "] {
+    background: linear-gradient(135deg, var(--terminal-accent-amber), #d97706) !important;
+    color: #000 !important;
+    box-shadow: 0 8px 24px -12px rgba(245, 165, 36, 0.6);
+}
+
+@media (max-width: 540px) {
+    html.terminal-mode .App { padding-top: 92px; }
+    html.terminal-mode [data-testid="terminal-ticker-rail"] { display: none; }
+}
+
+
+
+/* ------- Theme tokens (dual, CSS-variable driven, HSL triplets) ------- */
+@layer base {
+    :root,
+    [data-theme="light"] {
+        /* surfaces */
+        --background: 0 0% 100%;
+        --foreground: 0 0% 8%;
+        --card: 0 0% 99%;
+        --card-foreground: 0 0% 8%;
+        --popover: 0 0% 100%;
+        --popover-foreground: 0 0% 8%;
+        --muted: 0 0% 96%;
+        --muted-foreground: 0 0% 38%;
+        --subtle: 0 0% 94%;
+
+        /* brand accents (fintech premium + sports-betting lime) */
+        --primary: 84 80% 45%;                 /* electric lime */
+        --primary-foreground: 0 0% 8%;
+        --secondary: 0 0% 95%;
+        --secondary-foreground: 0 0% 8%;
+        --accent: 84 80% 45%;
+        --accent-foreground: 0 0% 8%;
+
+        /* state */
+        --destructive: 0 72% 50%;
+        --destructive-foreground: 0 0% 100%;
+        --success: 145 70% 38%;
+        --success-foreground: 0 0% 100%;
+        --warning: 38 95% 50%;
+        --warning-foreground: 0 0% 10%;
+
+        /* lines, focus */
+        --border: 0 0% 89%;
+        --input: 0 0% 92%;
+        --ring: 0 0% 8%;
+
+        /* tiers */
+        --tier-diamond: 190 85% 45%;
+        --tier-platinum: 220 15% 55%;
+        --tier-gold: 40 92% 48%;
+        --tier-silver: 0 0% 55%;
+        --tier-bronze: 26 62% 42%;
+
+        /* chart */
+        --chart-1: 84 80% 45%;
+        --chart-2: 190 85% 45%;
+        --chart-3: 40 92% 48%;
+        --chart-4: 0 72% 50%;
+        --chart-5: 220 15% 55%;
+
+        --radius: 0.625rem;
+    }
+
+    [data-theme="dark"],
+    .dark {
+        /* deep editorial near-black */
+        --background: 0 0% 6%;
+        --foreground: 0 0% 96%;
+        --card: 0 0% 9%;
+        --card-foreground: 0 0% 96%;
+        --popover: 0 0% 9%;
+        --popover-foreground: 0 0% 96%;
+        --muted: 0 0% 12%;
+        --muted-foreground: 0 0% 62%;
+        --subtle: 0 0% 10%;
+
+        --primary: 84 90% 55%;                 /* brighter lime on dark */
+        --primary-foreground: 0 0% 6%;
+        --secondary: 0 0% 13%;
+        --secondary-foreground: 0 0% 96%;
+        --accent: 84 90% 55%;
+        --accent-foreground: 0 0% 6%;
+
+        --destructive: 0 70% 55%;
+        --destructive-foreground: 0 0% 100%;
+        --success: 145 65% 48%;
+        --success-foreground: 0 0% 6%;
+        --warning: 42 95% 58%;
+        --warning-foreground: 0 0% 6%;
+
+        --border: 0 0% 16%;
+        --input: 0 0% 16%;
+        --ring: 84 90% 55%;
+
+        --tier-diamond: 190 90% 60%;
+        --tier-platinum: 220 10% 78%;
+        --tier-gold: 42 95% 58%;
+        --tier-silver: 0 0% 78%;
+        --tier-bronze: 28 55% 55%;
+
+        --chart-1: 84 90% 55%;
+        --chart-2: 190 90% 60%;
+        --chart-3: 42 95% 58%;
+        --chart-4: 0 70% 55%;
+        --chart-5: 220 10% 78%;
+    }
+}
+
+/* ------- Base typography ------- */
+@layer base {
+    * {
+        @apply border-border;
+    }
+
+    html {
+        font-family: 'Geist', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        font-feature-settings: 'ss01', 'cv11', 'tnum';
+    }
+
+    body {
+        @apply bg-background text-foreground;
+        margin: 0;
+    }
+
+    ::selection {
+        background: hsl(var(--primary));
+        color: hsl(var(--primary-foreground));
+    }
+
+    h1, h2, h3, h4, h5, h6,
+    .font-display {
+        font-family: 'Bricolage Grotesque', 'Geist', ui-sans-serif, system-ui, sans-serif;
+        letter-spacing: -0.025em;
+        font-variation-settings: "opsz" 48;
+    }
+
+    /* Hero/display-XL — pushes Bricolage's optical-size axis to its
+       max for confident, condensed letterforms at 4xl+ sizes. */
+    h1.font-display, .font-display-xl {
+        font-variation-settings: "opsz" 96;
+        letter-spacing: -0.035em;
+    }
+
+    .font-tabular {
+        font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace;
+        font-variant-numeric: tabular-nums slashed-zero;
+        letter-spacing: -0.01em;
+    }
+}
+
+/* ------- Scrollbar ------- */
+::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+::-webkit-scrollbar-track {
+    background: hsl(var(--background));
+}
+::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 6px;
+    border: 2px solid hsl(var(--background));
+}
+::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.5);
+}
+
+/* ------- Motion primitives ------- */
+@keyframes nd-fade-up {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes nd-fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+@keyframes nd-shimmer {
+    0% { background-position: -400px 0; }
+    100% { background-position: 400px 0; }
+}
+
+.nd-fade-up { animation: nd-fade-up 320ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.nd-fade-in { animation: nd-fade-in 260ms ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+/* ------- Utilities ------- */
+@layer utilities {
+    .eyebrow {
+        font-family: 'Geist', ui-sans-serif, system-ui, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: hsl(var(--muted-foreground));
+    }
+
+    .hairline {
+        border: 1px solid hsl(var(--border));
+    }
+
+    .nd-card {
+        background: hsl(var(--card));
+        border: 1px solid hsl(var(--border));
+        border-radius: 14px;
+        transition: border-color 150ms ease-out, transform 150ms ease-out,
+            box-shadow 150ms ease-out, background 150ms ease-out;
+    }
+    .nd-card-hover:hover {
+        border-color: hsl(var(--foreground) / 0.35);
+        transform: translateY(-1px);
+    }
+
+    .nd-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border-radius: 999px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+    }
+
+    .confidence-track {
+        position: relative;
+        height: 4px;
+        background: hsl(var(--muted));
+        border-radius: 999px;
+        overflow: hidden;
+    }
+    .confidence-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: hsl(var(--primary));
+        transition: width 500ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .tier-chip-diamond   { color: hsl(var(--tier-diamond));   border-color: hsl(var(--tier-diamond)   / 0.4); }
+    .tier-chip-platinum  { color: hsl(var(--tier-platinum));  border-color: hsl(var(--tier-platinum)  / 0.4); }
+    .tier-chip-gold      { color: hsl(var(--tier-gold));      border-color: hsl(var(--tier-gold)      / 0.4); }
+    .tier-chip-silver    { color: hsl(var(--tier-silver));    border-color: hsl(var(--tier-silver)    / 0.4); }
+    .tier-chip-bronze    { color: hsl(var(--tier-bronze));    border-color: hsl(var(--tier-bronze)    / 0.4); }
+}
+
+/* ------- Debug wrapper passthrough (unchanged) ------- */
+[data-debug-wrapper="true"] {
+    display: contents !important;
+}
+[data-debug-wrapper="true"] > * {
+    margin: inherit;
+    padding: inherit;
+    column-gap: inherit;
+    row-gap: inherit;
+    gap: inherit;
+    border-width: inherit;
+    border-style: inherit;
+    border-color: inherit;
+}
+
+/* Iter 145t — Mobile app-shell safe-area utilities for notch / home-bar devices.
+   Apply pb-safe to the bottom nav and the app shell so content never disappears
+   under the iOS home-indicator or Android gesture bar.  Apply pt-safe to the
+   sticky header so it clears the status bar / Dynamic Island.            */
+@layer utilities {
+    .pt-safe { padding-top: env(safe-area-inset-top, 0px); }
+    .pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
+    .pl-safe { padding-left: env(safe-area-inset-left, 0px); }
+    .pr-safe { padding-right: env(safe-area-inset-right, 0px); }
+    /* Composite — use these on every page so content always clears the
+       fixed bottom nav (h-16 = 64px) plus the iOS home indicator. */
+    .pb-bottomnav { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 4.5rem); }
+    .h-bottomnav  { height: calc(env(safe-area-inset-bottom, 0px) + 4rem); }
+
+    /* Tap targets — every interactive element on touch devices must be at
+       least 44×44 (Apple HIG) / 48×48 (Material).  Use min-touch on icons. */
+    .min-touch { min-height: 44px; min-width: 44px; }
+
+    /* Hide scrollbars while keeping scroll, used by the schedule day-tab
+       strip and shock-games snap container on small screens.            */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+}
+
+/* iOS Safari rubber-band scroll → keep the page background colour
+   when the user over-scrolls so we don't flash a white band.           */
+html, body { background-color: hsl(var(--background)); overscroll-behavior-y: none; }
+
+/* Prevent accidental long-press text selection on UI chrome / cards
+   on mobile while keeping body copy & inputs selectable.               */
+@media (pointer: coarse) {
+    button, a, [role="button"], [data-testid] { -webkit-tap-highlight-color: transparent; }
+}

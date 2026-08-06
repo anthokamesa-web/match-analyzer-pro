@@ -1,0 +1,59 @@
+{
+  "summary": "Iter 134 + 134b backend validation. Wrote pytest suite (16 tests, 12 passed, 4 soft-skipped). Aiscore provider + 12h Mongo cache confirmed working. compute_market_nudge unit-tests pass (returns dict with nudge_pp, bounded to ±6pp, returns 0 for Correct Score/Cards). Aiscore get_league_pressure('Real Madrid','La Liga') returns full schema (score/position/points/games_remaining/form_string/near_relegation/in_european_chase) and persists to db.aiscore_cache. Regression endpoints all 200. CRITICAL FINDING: Across 21 freshly-rebuilt predictions for tomorrow (147 market blocks including Premier League's Aston Villa vs Liverpool, Ligue 1, Liga MX, Süper Lig, Jupiler Pro League) ZERO ctx-nudge tags appear in any rationale. Wiring is invoked at server.py L900 & L1492 but nudges never surface in the public payload.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "/api/predictions/top15",
+        "issue": "ctx-nudge tags do not appear in any market rationale (0/147 market blocks across 21 predictions, including top-tier leagues). The bounded ±6pp ctx-nudge wiring at server.py L900 and L1492 fires but produces no visible tag. Likely root cause: team_statistics.get_team_statistics returns None for teams in this batch (backend logs show 'No statistics found for team XXXXX, API request failed: 200' for many fixtures) AND aiscore pressure also resolves to None, so _apply_context_nudges_to_prediction hits the early-return at L700-701 (`if not (home_stats or away_stats or home_pressure or away_pressure): return prediction`).",
+        "priority": "HIGH"
+      },
+      {
+        "endpoint": "/api/predictions/top15",
+        "issue": "Spec lists '1X2 Match Result' and 'Over/Under 2.5' as nudgeable markets but neither market type appears in any prediction's top_predictions list (only DNB / Double Chance / BTTS / HT BTTS / HT O/U 0.5 / Cards / Correct Score are returned). Either these are silently filtered upstream (Iter 110 underperforming-market filter?) or never generated. Validate whether the spec is still aligned with current market priority cascade.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "POST /api/predictions/refresh",
+        "issue": "After refresh of `today`, server logged 'No upcoming matches found for today — refresh_predictions: rebuilt 0 predictions for today' (all today's fixtures already kicked off). top15?day=today serves 'Cold-cache compile in progress' for >6 minutes and never repopulates. Frontend would show empty Top15 — recommend serving stale-but-valid data instead of [] when no upcoming fixtures remain."
+      },
+      {
+        "endpoint": "team_statistics module",
+        "issue": "WARN-level 'API request failed: 200' is misleading log text — status 200 is success. The underlying issue is that API-Sports returns 200 with empty payload for unsupported teams (lower-tier leagues). Suggest demoting to DEBUG or rewriting the log line to 'No statistics payload returned'."
+      }
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter134_context_nudges.py",
+    "/app/test_reports/pytest/iter134_results.xml"
+  ],
+  "action_items": [
+    "Verify why no ctx-nudge tag appears for Aston Villa vs Liverpool (Premier League England) — these teams should have full /teams/statistics payloads via API-Sports Mega plan. Suspect: season=2025 hard-coded in server.py L674 may be off when current EPL season is 2025/26 → run print/debug of home_stats and away_stats for that fixture, confirm whether stats are None or whether all signals net out below the 0.5pp threshold at L715.",
+    "Confirm '1X2 Match Result' and 'Over/Under 2.5' markets are intended to be in the top_predictions output. If they are filtered by the Iter 110 underperforming-market screen, then the Iter 134 spec wording is misleading (these are nudgeable but never emitted) — either include them or remove them from the nudgeable list.",
+    "Add INFO-level log when nudge fires (e.g. 'ctx-nudge applied: market=X nudge=+3.2pp signal=home_form_at_home') so live-pipeline observability is possible — currently failures are at DEBUG and successes are silent.",
+    "Fix the team_statistics WARN log noise (API status 200 ≠ failure).",
+    "Consider serving last-known-good top15 cache instead of [] when refresh + 'no upcoming matches for today' coincide."
+  ],
+  "critical_code_review_comments": [
+    "server.py L674: `season = 2025` is hard-coded. API-Sports requires the league's specific season int and the EPL 2025/26 season is identified as 2025 in API-Sports but other leagues may differ. Recommend deriving season per-league.",
+    "server.py L700-701 early-return masks the case where stats partially loaded but pressure failed — consider proceeding with whichever signal is available instead of all-or-nothing return.",
+    "server.py L715 `if abs(nudge) < 0.5: continue` skip is silent — add a DEBUG log so it's clear *why* a nudge didn't surface.",
+    "_apply_context_nudges_to_prediction creates a new TeamStatisticsAnalyzer per match (L680) and does sequential gather of two stats calls — for batches of 60 fixtures this is 120 HTTP round-trips to API-Sports per refresh. Cache should be added or analyzer hoisted to module scope.",
+    "context_nudges.py 'home_form_at_home' signal name is referenced in agent-to-agent context — verify all signal names in compute_market_nudge actually appear in returned signals list with positive applied_pp values when test data drives them positive."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter134_context_nudges.py"
+  ],
+  "success_rate": {
+    "backend": "75% (12/16 pytest passed, 0 hard fails, 2 soft skips due to empty today cache + 2 sub-tests skipped for downstream depends, but live audit found ctx-nudge tags absent from 147/147 market blocks)",
+    "frontend": "n/a (backend-only review)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 — used for daily-slip endpoint",
+  "seed_data_creation": "none",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Test file at /app/backend/tests/test_iter134_context_nudges.py auto-detects payload shape (predictions.top_predictions[*].market_type/rationale) and the regex r'\\[([↑↓])(\\d+\\.?\\d*)pp ctx-nudge \\(([^)]+)\\)\\]' detects nudge tags. To reproduce the empty-nudge finding: POST /api/predictions/refresh, wait ~3min for background rebuild, then `curl /api/predictions/top15?day=tomorrow` and grep for 'ctx-nudge' in any rationale — should appear, currently does not. Tomorrow's batch (21 fixtures) includes Aston Villa vs Liverpool, Saint Etienne vs Rodez, Pachuca vs Pumas, Rizespor vs Beşiktaş, OH Leuven vs Antwerp — all from leagues where API-Sports stats DO exist. compute_market_nudge unit tests pass so the math module itself is correct; the integration glue in server.py _apply_context_nudges_to_prediction is the suspect.",
+  "rca_of_the_issue": "Iter 134 wiring is invoked but nudges don't surface. Hypothesis 1 (most likely): hard-coded `season=2025` in server.py L674 mismatches the season needed by API-Sports `/teams/statistics` for the upcoming Liverpool/Aston Villa fixtures in mid-May 2026 (current season is 2025/26 = `season=2025`, so this would still be correct — needs runtime confirmation). Hypothesis 2: aiscore pressure consistently returns None for these leagues (Aiscore HTML scrape gets 403, API-Sports `/standings` fallback may be returning empty for end-of-season tables), leaving only stats — and stats nudges all land below the 0.5pp `if abs(nudge) < 0.5: continue` threshold at L715, silently skipping. Hypothesis 3: prediction.markets is somehow empty when _apply_context_nudges_to_prediction is called for the cached top15 path (e.g. predictions hydrated from db with markets stripped). Recommend main agent (a) wire DEBUG logger.info into the nudge function to emit 'fired nudge=X.Xpp signal=NAME' for any match, (b) run a targeted single-fixture test against fixture_id for Aston Villa vs Liverpool, (c) inspect the returned signals list before the 0.5 threshold."
+}

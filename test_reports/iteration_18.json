@@ -1,0 +1,34 @@
+{
+  "summary": "Iter 128 backend testing complete. Validated currency preference endpoints, /auth/me UserPublic.currency field, per-entry earnings currency persistence, and regressions for /me/language + daily-slip endpoints. 17/17 pytest tests passed. Currency and language reset to defaults (USD/en) after tests.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter128_currency.py",
+    "/app/test_reports/pytest/iter128_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "engagement.py SUPPORTED_CURRENCIES set covers all 9 currencies (USD, EUR, GBP, ZAR, KES, NGN, GHS, XOF, CAD) — matches the problem statement.",
+    "Currency normalization is case-insensitive (upper().strip()) — good.",
+    "auth_routes._user_to_public falls back to 'USD' when user.currency missing — good default for legacy users.",
+    "earnings_routes upsert correctly persists `currency` field with default 'USD' fallback.",
+    "Suggestion (non-blocking): /api/me/currency could also persist currency normalization at the Pydantic level (validator) for consistency; currently normalized only in the route body."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter128_currency.py (new)"
+  ],
+  "success_rate": {"backend": "100% (17/17)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123",
+  "seed_data_creation": "Test earnings entry for today's date with KES currency created in test_post_earning_with_kes_currency, then deleted at end of test via DELETE /api/me/earnings/{date}.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 128 currency feature is fully validated. Test user `testuser1@ndakubet.com` has been reset to currency=USD and language=en after the test run. The test file test_iter128_currency.py uses parametrized tests across all 9 supported currencies. Future iterations can reuse this pattern for additional currency codes if added.",
+  "rca of the issue": "n/a — no issues found. One transient test setup bug (wrong query params for /me/earnings/monthly which requires year+month as separate ints) was fixed in the test itself before final run."
+}

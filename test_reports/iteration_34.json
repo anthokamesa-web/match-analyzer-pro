@@ -1,0 +1,35 @@
+{
+  "summary": "iter-146 flip-cutout endpoint + prompt hardening backend verification. 9/9 pytest tests passed against the public preview URL. Auth contract (401/403/200), 404 for missing cutout, file mutation invariant (md5 changes after 1 flip, restored after 2 flips), prompt hardening static-code grep, and regression suite all green.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "GET /api/shock-games/player-cutout/{id}.png",
+        "issue": "Cloudflare edge (preview.emergentagent.com) overrides backend's 'Cache-Control: public, max-age=31536000, immutable' to 'no-store, no-cache, must-revalidate' before serving to clients. The uvicorn origin emits the correct header (verified via curl http://localhost:8001). This is a preview-infra edge artifact, not a backend bug, but means browsers will refetch the PNG on every shock-games render in this preview. Production deployment may or may not exhibit this depending on CDN config."
+      }
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter146_flip_cutout.py",
+    "/app/test_reports/pytest/iter146_results.xml"
+  ],
+  "action_items": [
+    "(optional) Investigate Cloudflare edge cache-control rewrite — if expected long-term caching of cutouts matters for cost/latency, may need an edge rule allowing /api/shock-games/player-cutout/*.png to pass through Cache-Control unchanged."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 6625 lines — well above the 700-line threshold; admin endpoints, public endpoints, sponsor logic etc. should be split into APIRouter modules.",
+    "admin_flip_cutout uses sync PIL ops (Image.open/.save) inside an async route. Acceptable for ~50ms ops on small PNGs but blocks the event loop; consider running_in_executor for consistency.",
+    "Flip endpoint has no audit trail beyond mongo.player_cutouts.flipped_at — there's no toggle count, so admins reading the document can't tell if the current state is 'original' or 'flipped'. Suggest adding flip_count (int) so the UI can show orientation state."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter146_flip_cutout.py (new)"
+  ],
+  "success_rate": {"backend": "100% (9/9)", "frontend": "n/a (backend-only request)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 ; testuser1@ndakubet.com / strongpass123 — both worked",
+  "seed_data_creation": "none — used existing cutout for player 281662",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter146_flip_cutout.py performs 2 flips per run on player 281662 (net 0) so file is left in the same orientation it started. Main agent's smoke flipped once (Gemini's original was mirrored, 1 flip = correct). Final on-disk size = 535892 bytes, md5 = f99a1cff559f07d4833064770574509b. If you run the test it stays correct. The Cloudflare cache-control rewrite is a known edge artifact — assert cache-control against http://localhost:8001 origin, not the public URL.",
+  "rca of the issue": "Original bug: Gemini Nano Banana occasionally returned horizontally-mirrored player cutouts (jersey text reads right-to-left). Fix shipped in two parts: (1) POST /api/admin/shock-games/flip-cutout/{player_id} performs in-place ImageOps.mirror on the PNG (admin-gated, idempotent), (2) _prompt_for in player_cutout_generator.py was hardened with explicit 'do NOT horizontally flip or mirror' + 'must read LEFT-TO-RIGHT' instructions. Both verified working."
+}

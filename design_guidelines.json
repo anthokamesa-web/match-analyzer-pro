@@ -1,0 +1,159 @@
+{
+  "project": "NDAKUBET 2.0",
+  "theme_and_archetype": {
+    "domain": "Predictive analytics SaaS for football betting",
+    "theme": "DARK (Primary) + LIGHT (Secondary) Terminal Mode",
+    "archetype": "Archetype 4: Swiss & High-Contrast (Bloomberg Terminal Variant)",
+    "description": "Ultra professional, XXL information-density terminal. Deep near-black panels, brushed-graphite borders, and tabular monospace data accented with amber, electric-green, and magenta-red."
+  },
+  "global_ux": {
+    "design_mode_toggle": {
+      "location": "Global top-right next to theme/profile dropdown",
+      "behavior": "Persisted in localStorage under 'nd_design_mode' ('classic' | 'terminal')",
+      "ux": "Pill-style switch ('Classic ⇄ 2.0 Terminal') with iconography. Inherits dark/light theme setting.",
+      "implementation": "Both modes render off the SAME data hooks; only layout/styling wrapper differs based on 'nd_design_mode'."
+    }
+  },
+  "typography": {
+    "font_stack": {
+      "heading": "Barlow Condensed (Google Fonts) - Sharp, dense, technical display sans",
+      "body": "IBM Plex Sans (Google Fonts) - Clean, neutral readability",
+      "mono": "JetBrains Mono (Google Fonts) - Tight tabular monospace for data and tickers"
+    },
+    "import_urls": [
+      "https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap"
+    ],
+    "font_features": {
+      "tabular_numbers": "font-feature-settings: 'tnum' 1, 'zero' 1"
+    },
+    "sizing": {
+      "h1": "text-4xl tracking-tighter uppercase",
+      "h2": "text-2xl tracking-tight uppercase",
+      "eyebrow": "text-[10px] tracking-[0.2em] uppercase",
+      "ticker_text": "text-sm font-mono tracking-tight",
+      "table_cells": "text-sm font-mono"
+    }
+  },
+  "color_palette": {
+    "css_variables": {
+      "light": {
+        "--terminal-bg": "#f8fafc",
+        "--terminal-panel": "#ffffff",
+        "--terminal-panel-strong": "#f1f5f9",
+        "--terminal-grid": "#e2e8f0",
+        "--terminal-fg": "#0f172a",
+        "--terminal-neutral": "#64748b",
+        "--terminal-accent-amber": "#d97706",
+        "--terminal-accent-emerald": "#16a34a",
+        "--terminal-accent-rose": "#dc2626"
+      },
+      "dark": {
+        "--terminal-bg": "#0a0d10",
+        "--terminal-panel": "#12161b",
+        "--terminal-panel-strong": "#1a1f26",
+        "--terminal-grid": "#2a313c",
+        "--terminal-fg": "#e2e8f0",
+        "--terminal-neutral": "#8b949e",
+        "--terminal-accent-amber": "#f5a524",
+        "--terminal-accent-emerald": "#22c55e",
+        "--terminal-accent-rose": "#ef4444"
+      }
+    }
+  },
+  "spacing_and_layout": {
+    "scale": "4 / 8 / 12 / 16 / 24 / 32 / 48 / 64 px on a tight 4px baseline grid",
+    "shell_layout": {
+      "command_bar": "56px tall dark panel at the top. Left: Brand. Center: Command/Search input (shortcut: '/'). Right: Source badges, Theme Toggle, Classic/2.0 Toggle, Profile.",
+      "ticker_rail": "32px auto-scrolling strip below command bar. Shows latest GOLD picks, AH headlines, next-goal flashes.",
+      "main_canvas": {
+        "type": "Dual/Triple pane layout",
+        "left_rail": "260px collapsible. Navigation tree grouped by Markets, Live, Coach, Analytics.",
+        "center_column": "Fluid width. Stacked vertical cards following user reference (panel header, body rows, footer actions).",
+        "right_rail": "320px collapsible. Watchlist, Sparklines, Recent settled mini-panels."
+      },
+      "status_bar": "24px fixed bottom. Server time UTC, fetch latency, calibration drift, build version."
+    }
+  },
+  "page_composition": {
+    "HomePage": "Terminal landing dashboard. Top: Ticker Rail showing live AH value. Left: Navigation tree. Center: Stacked macro-market cards. Right: Watchlist & Hit-rate Sparklines.",
+    "LiveNextGoalPage": "Command center for in-play matches. Dense table layout with fast-flashing tabular numbers (green/red) for real-time next-goal probability shifts. Gold Finland predictions pinned top.",
+    "MarketPages": "Applies to AsianHandicap, GoalTiming, Halftime, DoubleChance. Daily 25 slates in vertical stacked cards (Betway Coach disposition). Panel header (eyebrow + title), dense body rows (HIT/MISS chips, tier badges), and actionable footer.",
+    "MatchDetailsPage": "Deep model breakdown screen. 2-pane split: Left pane shows bivariate Poisson & ELO calibration in dense mono-tables. Right pane contains dynamic sparklines for xG trends.",
+    "AccuracyPage": "Statistical proof screen. Self-calibrating lifetime, by-tier, by-league, by-market hit rates displayed using dense grid-border technical layouts.",
+    "HistoryPage": "Chronological ledger of settled picks. Filterable via command-bar search. Status badges and monochrome-amber P&L numbers.",
+    "ProfileAuthPages": "Modal-like centered terminal windows over a dark brushed-graphite background. Minimalist form fields with amber focus rings.",
+    "BetwayCoachPage": "Betslip evaluator. Split screen: User slip on left, Coach evaluation (sync + cashout-or-hold advice) on right. Heavy use of green/red expected value signals.",
+    "AdminBigLeaguesPages": "Tabular administration and premium views. Spreadsheet-level density with hover-reveal 'more rows' affordance."
+  },
+  "micro_interactions": {
+    "tabular_numbers": "Tick / flash green or red on update (200ms keyframe transition) indicating value drift.",
+    "sparklines": "Rendered as pure SVG (no chart lib) in the top-right corner of cards to show recent trend history.",
+    "hover_reveal": "Dense tables hide secondary actions until row hover to maintain clean data presentation.",
+    "keyboard_shortcuts": "Press '/' to focus command search. 'g a' to navigate to Asian Handicap. 'g g' for Goal Timing. '?' opens shortcut palette."
+  },
+  "tailwind_config_additions": {
+    "theme": {
+      "extend": {
+        "colors": {
+          "terminal": {
+            "bg": "var(--terminal-bg)",
+            "panel": "var(--terminal-panel)",
+            "strong": "var(--terminal-panel-strong)",
+            "grid": "var(--terminal-grid)",
+            "fg": "var(--terminal-fg)",
+            "neutral": "var(--terminal-neutral)",
+            "amber": "var(--terminal-accent-amber)",
+            "emerald": "var(--terminal-accent-emerald)",
+            "rose": "var(--terminal-accent-rose)"
+          }
+        },
+        "fontFamily": {
+          "heading": ["Barlow Condensed", "sans-serif"],
+          "sans": ["IBM Plex Sans", "sans-serif"],
+          "mono": ["JetBrains Mono", "monospace"]
+        },
+        "animation": {
+          "flash-green": "flashGreen 0.4s ease-out",
+          "flash-red": "flashRed 0.4s ease-out",
+          "ticker": "ticker 30s linear infinite"
+        },
+        "keyframes": {
+          "flashGreen": {
+            "0%": { "backgroundColor": "rgba(34, 197, 94, 0.4)", "color": "#fff" },
+            "100%": { "backgroundColor": "transparent" }
+          },
+          "flashRed": {
+            "0%": { "backgroundColor": "rgba(239, 68, 68, 0.4)", "color": "#fff" },
+            "100%": { "backgroundColor": "transparent" }
+          },
+          "ticker": {
+            "0%": { "transform": "translateX(100%)" },
+            "100%": { "transform": "translateX(-100%)" }
+          }
+        }
+      }
+    }
+  },
+  "components_breakdown": [
+    "<TerminalShell>",
+    "<CommandBar>",
+    "<TickerRail>",
+    "<NavRail>",
+    "<TerminalPanel>",
+    "<TerminalRow>",
+    "<TerminalFooterBar>",
+    "<DesignModeToggle>",
+    "<MicroSparkline>",
+    "<TabularNumber>"
+  ],
+  "sample_snippets": {
+    "TerminalPanel": "const TerminalPanel = ({ eyebrow, title, status, children }) => (\n  <div className=\"flex flex-col bg-terminal-panel border border-terminal-grid rounded-none shadow-sm mb-4\" data-testid=\"terminal-panel\">\n    <div className=\"flex justify-between items-center px-4 py-2 border-b border-terminal-grid bg-terminal-strong\">\n      <div className=\"flex flex-col\">\n        <span className=\"text-[10px] tracking-[0.2em] uppercase text-terminal-neutral\">{eyebrow}</span>\n        <h3 className=\"font-heading text-lg font-bold text-terminal-fg tracking-tight\">{title}</h3>\n      </div>\n      <div className=\"flex items-center gap-2\">\n        {status && <span className=\"px-2 py-0.5 text-xs font-mono bg-terminal-amber/10 text-terminal-amber border border-terminal-amber/20\" data-testid=\"panel-status\">{status}</span>}\n      </div>\n    </div>\n    <div className=\"flex flex-col p-4 gap-2\">\n      {children}\n    </div>\n  </div>\n);",
+    "TabularNumber": "const TabularNumber = ({ value, trend }) => {\n  const colorClass = trend === 'up' ? 'text-terminal-emerald' : trend === 'down' ? 'text-terminal-rose' : 'text-terminal-amber';\n  const animateClass = trend === 'up' ? 'animate-flash-green' : trend === 'down' ? 'animate-flash-red' : '';\n  return (\n    <span className={`font-mono text-sm tabular-nums [font-feature-settings:'tnum'_1,'zero'_1] ${colorClass} ${animateClass}`} data-testid=\"tabular-number\">\n      {value}\n    </span>\n  );\n};",
+    "DesignModeToggle": "const DesignModeToggle = ({ mode, setMode }) => (\n  <button \n    onClick={() => setMode(mode === 'classic' ? 'terminal' : 'classic')} \n    className=\"flex items-center gap-2 px-3 py-1.5 rounded-full border border-terminal-grid bg-terminal-strong hover:border-terminal-amber transition-colors\"\n    data-testid=\"design-mode-toggle\"\n  >\n    <span className=\"text-xs font-mono text-terminal-neutral uppercase tracking-wider\">\n      {mode === 'classic' ? 'Classic' : '2.0 Terminal'}\n    </span>\n    <div className={`w-2 h-2 rounded-full ${mode === 'terminal' ? 'bg-terminal-amber shadow-[0_0_8px_rgba(245,165,36,0.8)]' : 'bg-terminal-neutral'}`} />\n  </button>\n);"
+  },
+  "accessibility": {
+    "contrast_ratios": "Minimum 4.5:1 text against backgrounds. Accent colors are adjusted in light/dark variants to pass WCAG AA.",
+    "focus_rings": "Standardize to 2px solid var(--terminal-accent-amber) with 2px offset. Absolute visibility over dark panels.",
+    "keyboard_navigation": "Global keydown listeners for shortcuts (e.g., '/'). Ensure logical DOM ordering matches visual layout for screen readers."
+  }
+}

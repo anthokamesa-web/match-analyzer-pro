@@ -1,0 +1,22 @@
+{
+  "summary": "Iter 246 Extra Time pill verification — both backend and frontend regressions pass. Backend: GET /api/live/match/1562345 (Netherlands vs Morocco, live in ET) returns `live.minute_extra` key (value=null, status='ET', minute=111). GET /api/live/snapshot also includes `minute_extra` on the 1562345 fixture entry. Frontend Jest: all 16 tests in /app/frontend/src/lib/liveMinute.test.js pass — including the 4 new ET-prefix cases (ET 96', ET 105+2', ET 109', ET 120+3'). Frontend UI: visited /live/1562345 logged in as testuser1@ndakubet.com — the live-header-card StatusPill renders exactly 'ET 111'' (the regression: it used to render '111''). Original bug fully resolved.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/frontend/src/lib/liveMinute.test.js"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "halftime_lmi.py correctly reads fx['fixture']['status']['extra'] (API-Sports field name) and passes it through as minute_extra in all return branches (live, fixture-fetch-failed). Good.",
+    "liveMinute.js formatter cleanly handles the ET prefix only when status==='ET' AND minute>90, so the edge case (ET status but elapsed still at 90 — pre-tick) correctly falls through to the plain '90'' body. Covered by the dedicated unit test.",
+    "live_snapshot.py already populated minute_extra prior to this fix — consistent with the new contract."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "100% (live/match + live/snapshot both include minute_extra)", "frontend": "100% (16/16 Jest + UI pill renders 'ET 111'')"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (used for /live/1562345 — auth gate active on live pages).",
+  "seed_data_creation": "None — used the existing live World Cup fixture 1562345 (NED vs MAR, in ET at test time, minute=111, score 1-1, status='ET').",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 246 ET-prefix StatusPill fix is fully verified end-to-end. The live match Netherlands vs Morocco (fixture_id=1562345) was in ET status at test time with elapsed=111 and the pill rendered 'ET 111''. If the match has moved to FT/AET by your run, the pill will read 'FT' or 'AET' instead — that is correct per the formatter's branch order. To re-verify on a different fixture, poll /api/live/snapshot and pick any fixture with status='ET' or 'P'.",
+  "rca of the issue": "Original bug: backend halftime_lmi.py never extracted fixture.status.extra from API-Sports, so the frontend received minute_extra=undefined and could not render '90+5'' style stoppage. Additionally, the frontend formatter rendered raw '109'' during Extra Time with no visual cue that the match was past regulation. FIXED: (1) halftime_lmi.py now reads minute_extra = fx['fixture']['status']['extra'] (line 130) and threads it through all three return branches. (2) liveMinute.js now prefixes the rendered minute with 'ET' when status==='ET' AND minute>90, and with 'P' when status==='P' AND minute>0. Verified live: pill reads 'ET 111''."
+}

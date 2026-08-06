@@ -1,0 +1,55 @@
+{
+  "summary": "Comprehensive backend + frontend testing of NDAKUBET. 30/31 backend tests pass (one transient 502 on first run cleared on retry; one real bug in /api/cache/sync_24h). The headline BTTS uniformity regression is FIXED and explicitly validated for both today and tomorrow (multiple distinct BTTS confidence values). All 5 tiers (Diamond/Platinum/Gold/Silver/Bronze) work for today+tomorrow. All 4 export formats (CSV/JSON/XLSX/PDF) work, with correct CSV header, valid PDF header, valid xlsx ZIP signature, invalid fmt -> 400, tier filter works. Frontend tier selector, Compile Tiers, Export dropdown (CSV/Excel/JSON/PDF), Today/Tomorrow toggle, and Big Leagues Premium toggle all present and functional. Match cards render 4 markets each with risk badges and confidence bars; BTTS varies card-to-card in UI.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/cache/sync_24h",
+        "issue": "Returns 500 with detail 'Cache sync failed: 0'. RCA: in data_cache_manager.download_24h_data(), the call _make_api_request('teams/statistics', ...) returns a single dict object (API-Sports returns 'response' as an object for /teams/statistics, not a list), but code does stats[0] -> KeyError: 0 -> str(e)='0'. Fix: handle dict vs list (e.g., team_data = stats if isinstance(stats, dict) else stats[0]). The endpoint never produced any cache rows during testing.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "GET /api/predictions/top15?day=tomorrow",
+        "issue": "Cold-start can take >180s and gateway returns 502 (preview ingress). Subsequent calls are fast (cached). Consider warming on startup or returning a 202+job for cold compile."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Header", "issues": ["Browser tab title is generic 'Emergent | Fullstack App' instead of 'NDAKUBET'. Consider setting <title> in public/index.html."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_ndakubet_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml",
+    "/app/test_reports/pytest/pytest_results_retry.xml"
+  ],
+  "action_items": [
+    "Fix data_cache_manager.download_24h_data: stats from teams/statistics is a dict, not a list. Replace stats[0] with the dict directly (handle both shapes).",
+    "Optionally pre-warm /api/predictions/top15?day=tomorrow on backend startup so first browser hit doesn't 502 at the ingress layer (180s gateway limit).",
+    "Set proper <title>NDAKUBET</title> in /app/frontend/public/index.html."
+  ],
+  "critical_code_review_comments": [
+    "data_cache_manager.py: catch-all `except Exception as e` then re-raises as HTTPException(500, str(e)) loses traceback context; use logger.exception and include exception class name in the detail.",
+    "server.py: endpoints with heavy work (compile, top15 tomorrow) run synchronously per request and can exceed ingress timeouts; consider background task pattern + status polling.",
+    "deep_analyzer.py / multi_source_consensus.py: BTTS now blends 4 sources, but a single source returning None still works fine -- tested. Good resilience.",
+    "exports.py: export endpoint correctly sets Content-Disposition attachment; CSV header matches spec exactly.",
+    "Files >700 lines should be split (server.py is large) -- nice-to-have, not blocking."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_ndakubet_backend.py (created)"
+  ],
+  "success_rate": {"backend": "97% (30/31 tests; 1 real bug in /api/cache/sync_24h)", "frontend": "100% (all required selectors + flows verified)"},
+  "test_credentials": "Not applicable - no auth in this app",
+  "seed_data_creation": "None. Tests used live API-Sports data via the backend.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Re-run /app/backend/tests/test_ndakubet_backend.py after main agent fixes the cache_sync_24h KeyError. The BTTS uniformity assertion (test_btts_uniformity_fix_today / _tomorrow) is the highest-priority guard against the recurring bug -- keep it. /api/predictions/top15?day=tomorrow may 502 on first cold call; the test already retries once. Frontend selectors confirmed: tier-selector, tier-{all|diamond|platinum|gold|silver|bronze}-btn, compile-tiers-btn, export-btn, export-{csv|xlsx|json|pdf}, today-btn, tomorrow-btn.",
+  "rca_of_the_issue": {
+    "btts_uniformity": "FIXED. Validated by collecting BTTS confidence values from /api/predictions/top15 for both today and tomorrow -- multiple distinct values observed (e.g., today UI rendered [63, 64.6, 55.7, 51.8, 51.8]). The multi_source_consensus blend (Poisson + deep_analyzer + h2h) breaks the prior all-default-54.7% behaviour caused by the suspended API key.",
+    "cache_sync_24h_500": "RCA: stats[0] called on dict response. API-Sports /teams/statistics returns response as a single object, not a list, so stats[0] raises KeyError(0). Fix: stat_obj = stats if isinstance(stats, dict) else (stats[0] if stats else None)."
+  }
+}

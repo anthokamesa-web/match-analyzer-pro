@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="2" tests="9" time="86.763" timestamp="2026-04-28T23:59:49.747044+00:00" hostname="agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde"><testcase classname="backend.tests.test_ndakubet_backend" name="test_top15_today" time="60.237"><failure message="AssertionError: today: 502 The preview environment is not responding. It may be starting up.&#10;  &#10;assert 502 == 200&#10; +  where 502 = &lt;Response [502]&gt;.status_code">backend/tests/test_ndakubet_backend.py:66: in test_top15_today
+    data = _fetch_top15("today", timeout=120)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+backend/tests/test_ndakubet_backend.py:46: in _fetch_top15
+    assert r.status_code == 200, f"{day}: {r.status_code} {r.text[:300]}"
+E   AssertionError: today: 502 The preview environment is not responding. It may be starting up.
+E     
+E   assert 502 == 200
+E    +  where 502 = &lt;Response [502]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_top15_tomorrow" time="15.142" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_btts_uniformity_fix_today" time="9.762" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_btts_uniformity_fix_tomorrow" time="0.000" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_predictions_compile" time="0.144" /><testcase classname="backend.tests.test_ndakubet_backend" name="test_cache_sync_24h" time="0.807"><failure message="AssertionError: {&quot;detail&quot;:&quot;Cache sync failed: 0&quot;}&#10;assert 500 == 200&#10; +  where 500 = &lt;Response [500]&gt;.status_code">backend/tests/test_ndakubet_backend.py:205: in test_cache_sync_24h
+    assert r.status_code == 200, r.text[:300]
+E   AssertionError: {"detail":"Cache sync failed: 0"}
+E   assert 500 == 200
+E    +  where 500 = &lt;Response [500]&gt;.status_code</failure></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_predictions_for_match" time="0.000"><skipped type="pytest.skip" message="no match_id captured">/app/backend/tests/test_ndakubet_backend.py:214: no match_id captured</skipped></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_match_analysis" time="0.000"><skipped type="pytest.skip" message="no match_id captured">/app/backend/tests/test_ndakubet_backend.py:224: no match_id captured</skipped></testcase><testcase classname="backend.tests.test_ndakubet_backend" name="test_no_objectid_leak" time="0.545" /></testsuite></testsuites>

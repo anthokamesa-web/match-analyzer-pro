@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="12" time="3.458" timestamp="2026-06-10T18:13:19.995036+00:00" hostname="agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde"><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHHealth" name="test_health" time="0.310" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHDailySlate" name="test_daily_no_param" time="0.196" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHDailySlate" name="test_day_today" time="0.183" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHDailySlate" name="test_day_tomorrow" time="0.188" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHDailySlate" name="test_week" time="0.134" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestAHDailySlate" name="test_idempotency" time="0.362"><failure message="AssertionError: Compiled_at differs: 2026-06-10T18:13:21.251424+00:00 vs 2026-06-10T18:13:21.430538+00:00 — slate not cached&#10;assert '2026-06-10T1....251424+00:00' == '2026-06-10T1....430538+00:00'&#10;  &#10;  - 2026-06-10T18:13:21.430538+00:00&#10;  ?                      ^^^^^&#10;  + 2026-06-10T18:13:21.251424+00:00&#10;  ?                     +++ ^^">backend/tests/test_iter204d_daily_slates.py:84: in test_idempotency
+    assert d1["compiled_at"] == d2["compiled_at"], (
+E   AssertionError: Compiled_at differs: 2026-06-10T18:13:21.251424+00:00 vs 2026-06-10T18:13:21.430538+00:00 — slate not cached
+E   assert '2026-06-10T1....251424+00:00' == '2026-06-10T1....430538+00:00'
+E     
+E     - 2026-06-10T18:13:21.430538+00:00
+E     ?                      ^^^^^
+E     + 2026-06-10T18:13:21.251424+00:00
+E     ?                     +++ ^^</failure></testcase><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTHealth" name="test_health" time="0.164" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTDailySlate" name="test_daily" time="0.354" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTDailySlate" name="test_day_today" time="0.377" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTDailySlate" name="test_day_tomorrow" time="0.343" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTDailySlate" name="test_week" time="0.117" /><testcase classname="backend.tests.test_iter204d_daily_slates.TestGTDailySlate" name="test_idempotency" time="0.604"><failure message="AssertionError: Compiled_at differs: 2026-06-10T18:13:23.119389+00:00 vs 2026-06-10T18:13:23.430724+00:00&#10;assert '2026-06-10T1....119389+00:00' == '2026-06-10T1....430724+00:00'&#10;  &#10;  - 2026-06-10T18:13:23.430724+00:00&#10;  ?                     ^ ^^^^&#10;  + 2026-06-10T18:13:23.119389+00:00&#10;  ?                     ^^^ ^^">backend/tests/test_iter204d_daily_slates.py:143: in test_idempotency
+    assert d1["compiled_at"] == d2["compiled_at"], (
+E   AssertionError: Compiled_at differs: 2026-06-10T18:13:23.119389+00:00 vs 2026-06-10T18:13:23.430724+00:00
+E   assert '2026-06-10T1....119389+00:00' == '2026-06-10T1....430724+00:00'
+E     
+E     - 2026-06-10T18:13:23.430724+00:00
+E     ?                     ^ ^^^^
+E     + 2026-06-10T18:13:23.119389+00:00
+E     ?                     ^^^ ^^</failure></testcase></testsuite></testsuites>

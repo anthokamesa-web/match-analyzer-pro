@@ -1,0 +1,28 @@
+{
+  "summary": "Iter-150 — Daily 2.00x easy-double slip + Shock banner heads-clipping fix verified. 22/22 pytest cases PASS against the public preview URL. The new GET /api/daily-double/today returns status='live' with combined_odds=2.12, 2 legs (Minnesota Aurora W vs Rochester W BTTS No @1.48 + Livyi Bereh vs Metalurh Zaporizhya BTTS No @1.43, both FT markets, bookmaker='API-Sports'), combined_odds matches product of leg odds within 0.01. Admin RBAC verified on /api/admin/daily-double/{regenerate,settle} (401 no-auth, 403 non-admin, 200 admin). Cron jobs 'daily-double-compile@06:55 UTC' + 'daily-double-settle@every-15min' present in /api/cron/status. FE: DailyDoubleSlipPanel renders on /halftime with 2.12x headline, $100->$212.00 Returns tile, 2 clickable legs with data-testid=daily-double-leg-{fid}, MatchAnalysisModal opens correctly. Shock banner CSS confirmed via runtime: bottom:0px, height:470.875px, transform:none on both left+right player containers — heads no longer clipped, right-side player NOT mirrored.",
+  "backend_issues": { "critical": [], "minor": [] },
+  "frontend_issues": { "ui_bugs": [], "integration_issues": [], "design_issues": [] },
+  "test_report_links": [
+    "/app/backend/tests/test_iter150_daily_double.py",
+    "/app/test_reports/pytest/iter150_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "daily_double_compiler.py — algorithm correctly excludes HT/halftime markets (response carries only FT 1X2, BTTS, Over/Under markets). Verified live: 'Both Teams to Score (BTTS)' on both legs.",
+    "server.py /api/daily-double/today returns 200 publicly with status='live' OR 'no_slip'; the live response includes auxiliary fields (candidates_with_odds, avg_confidence, target_odds, reason) which are not required but useful for diagnostics. Schema matches review spec.",
+    "DailyDoubleSlipPanel.js renders correctly with data-testid='daily-double-panel' and per-leg data-testid='daily-double-leg-{fid}'. STAKE/RETURNS/STATUS headline shows $100 -> $212.00 = 100 * 2.12, matching combined_odds.",
+    "ShockGamesCarousel.js JSX line 334 confirmed: 'absolute left-0 bottom-0 w-[36%] sm:w-[44%] md:w-[48%] lg:w-[44%] h-[98%] sm:h-[100%]' for cutout case. No 'scale-x-[-1]' anywhere in file. Runtime CSS check confirms computed bottom=0px, transform=none.",
+    "Minor docs nit: /api/daily-double/today body includes reason='No 3-5 leg combination lands in the [1.90, 2.20] band' even when status='live' (presumably from an intermediate compile branch). Harmless but slightly confusing — consider clearing 'reason' on the live branch.",
+    "Minor docs nit: bookmaker field always shows 'API-Sports' since prediction_cache stores inline odds without specific bookie metadata. The agent-to-agent note explains this is expected; production users may benefit from a UX disclaimer like 'aggregated' or specific bookie when fetched live."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter150_daily_double.py (new)"
+  ],
+  "success_rate": { "backend": "100% (22/22)", "frontend": "100% — panel renders, legs clickable, modal opens, shock banner heads visible" },
+  "test_credentials": "regular: testuser1@ndakubet.com / strongpass123, admin: admin@ndakubet.com / adminpass123. Login endpoint returns access_token. Login UI is at /auth (not /login) with data-testid=auth-email|auth-password|auth-submit.",
+  "seed_data_creation": "none — read-only against live preview. POST /api/admin/daily-double/regenerate + settle are idempotent (overwrite same date doc).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter150_daily_double.py covers: (1) GET /api/daily-double/today schema + combined_odds==product(legs.odds); (2) algorithm parity NO HT markets — markets confirmed are FT 'Both Teams to Score (BTTS)'; (3) REAL odds in (1.0, 2.0) with non-empty bookmaker; (4) RBAC 401/403/200 on regenerate + settle; (5) cron status registration; (6) iter-37 regression endpoints; (7) ShockGamesCarousel.js JSX static check for new bottom-0/h-[98%] container + absent scale-x-[-1]. Verified live values 2026-05-21 UTC: status=live, combined_odds=2.12, n_legs=2, legs=[(1532016, Minnesota Aurora W vs Rochester W, BTTS No @1.48), (1400635, Livyi Bereh vs Metalurh Zaporizhya, BTTS No @1.43)]. FE: panel headline=2.12x Combined, RETURNS=$212.00, legs click->MatchAnalysisModal opens. Shock banner runtime CSS: bottom=0px, computed height ~470.875px, transform=none.",
+  "rca of the issue": "n/a — feature additions verified, no functional bugs detected."
+}

@@ -1,0 +1,45 @@
+{
+  "summary": "Iteration 3 — verified all NDAKUBET enhancements end-to-end. 20/22 backend tests pass. Track Record endpoint works (30d/7d windows, 400 out-of-range), accuracy/stats + accuracy/settle still work after extraction to routes/accuracy_routes.py, top15 now ships 11 markets per match with the last 3 prefixed 'Enhanced •' (Match Result, Goals Total, Prop/Special), compile jobs are persisted in MongoDB (visible via /api/predictions/compile/jobs sorted desc), baselines warm + status work (162 leagues cached), halftime LMI returns mode+lmi+triggers, halftime-live returns the live-state object. Exports CSV/XLSX/JSON/PDF, tiered diamond, BTTS variance, future-only kickoffs all green. Frontend: TrackRecordBadge renders with the empty-state copy '0 settled • 30-day track record building', hover tooltip shows 'Verified Track Record — 30 days' + 'Updated 4/29/2026, 1:23:12 AM', and all 3 'Enhanced •' markets are visible inside match cards. No compile errors. ONE real backend bug remains: Corners and Cards confidence are still bunched (Corners 58.0 across all 25 matches, Cards 74.0 across all 25 matches) — variance feature isn't actually delivering. Same identical rationales (e.g. 'Home avg goals 1.2, away 1.0; pace boost 0.0' on every corners pick) prove that team-form data is defaulting to fallback values inside extended_markets.corners_market / cards_market, so league_baseline alone (which IS being passed correctly — 'League avg corners 10.5' is the live value, not the hardcoded 11.4) cannot create cross-match variance.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "GET /api/predictions/top15?day=today (Corners + Cards markets)",
+        "issue": "Corners confidence is constant 58.0 across all 25 matches; Cards confidence is constant 74.0 across all 25 matches. Rationales are byte-for-byte identical ('Home avg goals 1.2, away 1.0; pace boost 0.0' for corners; 'aggression home=1.4, away=0.0, rivalry=0.3' for cards). Root cause: the form_home/form_away dicts being passed into corners_market(home_form, away_form, …) and cards_market(home_form, away_form, …) do NOT carry per-match team form, so .get('avg_goals_scored', 1.2) / .get('defensive_solidity', 50) hit the default fallbacks every time. League baseline IS being looked up correctly (10.5 corners, 4.4 cards) — only the team-variance leg is broken.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration3_features.py",
+    "/app/test_reports/pytest/iteration3_results.xml"
+  ],
+  "action_items": [
+    "Fix Corners/Cards variance: ensure form_home / form_away passed to extended_markets.corners_market and extended_markets.cards_market are actually populated with per-team data (avg_goals_scored, avg_goals_conceded, defensive_solidity, win_percentage). Currently they're empty/defaulted, which is why every match returns the same 58.0 / 74.0. Likely the form dict shape changed somewhere between fetch_team_form and the surface_top15 path — verify the call site in server.py around lines 1396-1409 is passing the correct form dicts (form_home/form_away vs home_team_form/away_team_form keys).",
+    "Optional follow-up: the 'projected total 10.5' for corners is suspicious — projected = league_avg + (home_off-1.2)*1.8 + (away_off-1.0)*1.8 + ... reduces to exactly league_avg when all team values equal the fallbacks; this confirms the bug above."
+  ],
+  "critical_code_review_comments": [
+    "extended_markets.corners_market / cards_market silently degrade to a constant when form dicts lack expected keys — recommend logging.warning when home_form is empty/dict-default to make this visible in supervisor logs instead of producing identical-looking-but-wrong outputs.",
+    "server.py is still ~2k lines despite accuracy router extraction. compile/baselines/halftime/exports/predictions all still inline. Continue the split (compile_router.py, predictions_router.py, halftime_router.py).",
+    "halftime_lmi._fetch_live_fixture / _fetch_fixture_statistics use synchronous `requests` inside an async FastAPI route — blocks the event loop for ~15s timeout per call. Switch to httpx.AsyncClient or wrap in run_in_executor.",
+    "compile_jobs.py — no TTL/cleanup for old jobs; the collection will grow unbounded. Add a TTL index on queued_at (e.g. 7 days) or a periodic cleanup task.",
+    "halftime LMI: _calc_lmi caps individual signals at 1.0 BEFORE weighting, but weights sum to 1.0 — formula is sane, but consider exposing the raw component values in the response so the UI can show 'why' the LMI is high (only stats dict is exposed today, not the per-component calc)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration3_features.py (created — 22 pytest tests covering all iteration-3 features + regressions)"
+  ],
+  "success_rate": {"backend": "91% (20/22 — only Corners/Cards variance fails)", "frontend": "100% (badge + tooltip + 11 markets + 3 Enhanced markers all verified)"},
+  "test_credentials": "Not applicable — no auth in this app",
+  "seed_data_creation": "None. Tests use the live API-Sports + the running backend.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Re-run /app/backend/tests/test_iteration3_features.py after main agent fixes Corners/Cards variance. The two failing tests are TestTop15Enhanced.test_cards_variance and TestTop15Enhanced.test_corners_variance — both expect ≥3 distinct confidence values across the 25-match list. Note: top15 cold call may take 60-70s; the fixture uses a 130s timeout. If it returns 502 from the preview gateway, hit /api/predictions/top15?day=today once with curl --max-time 180 to warm the cache, then re-run pytest. Keep /app/backend/tests/test_iteration2_features.py and test_ndakubet_backend.py as broader regression suites. Backend URL is read from /app/frontend/.env REACT_APP_BACKEND_URL. Frontend selectors confirmed: data-testid={track-record-badge, track-record-badge-loading, compile-tiers-btn, tier-selector, export-btn, today-btn, tomorrow-btn}.",
+  "rca_of_the_issue": {
+    "corners_cards_no_variance": "extended_markets.corners_market and cards_market accept league_baseline (which IS now wired correctly — proven by rationale 'League avg corners 10.5' which matches a real DB-cached value, not the LEAGUE_CORNERS hardcoded table) but the home_form/away_form dicts arriving at the function are missing 'avg_goals_scored', 'avg_goals_conceded', 'defensive_solidity', 'win_percentage'. Every .get(key, default) returns the default, so:  estimated = league_avg + 0 + 0 + 0 + 0  +  pace_boost(0) → exactly league_avg → same bucket → same confidence → identical rationale across all 25 matches. Reproduction: GET /api/predictions/top15?day=today → for every match, top_predictions[where market_type=='Corners'].confidence == 58.0 and ['Cards'].confidence == 74.0. Rationale strings are character-for-character identical. Mitigation: at the call site in server.py around lines 1396-1409, log the form_home/form_away dicts before passing them; verify they have the expected keys; if they don't, locate where form data is built (fetch_team_form) and confirm the key contract — there's a likely key-name mismatch (e.g. 'avg_goals_for' vs 'avg_goals_scored')."
+  }
+}

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="7" time="0.202" timestamp="2026-04-29T01:21:24.516299+00:00" hostname="agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde"><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_predictions_present" time="0.130" /><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_eleven_markets_per_match" time="0.000" /><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_last_three_enhanced_picks" time="0.000" /><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_btts_variance" time="0.000"><failure message="AssertionError: BTTS values bunched: set()&#10;assert 0 &gt;= 3&#10; +  where 0 = len(set())&#10; +    where set() = set([])">backend/tests/test_iteration3_features.py:110: in test_btts_variance
+    assert len(set(btts)) &gt;= 3, f"BTTS values bunched: {set(btts)}"
+E   AssertionError: BTTS values bunched: set()
+E   assert 0 &gt;= 3
+E    +  where 0 = len(set())
+E    +    where set() = set([])</failure></testcase><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_cards_variance" time="0.000"><failure message="AssertionError: Cards values bunched: {74.0}&#10;assert 1 &gt;= 3&#10; +  where 1 = len({74.0})&#10; +    where {74.0} = set([74.0, 74.0, 74.0, 74.0, 74.0, 74.0, ...])">backend/tests/test_iteration3_features.py:120: in test_cards_variance
+    assert len(set(cards)) &gt;= 3, f"Cards values bunched: {set(cards)}"
+E   AssertionError: Cards values bunched: {74.0}
+E   assert 1 &gt;= 3
+E    +  where 1 = len({74.0})
+E    +    where {74.0} = set([74.0, 74.0, 74.0, 74.0, 74.0, 74.0, ...])</failure></testcase><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_corners_variance" time="0.000"><failure message="AssertionError: Corners values bunched: {58.0}&#10;assert 1 &gt;= 3&#10; +  where 1 = len({58.0})&#10; +    where {58.0} = set([58.0, 58.0, 58.0, 58.0, 58.0, 58.0, ...])">backend/tests/test_iteration3_features.py:129: in test_corners_variance
+    assert len(set(corners)) &gt;= 3, f"Corners values bunched: {set(corners)}"
+E   AssertionError: Corners values bunched: {58.0}
+E   assert 1 &gt;= 3
+E    +  where 1 = len({58.0})
+E    +    where {58.0} = set([58.0, 58.0, 58.0, 58.0, 58.0, 58.0, ...])</failure></testcase><testcase classname="backend.tests.test_iteration3_features.TestTop15Enhanced" name="test_future_kickoffs" time="0.000" /></testsuite></testsuites>

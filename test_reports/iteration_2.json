@@ -1,0 +1,44 @@
+{
+  "summary": "Iteration 2 — verified all NDAKUBET enhancements: 8 markets per match (incl. Asian Handicap, Corners, Cards, Correct Score), background compile job pattern (job_id + status polling, sync wait=true also OK, bogus job_id -> 404), Forebet warm endpoint (with date param), accuracy stats + background settle endpoint, BTTS uniformity preserved on today AND tomorrow (≥3 distinct values), AH favourite alignment (Home Win → AH Home), exports CSV/JSON/XLSX/PDF still working, tiered diamond after compile working. 19/20 pytest iteration-2 tests pass. ONE real bug: GET /api/predictions/top15?day=today returns past kickoffs (timestamps 1777422600 = past) — likely stale per-hour cache served when current time crosses kickoffs within the same hour; the in-cache items are not re-filtered. Frontend: title fixed to 'NDAKUBET — AI Football Predictions', 25 match cards rendered, all 8 market types visible on the first card, date format 'Apr 29, 2026, 09:00 AM UTC' (year + tz present), non-blocking toast 'Starting tier compilation in the background…' fires immediately on Compile click, tier-selector + export-btn + compile-tiers-btn all present and clickable, no compilation errors in console.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "GET /api/predictions/top15?day=today",
+        "issue": "Returns matches whose kickoff timestamp is already in the past (e.g. fixture_id timestamps 1777422600). Cache key is per-hour (predictions_today_YYYY-MM-DDTHH); within a single hour, cached entries that were built when ts >= now are served even after their ts < now. Repro: hit endpoint twice within the same wall-clock hour, after some kickoffs in the cached payload have begun. RCA: server.py get_top_predictions caches the FULL payload, but doesn't re-filter on read. Mitigation options: (a) filter the cached list by current ts on read, (b) shorten cache TTL to e.g. 5 min via stored generated_at, or (c) drop cache when first item's ts < now.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration2_features.py",
+    "/app/backend/tests/test_ndakubet_backend.py",
+    "/app/test_reports/pytest/iteration2_results.xml"
+  ],
+  "action_items": [
+    "Fix /api/predictions/top15?day=today: re-filter cached predictions on read so kickoffs already past now_ts are removed before returning. Simple fix: after `cached = await db.prediction_cache.find_one(...)`, drop entries where item['match']['timestamp'] < now_ts; if remaining < N, regenerate. Reproduces with today list after some fixtures have started."
+  ],
+  "critical_code_review_comments": [
+    "server.py get_top_predictions: per-hour cache key is too coarse — within an hour, past kickoffs can leak into the served list because cached payload is returned as-is without re-filtering by now_ts. Add a post-cache filter step.",
+    "server.py is now ~2k+ lines (top15 + compile + accuracy + forebet warm + cache + tiered + exports). Split into routers (predictions_router.py, accuracy_router.py, compile_router.py) for maintainability — flagged in iteration 1, still pending.",
+    "_COMPILE_JOBS is in-memory only — multiple workers / restart will lose job status. For now it's acceptable (single-process supervisor); flag for productionization.",
+    "Accuracy `update_results_for_finished_matches` runs as a fire-and-forget task; exceptions inside it won't surface in the API response. Consider logging stack traces inside the task body so failures are visible in supervisor logs."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration2_features.py (created — 20 new pytest tests for iteration-2 features)"
+  ],
+  "success_rate": {"backend": "95% (19/20 iteration-2 tests pass; 1 real cache-staleness bug on today)", "frontend": "100% (8 markets rendered, date format with year+tz, non-blocking compile toast, tier+export selectors working, title fixed)"},
+  "test_credentials": "Not applicable — no auth in this app",
+  "seed_data_creation": "None. Tests use live API-Sports + the running backend.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Re-run /app/backend/tests/test_iteration2_features.py after main agent fixes the today-cache staleness. The new tests of note: test_today_no_past_matches (currently failing, captures the bug), test_compile_background_polling_completes (5min poll, validates today_tiers+tomorrow_tiers each have 5 entries), test_asian_handicap_favourite_alignment (asserts home-win picks usually have AH 'Home …'), test_btts_variation_today/tomorrow (regression guard against the recurring uniformity bug). Also keep /app/backend/tests/test_ndakubet_backend.py as the broader regression suite. Backend URL is loaded via REACT_APP_BACKEND_URL with a fallback to /app/frontend/.env. Frontend selectors confirmed: data-testid={compile-tiers-btn, tier-selector, export-btn, today-btn, tomorrow-btn}. Forebet may report matches_indexed=0 (cloud IP blocked) — that's expected per spec.",
+  "rca_of_the_issue": {
+    "today_past_kickoffs": "Cache key uses hour-precision (predictions_today_<YYYY-MM-DDTHH>). When the endpoint is called early in an hour and a match kicks off later in the same hour, the cached payload is returned untouched and includes fixtures whose timestamp < now_ts. Reproduction: GET /api/predictions/top15?day=today twice ~30 min apart in a window where a match starts; second call still shows the started match. Mitigation: filter `cached['predictions']` by `item['match']['timestamp'] >= now_ts` on read, or invalidate cache when any item's ts < now_ts; alternatively drop cache key down to 5-min granularity."
+  }
+}

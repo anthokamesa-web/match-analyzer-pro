@@ -1,0 +1,48 @@
+{
+  "summary": "End-to-end verification of new JWT auth + Betway Playwright parlay pipeline. 23/23 pytest backend cases PASS (auth register/login/me, Betway account CRUD with Fernet-encrypted persistence + masked username, parlay disclaimer/linked-account validation, parlay status transition pending->running->failed within ~60s with stage+message, parlays list strips screenshot_b64, regression on top15/cron/history/track_record/now-playing). Frontend Playwright flow PASS: TopNav buttons, logged-out signup CTA modal, /auth register redirect to /account, save Betway creds shows Linked + m***********r mask, home modal renders 72 parlay rows with confidence >=55%, Auto-pick top 3 updates summary (Legs:3 odds:9.39), submit disabled until disclaimer checked, submit transitions to parlay-status and finalizes to Failed/open_login ('Could not locate the Betway Login button') — the expected graceful sandbox failure with screenshot link. Logout correctly reverts the parlay button to the Sign-up CTA. No _id/ObjectId leaks. No password leaks.",
+  "backend_issues": { "critical": [], "minor": [] },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "BestParlayModal", "issues": ["Radix warning: Missing Description or aria-describedby for DialogContent (a11y console warning, non-blocking)"]}
+    ]
+  },
+  "verification_checklist": {
+    "auth_register_login_me": "PASS — 9/9 pytest auth cases green, email lowercased, <8 char rejected (422), duplicate -> 400, wrong pw -> 401, missing/invalid token -> 401, no password_hash/_id leaked",
+    "betway_account_crud": "PASS — fresh user linked:false; POST masks username to m***********r; GET returns linked+updated_at; DELETE then GET -> linked:false; /auth/me.has_betway_account flips true/false correctly",
+    "betway_parlay_validation": "PASS — accepted_disclaimer=false -> 400; no linked account -> 400 'No Betway account linked...'",
+    "betway_parlay_lifecycle": "PASS — POST returns {bet_id, status:pending}; polling shows pending->running->failed (stage=open_login, non-empty message, screenshot_b64 present) in ~45s. Final status=failed is expected in sandbox.",
+    "betway_parlays_list": "PASS — sorted newest-first, screenshot_b64 stripped, no _id",
+    "regression_top15_cron_history_track_now_playing": "PASS — all 5 endpoints 200",
+    "frontend_topnav_logged_out_modal": "PASS — open-parlay-btn + nav-login-btn visible, modal shows parlay-signup-redirect CTA",
+    "frontend_auth_signup_to_account": "PASS — /auth register -> /account redirect",
+    "frontend_account_save_betway": "PASS — betway-linked-info shows 'Betway user: m***********r updated ...'",
+    "frontend_parlay_modal_rows_and_auto_top3": "PASS — 72 rows rendered, Auto-pick top 3 updates parlay-summary (Legs:3, Combined odds:9.39)",
+    "frontend_disclaimer_gates_submit": "PASS — submit-btn disabled=true before check, false after",
+    "frontend_submit_polls_status_to_final": "PASS — parlay-status transitions to 'Failed / stage: open_login / Could not locate the Betway Login button' with View Betway screenshot link, within ~35s",
+    "frontend_logout_reverts_parlay_to_signup_cta": "PASS"
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_auth_betway.py",
+    "/app/test_reports/pytest/auth_betway_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "betway_routes.py line 80: existing account check returns masked username based on the *new* payload, but GET /betway/account re-decrypts for the latest stored value — consistent, good.",
+    "Consider adding a DialogDescription (or aria-describedby) to BestParlayModal's Radix Dialog to silence the a11y console warning.",
+    "Parlay list strip is good; also consider stripping screenshot_b64 from /betway/parlay/{id} when client opts out (query param) to reduce payload on polls — status view currently fetches full doc every 3s.",
+    "auth_routes.py: register/login responses include password_hash-free UserPublic — verified clean. Good.",
+    "betway_automation worker wraps run_betway_parlay in asyncio.wait_for(240s); front-end polling window of 150–180s matches. Good."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_auth_betway.py (new)"
+  ],
+  "success_rate": { "backend": "100% (23/23)", "frontend": "100% (all 13 checklist items)" },
+  "test_credentials": "Existing: testuser1@ndakubet.com / strongpass123 (used for login test). Fresh TEST_<uuid>@ndakubet.com accounts generated per run.",
+  "seed_data_creation": "Created ~3 ephemeral test users per pytest run (TEST_ prefix) and 1 UI user uitest_<ts>@ndakubet.com; each linked Betway account enc_username/enc_password to betway_accounts; 1 parlay document in betway_bets. Safe to leave or periodically purge by TEST_/uitest_ prefix.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Full auth + Betway pipeline verified green. New regression test at /app/backend/tests/test_auth_betway.py (pytest, 23 cases, ~45s). Parlay worker currently fails at stage=open_login because sandbox cannot reach Betway's login UI — DO NOT flag this as a bug; that is documented expected behavior. If the Playwright selectors for Betway are updated, re-run TestBetwayParlay::test_parlay_submit_transitions and frontend parlay submit to confirm stage progresses further. Note: bcrypt login is slow (~5-10s per call) — keep pytest timeouts >=60s. Radix DialogContent aria-describedby warning is the only non-blocking console noise.",
+  "rca of the issue": "N/A — no issues found."
+}

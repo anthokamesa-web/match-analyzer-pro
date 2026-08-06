@@ -1,0 +1,36 @@
+{
+  "summary": "Iter 200 Live Next-Goal AI engine — full backend + frontend verification. Engine unit tests 11/11 PASS, new API integration tests 9/9 PASS, frontend list + detail flows verified end-to-end. Found and fixed one critical MongoDB bug in the poller persistence path. Adaptive poller verified live (snapshots=41, last_pred=15, alerts=15 in DB).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_live_next_goal_engine.py",
+    "/app/backend/tests/test_live_next_goal_api.py",
+    "/app/test_reports/pytest/iter200_results.xml"
+  ],
+  "action_items": [
+    "RESOLVED: MongoDB WriteError 66 ('Performing an update on the path _id') in _persist_snapshot — fixed by popping `_id` from `doc` after `insert_one` before reusing in `$set` upsert (routes/live_next_goal_routes.py)."
+  ],
+  "critical_code_review_comments": [
+    "BUG FIXED: routes/live_next_goal_routes.py _persist_snapshot — pymongo `insert_one` mutates the input dict by injecting `_id`. The subsequent `update_one({...},{'$set': {**doc, 'updated_at': now}}, upsert=True)` then attempted to set the immutable `_id`, raising WriteError code 66 on EVERY poll cycle and producing 500s on /admin/poll-now. Fix: `doc.pop('_id', None)` between the insert and the update.",
+    "Suggestion: live_next_goal_routes.py uses `_poller._poll_once()` (private) from the admin endpoint — consider promoting to a public `poll_once()` method for cleanliness.",
+    "Suggestion: ALERT_THRESHOLD comparison in `_poll_once` (line 268) only checks home/away, but `_maybe_emit_alert` includes no_goal_15min_pct. Consider aligning so that 'high prob' adaptive-cadence kicks in also when no-goal ≥70 (matches the existing behaviour where no-goal alerts already fire)."
+  ],
+  "updated_files": [
+    "/app/backend/routes/live_next_goal_routes.py",
+    "/app/backend/tests/test_live_next_goal_api.py"
+  ],
+  "success_rate": {"backend": "100% (20/20 tests, engine+API)", "frontend": "100% (all required surfaces verified)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (JWT login → localStorage key 'ndaku_token')",
+  "seed_data_creation": "No seed data created. Live data sourced from API-Sports live fixtures via real poller.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend route file lives at /app/backend/routes/live_next_goal_routes.py. To test the live engine end-to-end: (1) login via POST /api/auth/login with admin creds, (2) call POST /api/live/next-goal/admin/poll-now with the bearer token to force an immediate poll (now returns 200 after the _id pop fix), (3) GET /api/live/next-goal/matches to retrieve fresh predictions. The frontend route /live-ai requires localStorage['ndaku_token'] = JWT (do NOT try the /auth UI form in headless — the React form refused submissions in this environment). The TOPNAV exposes data-testid='live-ai-nav-btn' and the list view exposes data-testid='live-ai-list' + 'refresh-btn' + 'alert-{fixture_id}' + 'match-card-{fixture_id}'. The detail view exposes data-testid='back-to-list-btn' (refresh-btn is intentionally NOT on the detail view — only on the list).",
+  "rca_of_the_issue": "ROOT CAUSE: pymongo's `insert_one(doc)` injects `_id` into the input dict in-place (this is documented but easy to miss). The subsequent `update_one({...}, {'$set': {**doc, 'updated_at': _now()}}, upsert=True)` therefore included `_id` in the $set payload. MongoDB enforces _id as immutable on updates and returns WriteError 66 — which surfaced as HTTP 500 on /admin/poll-now and silently failed snapshot upserts on every adaptive cycle. REPRODUCTION: 1) POST /api/auth/login (admin) → get token, 2) POST /api/live/next-goal/admin/poll-now with bearer → 500. MITIGATION: Added `doc.pop('_id', None)` between the insert and the upsert. VERIFIED: All 9 API integration tests pass; live_next_goal_last collection now upserts cleanly (15 docs)."
+}

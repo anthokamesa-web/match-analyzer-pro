@@ -1,0 +1,33 @@
+{
+  "summary": "Iter 29 backend + frontend validation of NEW halftime-betslip/week shape (predictions_available + fixtures_scheduled), BTTS uniformity regression, WhatsApp + admin regression, and /halftime UI smoke. 11/11 pytest cases passed; all targeted frontend assertions passed.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter29_week_shape.py",
+    "/app/test_reports/pytest/iter29_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "halftime_betslip_compiler.get_halftime_betslip_week now correctly bulk-fetches and decorates each day doc with `predictions_available: bool` (whether prediction_cache holds a compiled slate for that date) and `fixtures_scheduled: int` (count from db.matches). Confirmed via API and unit-level assertions.",
+    "Frontend HalftimeBetslipPanel.js day pill renders 3 states cleanly: (a) real picks with hit-rate (today), (b) 'live' picks (tomorrow already compiled), (c) 'Awaiting fixtures — N scheduled' for days +2..+6. The 'Compile pending' branch (predictions_available=false + fixtures_scheduled=0) was not triggered in current cache because the 23:30 UTC precompile cron handled today AND tomorrow, but the code path is present and reachable.",
+    "BTTS uniformity bug (previous fork) is NOT reproducible. /predictions/top15?day=today returns BOTH 'Yes' and 'No' BTTS picks with diverse confidence values (>=3 unique). Verified by parsing top_predictions[].market_type containing 'BTTS'.",
+    "server.py still 6500+ lines — long-standing comment from iter 28, unchanged."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter29_week_shape.py (new)"
+  ],
+  "success_rate": {"backend": "100% (11/11)", "frontend": "100% (4/4 selectors + state checks)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (admin) + testuser1@ndakubet.com / strongpass123 (regular) — both verified via /api/auth/login.",
+  "seed_data_creation": "Subscribed +254712345678 then unsubscribed in same run (net-zero). One TEST broadcast sent via /api/admin/whatsapp/broadcast (message body 'TEST_iter29 ping (ignore)').",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 29 NEW-SHAPE assertions for /api/halftime-betslip/week?days=7 all pass: every day in days[] now carries predictions_available (bool) + fixtures_scheduled (int>=0). Today: predictions_available=true, fixtures_scheduled>0. Far-future (today+6): both present, values 108-329 fixtures observed across days +2..+6 — none zero in current cache. BTTS regression confirmed fixed: 19 picks across top_predictions[*].market_type='HT BTTS' with both Yes/No and many unique confidences. WhatsApp endpoints (subscribe/unsubscribe/admin-subscribers/admin-broadcast) all healthy with proper 400/401/200 RBAC. Frontend /halftime: panel, ht-betslip-week-strip with exactly 7 day pills, ht-whatsapp-optin all visible after login; day pill states verified for real-picks AND 'Awaiting fixtures' branches. The 'Compile pending' branch did not surface in live cache today but the code path exists in HalftimeBetslipPanel.js line ~291.",
+  "rca of the issue": "n/a — no bugs found this iteration. The originally reported 'bunch of 0 picks' on the week strip is resolved because the day pill now distinguishes predictions_available vs fixtures_scheduled and shows 'Awaiting fixtures — N scheduled' (instead of a confusing '0 picks') for days the precompile cron has not yet reached."
+}

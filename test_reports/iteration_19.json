@@ -1,0 +1,62 @@
+{
+  "summary": "Iter 131 frontend regression sweep (TopNav restructure + AccountPage 4-tab layout). Playwright clicked through all new selectors: 3 primary nav pills (Live/Halftime/Daily Slips), Performance dropdown (History + Accuracy), Explore dropdown (Tournaments + My Teams + Search), avatar menu (Account/Earnings/Betslips/Logout), all 4 account tabs (Profile/Betway/Notifications/System), profile shortcut cards, diagnostic collapse, Daily Slips and Earnings regression pages. 21/23 clicks routed correctly. Logout clears token successfully.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "AccountPage / Tabs",
+        "issue": "Clicking the Profile tab does NOT write ?tab=profile to the URL — it strips the query string entirely. Other tabs (betway/notifications/system) correctly write ?tab=<value>. This breaks the spec line: 'The current tab is reflected in the ?tab= query string.' Deep-linking to /account?tab=profile works on initial load, but switching away to Betway and back to Profile loses the query param, so a refresh after that lands on profile by default but the URL is just /account.",
+        "selector": "[data-testid=account-tab-profile]",
+        "priority": "LOW"
+      },
+      {
+        "component": "TopNav (anonymous)",
+        "issue": "Anonymous user (no ndaku_token) visiting /live or / does NOT see the TopNav with [data-testid=nav-login-btn] — they are routed to the LandingPage which renders its own header with a 'Log in' link. The TopNav nav-login-btn code path appears unreachable for unauthenticated users. Functionally login is still reachable via the landing header, but the spec'd 'avatar menu is replaced with a Login button' selector never appears.",
+        "selector": "[data-testid=nav-login-btn]",
+        "priority": "LOW"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {
+        "screen": "HomePage (logged-in) — WeekendBigSlate",
+        "issues": [
+          "React hydration warning in console: <button data-testid=weekend-pick-...> contains a nested <button data-testid=follow-team-...> (FollowTeamButton). Nested interactive buttons are invalid HTML and cause hydration errors. Not from this iteration but surfaced during testing."
+        ]
+      },
+      {
+        "screen": "AccuracyPage",
+        "issues": [
+          "Console warning: 'Each child in a list should have a unique key prop' on AccuracyPage render. Missing key on a list. Not from this iteration."
+        ]
+      }
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "AccountPage: make Profile tab also write ?tab=profile to URL so deep-link/refresh state is symmetric across all 4 tabs (or document that default tab is stripped).",
+    "(Optional) Decide whether the TopNav anonymous Login button is dead code — if anonymous users always land on LandingPage, the Link to /auth + nav-login-btn branch in TopNav.js (lines ~244-253) is unreachable and could be removed.",
+    "(Pre-existing, low-priority) Fix nested-button hydration warning by replacing the outer WeekendBigSlate <button> with a div + role=button, OR remove the inner FollowTeamButton button (use a span+onClick).",
+    "(Pre-existing) Add missing key prop in AccuracyPage list render."
+  ],
+  "critical_code_review_comments": [
+    "TopNav.js is 308 lines with 3 sub-components (NavPill, GroupDropdown, AccountMenu) — borderline-OK but extractable for re-use.",
+    "TopNav.js line 158: headerQuery is read with searchParams.get('q') but SearchBar's parent wrapper uses key={`hdr-${headerQuery}`} which will full-remount the search input every time the q param changes — costs focus state on every keystroke if the user is typing.",
+    "TopNav.js line 73: `t(l.labelKey)` is called even when labelKey is undefined for the Search entry (uses fallbackLabel). The ternary at line 73 handles it but the logic `l.labelKey ? t(l.labelKey) : l.label || l.fallbackLabel` is duplicated 3x in the file — extract a helper.",
+    "AccountPage profile-tab default omits ?tab from URL — inconsistent with other tabs. Likely uses setSearchParams({}) for default; fix by always setting ?tab=<value>."
+  ],
+  "updated_files": [],
+  "success_rate": {
+    "backend": "n/a (skipped per request)",
+    "frontend": "91% (21/23 click-paths verified, 2 minor URL/route inconsistencies)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 — used successfully",
+  "seed_data_creation": "none",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "TopNav data-testids verified working: home-logo-link, live-nav-btn, halftime-nav-btn, nav-betslips-btn, nav-performance-trigger, history-nav-btn, accuracy-nav-btn, nav-explore-trigger, tournaments-nav-btn, my-teams-nav-btn, explore-search-btn, account-menu-trigger, account-menu-account, account-menu-earnings, account-menu-betslips, account-menu-logout. AccountPage tabs: account-tab-{profile,betway,notifications,system} all switch content; only profile fails to write ?tab=profile to URL. Diagnostic collapse uses data-testid diagnostic-collapse-toggle (the CollapsibleCard appends '-toggle' to the prefix). Quick stat tile labels render UPPERCASE (Total Parlays, Placed, Pending, Failed). Anonymous user visiting / or /live is routed to LandingPage, not TopNav — so nav-login-btn appears to be unreachable.",
+  "rca_of_the_issue": "Profile-tab URL inconsistency RCA: in AccountPage the activeTab setter likely does setSearchParams(value === 'profile' ? {} : { tab: value }), treating profile as default and stripping the query string. Fix: always call setSearchParams({ tab: value }). The anonymous-TopNav issue is route-gating: unauthenticated users are short-circuited to LandingPage before TopNav mounts."
+}

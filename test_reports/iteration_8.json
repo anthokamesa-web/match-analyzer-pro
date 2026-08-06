@@ -1,0 +1,37 @@
+{
+  "summary": "Full regression of /api/admin/health + /admin/health page (Iteration 8). All 13 backend pytest cases and all 5 frontend Playwright cases passed against the public REACT_APP_BACKEND_URL. Auth gating (401/403/200), full payload shape, 6 cron jobs, ADMIN_EMAILS auto-promote, and watchdog_history persistence all verified end-to-end.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_admin_health.py",
+    "/app/test_reports/pytest/iteration8_admin_health.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "AdminHealthPage.js useEffect deps include `fetchHealth` which itself depends on `token` — interval is correctly recreated when token changes. Fine as-is.",
+    "_prediction_cache_summary loads ALL prediction_cache rows into memory (find({}).to_list(None)). On large datasets this could be expensive; consider .limit(50) for the rows[] payload (counts are already aggregated separately).",
+    "watchdog_24h_history uses int(time.time()) - 24*3600 cutoff but bucket boundaries are wall-clock hour-aligned (now.replace(minute=0,...)) — minor timezone/edge-of-hour drift; acceptable for a dashboard.",
+    "admin_routes.py imports from auto_repair, cron_jobs, betway_availability inside the request handler — keeps module load order safe but adds tiny per-request overhead. Acceptable.",
+    "ADMIN_EMAILS env has no validation; an invalid email won't throw — it just won't match. Document this in README."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_admin_health.py (new)"
+  ],
+  "success_rate": {
+    "backend": "100% (13/13)",
+    "frontend": "100% (5/5)"
+  },
+  "test_credentials": "Admin: admin@ndakubet.com / adminpass123 (is_admin=true via ADMIN_EMAILS auto-promote). Non-admin: testuser1@ndakubet.com / strongpass123. localStorage token key used by frontend is `ndaku_token`.",
+  "seed_data_creation": "Test inserted+removed one synthetic watchdog_history doc with marker `TEST_kind_*` and total_actions=3 inside test_inserted_history_reflected_in_payload to verify the 24h heal-actions aggregation; cleaned up at end of test.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend route mounted at /api/admin/health (api_router.include_router(build_admin_router(db)) in server.py). Frontend reads token from localStorage key `ndaku_token` (NOT `token` or `access_token`). To test /admin/health via Playwright, login through /api/auth/login then write the access_token into localStorage under `ndaku_token` and navigate. Watchdog only persists ticks when total_actions>0 — empty heal_history_24h.tick_count is normal/expected on a healthy system; the chart shows the healthy empty-state.",
+  "rca of the issue": "N/A — feature implementation is correct end-to-end."
+}

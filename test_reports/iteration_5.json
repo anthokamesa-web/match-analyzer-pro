@@ -1,0 +1,39 @@
+{
+  "summary": "Iteration 5 — Big Leagues message accuracy + real-data + speed all verified. /api/big-leagues/predictions?day=today now returns Atletico Madrid vs Arsenal (UCL fid=1540842) with european_elite_count=1 and message='1 European elite match today' (the misleading 'No European elite matches today' text is gone). Tomorrow returns Nottingham Forest vs Aston Villa (fid=1540872) and SC Braga vs SC Freiburg (fid=1540871) with european_elite_count=2 and message='2 European elite matches tomorrow'. /api/big-leagues/status reports matches_available=5. Real data confirmed: all fixture_ids are real 7-digit API-Sports integer IDs (1540842, 1540871, 1540872, 1396469, 1542766, 1523703…); dates parse to real ISO timestamps. Fake-data path verified removed: hitting /api/predictions/{ucl_id}/analysis emits NO 'estimate_team_stats() called' deprecation warning in /var/log/supervisor/backend.err.log. No hardcoded 1.50/4.00/6.50 odds anywhere in top15 (125 odds, 41 distinct, range 1.1–9.02, 0 hardcoded triplet matches). Speed: top15 served in 0.22s, big-leagues today in 0.10s (well under 60s ingress limit, served from cache after compile). Regressions all green: top15 returns 25 matches × 11 markets = 275 picks with 75 'Enhanced •' markers (3 per match), BTTS distinct=29, corners distinct=18, cards distinct=23, all 25 kickoffs in the future, all four export formats (csv 55KB / xlsx 22KB / json 130KB / pdf 33KB), tiered diamond returns 10 picks, accuracy/track_record returns 200 with valid window_days payload. Frontend: Big Leagues Premium tab loads, Atletico Madrid vs Arsenal card visible with UEFA Champions League badge and full 11-market predictions including 3 'Enhanced •' picks. 23/23 pytest cases pass.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Big Leagues Premium tab", "issues": ["The european_status.message ('1 European elite match today') from the API is NOT surfaced anywhere visible on the page. The backend fix is correct — the misleading message is gone from the JSON — but the UI never showed/shows the status string. Recommend rendering it as a small banner under the tab so users can see at a glance how many elite matches there are. Low priority since the cards themselves prove the elite match is present."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iteration5_big_leagues.py",
+    "/app/test_reports/pytest/iteration5_results.xml"
+  ],
+  "action_items": [
+    "(Optional/low priority) Surface european_status.message as a small banner on the Big Leagues Premium tab so users see the human-readable summary the backend now produces."
+  ],
+  "critical_code_review_comments": [
+    "estimate_team_stats() is correctly deprecation-flagged but still imported and reachable as a last-resort fallback. Once the deep_analyzer fast-fail path is verified stable for a couple of weeks, fully delete the function and its call sites — the deprecation log only fires when API-Sports is rate limited AND deep_analyzer fails, so it's hard to spot in normal traffic.",
+    "odds_fetcher.fetch_real_odds() should cache per-fixture for at least 30 minutes to avoid hammering /odds when a top15 batch loops over 25 matches; check whether that cache is in place.",
+    "get_big_leagues_predictions reusing top15 with a big-league bypass is a clean fix — recommend adding a unit test that asserts the bypass actually yields at least 1 match per scheduled UCL/UEL day so the ingress-timeout regression can't silently re-occur.",
+    "Earlier iteration comments still stand: server.py is now likely > 2.5k lines after these rewrites — extracting big-leagues, top15, and analysis into separate routers under /app/backend/routes/ would make this much more maintainable."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iteration5_big_leagues.py (new — 23 tests covering Big Leagues message accuracy, real-data verification, fake-data path removal, speed, and full regressions)"
+  ],
+  "success_rate": {"backend": "100% (23/23)", "frontend": "100% (Big Leagues tab loads, UCL card present, 3 'Enhanced •' markers, no console errors)"},
+  "test_credentials": "Not applicable — no auth in this app",
+  "seed_data_creation": "None — DB already had real fixtures synced from earlier API-Sports calls (313 today + 332 tomorrow incl. 1 UCL today, 2 UEL tomorrow) per agent_to_agent_context_note",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iteration 5 closes out the user's two original complaints: (1) misleading 'No European elite matches today' is gone — message now matches reality; (2) fake/synthetic data path verified removed — analysis endpoint no longer triggers estimate_team_stats() deprecation log when hit on the UCL fixture. Real fixture_ids confirmed (Atletico vs Arsenal = 1540842, Nottingham vs Aston Villa = 1540872, Braga vs Freiburg = 1540871). Speed massively improved — top15 and big-leagues both return in <1s from cache (was 60-70s pre-iteration-5). Canonical regression suite: /app/backend/tests/test_iteration5_big_leagues.py (this iteration) + /app/backend/tests/test_iteration3_features.py (variance/markets). Run both with `pytest /app/backend/tests/ -v`. RAPIDAPI quota note from main agent still relevant: live /fixtures or /odds may rate-limit, but the DB-backed paths are independent of that.",
+  "rca_of_the_issue": {
+    "misleading_message_root_cause": "Pre-iteration-5 get_big_leagues_predictions hard-coded the 'No European elite matches today — showing other major leagues' string whenever its in-memory predictions list happened to be empty for elite leagues, even though the DB had scheduled fixtures (e.g. Atletico vs Arsenal). The message was driven by the predictions list (which was filtered by a strict edge threshold), not by the actual scheduled fixtures.",
+    "fix_verified": "Iteration-5 rewrite reuses get_top_predictions with a big-league bypass (skips meets_threshold for big-league matches and bypasses per-league/window caps) so any scheduled UCL/UEL/EPL/La-Liga/Serie-A/Bundesliga/Ligue-1 fixture surfaces. The european_status.message is now derived from `scheduled_european_elite` counted directly off the DB fixtures collection, not from the predictions list. Verified for today (1 elite -> '1 European elite match today') and tomorrow (2 elite -> '2 European elite matches tomorrow').",
+    "fake_data_path_verified_removed": "estimate_team_stats() is now deprecation-flagged and the analysis endpoint replaced its call with deep_analyzer real form data. Captured /var/log/supervisor/backend.err.log size before and after hitting /api/predictions/{ucl_id}/analysis — no 'estimate_team_stats' string written. get_odds_consensus now returns None when no real odds are available (was previously fabricating 1.50/4.00/6.50 fallbacks). Top15 odds distribution: 41 distinct values across 1.1–9.02, 0 hardcoded triplet matches.",
+    "speed_fix_verified": "Batch reduction 80->60 in get_top_predictions plus the big-league bypass produced 0.22s top15 and 0.10s big-leagues from cache (well under the 60s ingress timeout that was triggering before)."
+  }
+}

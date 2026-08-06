@@ -1,0 +1,50 @@
+{
+  "summary": "Iter 134 retest — context-nudge wiring through top15. ALL 16 pytest checks pass (100%). Manual audit confirms 95/147 markets in /api/predictions/top15?day=tomorrow now carry [↑↓Xpp ctx-nudge (signal)] tags across 21 predictions including Aston Villa vs Liverpool, OH Leuven vs Antwerp, Pachuca vs Pumas, Rizespor vs Beşiktaş, Saint Etienne vs Rodez. The previous-iteration finding (0/147 nudged) is fully resolved by the helper refactor that now handles both Pydantic and dict markets and is wired inline before `top_markets = markets[:14]` in get_top_predictions. Bounds (±6pp), non-nudgeable markets (Correct Score / Cards), confidence range [1,99], and the 21 'ctx-nudge: N/M markets nudged' INFO log lines all verified. Aiscore provider returns the full schema for Real Madrid in La Liga via API-Sports /standings primary path, and the result persists to db.aiscore_cache. Fixed one regression encountered during retest: /api/halftime/{id} was returning 500 (MongoDB ObjectId leaked into the response after insert_one mutated the dict).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "/api/halftime/{match_id}",
+        "issue": "FIXED in this iteration. Pre-match path called db.halftime_predictions.insert_one(ht_dict) which mutates ht_dict by adding ObjectId('_id'), and the same dict was returned by the endpoint — FastAPI couldn't serialize the ObjectId and raised 500. Patched server.py L3360 to ht_dict.pop('_id', None) after insert. Verified curl /api/halftime/1528430 now returns 200."
+      },
+      {
+        "endpoint": "/api/predictions/{match_id}",
+        "issue": "Endpoint accepts the numeric API-Sports fixture_id but NOT the internal UUID stored at match.id. Not a bug per se, but worth documenting because the prediction payload exposes both ids and the UUID one returns 404. Test now uses fixture_id."
+      },
+      {
+        "endpoint": "team_statistics module",
+        "issue": "Still emits misleading WARN 'API request failed: 200' for empty-payload teams — carries over from iteration_20 as a non-blocking nit."
+      }
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter134_context_nudges.py",
+    "/app/test_reports/pytest/iter134_retest_results.xml"
+  ],
+  "action_items": [
+    "Self-verify the halftime fix (server.py L3360 ht_dict.pop('_id', None)) — done by the testing agent but main agent should keep an eye on any other `await db.X.insert_one(dict)` sites in server.py that subsequently return `dict` directly (grep shows a handful — e.g. predictions_collection inserts often pass through the same pattern; recommend a pre-commit guard or a small util `insert_and_strip_id`).",
+    "(carry-over from iter 20) Consider serving stale-but-valid top15 cache when 'no upcoming fixtures for today' coincides with a refresh — currently top15?day=today serves [] for hours after the last match kicks off.",
+    "(carry-over) team_statistics WARN log noise: 'API request failed: 200' → demote to DEBUG or rephrase."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 5602 lines — well past the 700-line guideline. Recommend a routes/ split (predictions.py, halftime.py, big_leagues.py, account.py, admin.py) when bandwidth allows.",
+    "Multiple places follow the `await collection.insert_one(some_dict)` then `return some_dict` antipattern that just bit /api/halftime — audit and either (a) always pop _id after insert, (b) construct a separate return payload, or (c) use a tiny helper `async def insert_clean(coll, doc): r = await coll.insert_one(doc); doc.pop('_id', None); return r`.",
+    "context_nudges.compute_market_nudge wiring is now exercised through three call-sites in server.py — extracting `_apply_context_nudges_to_markets` to a helper module (or at least adding a unit test that asserts each call-site reaches the helper) would prevent regressions like the one that motivated this iteration.",
+    "/api/predictions/{id} accepts only the numeric fixture_id, while the prediction payload exposes both match.id (UUID) and match.fixture_id (int). Decide on one canonical identifier and document, or extend the route to accept both."
+  ],
+  "updated_files": [
+    "/app/backend/server.py",
+    "/app/backend/tests/test_iter134_context_nudges.py"
+  ],
+  "success_rate": {
+    "backend": "100% (16/16 pytest passed). Audit: 95/147 = 64.6% markets nudged (>50% spec requirement), max nudge = 6.0pp (cap respected), Correct Score / Cards never nudged, 21 'ctx-nudge: N/M markets nudged' INFO lines confirmed.",
+    "frontend": "n/a (backend-only)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (used by test_daily_slip)",
+  "seed_data_creation": "none",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "test_iter134_context_nudges.py is the canonical suite for this feature. The refreshed_top15 session-scoped fixture now queries /api/predictions/top15?day=tomorrow first (cached) and only triggers a refresh + poll when the cache is empty — keeps the full suite under 3s most of the time. Audit script (kept in this report's RCA below) can be re-run on demand to spot-check nudge surface area in production.",
+  "rca_of_the_issue": "Previous iteration (iter 20) correctly identified that nudges weren't surfacing in top15 even though _apply_context_nudges_to_prediction was wired at server.py L900 and L1492. Root cause: top15 builds markets through a THIRD inline path inside get_top_predictions (~L2249) that constructs market dicts on the fly and never went through the Pydantic-only helper. Main agent refactored the helper into _apply_context_nudges_to_markets which accepts both Pydantic Market objects and plain dicts, then called it inline before `top_markets = markets[:14]`. Verification: curl /api/predictions/top15?day=tomorrow → 21 predictions, 147 market blocks, 95 of them carry the [↑↓Xpp ctx-nudge (signal)] tag, all bounded ≤6pp, Correct Score & Cards never nudged, 21 'ctx-nudge: N/M markets nudged' INFO log lines present. Secondary regression discovered during retest: /api/halftime/{id} returning 500 due to ObjectId leak from insert_one — fixed in-line with ht_dict.pop('_id', None)."
+}

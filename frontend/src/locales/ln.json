@@ -1,0 +1,111 @@
+{
+  "common": {
+    "login": "Kokota",
+    "logout": "Kobima",
+    "register": "Komikoma",
+    "getStarted": "Kobanda",
+    "createAccount": "Fungola kɔnti na yo ya ofele",
+    "iHaveAccount": "Nazali na kɔnti",
+    "save": "Kobomba",
+    "cancel": "Kotika",
+    "delete": "Kolongola",
+    "loading": "Ezali kokɔta…",
+    "refresh": "Kosikola",
+    "tryAgain": "Meka lisusu",
+    "search": "Koluka…",
+    "open": "Kofungola",
+    "close": "Kokanga",
+    "comingSoon": "Ekoya noki",
+    "live": "Direct",
+    "today": "Lelo",
+    "tomorrow": "Lobi",
+    "free": "Ya ofele, karte te",
+    "cancelAnytime": "Tika ntango nyonso",
+    "responsibleGambling": "18+, beta na mayele"
+  },
+  "nav": {
+    "live": "Sik'oyo",
+    "halftime": "Mi-temps",
+    "tournaments": "Ba Compétitions",
+    "myTeams": "Ba Équipes na ngai",
+    "history": "Lisolo",
+    "accuracy": "Bosikisiki",
+    "placeBestParlay": "Tia Parlay malamu",
+    "dailySlips": "Ba Slips ya mokolo"
+  },
+  "auth": {
+    "welcomeBack": "Boyei malamu.",
+    "createAnAccount": "Fungola kɔnti.",
+    "secureSignIn": "Kokota ya libateli",
+    "subtitleLogin": "Kotia ba paris automatique esɛngaka kɔnti NDAKUBET oyo e vérifier.",
+    "subtitleRegister": "Kota na NDAKUBET mpo na kozwa slate mobimba, ba slips ya mokolo, ná ba signaux ya direct.",
+    "email": "Email",
+    "password": "Mot de passe",
+    "loginCta": "Kokota",
+    "registerCta": "Fungola kɔnti",
+    "passwordMin": "Mot de passe esɛngaka ba caractères 10 au moins, na lettre mpe chiffre",
+    "authFailed": "Kokota ekɔtaki te",
+    "welcomeToast": "Boyei malamu",
+    "accountCreatedToast": "Kɔnti efungwami",
+    "rememberMe": "Kobosana ngai te",
+    "backToPredictions": "← Zonga na ba prédictions"
+  },
+  "landing": {
+    "eyebrow": "Intelligence ya football, makelele te",
+    "headlinePart1": "Beta na modèle oyo",
+    "headlineHighlight": "emiteyelaka yango moko",
+    "headlinePart2": "na match nyonso.",
+    "subhead": "NDAKUBET e sangisaka maths ya ELO + bivariate-Poisson na ba signaux ya direct ná couche ya calibration oyo emiteyelaka yango moko. Marché nyonso ezali na Score ya Confiance 1-5★ mpo oyeba ba picks nini modèle emonisaki solo, kaka e prédire te.",
+    "samplePick": "Exemple ya pick",
+    "membersAreaTitle": "Nionso kati ya espace ya ba membres.",
+    "membersAreaSubtitle": "Mur ya kofuta te — kɔnti na yo ya ofele efungolaka pile mobimba ntango okangami.",
+    "features": {
+      "trust": "Ba Scores ya Confiance 1-5★",
+      "trustDesc": "Pick nyonso ezali na minzoto oyo ewutaki na ba données ya calibration ya mikolo 30.",
+      "live": "Ba signaux ya direct",
+      "liveDesc": "Momentum, pression, ba attaques ya danger, probabilité ya but oyo elandi — e rafraîchir na ba secondes 30.",
+      "weekend": "Slate monene ya weekend",
+      "weekendDesc": "Ba picks 4-5★ ya ba ligues ya nkembo ya samedi + dimanche.",
+      "selfLearning": "Calibration oyo emiteyelaka yango moko",
+      "selfLearningDesc": "Match nyonso oyo esili e retuner ba règles ya shrink ya marché — bosikisiki e matisaka.",
+      "slips": "Ba betslips ya mokolo",
+      "slipsDesc": "Ba accumulateurs ya ntɔngɔ + mpokwa oyo etongami na ba legs ya confiance makasi.",
+      "betway": "Routing Betway ya clic moko",
+      "betwayDesc": "Tia slip na Betway directement banda carte — ko copier-coller te."
+    },
+    "ctaTitle": "Ozali pene omona slate?",
+    "ctaSubtitle": "Mikoma ofele na kati ya ba secondes 30 te. Totɛkaka ba données na yo te."
+  },
+  "predictions": {
+    "topPicks": "Ba picks ya likoló",
+    "loaded": "Ba prédictions ekɔtami",
+    "avgConfidence": "Confiance moyenne",
+    "highConfidencePicks": "Ba picks ya confiance makasi",
+    "weekendBigSlate": "Slate monene ya weekend oyo",
+    "weekendEyebrow": "Sam – Dim · ba picks 4-5★",
+    "nowPlaying": "Ezali kokima lelo",
+    "nowPlayingEyebrow": "Direct · esondaka na ba secondes 60",
+    "noLive": "Match ya direct ezali te sikoyo",
+    "watchLive": "Talá direct",
+    "betLive": "Beta direct"
+  },
+  "language": {
+    "label": "Lokótá",
+    "english": "Lingɛlɛ́sa",
+    "french": "Falansé",
+    "spanish": "Espaniola",
+    "lingala": "Lingála"
+  },
+  "footer": {
+    "tagline": "Intelligence AI ya football — beta na modèle oyo emiteyelaka yango moko na match nyonso.",
+    "rights": "Ba droits nyonso ebombami.",
+    "responsible": "Beta na mayele ntango nyonso. NDAKUBET ezali kaka makambo te ná etielaka ba paris te na kombo na yo soki ondimi te polele.",
+    "links": {
+      "predictions": "Ba Prédictions",
+      "tournaments": "Ba Compétitions",
+      "history": "Lisolo",
+      "accuracy": "Bosikisiki",
+      "account": "Kɔnti"
+    }
+  }
+}

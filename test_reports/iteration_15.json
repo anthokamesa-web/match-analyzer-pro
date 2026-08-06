@@ -1,0 +1,46 @@
+{
+  "summary": "Full E2E review of Iter 111/112/113/113b fixes. 8/8 backend pytest passed in 2.03s + cold-boot simulation passed (0.007s ready, 0.54s login during background sync) + 4/4 frontend Playwright flows passed (fresh login, stale-token recovery, persistence after sessionStorage clear, /account/betslips page). All acceptance criteria for the four iterations are met end-to-end.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetslipsPage", "issue": "React 'Encountered two children with the same key' warning fired 4x while rendering Daily Curated Slips list (does not break UI, but indicates a non-unique key prop on slip/leg list rows).", "selector": "/account/betslips list items", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "/account/betslips → Today → 'Monday, May 11 · Tonight's Bonus Slip' (evening)", "issues": ["Shows '0 legs · avg —% · combined @1.00' and body 'No legs available for this slip.' at the time of test (~16:12 UTC). Per Iter 111 changelog the 16:00 UTC evening cron rebuilds zero-leg slips, but currently the user-facing card explicitly advertises a 0-leg slip which is confusing. Consider hiding the evening card until the cron has populated >=1 leg, or showing a 'building tonight's slip…' placeholder instead of '0 legs' + auto-curated badge."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter113_e2e_review.py",
+    "/app/test_reports/pytest/iteration_15_e2e.xml"
+  ],
+  "action_items": [
+    "Investigate React duplicate-key warning on /account/betslips list rendering (LOW priority — does not affect functionality)",
+    "Decide UX policy for evening slip card while it has 0 legs before the 16:00 UTC cron tick — either hide the card or replace the '0 legs' wording with a building/pending state"
+  ],
+  "critical_code_review_comments": [
+    "JWT_EXPIRE_MINUTES — verified backend/.env has 43200, auth.py default is 43200, and tokens issued by /api/auth/login decode to exp - iat ≈ 30.0 days. ✓",
+    "slip_market_priority.build_priority_table(db) returns a non-empty dict against the live DB (db.market_calibration has data). Every leg returned by /api/account/daily-slip/today carries league_edge, league_samples, score_shift, selection_score, AND at least one leg has nonzero score_shift — confirms the calibration table is actively reordering picks (not just attached as metadata). ✓",
+    "AuthContext._stripAuth — verified end-to-end: POST /api/auth/login fired with Authorization=<MISSING> even when localStorage.ndaku_token='bad.jwt.token' was pre-injected. Login still succeeded (200), token replaced, navigated to /account. ✓",
+    "refreshMe-retry + 30-day JWT — sessionStorage.clear() followed by hard navigation to /account did NOT bounce the user to /auth and the token survived. Persistence works as designed by Iter 113. ✓",
+    "Non-blocking cold boot (Iter 112) — after hiding all 330 'today'/'tomorrow' matches and `sudo supervisorctl restart backend`, GET /api/ returned 200 in 0.0074s and POST /api/auth/login completed in 0.54s while the background fixtures sync was running. Massive improvement from the prior 53s blocking boot. ✓",
+    "Daily slip endpoint perf — /api/account/daily-slip/today returned 200 in ~0.3-0.5s consistently; /api/account/daily-slip/history?days=7 returned 200 well under 15s. Both Iter 111 budgets are holding under preview load. ✓",
+    "Minor: /account/betslips emits 4x duplicate-key warnings (React). Likely the same slip id used as key for both morning + evening cards of the same date, or leg-level rows missing a stable key. Recommend using composite key like `${slip_id}-${variant}` or `${date}-${slot}` for the outer list and a unique identifier per leg row."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter113_e2e_review.py"
+  ],
+  "success_rate": {
+    "backend": "100% (8/8 pytest passed + cold-boot simulation passed)",
+    "frontend": "100% (4/4 critical login/persistence/betslips flows passed)"
+  },
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "None. The cold-boot test temporarily renamed match_day=today/tomorrow → _today_bak/_tomorrow_bak on 330 docs and restored them in the same script's finally block. Confirmed restored count == 330.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 111+112+113+113b are now fully verified end-to-end against the preview backend. Reusable regression: `pytest /app/backend/tests/test_iter113_e2e_review.py` (8 tests, ~2s, includes JWT decode + market-priority telemetry + perf budgets). Cold-boot simulation script is /tmp/coldboot_test.py — copy to a persistent path if you want to keep it. The two minor UX items (React duplicate-key warning + '0 legs' evening slip card before cron) are not regressions of these iterations; consider them future polish.",
+  "rca of the issue": "N/A — all fixes verified working. No new bugs discovered during this review pass."
+}

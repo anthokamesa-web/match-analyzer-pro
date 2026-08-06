@@ -1,0 +1,34 @@
+{
+  "summary": "Iter 145z full-stack validation of new POST /api/whatsapp/status endpoint + WhatsAppOptIn status badge UX + iter-31 regression. 11/11 backend pytest cases pass. Frontend smoke (login as testuser1 → /halftime → opt-in widget) passes all 4 transitions: no remembered phone → no status badge, Check → 'Not subscribed yet', Subscribe → 'Subscribed · daily-25 active' + 'Joined just now', Unsubscribe → 'Opted out · subscribe to re-enable'. Twilio sandbox actually delivered to the broadcast-flow test phone — last_broadcast_at was stamped to an ISO timestamp by whatsapp_broadcast.broadcast_halftime_slate's update_one as expected. Both test subscribers (+254700099912, +254700099913) cleaned to active:false.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter145z_whatsapp_status.py",
+    "/app/test_reports/pytest/iter145z_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "server.py:2397-2431 whatsapp_status — clean implementation, properly excludes _id, validates E.164 via shared is_e164, and returns a stable shape for both missing and existing docs. Good. Minor: response model could be a Pydantic BaseModel for OpenAPI docs (currently dict-shaped).",
+    "HalftimeBetslipPanel.js:54-235 WhatsAppOptIn — onChange clears status (line 165: setStatus(null)) which means typing one char into the input AFTER a check makes the status badge disappear until the user clicks Check again. Acceptable UX but worth flagging — a stale status badge for a different phone would be misleading, so this is actually correct behaviour.",
+    "HalftimeBetslipPanel.js:76-79 — auto-check effect runs once with empty dep array. If user clears localStorage from another tab the panel won't re-probe; minor edge case, low priority.",
+    "whatsapp_broadcast.py:171-173 — last_broadcast_at update is awaited inside the per-recipient loop sequentially; for hundreds of subscribers this serializes the DB writes after each Twilio call. Could be a bulk_write at the end but Twilio rate limits dominate so the current code is fine.",
+    "Carry-over: server.py still >6500 lines; the new /whatsapp/* endpoints live inline next to halftime betslip routes. Consider extracting a whatsapp_router.py + halftime_router.py module to reduce server.py size."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter145z_whatsapp_status.py (new, 11 cases — status validation, subscribe/unsubscribe/status flow, broadcast stamping, iter-31 regression)"
+  ],
+  "success_rate": {"backend": "100% (11/11)", "frontend": "100% (4/4 transitions)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 + testuser1@ndakubet.com / strongpass123 — both verified via /api/auth/login.",
+  "seed_data_creation": "Test subscribers +254700099912 (flow + broadcast test) and +254700099913 (frontend smoke) — both left in active:false state after teardown (subscribed=True, active=False so the next test run can reuse the docs). +254700099991 used in regression subscribe-good-phone test was also unsubscribed.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 145z verified end-to-end: (1) POST /api/whatsapp/status — bad phone returns 400 with detail starting 'Phone must be in E.164 format', unknown E.164 returns 200 with {phone,subscribed:false,active:false,subscribed_at:null,last_broadcast_at:null}. (2) Full subscribe→status→unsubscribe→status→re-sub→status flow returns correct {subscribed,active,subscribed_at,last_broadcast_at} transitions; subscribed stays True after unsubscribe, only active flips. (3) After /api/admin/whatsapp/broadcast (admin token), status for the active subscriber returns last_broadcast_at as a real ISO timestamp (Twilio sandbox actually delivered — observed 2026-05-20T19:42:29.211179+00:00 for +254700099912). (4) Frontend /halftime WhatsAppOptIn: no remembered phone → no [data-testid='ht-whatsapp-status']; after typing +254xxx + Check the status appears 'Not subscribed yet'; Subscribe flips to 'Subscribed · daily-25 active · Joined just now'; Unsubscribe flips to 'Opted out · subscribe to re-enable'. localStorage('ndaku_whatsapp_phone') is set on successful subscribe (verified in source). (5) Iter-31 regression all green: /api/whatsapp/subscribe (400 bad / 200 good), /api/admin/whatsapp/subscribers (401 anon / 403 user / 200 admin), /api/admin/whatsapp/broadcast (401 anon / 403 user), /api/admin/fixtures/refresh-today (401/403 matrix), /api/halftime-betslip/today, /api/halftime-betslip/week?days=7. Login form on /halftime defaults to the Sign-up tab — testers must click the 'Log in' pill before submitting credentials, otherwise the create-account path 400's on an existing email.",
+  "rca of the issue": "Feature add, no bug. Implementation is correct on both sides — backend status endpoint returns a sane null-default doc for unknown phones (no 404), broadcast loop stamps every successful recipient via update_one before returning, and the frontend correctly persists the phone to localStorage on subscribe + auto-probes status on mount when present. Broadcast E2E confirmed Twilio sandbox is wired up and stamping works in production (not just contractually)."
+}

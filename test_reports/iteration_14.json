@@ -1,0 +1,25 @@
+{
+  "summary": "Iter 76 — Trust Score 1-5 stars badge end-to-end verification. Backend regression: 5/5 pytest passing (top15?day=tomorrow returns trust_score 1-5 + trust_components dict on every market; /predictions/{id} carries trust_score on detail markets; /accuracy/loss_insights returns axis_1_shrink_rules + axis_1_shrink_rules_league arrays). Frontend Playwright: HomePage Tomorrow tab loads 28 match cards with 224 [data-testid^='trust-score-{fid}-{idx}'] badges. Tooltip on first badge: '3/5 Trust — League 68.1% (n=226) · Bucket gap 11.7pp (n=30) · Sample weight 0.87'. Visual amber/gold filled stars + dim outline confirmed (3 filled of 5 total). MatchDetailsPage (/match/1542391) renders 8 prediction-card-{n} with all 8 [data-testid^='md-trust-score-'] badges and identical tooltip. Zero JS pageerrors, zero error overlays. Component gracefully no-ops when score is missing (returns null). Acceptance fully met.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter76_trust_score.py",
+    "/app/test_reports/pytest/iteration14_trust.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "trust_score.py: Default behavior when no league/bucket calibration data exists returns league_norm=0.5, bucket_norm=0.5 → effective neutral 3-star. This is documented intent ('brand-new league/market doesn't appear untrusted') but means any market without sample data will show 3 stars even if the model is genuinely unproven. Consider exposing a 'data_coverage' flag in trust_components so the UI can render a subtle '~' or '?' overlay when the score is purely structural rather than calibrated. Low priority.",
+    "TrustStars.js: Returns null for score < 1 OR non-number — good defensive coding, prevents card crashes. Verified — predictions without trust_score do not throw. ✓",
+    "HomePage.js line 667-672 + MatchDetailsPage.js line 200-205: trust badge correctly placed inside the market_type label row, uses size='xs' on home and size='sm' on details — appropriate visual hierarchy.",
+    "Backend cache-served trust attach (server.py 1545-1554) and fresh-compute path (2471-2479) both call attach_trust_scores(pred, league_name) — verified both paths produce trust_score on every market via top15 (cache) and after fresh fetches.",
+    "loss_analyzer.py line 211 per-(market, league) shrink rules: axis_1_shrink_rules_league array confirmed populated and serializable — endpoint returns 200, no exceptions during scan."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter76_trust_score.py"],
+  "success_rate": {"backend": "100% (5/5 passed)", "frontend": "100% (224 home badges + 8 detail badges rendered, tooltips + filled-star count visually correct)"},
+  "test_credentials": "Auth not required for these flows. Used anonymous GET on /api/predictions/top15, /api/predictions/{id}, /api/accuracy/loss_insights.",
+  "seed_data_creation": "None — relied on existing tomorrow fixtures (200 fixtures · 28 with predictions per the home Week-at-a-glance summary).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Trust Score (Iter 76) wired end-to-end and verified. Test file /app/backend/tests/test_iter76_trust_score.py is standalone (no fixtures shared, no auth needed) and should be re-run as a regression after any future edits to trust_score.py, attach_trust_scores call sites in server.py, or loss_analyzer.py shrink-rule logic. Frontend selectors to reuse: [data-testid^='trust-score-'] for HomePage and [data-testid^='md-trust-score-'] for MatchDetailsPage. Tomorrow tab on home was used because today (May 6) had 0 fixtures with predictions ready in this snapshot; tomorrow had 28 cards x 8 markets = 224 trust badges.",
+  "rca of the issue": "N/A — no bugs encountered during this verification."
+}

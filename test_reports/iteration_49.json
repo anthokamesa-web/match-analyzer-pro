@@ -1,0 +1,31 @@
+{
+  "summary": "Iter 251 mobile GOLD chip fix verified. All 6 requested frontend test cases PASS. gold-mobile-chip renders for is_gold=true users on mobile viewport, is absent from DOM for non-gold users, is present but hidden (display:none via Tailwind md:hidden) on desktop viewport; desktop gold-nav-btn pill still renders (no regression); clicking the chip navigates to /gold; the /gold page renders GOLD INTELLIGENCE hero + layer cards; the 6-tab MobileBottomNav (Home, Schedule, Live, Markets, History, Account) is intact with no layout shift.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": ["/app/test_reports/iteration_49.json"],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Minor observation (not blocking): during testing, GET /api/auth/me returned 401 'Not authenticated' via a same-origin fetch({credentials:'include'}) even though the app UI correctly recognised the user (chip renders based on user.is_gold, TopNav shows admin avatar, gold-nav-btn visible on desktop). This suggests /api/auth/me relies on an Authorization: Bearer header populated by AuthContext, not on httpOnly cookies. Not a bug for this iteration, but a code-review note: if the intent is cookie-based auth per the playbook, /api/auth/me should also accept the cookie. If token-in-JS is intentional, the /me endpoint is technically only usable when the frontend attaches the header — fine. Flagging for E1's awareness.",
+    "MobileBottomNav.js is 222 lines with 2 components (MobileBottomNav + MarketsSheet) — still within limits but consider extracting MarketsSheet into its own file if it grows."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "n/a (skipped)", "frontend": "100% (6/6)"},
+  "test_credentials": "admin@ndakubet.com/adminpass123 (is_gold=true); testuser1@ndakubet.com/strongpass123 (is_gold=false)",
+  "seed_data_creation": "None — used existing accounts from /app/memory/test_credentials.md",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Auth flow: navigate to /auth?mode=login, click the 'Log in' toggle button first (default mode is Sign up), then fill inputs. The 'Sign in' button has type='submit'. After login, app redirects to /account. Gold chip test evidence in /app/.screenshots/mobile_gold_admin.png (visible amber pill bottom-right above bottom nav), /app/.screenshots/desktop_admin.png (desktop pill in TopNav, no mobile chip visible), /app/.screenshots/gold_page.png (GOLD INTELLIGENCE hero + layer cards). gold-layer-* selector matched 57 elements on the /gold page (>=20 requested — likely sub-elements sharing the prefix, but hero + card rendering confirmed).",
+  "detailed_test_results": {
+    "test_1_mobile_gold_visible_admin": "PASS — chip present, visible=True, href=/gold at 430x900",
+    "test_2_mobile_no_gold_hidden": "PASS — chip is null in DOM for non-gold testuser1",
+    "test_3_desktop_regression": "PASS — gold-nav-btn present+visible on desktop 1440x900; gold-mobile-chip in DOM but computed display:none via md:hidden",
+    "test_4_mobile_chip_click_navigation": "PASS — URL after click ends in /gold",
+    "test_5_bottom_nav_6_tabs_intact": "PASS — all 6 tabs (home, schedule, live, markets, history, account) render",
+    "test_6_gold_page_renders": "PASS — GOLD INTELLIGENCE hero text present, 57 gold-layer-* elements rendered"
+  },
+  "rca of the issue": "N/A — this was a verification of a fix, not a bug hunt. Original user report 'I dont see the menu' was correctly root-caused by E1 to a missing mobile entry point for /gold. The added floating chip fully resolves the visibility gap on <md viewports."
+}
