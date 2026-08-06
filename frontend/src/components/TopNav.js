@@ -13,10 +13,7 @@ import {
   Activity, ChevronDown, Wallet, LogOut, Settings, Search as SearchIcon,
   CalendarDays, ShieldCheck, Target, LayoutGrid, Radio, Brain, Layers, Users,
 } from "lucide-react";
-import ThemeToggle from "./ThemeToggle";
-import DesignModeToggle from "./terminal/DesignModeToggle";
 import SearchBar from "./SearchBar";
-import { LanguageSwitcher } from "./LanguageSwitcher";
 import {
   DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuSeparator, DropdownMenuLabel,
@@ -284,19 +281,10 @@ export const TopNav = ({ onPlaceParlayClick }) => {
             label="Performance" items={PERFORMANCE_LINKS} active={performanceActive}
             testidPrefix="nav-performance" t={t} navigate={navigate} pathname={pathname}
           />
-          {/* Iter 251 — GOLD Membership: visible to premium users AND all admins */}
-          {(user?.is_gold || user?.is_admin) && (
-            <Link
-              to="/gold"
-              data-testid="gold-nav-btn"
-              className={`px-3 py-1.5 rounded-md text-xs font-bold tracking-widest uppercase transition-all
-                ${pathname.startsWith("/gold")
-                  ? "bg-gradient-to-r from-amber-500 to-yellow-400 text-black shadow-lg shadow-amber-500/40"
-                  : "text-amber-400 border border-amber-500/40 hover:bg-amber-500/10 hover:text-amber-300"}`}
-            >
-              ★ GOLD
-            </Link>
-          )}
+          {/* Iter 275g — Gold link, language switcher, theme toggle and
+              design-mode toggle all moved to the footer (see
+              components/Footer.js).  The top nav keeps a single-line
+              category rail so search + primary CTA breathe. */}
         </nav>
 
         {/* Header search (desktop only, collapsed by default) */}
@@ -309,9 +297,6 @@ export const TopNav = ({ onPlaceParlayClick }) => {
 
         {/* Right cluster — utility icons + account menu */}
         <div className="flex items-center gap-2 shrink-0">
-          <LanguageSwitcher compact />
-          <ThemeToggle />
-          <DesignModeToggle />
           {onPlaceParlayClick && (
             <Button
               onClick={onPlaceParlayClick}

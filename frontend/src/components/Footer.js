@@ -1,16 +1,25 @@
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
+import { useAuth } from "../context/AuthContext";
 import { LanguageSwitcher } from "./LanguageSwitcher";
+import ThemeToggle from "./ThemeToggle";
+import DesignModeToggle from "./terminal/DesignModeToggle";
 import { BUILD_VERSION, BUILD_SHA, BUILD_TIME_ISO } from "../lib/buildInfo";
 
 /**
  * Site-wide footer rendered below every page.
- * Holds the language switcher (twin to the one in the top-nav), tagline,
- * quick links, and the responsible-gambling notice.
+ *
+ * Iter 275g — Now hosts the utilities that used to clutter the top
+ * nav: language switcher, light/dark theme toggle, Classic⇌Terminal
+ * design-mode toggle, and the ★ GOLD entry point (premium users +
+ * admins only).  The top rail keeps only the primary nav so the
+ * search bar and Place Parlay CTA breathe on 1440-1920px screens.
  */
 export const Footer = () => {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const year = new Date().getFullYear();
+  const showGold = !!(user?.is_gold || user?.is_admin);
 
   return (
     <footer
@@ -85,6 +94,36 @@ export const Footer = () => {
             {t("language.label")}
           </div>
           <LanguageSwitcher />
+
+          {/* Iter 275g — Preferences moved here from the top nav. */}
+          <div className="mt-6">
+            <div className="text-xs uppercase tracking-wider font-semibold text-muted-foreground mb-3">
+              Preferences
+            </div>
+            <div className="flex items-center flex-wrap gap-2">
+              <div className="inline-flex items-center gap-2 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5">
+                <span className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
+                  Theme
+                </span>
+                <ThemeToggle />
+              </div>
+              <div className="inline-flex items-center gap-2 rounded-lg border border-border/60 bg-background/40 px-3 py-1.5">
+                <span className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground">
+                  Design
+                </span>
+                <DesignModeToggle />
+              </div>
+              {showGold && (
+                <Link
+                  to="/gold"
+                  data-testid="footer-gold-link"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-gradient-to-r from-amber-500/10 to-yellow-400/5 px-3 py-1.5 text-xs font-bold uppercase tracking-widest text-amber-300 hover:from-amber-500/20 hover:to-yellow-400/10 hover:text-amber-200 transition-all"
+                >
+                  ★ GOLD
+                </Link>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 

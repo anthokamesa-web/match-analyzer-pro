@@ -3563,3 +3563,16 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - `/api/picks/performance?type=easywin&days=30` — was `0W · 1L · 14 pending`, now `5W · 6L · 16 pending / 45.5%`.
 - `/api/halftime-betslip/week?days=30` — surfaces 10 previously-invisible graded days (2026-07-09 through 2026-07-17) with hit rates ranging 74-100%, e.g. 2026-07-12: 20W/2L (90.9%).
 - Screenshot: Schedule → x5 shows a green 07/15 (100%) daily cell alongside 08/07 and 08/06. Top 20 tab shows 07/15 (68.8%) and 08/06 (33.3%) — every previously-hidden result now visible.
+
+## Iter 275g (2026-08-06) — Top nav decluttered: utilities moved to footer
+
+**User request**: "remove language selector on the top menu and keep it in the footer, and bring gold switch button the footer as well and the theme switcher button. because we have plenty space in the footer."
+
+### Frontend
+- **`TopNav.js`** — removed `<LanguageSwitcher compact />`, `<ThemeToggle />`, `<DesignModeToggle />` and the standalone `★ GOLD` premium-user link from the right-cluster utility row. Corresponding imports pruned. Top rail is now: NDAKUBET logo · Schedule · Live · Predict · Compete · Performance · Search · Place Best Parlay · Account.
+- **`Footer.js`** — new "Preferences" column below the existing Language column with three pill-boxed controls: Theme toggle, Design-mode toggle (Classic ⇌ Terminal), and the `★ GOLD` link (visible only to premium users + admins, same gating as before).
+
+### Verified
+- Screenshot of home page confirms the top nav has no theme / language / gold buttons anymore.
+- Footer screenshot shows the three utilities lined up under "Preferences" with `★ GOLD` in amber pill styling matching the old top-nav treatment.
+- Testid confirmations: `header [gold-nav-btn]: 0`; `footer [footer-gold-link]: 1`, `footer [design-mode-toggle]: 1`, `footer [theme-toggle-btn]: 1`.
