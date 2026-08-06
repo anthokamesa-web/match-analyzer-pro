@@ -1,0 +1,33 @@
+{
+  "summary": "Iter 275i/275h verification — auto-settle pipeline for daily_picks_snapshots (top20/x5/easywin) plus nested-button hydration fix in LivePickTracker. Backend testing only (frontend fix is a DOM-tag swap verified via source check). Created 3 new E2E tests + confirmed all 7 pre-existing regression tests still pass. 10/10 tests green.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter51_auto_settle_all_types.py",
+    "/app/backend/tests/test_iter275_betway_filter_and_settler.py",
+    "/app/test_reports/pytest/iter51_regression.xml",
+    "/app/test_reports/pytest/iter51_e2e.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "picks_snapshot_settler.settle_snapshots_for_date_range is idempotent (only writes when a pick flips) — safe at 2-minute cadence. Verified via double-run in test_settler_flips_across_all_three_snap_types.",
+    "LivePickTracker.js L243-256: score element is now <span role='button' tabIndex={0}> with Enter/Space keyDown handler + stopPropagation onClick. Fixes nested <button> hydration warning while preserving keyboard-accessible navigation to /live-ai/{fixture_id}.",
+    "cron_jobs.py L519-525: picks-snapshot-settle job registered as interval loop at 2*60s (was 15*60s) with lookback_days=90. Worst-case latency after FT is: 5m (auto-settle-supervisor writes prediction_results.results[]) + 2m (this job flips snapshot picks) ≈ 7m, matching the main-agent claim."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter51_auto_settle_all_types.py (new)"
+  ],
+  "success_rate": {"backend": "100% (10/10 tests)", "frontend": "N/A (source verified, no runtime UI test needed per request)"},
+  "seed_data_creation": "Only inside mongomock isolated DBs — no touch on real MongoDB.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Auto-settle pipeline verified end-to-end via mongomock. Cron registered at 2m + lookback 90d. LivePickTracker span-not-button fix verified via AST-style source parse. If regression needed, run: pytest /app/backend/tests/test_iter275_betway_filter_and_settler.py /app/backend/tests/test_iter51_auto_settle_all_types.py -v (10 tests total).",
+  "rca of the issue": "N/A — this iteration was a cadence-tightening (15m→2m) plus DOM tag swap (<button>→<span role='button'>). Both verified working."
+}

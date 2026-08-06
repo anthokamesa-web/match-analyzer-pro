@@ -235,17 +235,25 @@ export const LivePickTracker = ({
         {minute || (isFT ? "FT" : "•")}
       </span>
 
-      {/* Score — its own click target that opens /live-ai for this fixture */}
-      <button
-        type="button"
+      {/* Score — its own click target that opens /live-ai for this fixture.
+          Uses <span role="button"> instead of <button> because the surrounding
+          row is already a <button data-testid="{tab}-pick-{i}">; nested
+          <button> elements trigger a React hydration warning and are invalid
+          HTML.  Handles Enter/Space keyboard activation manually. */}
+      <span
+        role="button"
+        tabIndex={0}
         onClick={openLive}
-        className="inline-flex items-center gap-1 rounded-full border-2 border-cyan-400/60 bg-black/40 px-2.5 py-0.5 text-sm font-mono tabular-nums font-black text-white hover:border-cyan-300 hover:bg-cyan-500/20 hover:text-cyan-100 transition shadow-[0_0_12px_-4px_rgba(34,211,238,0.5)]"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") openLive(e);
+        }}
+        className="inline-flex items-center gap-1 rounded-full border-2 border-cyan-400/60 bg-black/40 px-2.5 py-0.5 text-sm font-mono tabular-nums font-black text-white hover:border-cyan-300 hover:bg-cyan-500/20 hover:text-cyan-100 transition shadow-[0_0_12px_-4px_rgba(34,211,238,0.5)] cursor-pointer select-none"
         data-testid={`${testidPrefix}-score-${fixtureId}`}
         title="Open live view"
       >
         {scoreStr}
         <span className="text-[8px] text-cyan-300 opacity-80">↗</span>
-      </button>
+      </span>
 
       {/* Red card notch */}
       {redCards > 0 && (

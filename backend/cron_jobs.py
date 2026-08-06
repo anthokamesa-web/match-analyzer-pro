@@ -509,18 +509,19 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         "quantum-settle@every-15m", 15 * 60, quantum_settle_job,
     )))
 
-    # Iter 275 — Re-stamp `outcome` on daily_picks_snapshots (x5 /
-    # top20 / easywin) so the Last 7d performance panel counts wins
-    # AND losses (previously misses stayed as `pending` forever because
-    # nothing propagated `db.prediction_results.results` back into the
-    # snapshots).  90-day window covers the rolling archive the panel
-    # aggregates across, still bounded so each tick stays cheap.
+    # Iter 275i — Re-stamp `outcome` on daily_picks_snapshots (x5 /
+    # top20 / easywin) so as soon as a game finishes and the accuracy
+    # cron writes its outcome into `db.prediction_results`, the
+    # matching pick's `outcome` flips.  Runs every 2 minutes (was
+    # 15m) to give users near-instant hit/miss feedback after FT.
+    # 90-day window covers the rolling archive the panel aggregates
+    # across, still bounded so each tick stays cheap.
     async def picks_snapshot_settle_job():
         from picks_snapshot_settler import settle_snapshots_for_date_range
         return await settle_snapshots_for_date_range(db, lookback_days=90)
 
     tasks.append(asyncio.create_task(_interval_loop(
-        "picks-snapshot-settle@every-15m", 15 * 60, picks_snapshot_settle_job,
+        "picks-snapshot-settle@every-2m", 2 * 60, picks_snapshot_settle_job,
     )))
 
     # Iter 275e — Daily Betway catalog monitor.  Scrapes betway.com
