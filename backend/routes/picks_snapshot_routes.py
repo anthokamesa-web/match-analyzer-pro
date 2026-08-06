@@ -77,6 +77,7 @@ SnapshotType = Literal["top20", "x5", "easywin"]
 
 class PickIn(BaseModel):
     match_id: str
+    fixture_id: Optional[int] = None  # Iter 275h — live-tracker lookup
     league_id: Optional[int | str] = None
     league_name: str = ""
     league_country: Optional[str] = None
@@ -148,6 +149,32 @@ def build_picks_router(db) -> APIRouter:
         if not snap:
             return {"snapshot": None}
         snap["_id"] = str(snap["_id"])
+
+        # Iter 275h — enrich each pick with `fixture_id` so the
+        # frontend live-tracker (LivePickTracker) can look up
+        # in-play minute/score.  Older snapshots don't persist
+        # fixture_id inline; resolve it via `db.matches` in one bulk
+        # query.  New picks POSTed after this iter can pass it
+        # through directly (see `PickItem` schema).
+        picks = snap.get("picks") or []
+        missing_fid = [
+            str(p.get("match_id"))
+            for p in picks
+            if p.get("fixture_id") in (None, 0, "") and p.get("match_id")
+        ]
+        if missing_fid:
+            fid_map: Dict[str, int] = {}
+            async for m in db.matches.find(
+                {"id": {"$in": list(set(missing_fid))}},
+                {"_id": 0, "id": 1, "fixture_id": 1},
+            ):
+                if m.get("fixture_id") is not None:
+                    fid_map[str(m["id"])] = int(m["fixture_id"])
+            for p in picks:
+                if p.get("fixture_id") in (None, 0, ""):
+                    mid = str(p.get("match_id") or "")
+                    if mid in fid_map:
+                        p["fixture_id"] = fid_map[mid]
         return {"snapshot": snap}
 
     # ── GET /picks/performance ───────────────────────────────────────

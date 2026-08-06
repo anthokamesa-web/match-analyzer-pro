@@ -3576,3 +3576,27 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - Screenshot of home page confirms the top nav has no theme / language / gold buttons anymore.
 - Footer screenshot shows the three utilities lined up under "Preferences" with `★ GOLD` in amber pill styling matching the old top-nav treatment.
 - Testid confirmations: `header [gold-nav-btn]: 0`; `footer [footer-gold-link]: 1`, `footer [design-mode-toggle]: 1`, `footer [theme-toggle-btn]: 1`.
+
+## Iter 275h (2026-08-06) — Live mini-ticker on every locked pick row
+
+**User request**: "Add a live tracker on each games for : Top 20 Picks x5 Odds (DC + HT) Easy Wins" + "should have its own click target tap the score to jump to /live-ai for that match and live the row currently a button that opens the Match Dossier as it does"
+
+### Frontend
+- **NEW `LivePickTracker.js`** — self-contained mini-ticker component that renders in-play state on any pick row:
+  - `🔴 62'` minute pill (pulsing red while live).
+  - **`0-1`** score pill — its own click target with `stopPropagation`; clicking it navigates to `/live-ai/{fixture_id}` while clicking anywhere else on the row still opens the Match Dossier.
+  - Red-card notch when either side has been reduced (`🟥 -1`).
+  - Pick live-status pill (WINNING / LOSING / WON / LOST / PENDING) computed from a market-aware helper `computeLivePickStatus` that handles Double Chance / 1X2 / BTTS / HT BTTS / HT O/U / FT O/U in-play resolution.
+  - Shared module-level poller of `/api/live/snapshot` at 25s so N tickers on the page still make exactly one request per tick (listener-set pattern).
+- **`ScheduleSubViews.js`** — `LivePickTracker` wired into Top 20 Picks, x5 Odds legs, and Easy Wins rows. Renders `null` for fixtures that aren't in the live snapshot, so pre-match and finished games see zero overhead.
+
+### Backend
+- **`routes/picks_snapshot_routes.py`**
+  - `PickIn` schema now accepts optional `fixture_id: int`.
+  - `GET /picks/snapshot/{type}/{date}` — on-read enrichment: any pick missing `fixture_id` is looked up in one bulk `db.matches` query keyed by `match_id` and patched in-place. Unblocks live tracker for every locked snapshot regardless of when it was saved.
+- **`ScheduleSubViews.js` (POST)** — snapshot poster now includes `fixture_id` on every pick going forward.
+
+### Verified
+- `/api/picks/snapshot/top20/2026-08-06` — all 20 picks now carry `fixture_id` (was 0 before the enrichment).
+- Screenshot: Top 20 → row #5 (IR Reykjavik vs Ægir) shows the 🔴 minute pill, a **1-0** score button, and a green **WINNING** pill (pick was "Home Win or Draw"; home leads). Confirmed 5 live trackers rendered across the 20-row list matching the 5 currently-live overlap fixtures.
+- Testids exposed: `top20-live-{fid}`, `top20-live-score-{fid}`, `top20-live-pick-status-{fid}` (plus x5-live-* and easywin-live-* mirrors).

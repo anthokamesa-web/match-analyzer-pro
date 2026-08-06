@@ -25,6 +25,7 @@ import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Calculator, Sparkles, TrendingUp, ExternalLink, Filter, RotateCcw, Trophy } from "lucide-react";
 import { countryToFlag } from "../lib/countryFlag";
+import { LivePickTracker } from "./LivePickTracker";
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -279,6 +280,7 @@ const snapshotPicks = (date, type, picks) => {
       list_key: "default",
       picks: picks.map((p) => ({
         match_id: String(p.match_id || ""),
+        fixture_id: p.fixture_id != null ? Number(p.fixture_id) : null,
         league_id: p.league_id,
         league_name: p.league_name || "",
         league_country: p.league_country || "",
@@ -673,6 +675,14 @@ export const Top20PicksList = ({ data, date, onPickFixture }) => {
                       R{p._round + 1}
                     </span>
                   )}
+                  {/* Iter 275h — live mini-ticker on every row. */}
+                  <LivePickTracker
+                    fixtureId={p.fixture_id}
+                    matchId={p.match_id}
+                    marketType={p.market_type}
+                    prediction={p.prediction}
+                    testidPrefix="top20-live"
+                  />
                 </div>
                 <div className="text-sm font-semibold mt-0.5 truncate">
                   {p.home} <span className="text-muted-foreground">vs</span> {p.away}
@@ -994,6 +1004,14 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
                 <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground truncate">
                     {p.league_name}{p.league_country ? <span className="text-muted-foreground/60">, {p.league_country}</span> : null}
                   </span>
+                {/* Iter 275h — live mini-ticker on every x5 leg. */}
+                <LivePickTracker
+                  fixtureId={p.fixture_id}
+                  matchId={p.match_id}
+                  marketType={p.market_type}
+                  prediction={p.prediction}
+                  testidPrefix="x5-live"
+                />
               </div>
               <div className="text-sm font-semibold mt-0.5 truncate">
                 {p.home} <span className="text-muted-foreground">vs</span> {p.away}
@@ -1203,6 +1221,14 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
                   <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground truncate">
                     {p.league_name}{p.league_country ? <span className="text-muted-foreground/60">, {p.league_country}</span> : null}
                   </span>
+                  {/* Iter 275h — live mini-ticker on every Easy Wins row. */}
+                  <LivePickTracker
+                    fixtureId={p.fixture_id}
+                    matchId={p.match_id}
+                    marketType={p.market_type}
+                    prediction={p.prediction}
+                    testidPrefix="easywin-live"
+                  />
                 </div>
                 <div className="text-sm font-semibold mt-0.5 truncate">
                   <span className="text-emerald-300">{p.home}</span> <span className="text-muted-foreground">vs</span> {p.away}
