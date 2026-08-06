@@ -3600,3 +3600,19 @@ New gradable branches: HT/FT, Team Goals, Clean Sheet, HT Correct Score (Team Go
 - `/api/picks/snapshot/top20/2026-08-06` — all 20 picks now carry `fixture_id` (was 0 before the enrichment).
 - Screenshot: Top 20 → row #5 (IR Reykjavik vs Ægir) shows the 🔴 minute pill, a **1-0** score button, and a green **WINNING** pill (pick was "Home Win or Draw"; home leads). Confirmed 5 live trackers rendered across the 20-row list matching the 5 currently-live overlap fixtures.
 - Testids exposed: `top20-live-{fid}`, `top20-live-score-{fid}`, `top20-live-pick-status-{fid}` (plus x5-live-* and easywin-live-* mirrors).
+
+## Iter 275i (2026-08-06) — Auto-settle at 2-minute cadence + nested-button fix
+
+**User request**: "when the game is done automatically settle for : Top 20 Picks, x5 Odds (DC + HT) and Easy Wins"
+
+The pipeline was already built in Iter 275f (`picks-snapshot-settle` cron + `settle_snapshots_for_date_range`) but ran only every 15 minutes. Combined with the upstream `auto-settle-supervisor@every-5m` that grades finished fixtures into `db.prediction_results`, the worst-case end-to-end lag was ~20 minutes. Users perceived "pending" for too long after FT.
+
+### Backend
+- **`cron_jobs.py`** — `picks-snapshot-settle` cadence: **15 min → 2 min**. Combined with the 5-min supervisor upstream, the worst-case propagation from FT → snapshot outcome flip is now ~7 minutes.
+
+### Frontend (hydration warning fix, flagged by iteration_50 testing agent)
+- **`LivePickTracker.js`** — score click-target changed from `<button>` to `<span role="button" tabIndex={0}>` with manual Enter/Space keyboard activation. The surrounding row is already a `<button>` (opens Match Dossier); nested `<button>` triggered a React hydration warning and was invalid HTML. Behaviour is preserved: click / Enter / Space still navigate to `/live-ai/{fixture_id}` via `stopPropagation`, row-body click still opens the Match Dossier.
+
+### Verified
+- Testing agent iteration_51: **10/10 tests green**, `retest_needed: false`. Three new E2E tests seeded (matches + prediction_results + snapshots × 3 types), called `settle_snapshots_for_date_range` directly, confirmed outcome flips for top20 + x5 + easywin. All 7 pre-existing tests still pass.
+- Backend restart logs show `picks-snapshot-settle@every-2m` cron scheduled and initial backfill scanned 23 snapshots.
