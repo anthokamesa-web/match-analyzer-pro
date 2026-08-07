@@ -3665,3 +3665,24 @@ Seven live sections, all wired to real endpoints:
 - Hot Streaks strip renders **6 real market cards** with live 30-day hit-rates (91.8% / 88% / 85.4% / 84.5% / 80.1% / 77.3%).
 - Hero shows **62.1%** live hit rate and **6,002** graded picks — real numbers from the accuracy tracker, not placeholders.
 - Every sub-route from the old hub remains reachable via the top nav pills PLUS in-section CTAs.
+
+## Iter 275l (2026-08-07) — /gold/* shared design language
+
+**User request**: "do the same for ../gold/*"
+
+Rather than rewrite the 6 sub-pages (Daily Picks / Schedule / Match Dossier / Accuracy / Miss Analyzer / Expert Mode), applied the shared design DNA at the wrapper level so every /gold/* page inherits the tipmaster.ai-inspired identity automatically.
+
+### Frontend (`GoldSectionLayout.js`)
+- Radial gold-glow ambient wash + subtle amber grain overlay behind the whole shell.
+- Page hero: Playfair Display headline (was tracking-widest sans in amber-300), amber eyebrow ("GOLD · Institutional Intelligence"), gradient gold icon badge, refined padding/spacing rhythm.
+- Sub-nav preserved (already amber gradient active state — no changes needed).
+
+### Verified
+- Screenshots across all 6 sub-pages confirm consistent editorial-luxury look:
+  - `/gold/daily-picks` — Playfair "Daily Picks" + subtitle over live hit-tracker
+  - `/gold/schedule` — Playfair heading
+  - `/gold/dossier` — Playfair "Match Dossier"
+  - `/gold/accuracy` — Playfair "Accuracy Tracker" over the 62.1% stat-card grid
+  - `/gold/miss-analyzer` — Playfair "Miss Analyzer"
+  - `/gold/expert` — Playfair "Expert Mode" over the 20-layer input grid
+- Body content of each sub-page untouched (no functional regressions).
