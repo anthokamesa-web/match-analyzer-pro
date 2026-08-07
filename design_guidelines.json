@@ -1,159 +1,163 @@
 {
-  "project": "NDAKUBET 2.0",
-  "theme_and_archetype": {
-    "domain": "Predictive analytics SaaS for football betting",
-    "theme": "DARK (Primary) + LIGHT (Secondary) Terminal Mode",
-    "archetype": "Archetype 4: Swiss & High-Contrast (Bloomberg Terminal Variant)",
-    "description": "Ultra professional, XXL information-density terminal. Deep near-black panels, brushed-graphite borders, and tabular monospace data accented with amber, electric-green, and magenta-red."
-  },
-  "global_ux": {
-    "design_mode_toggle": {
-      "location": "Global top-right next to theme/profile dropdown",
-      "behavior": "Persisted in localStorage under 'nd_design_mode' ('classic' | 'terminal')",
-      "ux": "Pill-style switch ('Classic ⇄ 2.0 Terminal') with iconography. Inherits dark/light theme setting.",
-      "implementation": "Both modes render off the SAME data hooks; only layout/styling wrapper differs based on 'nd_design_mode'."
-    }
-  },
+  "theme": "Dark Luxury (Archetype 5) with Gold/Amber Accents",
   "typography": {
-    "font_stack": {
-      "heading": "Barlow Condensed (Google Fonts) - Sharp, dense, technical display sans",
-      "body": "IBM Plex Sans (Google Fonts) - Clean, neutral readability",
-      "mono": "JetBrains Mono (Google Fonts) - Tight tabular monospace for data and tickers"
-    },
-    "import_urls": [
-      "https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap"
-    ],
-    "font_features": {
-      "tabular_numbers": "font-feature-settings: 'tnum' 1, 'zero' 1"
-    },
-    "sizing": {
-      "h1": "text-4xl tracking-tighter uppercase",
-      "h2": "text-2xl tracking-tight uppercase",
-      "eyebrow": "text-[10px] tracking-[0.2em] uppercase",
-      "ticker_text": "text-sm font-mono tracking-tight",
-      "table_cells": "text-sm font-mono"
-    }
+    "headings": "Playfair Display or Cormorant Garamond (Premium Serif) combined with Inter for UI.",
+    "body": "Inter or DM Sans",
+    "rules": [
+      "H2 section titles MUST use tracking-tight and Playfair Display.",
+      "Numbers, stats, and badges must use Inter for readability.",
+      "No emojis in titles as per constraints. Use lucide-react icons instead.",
+      "Hierarchy Gap Rule: The jump between a heading and its subheading must not exceed 2 Tailwind steps."
+    ]
   },
-  "color_palette": {
-    "css_variables": {
-      "light": {
-        "--terminal-bg": "#f8fafc",
-        "--terminal-panel": "#ffffff",
-        "--terminal-panel-strong": "#f1f5f9",
-        "--terminal-grid": "#e2e8f0",
-        "--terminal-fg": "#0f172a",
-        "--terminal-neutral": "#64748b",
-        "--terminal-accent-amber": "#d97706",
-        "--terminal-accent-emerald": "#16a34a",
-        "--terminal-accent-rose": "#dc2626"
-      },
-      "dark": {
-        "--terminal-bg": "#0a0d10",
-        "--terminal-panel": "#12161b",
-        "--terminal-panel-strong": "#1a1f26",
-        "--terminal-grid": "#2a313c",
-        "--terminal-fg": "#e2e8f0",
-        "--terminal-neutral": "#8b949e",
-        "--terminal-accent-amber": "#f5a524",
-        "--terminal-accent-emerald": "#22c55e",
-        "--terminal-accent-rose": "#ef4444"
-      }
-    }
+  "colors": {
+    "background": "#0A0A0A (Obsidian Dark)",
+    "surface": "#171717 (Dark Grey Card)",
+    "primary": "#F59E0B (Amber/Gold)",
+    "primary_hover": "#D97706",
+    "text_primary": "#F9FAFB",
+    "text_secondary": "#9CA3AF",
+    "border": "#262626",
+    "success": "#10B981",
+    "danger": "#EF4444"
   },
-  "spacing_and_layout": {
-    "scale": "4 / 8 / 12 / 16 / 24 / 32 / 48 / 64 px on a tight 4px baseline grid",
-    "shell_layout": {
-      "command_bar": "56px tall dark panel at the top. Left: Brand. Center: Command/Search input (shortcut: '/'). Right: Source badges, Theme Toggle, Classic/2.0 Toggle, Profile.",
-      "ticker_rail": "32px auto-scrolling strip below command bar. Shows latest GOLD picks, AH headlines, next-goal flashes.",
-      "main_canvas": {
-        "type": "Dual/Triple pane layout",
-        "left_rail": "260px collapsible. Navigation tree grouped by Markets, Live, Coach, Analytics.",
-        "center_column": "Fluid width. Stacked vertical cards following user reference (panel header, body rows, footer actions).",
-        "right_rail": "320px collapsible. Watchlist, Sparklines, Recent settled mini-panels."
-      },
-      "status_bar": "24px fixed bottom. Server time UTC, fetch latency, calibration drift, build version."
-    }
+  "visual_enhancers": {
+    "surface_strategy": "Use Grid Borders (The 'Technical' Look) for Data-heavy sections and Flat Solid cards with 1px subtle borders for Slate cards.",
+    "glassmorphism": "Use sparingly. For Sticky Headers, use bg-black/60 with backdrop-blur-xl and border-white/10.",
+    "textures": "Incorporate subtle grain textures or subtle gold glowing gradients behind key sections to prevent 'digital flatness'."
   },
-  "page_composition": {
-    "HomePage": "Terminal landing dashboard. Top: Ticker Rail showing live AH value. Left: Navigation tree. Center: Stacked macro-market cards. Right: Watchlist & Hit-rate Sparklines.",
-    "LiveNextGoalPage": "Command center for in-play matches. Dense table layout with fast-flashing tabular numbers (green/red) for real-time next-goal probability shifts. Gold Finland predictions pinned top.",
-    "MarketPages": "Applies to AsianHandicap, GoalTiming, Halftime, DoubleChance. Daily 25 slates in vertical stacked cards (Betway Coach disposition). Panel header (eyebrow + title), dense body rows (HIT/MISS chips, tier badges), and actionable footer.",
-    "MatchDetailsPage": "Deep model breakdown screen. 2-pane split: Left pane shows bivariate Poisson & ELO calibration in dense mono-tables. Right pane contains dynamic sparklines for xG trends.",
-    "AccuracyPage": "Statistical proof screen. Self-calibrating lifetime, by-tier, by-league, by-market hit rates displayed using dense grid-border technical layouts.",
-    "HistoryPage": "Chronological ledger of settled picks. Filterable via command-bar search. Status badges and monochrome-amber P&L numbers.",
-    "ProfileAuthPages": "Modal-like centered terminal windows over a dark brushed-graphite background. Minimalist form fields with amber focus rings.",
-    "BetwayCoachPage": "Betslip evaluator. Split screen: User slip on left, Coach evaluation (sync + cashout-or-hold advice) on right. Heavy use of green/red expected value signals.",
-    "AdminBigLeaguesPages": "Tabular administration and premium views. Spreadsheet-level density with hover-reveal 'more rows' affordance."
+  "layouts": {
+    "page": "Section-driven vertical scroll, dense but highly structured. Maximum width for content 1200px (max-w-7xl), centered.",
+    "section_spacing": "py-16 md:py-24 or py-32 for generous breathing room.",
+    "card_grid": "Use grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 to match Tipmaster card density."
   },
-  "micro_interactions": {
-    "tabular_numbers": "Tick / flash green or red on update (200ms keyframe transition) indicating value drift.",
-    "sparklines": "Rendered as pure SVG (no chart lib) in the top-right corner of cards to show recent trend history.",
-    "hover_reveal": "Dense tables hide secondary actions until row hover to maintain clean data presentation.",
-    "keyboard_shortcuts": "Press '/' to focus command search. 'g a' to navigate to Asian Handicap. 'g g' for Goal Timing. '?' opens shortcut palette."
-  },
-  "tailwind_config_additions": {
-    "theme": {
-      "extend": {
-        "colors": {
-          "terminal": {
-            "bg": "var(--terminal-bg)",
-            "panel": "var(--terminal-panel)",
-            "strong": "var(--terminal-panel-strong)",
-            "grid": "var(--terminal-grid)",
-            "fg": "var(--terminal-fg)",
-            "neutral": "var(--terminal-neutral)",
-            "amber": "var(--terminal-accent-amber)",
-            "emerald": "var(--terminal-accent-emerald)",
-            "rose": "var(--terminal-accent-rose)"
-          }
-        },
-        "fontFamily": {
-          "heading": ["Barlow Condensed", "sans-serif"],
-          "sans": ["IBM Plex Sans", "sans-serif"],
-          "mono": ["JetBrains Mono", "monospace"]
-        },
-        "animation": {
-          "flash-green": "flashGreen 0.4s ease-out",
-          "flash-red": "flashRed 0.4s ease-out",
-          "ticker": "ticker 30s linear infinite"
-        },
-        "keyframes": {
-          "flashGreen": {
-            "0%": { "backgroundColor": "rgba(34, 197, 94, 0.4)", "color": "#fff" },
-            "100%": { "backgroundColor": "transparent" }
-          },
-          "flashRed": {
-            "0%": { "backgroundColor": "rgba(239, 68, 68, 0.4)", "color": "#fff" },
-            "100%": { "backgroundColor": "transparent" }
-          },
-          "ticker": {
-            "0%": { "transform": "translateX(100%)" },
-            "100%": { "transform": "translateX(-100%)" }
-          }
-        }
-      }
-    }
-  },
-  "components_breakdown": [
-    "<TerminalShell>",
-    "<CommandBar>",
-    "<TickerRail>",
-    "<NavRail>",
-    "<TerminalPanel>",
-    "<TerminalRow>",
-    "<TerminalFooterBar>",
-    "<DesignModeToggle>",
-    "<MicroSparkline>",
-    "<TabularNumber>"
-  ],
-  "sample_snippets": {
-    "TerminalPanel": "const TerminalPanel = ({ eyebrow, title, status, children }) => (\n  <div className=\"flex flex-col bg-terminal-panel border border-terminal-grid rounded-none shadow-sm mb-4\" data-testid=\"terminal-panel\">\n    <div className=\"flex justify-between items-center px-4 py-2 border-b border-terminal-grid bg-terminal-strong\">\n      <div className=\"flex flex-col\">\n        <span className=\"text-[10px] tracking-[0.2em] uppercase text-terminal-neutral\">{eyebrow}</span>\n        <h3 className=\"font-heading text-lg font-bold text-terminal-fg tracking-tight\">{title}</h3>\n      </div>\n      <div className=\"flex items-center gap-2\">\n        {status && <span className=\"px-2 py-0.5 text-xs font-mono bg-terminal-amber/10 text-terminal-amber border border-terminal-amber/20\" data-testid=\"panel-status\">{status}</span>}\n      </div>\n    </div>\n    <div className=\"flex flex-col p-4 gap-2\">\n      {children}\n    </div>\n  </div>\n);",
-    "TabularNumber": "const TabularNumber = ({ value, trend }) => {\n  const colorClass = trend === 'up' ? 'text-terminal-emerald' : trend === 'down' ? 'text-terminal-rose' : 'text-terminal-amber';\n  const animateClass = trend === 'up' ? 'animate-flash-green' : trend === 'down' ? 'animate-flash-red' : '';\n  return (\n    <span className={`font-mono text-sm tabular-nums [font-feature-settings:'tnum'_1,'zero'_1] ${colorClass} ${animateClass}`} data-testid=\"tabular-number\">\n      {value}\n    </span>\n  );\n};",
-    "DesignModeToggle": "const DesignModeToggle = ({ mode, setMode }) => (\n  <button \n    onClick={() => setMode(mode === 'classic' ? 'terminal' : 'classic')} \n    className=\"flex items-center gap-2 px-3 py-1.5 rounded-full border border-terminal-grid bg-terminal-strong hover:border-terminal-amber transition-colors\"\n    data-testid=\"design-mode-toggle\"\n  >\n    <span className=\"text-xs font-mono text-terminal-neutral uppercase tracking-wider\">\n      {mode === 'classic' ? 'Classic' : '2.0 Terminal'}\n    </span>\n    <div className={`w-2 h-2 rounded-full ${mode === 'terminal' ? 'bg-terminal-amber shadow-[0_0_8px_rgba(245,165,36,0.8)]' : 'bg-terminal-neutral'}`} />\n  </button>\n);"
+  "grids": "MODE B: High Density Grid (For Dashboards/Analytics). Tight gaps (gap-4/gap-6). Every pixel utilized. h-full on children.",
+  "motion": {
+    "rules": [
+      "Use framer-motion for simple fade-in-up (y: 20, opacity: 0 to 1) on scroll using viewport={{ once: true }}.",
+      "Hover states on cards: slight lift (-translate-y-1) and subtle shadow with border color shift to amber.",
+      "Do NOT use universal transition 'all'. Specify properties."
+    ]
   },
   "accessibility": {
-    "contrast_ratios": "Minimum 4.5:1 text against backgrounds. Accent colors are adjusted in light/dark variants to pass WCAG AA.",
-    "focus_rings": "Standardize to 2px solid var(--terminal-accent-amber) with 2px offset. Absolute visibility over dark panels.",
-    "keyboard_navigation": "Global keydown listeners for shortcuts (e.g., '/'). Ensure logical DOM ordering matches visual layout for screen readers."
-  }
+    "contrast": "Ensure text meets APCA standards. Light text on dark backgrounds must have sufficient contrast.",
+    "interactive": "All interactive and key informational elements MUST include a data-testid attribute (e.g. data-testid='gold-hub-slate-card').",
+    "focus": "Focus states must have higher contrast than default state."
+  },
+  "sections_mapping": [
+    {
+      "id": "hero",
+      "purpose": "Value proposition and main CTA",
+      "tipmaster_equivalent": "Hero ('Unlock the Institutional Edge')",
+      "gold_equivalent": "Gold Hub Hero",
+      "content": "Headline: 'Institutional-Grade Football Intelligence'. Subtext: 'Access our 20-layer prediction ensemble.' Background: Abstract gold data network.",
+      "data_strategy": "Static layout + CTA to scroll to picks."
+    },
+    {
+      "id": "daily_picks",
+      "purpose": "Showcase today's top curated picks (Halftime, Double Chance, BTTS)",
+      "tipmaster_equivalent": "Best Performing Tipsters",
+      "gold_equivalent": "Best Performing Slates",
+      "content": "Card grid of daily slates. Card pattern: lucide-react icon, Slate Name, Hit Rate %, W-streak chips (e.g., '3W Streak'), 'VIEW SLATE' button.",
+      "data_strategy": "GET /api/gold/daily-picks/today -> extract hits, misses, hit_rate"
+    },
+    {
+      "id": "accuracy",
+      "purpose": "Prove trustworthiness with live hit-rate",
+      "tipmaster_equivalent": "Hot Streaks",
+      "gold_equivalent": "Live Accuracy Tracker",
+      "content": "Grid of key metrics or horizontal list showing hit rate by league/market.",
+      "data_strategy": "GET /api/gold/accuracy/overview"
+    },
+    {
+      "id": "dossier",
+      "purpose": "Showcase the deep analytical tools available",
+      "tipmaster_equivalent": "Tip Finder AI",
+      "gold_equivalent": "AI-Powered Match Dossier",
+      "content": "Feature grid/highlight displaying the 20-layer AI model capabilities (Expert Mode).",
+      "data_strategy": "Static feature layout, optionally fetch POST /api/gold/expert/run for demo data."
+    },
+    {
+      "id": "schedule",
+      "purpose": "Show upcoming opportunities",
+      "tipmaster_equivalent": "Hot Matches Today",
+      "gold_equivalent": "7-Day Ensemble Schedule",
+      "content": "List of upcoming fixtures with ensemble top markets.",
+      "data_strategy": "GET /api/schedule/day?date=YYYY-MM-DD"
+    },
+    {
+      "id": "transparency",
+      "purpose": "Post-mortem analysis to build trust",
+      "tipmaster_equivalent": "Trusted Platform / Testimonials",
+      "gold_equivalent": "Trust & Transparency",
+      "content": "Metrics showing total platform W/L over 30 days, emphasizing the Miss Analyzer and self-learning.",
+      "data_strategy": "GET /api/track-record?days=30"
+    }
+  ],
+  "components_to_create": [
+    {
+      "name": "GoldHubHero",
+      "path": "/app/frontend/src/components/gold/GoldHubHero.jsx",
+      "description": "Hero section with animated amber glow and primary CTA."
+    },
+    {
+      "name": "SlateCard",
+      "path": "/app/frontend/src/components/gold/SlateCard.jsx",
+      "description": "Matches Tipmaster card pattern. Includes slate name, win rate, streak chips, and View button."
+    },
+    {
+      "name": "AccuracyTracker",
+      "path": "/app/frontend/src/components/gold/AccuracyTracker.jsx",
+      "description": "Metric grid showing rolling hit-rate."
+    },
+    {
+      "name": "DossierFeature",
+      "path": "/app/frontend/src/components/gold/DossierFeature.jsx",
+      "description": "Feature section detailing the 20-layer AI model."
+    },
+    {
+      "name": "ScheduleList",
+      "path": "/app/frontend/src/components/gold/ScheduleList.jsx",
+      "description": "Upcoming fixtures with ensemble top markets."
+    }
+  ],
+  "media": {
+    "image_urls": {
+      "hero_background": {
+        "url": "https://images.pexels.com/photos/10325707/pexels-photo-10325707.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Vibrant orange lines network for AI/data visual"
+      },
+      "stadium_feature": {
+        "url": "https://images.pexels.com/photos/30651230/pexels-photo-30651230.jpeg",
+        "description": "Crowded stadium at night for football aesthetic"
+      },
+      "data_particles": {
+        "url": "https://images.pexels.com/photos/7248774/pexels-photo-7248774.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Gold particles for luxury AI data vibes"
+      }
+    }
+  },
+  "3d_libraries": "Framer Motion for 2D transitions and scroll animations. No heavy 3D rendering needed to maintain fast data load.",
+  "instructions_to_main_agent": [
+    "Implement the /gold landing page by mapping to the detailed sections.",
+    "Use the dark luxury theme with amber/gold accents as specified.",
+    "Implement data fetching with standard React hooks (useEffect, useState) hitting the provided API endpoints.",
+    "Do NOT modify GoldSectionLayout as it acts as the gating shell.",
+    "Ensure the output components are all standard JavaScript (.jsx) files.",
+    "Do not use generic placeholder text; use the data-strategy to populate real data.",
+    "Design visually striking Slate Cards with hit rates and streaks imitating tipmaster density."
+  ],
+  "UNIVERSAL GUIDELINES FOR MAIN AGENT": [
+    "You tend to converge toward generic, 'on distribution' outputs. Avoid this.",
+    "Create depth through layered design elements with z-index hierarchy.",
+    "Use glass-morphism effects with backdrop filters (12-24px blur) where appropriate.",
+    "You MUST NOT apply universal transition 'all'.",
+    "You MUST NOT center align the app container (.App { text-align: center; } is banned).",
+    "Always use modern button styles with interaction animations & color relevant to the app style.",
+    "NEVER use AI assistant Emoji characters like 🤖🧠💭💡🔮🎯 etc for icons. Use lucide-react.",
+    "Every interaction needs micro-animations - hover states, transitions, parallax effects, and entrance animations.",
+    "Use 2-3x more spacing than feels comfortable. Cramped designs look cheap.",
+    "Prioritize using pre-existing components from src/components/ui when applicable.",
+    "All interactive and key informational elements MUST include a data-testid attribute."
+  ]
 }
