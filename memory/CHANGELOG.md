@@ -3616,3 +3616,20 @@ The pipeline was already built in Iter 275f (`picks-snapshot-settle` cron + `set
 ### Verified
 - Testing agent iteration_51: **10/10 tests green**, `retest_needed: false`. Three new E2E tests seeded (matches + prediction_results + snapshots × 3 types), called `settle_snapshots_for_date_range` directly, confirmed outcome flips for top20 + x5 + easywin. All 7 pre-existing tests still pass.
 - Backend restart logs show `picks-snapshot-settle@every-2m` cron scheduled and initial backfill scanned 23 snapshots.
+
+## Iter 275j (2026-08-06) — Betway filter extended to Halftime + Double Chance compilers
+
+**User request**: "apply the betway league filter on halftime: https://ndakubet.com/halftime and double chance : https://ndakubet.com/double-chance"
+
+### Backend
+- **`halftime_betslip_compiler.py`** — Betway league gate injected at the start of the per-fixture picking loop (L237-249). Every candidate fixture must pass `betway_league_filter.is_league_betway_eligible(league.name, league.country)` before scoring / ranking. Prediction, scoring, admission and output shape are all untouched.
+- **`double_chance_compiler.py`** — same gate at the equivalent point (L193-205).
+
+### One-off rebuild
+- Ran both compilers for today + tomorrow with `include_past_kickoffs=True` so the filter takes effect immediately on `/halftime` and `/double-chance` — old slates that were compiled without the filter have been overwritten.
+
+### Verified (testing agent iteration_52)
+- `retest_needed: false`.
+- 8/8 pytest tests pass (added `test_halftime_compiler_applies_betway_filter` + `test_double_chance_compiler_applies_betway_filter`).
+- `/api/halftime-betslip/today` and `/api/double-chance/today` return 100% Betway-eligible slates for today (3 picks each) and tomorrow (25 picks each) — 0 non-Betway leaks.
+- Confirmed rebuild output includes only Betway catalog leagues: Liga Profesional Argentina, Liga de Expansión MX, Primera Nacional, Serie D Brazil, J1/J2 League Japan, Damallsvenskan Sweden, UEFA Champions League Women, HNL Croatia, Premier League Ukraine, etc.
