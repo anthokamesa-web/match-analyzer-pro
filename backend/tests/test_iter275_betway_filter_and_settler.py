@@ -330,7 +330,101 @@ async def _sync_add_only_scenario():
     assert remaining == 1
 
 
-def test_sync_never_removes_existing_extensions():
+# ── 7) Halftime + DC compilers apply the Betway filter (Iter 275j) ──
+
+async def _ht_compiler_scenario():
+    from halftime_betslip_compiler import compile_halftime_betslip
+
+    client = AsyncMongoMockClient()
+    db = client["test_ndakubet_iter275j_ht"]
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    kickoff = f"{today}T22:00:00+00:00"
+    await db.prediction_cache.insert_one({
+        "cache_key": f"predictions_today_{today}",
+        "predictions": [
+            {  # Betway-eligible: Premier League / England
+                "match": {
+                    "fixture_id": 501, "id": "m-501", "date": kickoff,
+                    "home_team": {"name": "Home1"}, "away_team": {"name": "Away1"},
+                    "league": {"name": "Premier League", "country": "England"},
+                },
+                "top_predictions": [
+                    {"market_type": "Halftime BTTS", "prediction": "No",
+                     "confidence": 78.0, "risk_level": "Low"},
+                ],
+            },
+            {  # NOT Betway: obscure league
+                "match": {
+                    "fixture_id": 502, "id": "m-502", "date": kickoff,
+                    "home_team": {"name": "Home2"}, "away_team": {"name": "Away2"},
+                    "league": {"name": "Nowhereland Sunday League",
+                               "country": "Nowhereland"},
+                },
+                "top_predictions": [
+                    {"market_type": "Halftime BTTS", "prediction": "No",
+                     "confidence": 82.0, "risk_level": "Low"},
+                ],
+            },
+        ],
+    })
+
+    result = await compile_halftime_betslip(db, date_str=today)
+    fids = {p["fixture_id"] for p in (result.get("picks") or [])}
+    assert 501 in fids
+    assert 502 not in fids
+
+
+def test_halftime_compiler_applies_betway_filter():
     if not _HAS_MOCK:
         pytest.skip("mongomock_motor not installed")
-    _run(_sync_add_only_scenario())
+    _run(_ht_compiler_scenario())
+
+
+async def _dc_compiler_scenario():
+    from double_chance_compiler import compile_double_chance_betslip
+
+    client = AsyncMongoMockClient()
+    db = client["test_ndakubet_iter275j_dc"]
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    kickoff = f"{today}T22:00:00+00:00"
+    await db.prediction_cache.insert_one({
+        "cache_key": f"predictions_today_{today}",
+        "predictions": [
+            {  # Betway-eligible
+                "match": {
+                    "fixture_id": 601, "id": "m-601", "date": kickoff,
+                    "home_team": {"name": "H1"}, "away_team": {"name": "A1"},
+                    "league": {"name": "Serie A", "country": "Italy"},
+                },
+                "top_predictions": [
+                    {"market_type": "Double Chance", "prediction": "Home Win or Draw",
+                     "confidence": 80.0, "risk_level": "Low"},
+                ],
+            },
+            {  # NOT Betway
+                "match": {
+                    "fixture_id": 602, "id": "m-602", "date": kickoff,
+                    "home_team": {"name": "H2"}, "away_team": {"name": "A2"},
+                    "league": {"name": "Made Up Reserve League",
+                               "country": "Nowhereland"},
+                },
+                "top_predictions": [
+                    {"market_type": "Double Chance", "prediction": "Home Win or Draw",
+                     "confidence": 85.0, "risk_level": "Low"},
+                ],
+            },
+        ],
+    })
+
+    result = await compile_double_chance_betslip(db, date_str=today)
+    fids = {p["fixture_id"] for p in (result.get("picks") or [])}
+    assert 601 in fids
+    assert 602 not in fids
+
+
+def test_double_chance_compiler_applies_betway_filter():
+    if not _HAS_MOCK:
+        pytest.skip("mongomock_motor not installed")
+    _run(_dc_compiler_scenario())

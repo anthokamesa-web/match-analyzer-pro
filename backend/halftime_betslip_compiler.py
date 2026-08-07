@@ -236,9 +236,20 @@ async def compile_halftime_betslip(
 
     # For every fixture, pick its highest-conviction HT market (one per
     # fixture max — keeps the slate balanced).
+    # Iter 275j — Betway-only league gate (same rule as x5 / Top 20 /
+    # Easy Wins / Slips / Digest).  Applied at the start of the loop so
+    # scoring, ranking and admission logic downstream is untouched.
+    try:
+        from betway_league_filter import is_league_betway_eligible as _is_betway
+    except Exception:
+        _is_betway = None
     picks: List[Dict[str, Any]] = []
     for p in raw:
         m = p.get("match") or {}
+        if _is_betway is not None:
+            _lg = m.get("league") or {}
+            if not _is_betway(_lg.get("name"), _lg.get("country")):
+                continue
         markets = p.get("top_predictions") or p.get("markets") or []
         if not isinstance(markets, list):
             continue

@@ -191,9 +191,19 @@ async def compile_double_chance_betslip(
                 seen_fids.add(fid)
 
     # For each fixture, pick its single highest-conviction DC market.
+    # Iter 275j — Betway-only league gate (same rule as x5 / Top 20 /
+    # Easy Wins / Slips / Digest / Halftime).
+    try:
+        from betway_league_filter import is_league_betway_eligible as _is_betway
+    except Exception:
+        _is_betway = None
     picks: List[Dict[str, Any]] = []
     for p in raw:
         m = p.get("match") or {}
+        if _is_betway is not None:
+            _lg = m.get("league") or {}
+            if not _is_betway(_lg.get("name"), _lg.get("country")):
+                continue
         markets = p.get("top_predictions") or p.get("markets") or []
         if not isinstance(markets, list):
             continue

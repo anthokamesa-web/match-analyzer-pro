@@ -1,0 +1,22 @@
+{
+  "summary": "Iter 275j — verified Betway league gate is applied by compile_halftime_betslip and compile_double_chance_betslip. All 8 tests in /app/backend/tests/test_iter275_betway_filter_and_settler.py pass (2 new compiler tests + 6 pre-existing regressions). Also verified live endpoints /api/halftime-betslip/today and /api/double-chance/today return DB-cached slates for today and tomorrow that are 100% Betway-eligible (0 non-Betway leaks out of 5+5 picks today and 25+25 picks tomorrow). Older historical daily rows (pre-Iter 275j) still contain non-Betway entries because they were compiled before the gate was added — this is expected and not a regression; new compilations are clean.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter275_betway_filter_and_settler.py",
+    "/app/test_reports/pytest/iter275_iter52.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Betway gate in halftime_betslip_compiler.py L237-252 and double_chance_compiler.py (mirrored) uses try/except ImportError with graceful degradation (_is_betway=None) — fail-open. If betway_league_filter fails to import, non-Betway leagues would slip through silently. Consider fail-closed (raise or log a warning) but current design matches the pattern used by other compilers.",
+    "Historical daily rows in db.halftime_betslip_daily and db.double_chance_daily compiled before this iteration still contain non-Betway leagues. If the /history endpoints render these, users may see stale non-Betway leagues on archive views. Consider a one-time backfill/purge or a runtime filter at read time.",
+    "Filter behaviour depends on db.betway_league_extensions being attached (blf.attach_db); if the compiler is called from a context without DB attachment (unlikely — it takes db as arg but filter uses module-level _DB), extensions-based eligibility (e.g., 'Friendlies Clubs / World') will miss. Confirmed working in live server."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "100%", "frontend": "N/A"},
+  "seed_data_creation": "None (mongomock in unit tests).",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Backend-only iter. Tests file /app/backend/tests/test_iter275_betway_filter_and_settler.py — 8/8 pass. Live endpoints validated on REACT_APP_BACKEND_URL. If retesting, note: betway_league_filter uses a module-level DB reference + extensions cache; when hitting the filter from a fresh Python process WITHOUT attach_db(db) + refresh_extensions(), 'Friendlies Clubs / World' will read as False. Server has DB attached at startup, so live evaluation is correct.",
+  "rca of the issue": "N/A — no bug found. Initial false alarm on 'Friendlies Clubs / World' being flagged non-eligible was due to running the filter in an isolated shell without attach_db; server has extensions cache populated so it correctly evaluates True."
+}
