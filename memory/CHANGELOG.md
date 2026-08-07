@@ -3633,3 +3633,35 @@ The pipeline was already built in Iter 275f (`picks-snapshot-settle` cron + `set
 - 8/8 pytest tests pass (added `test_halftime_compiler_applies_betway_filter` + `test_double_chance_compiler_applies_betway_filter`).
 - `/api/halftime-betslip/today` and `/api/double-chance/today` return 100% Betway-eligible slates for today (3 picks each) and tomorrow (25 picks each) — 0 non-Betway leaks.
 - Confirmed rebuild output includes only Betway catalog leagues: Liga Profesional Argentina, Liga de Expansión MX, Primera Nacional, Serie D Brazil, J1/J2 League Japan, Damallsvenskan Sweden, UEFA Champions League Women, HNL Croatia, Premier League Ukraine, etc.
+
+## Iter 275k (2026-08-07) — /gold hub redesigned in tipmaster.ai style
+
+**User request**: "change the ../gold design to the similar to tipmaster.ai"
+
+### Reference analysis
+tipmaster.ai is a section-heavy, verified-tipster landing built around 6 anchor sections: Hero, Best Performing (weekly-ranked tipsters), Trusted Platform, Hot Streaks, Latest Wins, Hot Matches Today, AI-Powered Matching, Trusted by Smart Bettors, American Standard, Closer CTA. Card patterns: streak-chip strips (W W W W W), rank badges, weekly-% mega-numbers, initial-avatar testimonials.
+
+### Design (via design_agent_full_stack)
+The design agent produced `/app/design_guidelines.json` (a full editorial-luxury blueprint). Rather than clone tipmaster.ai's light-cyan palette, we adopted their section rhythm and card DNA on top of GOLD's existing dark-luxury amber/gold identity (deep obsidian bg + gold gradient CTAs + serif display type via Playfair Display for headings).
+
+### Frontend (`GoldOverviewPage.js` — full rewrite)
+Seven live sections, all wired to real endpoints:
+1. **Hero** — Playfair Display "Bet like the *house*." + gradient CTA + 4 live stat chips (hit rate, graded picks, 20 layers, 7 models).
+2. **Best Performing Slates** — 4-card grid (30 Picks / HT BTTS Acca / DC Slate / 7-Day Schedule) with FLAGSHIP / HIGH-VOLUME / LOW-RISK / LOOK-AHEAD tags and live rate footer.
+3. **Hot Streaks** — top 6 markets by 30d hit-rate (Over/Under 0.5 91.8%, Corners 88%, Team Goals 85.4%…), each with W-chip streak strip + emerald or amber accent tone.
+4. **AI-Powered Match Dossier** — 4-feature grid (20 institutional layers / Live edge vs market / Self-learning post-mortems / Full audit trail).
+5. **Hot Matches Today** — top-3 fixture cards sorted by ensemble confidence, click-through to `/match/{id}`.
+6. **Trust & Transparency** — 30-day W/L stat chips (live from `/api/accuracy/track_record`) + 4 pillar cards (locked picks, verified rate, self-learning, institutional stack).
+7. **Closer CTA** — full-width gradient card driving to today's picks.
+
+### Data endpoints wired
+- `GET /api/gold/accuracy/overview` (auth-gated) → hero + slate footer + streaks (`global.hit_rate_pct`, `global.graded`, `by_market[]`).
+- `GET /api/accuracy/track_record?days=30` → trust section stat chips.
+- `GET /api/schedule/day?date=<today>` → Hot Matches Today.
+- `useJson` hook forwards the `ndaku_token` bearer so auth-gated endpoints resolve.
+
+### Verified
+- Lint clean; 7 section testids all render (`gold-hero`, `gold-slates`, `gold-streaks`, `gold-dossier-feature`, `gold-schedule-preview`, `gold-trust`, `gold-closer`).
+- Hot Streaks strip renders **6 real market cards** with live 30-day hit-rates (91.8% / 88% / 85.4% / 84.5% / 80.1% / 77.3%).
+- Hero shows **62.1%** live hit rate and **6,002** graded picks — real numbers from the accuracy tracker, not placeholders.
+- Every sub-route from the old hub remains reachable via the top nav pills PLUS in-section CTAs.
