@@ -512,6 +512,21 @@ async def compile_week_best_picks(
     for i, d in enumerate(day_dates):
         doc = docs_by_date.get(d)
         picks = (doc or {}).get("picks") or []
+        # Iter 275m — Defensive Betway-only gate on the read path.  New
+        # slates compiled after Iter 275j are already filtered, but old
+        # cached slates may still hold non-Betway picks — strip them here
+        # so Week at a Glance stays consistent.
+        try:
+            from betway_league_filter import is_league_betway_eligible
+            picks = [
+                p for p in picks
+                if is_league_betway_eligible(
+                    ((p.get("league") or {}).get("name")),
+                    ((p.get("league") or {}).get("country")),
+                )
+            ]
+        except Exception:
+            pass
         # Picks are already sorted by score DESC at compile time.
         top = picks[:top_per_day]
         hit = sum(1 for p in top if p.get("outcome") == "hit")

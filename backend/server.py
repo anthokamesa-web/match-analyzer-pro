@@ -3038,7 +3038,9 @@ async def get_top_predictions(
                     )
                 except Exception:
                     pass
-            return live_only
+            # Iter 275m — Betway-only league gate for Today's Picks.
+            from betway_prediction_filter import filter_betway_predictions
+            return filter_betway_predictions(live_only)
         logger.info(f"All {len(cached['predictions'])} cached items for {day} are stale — regenerating")
 
     # COLD-CACHE PATH: another request may already be compiling — check sentinel.
@@ -3068,7 +3070,9 @@ async def get_top_predictions(
                 )
             except Exception as e:
                 logger.debug(f"sentinel clear failed: {e}")
-            return live_existing
+            # Iter 275m — Betway-only league gate for Today's Picks.
+            from betway_prediction_filter import filter_betway_predictions
+            return filter_betway_predictions(live_existing)
 
         # Iter 145q — Dead-sentinel detection.  If `compiling=True` but the
         # `started_at` is older than 5 minutes, the worker that set the
@@ -3989,7 +3993,9 @@ async def get_top_predictions(
     except Exception as e:
         logger.warning(f"Daily archive snapshot failed: {e}")
 
-    return results
+    # Iter 275m — Betway-only league gate for Today's Picks (fresh compile path).
+    from betway_prediction_filter import filter_betway_predictions
+    return filter_betway_predictions(results)
 
 # Daily Compiler Endpoints
 
@@ -5213,6 +5219,21 @@ async def get_weekend_big_slate(
     fixtures = []
     async for m in db.matches.find(base_query, {"_id": 0}).sort("timestamp", 1).limit(200):
         fixtures.append(m)
+
+    # Iter 275m — Betway-only league gate.  Applied at ingest so downstream
+    # trust-score ranking, elite-league grouping and slate formatting all
+    # operate on a pre-filtered set.
+    try:
+        from betway_league_filter import is_league_betway_eligible
+        fixtures = [
+            f for f in fixtures
+            if is_league_betway_eligible(
+                ((f.get("league") or {}).get("name")),
+                ((f.get("league") or {}).get("country")),
+            )
+        ]
+    except Exception:
+        pass
 
     # Auto-resync if the weekend window is empty (production cold-deploy
     # safety net — see Iter 78).  Iter 85: fire-and-forget background

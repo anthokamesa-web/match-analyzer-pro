@@ -428,3 +428,37 @@ def test_double_chance_compiler_applies_betway_filter():
     if not _HAS_MOCK:
         pytest.skip("mongomock_motor not installed")
     _run(_dc_compiler_scenario())
+
+
+
+# ── 8) betway_prediction_filter helper (Iter 275m) ──────────────────
+
+def test_filter_betway_predictions_drops_non_betway():
+    from betway_prediction_filter import (
+        filter_betway_predictions,
+        betway_eligible_prediction,
+    )
+
+    preds = [
+        {"match": {"league": {"name": "Premier League", "country": "England"}}},
+        {"match": {"league": {"name": "Serie A", "country": "Italy"}}},
+        {"match": {"league": {"name": "Made Up Sunday League", "country": "Nowhereland"}}},
+        {"match": {"league": {"name": "Premier League", "country": "Russia"}}},
+        {"match": {}},
+    ]
+
+    kept = filter_betway_predictions(preds)
+    names = [p["match"]["league"].get("name") for p in kept]
+    assert "Premier League" in names
+    assert "Serie A" in names
+    assert "Made Up Sunday League" not in names
+    assert not any(
+        p["match"]["league"].get("country") == "Russia" for p in kept
+    )
+
+    assert betway_eligible_prediction(
+        {"match": {"league": {"name": "Bundesliga", "country": "Germany"}}}
+    ) is True
+    assert betway_eligible_prediction(
+        {"match": {"league": {"name": "Fake", "country": "Nowhere"}}}
+    ) is False

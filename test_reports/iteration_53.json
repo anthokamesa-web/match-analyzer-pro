@@ -1,0 +1,26 @@
+{
+  "summary": "Iter 275m — Verified Betway league filter applied to Today's Picks (top15), Weekend Big Slate, and Halftime Week-Best. All 9 regression tests pass + all 5 new live-endpoint tests pass. Zero non-Betway leaks in any returned pick list.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter275_betway_filter_and_settler.py",
+    "/app/backend/tests/test_iter275m_betway_endpoints_live.py",
+    "/app/test_reports/pytest/iter275_regression.xml",
+    "/app/test_reports/pytest/iter275m_live.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "The defensive read-side filter in halftime_betslip_compiler.py L519-529 wraps the entire filter list-comp in a try/except that silently swallows errors — if the pick shape ever changes, all picks would pass through unfiltered without any log. Consider narrowing the except to the per-pick access or adding a warning log.",
+    "betway_prediction_filter.py `betway_eligible_prediction` is fail-open (returns True on ImportError). Acceptable defensive behaviour, but note it means a broken import would silently disable the entire gate on the three surfaces."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter275m_betway_endpoints_live.py (new)"
+  ],
+  "success_rate": {"backend": "100%", "frontend": "N/A"},
+  "test_credentials": "not needed (endpoints are public GETs)",
+  "seed_data_creation": "none",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Live endpoint test primes the betway_league_filter extension cache from MongoDB (via attach_db + refresh_extensions) BEFORE checking eligibility, so the test matches what the server sees. If you skip that priming, 'Friendlies Clubs / World' will appear as a false leak because the running backend has a 'friendlies / World' extension row that only exists in the DB-populated cache. Note weekend/big-slate response nests league at pick.match.league; top15 uses pick.match.league; halftime week-best uses pick.league (flat).",
+  "rca of the issue": "N/A — no bugs found. Initial local false-positive on Friendlies Clubs was due to unprimed extension cache in the test process; once primed with attach_db+refresh_extensions the endpoint output aligns perfectly with the filter."
+}
