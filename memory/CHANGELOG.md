@@ -3686,3 +3686,21 @@ Rather than rewrite the 6 sub-pages (Daily Picks / Schedule / Match Dossier / Ac
   - `/gold/miss-analyzer` — Playfair "Miss Analyzer"
   - `/gold/expert` — Playfair "Expert Mode" over the 20-layer input grid
 - Body content of each sub-page untouched (no functional regressions).
+
+## Iter 275m (2026-08-07) — Betway filter extended to Today's Picks, Weekend Big Slate, Week at a Glance
+
+**User request**: "apply the betway league filter on : Week at a glance, This Weekend's Big Slate, and Today's picks"
+
+### Backend
+- **NEW `/app/backend/betway_prediction_filter.py`** — shared helpers `betway_eligible_prediction(pred)` and `filter_betway_predictions(preds)` that unwrap the `pred.match.league` shape used by `/predictions/top15`. Fail-open on malformed shapes.
+- **`server.py`**:
+  - `get_top_predictions` (Today's Picks) — Betway filter applied at all 3 return sites (stale-cache serve, live-existing-cache serve, fresh-compile).
+  - `get_weekend_big_slate` — Betway filter applied at ingest (fixtures list filtered before ranking / grouping / slate formatting).
+- **`halftime_betslip_compiler.py`** → `compile_week_best_picks` — defensive per-day filter on the read path so previously-compiled non-Betway picks get stripped on serve too.
+
+### Verified (testing agent iteration_53)
+- `retest_needed: false`; overall status: PASS.
+- All 9 pytest tests pass (added `test_filter_betway_predictions_drops_non_betway`).
+- 5/5 live-endpoint checks pass: `/api/predictions/top15?day=today` (8/8 Betway: Liga Profesional Argentina, Serie A Brazil, MLS), `/api/weekend/big-slate` (8/8 Betway: Primeira Liga Portugal), `/api/halftime-betslip/week-best` (defensive filter working — 0 leaks).
+
+Every user-facing pick surface across NDAKUBET (Schedule x5 / Top 20 / Easy Wins / Halftime / Double Chance / Slips / Featured Digest / Today's Picks / Weekend Big Slate / Week at a Glance) now enforces the same Betway league catalog gate.
