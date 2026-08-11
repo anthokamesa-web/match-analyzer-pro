@@ -1,0 +1,38 @@
+{
+  "summary": "Iter 56 backend verification complete. team_scope_form.py + scope-aware integration into Classic (server.py generate_professional_prediction), Quantum (quantum_engine/predictor.py) and /gold (full_market_predictor.py) engines confirmed working. All requested public endpoints return HTTP 200 (or 401/403 for gated). All 9 Iter 56 unit tests pass. Direct-invocation checks (a)-(e) all pass, and classify_context regression guards (continental-by-name-alone + domestic leagues + friendlies) all classify correctly.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "N/A (unrelated)", "issue": "tests/test_iter56_features.py has 6 pre-existing failures around Elite Week markets (DNB/BTTS/HT BTTS/Corners/Correct Score not surfacing on any fixture) and admin calibration underperforming_markets mismatch. These are UNRELATED to Iter 56 scope_form work (misnamed file — belongs to older elite-week feature). Flagging for main-agent review as they may indicate market-generation regression, but not caused by this iteration."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter56_endpoints.py",
+    "/app/backend/tests/test_iter56_team_scope_form.py",
+    "/app/test_reports/pytest/iter56_endpoints.xml",
+    "/tmp/iter56_direct.py"
+  ],
+  "action_items": [
+    "Investigate the 6 pre-existing test_iter56_features.py failures (Elite Week markets DNB/BTTS/Corners/CS/HT BTTS not surfacing on any fixture, and admin calibration underperforming_markets diff). These are not scope_form regressions but should be triaged separately."
+  ],
+  "critical_code_review_comments": [
+    "team_scope_form.py correctly separates domestic/continental/cup/international_nt/friendly buckets with per-scope ppg/gf_pm/ga_pm/BTTS/O2.5/CS metrics and produces audit trail incl. 'used as PRIMARY team-shape signal' string when upcoming_ctx=CONTINENTAL_CLUB.",
+    "compute_scope_form_delta enforces bounded xG (±0.20) and 1X2 (±0.03) deltas as required.",
+    "competition_context.classify_context correctly hoists continental competition name-matching so {name:'UEFA Champions League', country:''} returns CONTINENTAL_CLUB — verified by direct invocation. Domestic leagues (Premier League/La Liga/Bundesliga/Serie A/Ligue 1) still return LEAGUE. Friendlies still return CLUB_FRIENDLY.",
+    "quantum_engine.predict_match stamps meta.scope_form with applied=True, upcoming_ctx=CONTINENTAL_CLUB, and populated home_domestic + away_domestic sub-blocks (verified for teams 2430 vs 3943, league='UEFA Champions League').",
+    "full_market_predictor.predict_all_markets returns scope_intelligence field with upcoming_ctx / applied / reason / home_domestic / away_domestic / home_continental / away_continental / sample_dimensions keys.",
+    "backend.err.log is clean of scope_form related tracebacks."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter56_endpoints.py (new — 12 endpoint regression tests)",
+    "/tmp/iter56_direct.py (direct module invocation checks — outside repo, reference only)"
+  ],
+  "success_rate": {"backend": "100% (12/12 endpoint tests + 9/9 scope_form unit tests + 5/5 direct-invocation checks)", "frontend": "n/a (backend-only request)"},
+  "test_credentials": "not exercised (all endpoints tested were public or gate-check)",
+  "seed_data_creation": "none",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 56 scope_form flows validated: build_team_scope_form(team=2430) returns scope_ready=True with domestic.matches=12 and primary_domestic_league_name='Primera B Metropolitana'. Quantum meta.scope_form.applied=True for UCL synthesised fixture 2430 vs 3943. Gold scope_intelligence field returned with all expected keys. classify_context regression: continental-by-name-alone works, domestic-by-name+country still LEAGUE, friendlies still CLUB_FRIENDLY. NOTE: /app/backend/tests/test_iter56_features.py (misnamed — belongs to older elite-week iteration) has 6 pre-existing failures unrelated to scope_form. Endpoint tests in /app/backend/tests/test_iter56_endpoints.py all pass — reuse as regression suite.",
+  "rca of the issue": "No blocking issues detected. Optional follow-up: main agent should decide whether the 6 test_iter56_features.py failures (Elite Week markets not surfacing on any fixture — DNB/BTTS/Corners/CS/HT BTTS) are (a) test-data staleness after cache clear or (b) a real regression in market surfacing. Suggested reproduction: hit /api/elite-week and inspect returned fixture[0].markets — expected keys {DNB, BTTS, HT BTTS, Correct Score, Corners, Cards, Double Chance, HT O/U 0.5} but seen empty."
+}

@@ -222,6 +222,9 @@ async def predict_match(
     # calibration.  The 1X2/O-U/BTTS probability shifts are applied
     # AFTER the ensemble blend below.
     h2h_payload: Dict[str, Any] = {}
+    scope_form_home: Dict[str, Any] = {}
+    scope_form_away: Dict[str, Any] = {}
+    scope_delta: Dict[str, Any] = {}
     try:
         from h2h_engine import build_h2h_payload
         from competition_context import classify_context as _cx_classify
@@ -245,6 +248,34 @@ async def predict_match(
     except Exception as _h2h_e:  # noqa: BLE001
         h2h_payload = {"error": str(_h2h_e)}
 
+    # Iter 56 — Scope-aware team form.  When the upcoming fixture is
+    # a continental/international-club competition (UCL/UEL/UECL etc.)
+    # the algorithm must study the team's DOMESTIC league form deeply
+    # rather than only its handful of recent European matches.  We
+    # fetch a per-scope decomposition and add a bounded xG nudge (± 0.20
+    # goals per side) driven by the DOMESTIC PPG/gf-per-match delta.
+    try:
+        from team_scope_form import build_team_scope_form, compute_scope_form_delta
+        if home_team_id and away_team_id:
+            scope_form_home = await build_team_scope_form(
+                db, int(home_team_id),
+                upcoming_ctx=upcoming_ctx,
+                upcoming_kickoff_iso=upcoming_kickoff_iso,
+            )
+            scope_form_away = await build_team_scope_form(
+                db, int(away_team_id),
+                upcoming_ctx=upcoming_ctx,
+                upcoming_kickoff_iso=upcoming_kickoff_iso,
+            )
+            scope_delta = compute_scope_form_delta(
+                scope_form_home, scope_form_away, upcoming_ctx=upcoming_ctx,
+            )
+            if scope_delta.get("applied"):
+                home_form_adj += float(scope_delta.get("home_xg_delta") or 0.0)
+                away_form_adj += float(scope_delta.get("away_xg_delta") or 0.0)
+    except Exception as _scope_e:  # noqa: BLE001
+        scope_delta = {"error": str(_scope_e)}
+
     # 4. Pre-match Quantum ensemble
     result = build_quantum_markets(
         home_elo=home_elo,
@@ -265,6 +296,19 @@ async def predict_match(
     except Exception as _qh2h_e:  # noqa: BLE001
         result.setdefault("meta", {}).setdefault("h2h_apply_error", str(_qh2h_e))
 
+    # Iter 56 — Post-blend scope-form 1X2 nudge for continental fixtures.
+    # Reuses `_apply_h2h_to_quantum_markets` since both take the same
+    # `p_*_delta` shape — the helper only nudges 1X2 confidences by pp.
+    try:
+        if scope_delta and scope_delta.get("applied"):
+            _apply_h2h_to_quantum_markets(result.get("markets") or [], {
+                "p_home_delta": scope_delta.get("p_home_delta") or 0.0,
+                "p_draw_delta": scope_delta.get("p_draw_delta") or 0.0,
+                "p_away_delta": scope_delta.get("p_away_delta") or 0.0,
+            })
+    except Exception as _qscope_e:  # noqa: BLE001
+        result.setdefault("meta", {}).setdefault("scope_apply_error", str(_qscope_e))
+
     # 5. Tag markets with team + league context for downstream use
     for mk in result["markets"]:
         mk["home_team"] = home_team_name
@@ -283,6 +327,41 @@ async def predict_match(
             "meetings_used": h2h_payload.get("meetings_used", 0),
             "features": h2h_payload.get("features"),
             "adjustments": h2h_payload.get("adjustments"),
+        }
+
+    # Iter 56 — Stamp the scope-form snapshot (only when meaningfully
+    # applied, to keep the meta small for non-continental fixtures).
+    if scope_delta and (scope_delta.get("applied") or scope_delta.get("reason") == "insufficient_domestic_sample"):
+        result["meta"]["scope_form"] = {
+            "upcoming_ctx": upcoming_ctx,
+            "applied": bool(scope_delta.get("applied")),
+            "reason": scope_delta.get("reason"),
+            "home_domestic": {
+                "matches": scope_form_home.get("domestic", {}).get("matches", 0),
+                "ppg": scope_form_home.get("domestic", {}).get("ppg", 0.0),
+                "gf_pm": scope_form_home.get("domestic", {}).get("gf_pm", 0.0),
+                "ga_pm": scope_form_home.get("domestic", {}).get("ga_pm", 0.0),
+                "league_id": scope_form_home.get("primary_domestic_league_id"),
+                "league_name": scope_form_home.get("primary_domestic_league_name"),
+            },
+            "away_domestic": {
+                "matches": scope_form_away.get("domestic", {}).get("matches", 0),
+                "ppg": scope_form_away.get("domestic", {}).get("ppg", 0.0),
+                "gf_pm": scope_form_away.get("domestic", {}).get("gf_pm", 0.0),
+                "ga_pm": scope_form_away.get("domestic", {}).get("ga_pm", 0.0),
+                "league_id": scope_form_away.get("primary_domestic_league_id"),
+                "league_name": scope_form_away.get("primary_domestic_league_name"),
+            },
+            "home_continental": scope_form_home.get("continental"),
+            "away_continental": scope_form_away.get("continental"),
+            "adjustments": {
+                "home_xg_delta": scope_delta.get("home_xg_delta"),
+                "away_xg_delta": scope_delta.get("away_xg_delta"),
+                "p_home_delta": scope_delta.get("p_home_delta"),
+                "p_draw_delta": scope_delta.get("p_draw_delta"),
+                "p_away_delta": scope_delta.get("p_away_delta"),
+            },
+            "audit": (scope_delta.get("audit") or []) + (scope_form_home.get("audit") or []),
         }
 
     # 6. Iter 145bl — Auto-learning calibration + Kelly stake pass.

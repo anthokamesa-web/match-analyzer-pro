@@ -3789,3 +3789,28 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - Endpoint response includes every required key: `meetings`, `record`, `goals`, `market_frequencies`, `dominance_score`, `long_term_trend`, `recent_trend_delta_home_pp`, `venue_splits`, `season_splits`, `confidence`, `adjustments_applied.{one_x_two_pp, xg_goals, btts_yes_pp, over_2_5_pp, ht_over_0_5_pp, ht_btts_pp, conflict_flag, audit}`.
 - 39/39 unit tests (H2H + competition-context + precision-engine) still green.
 - Lint clean on `H2HMatchupChip.js`, `GoldMatchDossier.js`, `gold_routes.py`.
+
+## Iter 56 (2026-02) — Scope-Aware Team Form for Continental Fixtures
+
+**Context**: Per user directive — when predicting UEFA Champions League / Europa League / Conference League / Super Cup / other continental club competitions, the algorithm must study the team's DOMESTIC league form deeply (a 30-match season sample vs the ~6 matches of European fixtures). Maintain separate form dimensions (domestic / continental / cup / friendly) rather than blending into one noisy composite.
+
+### Added
+- **`team_scope_form.py`** — new async module:
+  - `build_team_scope_form(db, team_id, upcoming_ctx, upcoming_kickoff_iso, window=25)` — pulls last 25 settled matches from `db.matches`, buckets by competition scope, returns per-scope metrics (matches, PPG, gf_pm, ga_pm, home/away splits, BTTS/O2.5/O1.5/clean-sheet/failed-to-score rates, form_seq), plus a `weighted_composite` view using the relevance matrix, a `primary_domestic_league_id/name`, and a `scope_ready` flag (True when ≥5 domestic matches).
+  - `compute_scope_form_delta(home_scope, away_scope, upcoming_ctx)` — bounded ±0.20 goal xG shift per side + ±3pp 1X2 shift, only applied when both teams are `scope_ready` AND upcoming is CONTINENTAL_CLUB. Otherwise no-op with `reason` explaining why.
+- **`competition_context.py`** — added `SCOPE_DOMESTIC / SCOPE_CONTINENTAL / SCOPE_INTERNATIONAL_NT / SCOPE_FRIENDLY / SCOPE_OTHER` scope buckets + `competition_scope()` helper. Also hoisted the continental-competition NAME classifier so bare `{name: "UEFA Champions League"}` (without country) correctly classifies as `CONTINENTAL_CLUB` — previously required `country="World"`.
+
+### Wired into 3 engines
+- **Classic** (`server.generate_professional_prediction`) — new scope-form block after xG calc: when upcoming = CONTINENTAL_CLUB, builds scope form for both teams, applies xG shift to `xg["home_xg"]`/`xg["away_xg"]`, and merges the 1X2 delta into `h2h.h2h_adjustments` so `compute_win_probs` picks it up alongside the existing H2H shifts.
+- **Quantum** (`quantum_engine.predict_match`) — fetches scope form for both teams, adds xG shift into `home_form_adj`/`away_form_adj` λ nudge, applies post-blend 1X2 nudge via `_apply_h2h_to_quantum_markets` helper, stamps `meta.scope_form` with `applied` / `upcoming_ctx` / `home_domestic` + `away_domestic` (matches, ppg, gf_pm, ga_pm, home_ppg, away_ppg, form_seq, league_id, league_name) + `home_continental` + `away_continental` + `sample_dimensions` + `adjustments` + full `audit` trail.
+- **Gold** (`full_market_predictor.predict_all_markets`) — new Scope-Aware Layer alongside H2H: rebuilds Dixon-Coles grid with scope-adjusted λ so every derived market (O/U, BTTS, team goals, HT, correct score) inherits the signal; also nudges 1X2 with renormalisation; returns `scope_intelligence` field in the response.
+
+### Recompile
+- Cleared `db.prediction_cache` (26 docs) and `db.gold_daily_picks` (36 docs). Fresh scope-aware compile confirmed via `/api/predictions/top15` (returns 11 predictions post-clear).
+
+### Verified
+- **9/9** new unit tests in `test_iter56_team_scope_form.py` (blank bucket shape, home/away accumulation, delta skipped-when-not-continental, delta skipped-when-sample-too-small, home-dominant domestic delta application, balanced delta, competition-scope classification, continental-by-name-alone regression guard).
+- **62/62** combined unit tests (Iter 56 + Iter 55 H2H + Iter 275n competition-context + precision-engine + classic-math) — no regressions.
+- **26/26** testing-agent E2E checks (12 endpoint + 9 unit + 5 direct-invocation) — 100% pass, no 500s across all prediction endpoints. Real fixture verification shows scope_form.applied=True with populated domestic sub-blocks for a synthesised UCL fixture.
+- 9 pre-existing failures in `test_iter56_features.py` (misnamed file targeting a removed `/api/elite-week` endpoint that returns 404) are UNRELATED to scope_form work per testing-agent's own assessment.
+- Report: `/app/test_reports/iteration_56.json`

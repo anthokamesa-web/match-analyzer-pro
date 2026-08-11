@@ -97,6 +97,21 @@ def classify_context(match_or_league: Dict[str, Any]) -> str:
     if "testimonial" in name or "exhibition" in name:
         return CLUB_FRIENDLY
 
+    # ── Continental / international club competitions (name-based, iter 56).
+    # These live at country=World in API-Sports data, but we also match by
+    # name when the country field is missing so callers passing bare
+    # {"name": "UEFA Champions League"} classify correctly.
+    if any(k in name for k in (
+        "uefa champions league", "champions league",
+        "uefa europa league", "europa league",
+        "uefa conference league", "conference league",
+        "uefa super cup",
+        "libertadores", "copa sudamericana", "recopa sudamericana",
+        "club world cup", "afc champions", "concacaf champions",
+        "caf champions", "ofc champions",
+    )):
+        return CONTINENTAL_CLUB
+
     # ── International competitive competitions ────────────────────────────
     if country == "world":
         # World Cup, Nations League, Copa America, EURO, AFCON etc.
@@ -106,11 +121,6 @@ def classify_context(match_or_league: Dict[str, Any]) -> str:
             "concacaf", "conmebol", "confederations",
         )):
             return INTERNATIONAL_COMP
-        # UEFA / CONMEBOL club competitions live at country=World too.
-        if any(k in name for k in ("champions league", "europa league", "conference league",
-                                    "libertadores", "sudamericana", "recopa",
-                                    "super cup", "club world cup")):
-            return CONTINENTAL_CLUB
         # Unknown World comp — treat as international comp (safer than friendly)
         return INTERNATIONAL_COMP
 
@@ -166,6 +176,39 @@ def is_competitive(ctx: str) -> bool:
 
 def is_friendly(ctx: str) -> bool:
     return ctx in (INTERNATIONAL_FRIENDLY, CLUB_FRIENDLY)
+
+
+# ── Iter 56 — Competition scope classifier ─────────────────────────
+# Broad scope buckets used by the multi-dimensional team-shape engine.
+# Callers use `competition_scope()` to branch on "is this a continental
+# match? then study the team's DOMESTIC league form deeply" without
+# needing to know the fine-grained context taxonomy.
+SCOPE_DOMESTIC = "DOMESTIC"
+SCOPE_CONTINENTAL = "CONTINENTAL"           # UCL / UEL / UECL / Libertadores / Super Cup / CWC
+SCOPE_INTERNATIONAL_NT = "INTERNATIONAL_NT"  # national-team competitive (WC / Nations League)
+SCOPE_FRIENDLY = "FRIENDLY"
+SCOPE_OTHER = "OTHER"
+
+_SCOPE_MAP = {
+    LEAGUE: SCOPE_DOMESTIC,
+    DOMESTIC_CUP: SCOPE_DOMESTIC,
+    PLAYOFF: SCOPE_DOMESTIC,
+    CONTINENTAL_CLUB: SCOPE_CONTINENTAL,
+    INTERNATIONAL_COMP: SCOPE_INTERNATIONAL_NT,
+    INTERNATIONAL_FRIENDLY: SCOPE_FRIENDLY,
+    CLUB_FRIENDLY: SCOPE_FRIENDLY,
+    OTHER: SCOPE_OTHER,
+}
+
+
+def competition_scope(ctx_or_match) -> str:
+    """Return the broad scope bucket for a match/league descriptor or a
+    fine-grained context string. Used by `team_scope_form` to build
+    per-scope team-shape summaries (Iter 56).
+    """
+    if isinstance(ctx_or_match, str):
+        return _SCOPE_MAP.get(ctx_or_match, SCOPE_OTHER)
+    return _SCOPE_MAP.get(classify_context(ctx_or_match), SCOPE_OTHER)
 
 
 def filter_relevant_matches(

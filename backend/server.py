@@ -1190,7 +1190,63 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
     except Exception as e:
         logger.warning(f"xG calc failed: {e}")
         return None
-    
+
+    # Iter 56 — Scope-aware team form.  When upcoming = continental (UCL/UEL/UECL),
+    # boost xG using the DOMESTIC league form of both teams (which reflects
+    # true current shape) and apply a small bounded 1X2 nudge.  No-op for
+    # domestic fixtures.
+    scope_snapshot: Dict[str, Any] = {}
+    try:
+        _upcoming_ctx = _upcoming_ctx_for_match(match)
+        if _upcoming_ctx == "CONTINENTAL_CLUB":
+            from team_scope_form import build_team_scope_form, compute_scope_form_delta
+            hid = getattr(match.home_team, "id", None)
+            aid = getattr(match.away_team, "id", None)
+            if hid and aid:
+                sf_h = await build_team_scope_form(
+                    db, int(hid), upcoming_ctx=_upcoming_ctx,
+                    upcoming_kickoff_iso=getattr(match, "date", None),
+                )
+                sf_a = await build_team_scope_form(
+                    db, int(aid), upcoming_ctx=_upcoming_ctx,
+                    upcoming_kickoff_iso=getattr(match, "date", None),
+                )
+                sf_delta = compute_scope_form_delta(sf_h, sf_a, upcoming_ctx=_upcoming_ctx)
+                if sf_delta.get("applied"):
+                    xg["home_xg"] = round(max(0.25, float(xg.get("home_xg") or 0.0)
+                                              + float(sf_delta.get("home_xg_delta") or 0.0)), 2)
+                    xg["away_xg"] = round(max(0.25, float(xg.get("away_xg") or 0.0)
+                                              + float(sf_delta.get("away_xg_delta") or 0.0)), 2)
+                    xg["total_xg"] = round(xg["home_xg"] + xg["away_xg"], 2)
+                    # Inject scope-form 1X2 deltas into the h2h adjustment
+                    # payload so `prediction_math.compute_win_probs` picks
+                    # them up alongside the H2H shifts (both go through the
+                    # same p_home_delta / p_draw_delta / p_away_delta path).
+                    _ha = (h2h.get("h2h_adjustments") if isinstance(h2h, dict) else None) or {}
+                    _ha["p_home_delta"] = float(_ha.get("p_home_delta") or 0.0) + float(sf_delta.get("p_home_delta") or 0.0)
+                    _ha["p_draw_delta"] = float(_ha.get("p_draw_delta") or 0.0) + float(sf_delta.get("p_draw_delta") or 0.0)
+                    _ha["p_away_delta"] = float(_ha.get("p_away_delta") or 0.0) + float(sf_delta.get("p_away_delta") or 0.0)
+                    if isinstance(h2h, dict):
+                        h2h["h2h_adjustments"] = _ha
+                    scope_snapshot = {
+                        "applied": True, "upcoming_ctx": _upcoming_ctx,
+                        "home_domestic": sf_h["domestic"], "away_domestic": sf_a["domestic"],
+                        "home_continental": sf_h["continental"], "away_continental": sf_a["continental"],
+                        "adjustments": {
+                            "home_xg_delta": sf_delta.get("home_xg_delta"),
+                            "away_xg_delta": sf_delta.get("away_xg_delta"),
+                            "p_home_delta": sf_delta.get("p_home_delta"),
+                            "p_draw_delta": sf_delta.get("p_draw_delta"),
+                            "p_away_delta": sf_delta.get("p_away_delta"),
+                        },
+                        "audit": sf_delta.get("audit", []) + sf_h.get("audit", []),
+                    }
+                else:
+                    scope_snapshot = {"applied": False, "upcoming_ctx": _upcoming_ctx,
+                                       "reason": sf_delta.get("reason")}
+    except Exception as _sf_e:  # noqa: BLE001
+        logger.debug(f"scope-form skipped for classic: {_sf_e}")
+
     # Step 2: Calculate Form Differential (like a pro)
     home_momentum = home_form["momentum"]["momentum_score"]
     away_momentum = away_form["momentum"]["momentum_score"]

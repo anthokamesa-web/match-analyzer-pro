@@ -512,9 +512,10 @@ async def predict_all_markets(
     # BTTS/O-U shifts.  Wired here so it composes cleanly with the
     # ensemble + referee + context layers already applied above.
     _h2h_snapshot: Dict[str, Any] = {}
+    _scope_snapshot: Dict[str, Any] = {}
     try:
         from h2h_engine import build_h2h_payload, apply_h2h_to_probs
-        from competition_context import classify_context as _cx_classify_layer
+        from competition_context import classify_context as _cx_classify_layer, CONTINENTAL_CLUB as _CX_CONT
         # Resolve upcoming context — fetch league doc if not cached.
         _upcoming_ctx = "LEAGUE"
         try:
@@ -542,14 +543,94 @@ async def predict_all_markets(
         # team goals, HT, correct score — via the Dixon-Coles grid below).
         home_xg = max(0.1, home_xg + float(_h2h_adj.get("home_xg_delta") or 0.0))
         away_xg = max(0.1, away_xg + float(_h2h_adj.get("away_xg_delta") or 0.0))
-        # Rebuild the DC grid with the new lambdas.
-        grid_dc = _dixon_coles_grid(home_xg, away_xg)
         _h2h_snapshot = {
             "meetings_used": _h2h_payload.get("meetings_used", 0),
             "features": _h2h_payload.get("features"),
             "adjustments": _h2h_adj,
             "upcoming_ctx": _upcoming_ctx,
         }
+
+        # Iter 56 — Scope-aware team form.  For continental/international
+        # club competitions (UCL/UEL/UECL), study each team's DOMESTIC
+        # league form deeply — a 30-match season sample dwarfs the ~6
+        # matches available in the European sample.  Bounded ±0.20 goals
+        # per xG side + ±3pp per 1X2 side so this supplements, never
+        # overrides, the ensemble + H2H.
+        try:
+            from team_scope_form import build_team_scope_form, compute_scope_form_delta
+            _sf_home = await build_team_scope_form(
+                db, int(home_team_id or 0),
+                upcoming_ctx=_upcoming_ctx,
+                upcoming_kickoff_iso=kickoff_iso or None,
+            )
+            _sf_away = await build_team_scope_form(
+                db, int(away_team_id or 0),
+                upcoming_ctx=_upcoming_ctx,
+                upcoming_kickoff_iso=kickoff_iso or None,
+            )
+            _sf_delta = compute_scope_form_delta(
+                _sf_home, _sf_away, upcoming_ctx=_upcoming_ctx,
+            )
+            if _sf_delta.get("applied"):
+                # xG shifts feed straight into the Dixon-Coles grid
+                # rebuild that follows.
+                home_xg = max(0.1, home_xg + float(_sf_delta.get("home_xg_delta") or 0.0))
+                away_xg = max(0.1, away_xg + float(_sf_delta.get("away_xg_delta") or 0.0))
+                # 1X2 nudge — apply and renormalise.
+                ens_h = max(0.02, ens_h + float(_sf_delta.get("p_home_delta") or 0.0))
+                ens_d = max(0.02, ens_d + float(_sf_delta.get("p_draw_delta") or 0.0))
+                ens_a = max(0.02, ens_a + float(_sf_delta.get("p_away_delta") or 0.0))
+                _tot = ens_h + ens_d + ens_a
+                if _tot > 0:
+                    ens_h, ens_d, ens_a = ens_h / _tot, ens_d / _tot, ens_a / _tot
+            _scope_snapshot = {
+                "upcoming_ctx": _upcoming_ctx,
+                "applied": bool(_sf_delta.get("applied")),
+                "reason": _sf_delta.get("reason"),
+                "home_domestic": {
+                    "matches": _sf_home["domestic"]["matches"],
+                    "ppg": _sf_home["domestic"]["ppg"],
+                    "gf_pm": _sf_home["domestic"]["gf_pm"],
+                    "ga_pm": _sf_home["domestic"]["ga_pm"],
+                    "home_ppg": _sf_home["domestic"]["home_ppg"],
+                    "away_ppg": _sf_home["domestic"]["away_ppg"],
+                    "form_seq": _sf_home["domestic"]["form_seq"],
+                    "league_id": _sf_home.get("primary_domestic_league_id"),
+                    "league_name": _sf_home.get("primary_domestic_league_name"),
+                },
+                "away_domestic": {
+                    "matches": _sf_away["domestic"]["matches"],
+                    "ppg": _sf_away["domestic"]["ppg"],
+                    "gf_pm": _sf_away["domestic"]["gf_pm"],
+                    "ga_pm": _sf_away["domestic"]["ga_pm"],
+                    "home_ppg": _sf_away["domestic"]["home_ppg"],
+                    "away_ppg": _sf_away["domestic"]["away_ppg"],
+                    "form_seq": _sf_away["domestic"]["form_seq"],
+                    "league_id": _sf_away.get("primary_domestic_league_id"),
+                    "league_name": _sf_away.get("primary_domestic_league_name"),
+                },
+                "home_continental": _sf_home["continental"],
+                "away_continental": _sf_away["continental"],
+                "sample_dimensions": {
+                    "home": _sf_home["sample_dimensions"],
+                    "away": _sf_away["sample_dimensions"],
+                },
+                "adjustments": {
+                    "home_xg_delta": _sf_delta.get("home_xg_delta"),
+                    "away_xg_delta": _sf_delta.get("away_xg_delta"),
+                    "p_home_delta": _sf_delta.get("p_home_delta"),
+                    "p_draw_delta": _sf_delta.get("p_draw_delta"),
+                    "p_away_delta": _sf_delta.get("p_away_delta"),
+                },
+                "audit": (_sf_delta.get("audit") or []) + (_sf_home.get("audit") or []) + (_sf_away.get("audit") or []),
+            }
+        except Exception as _sf_e:
+            logger.debug("[layer-scope-form] skipped: %s", _sf_e)
+            _scope_snapshot = {"error": str(_sf_e)}
+
+        # Rebuild the DC grid with the new lambdas (may have been shifted
+        # by H2H AND/OR scope-form).
+        grid_dc = _dixon_coles_grid(home_xg, away_xg)
     except Exception as _h2h_e:
         logger.debug("[layer-h2h] skipped: %s", _h2h_e)
         _h2h_snapshot = {"error": str(_h2h_e)}
@@ -721,6 +802,7 @@ async def predict_all_markets(
         "referee_bias": _referee_bias_snapshot,
         "context_layers_audit": _context_audit,
         "h2h_intelligence": _h2h_snapshot,
+        "scope_intelligence": _scope_snapshot,
         "markets": {
             "1x2": {
                 "prediction": top_1x2_label,
