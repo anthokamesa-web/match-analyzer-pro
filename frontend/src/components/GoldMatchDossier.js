@@ -3,6 +3,7 @@ import axios from "axios";
 import { Card, CardContent } from "./ui/card";
 import { Button } from "./ui/button";
 import GoldLayerRenderer from "./GoldLayerRenderer";
+import H2HMatchupChip from "./H2HMatchupChip";
 import {
   Home, Plane, MapPin, Trophy, Flag, CloudSun, LineChart, Users,
   Brain, Clock, Shield, Zap, Target, Activity, Layers, ChevronDown,
@@ -267,6 +268,13 @@ const DossierView = ({ token, fixture }) => {
       {/* Ensemble prediction top-line */}
       {L["18_ensemble"] && !L["18_ensemble"].status && (
         <LayerCard icon={Brain} title="ML Ensemble Decision" id={18} data={L["18_ensemble"]} subtitle="Adaptive calibrated prediction" />
+      )}
+
+      {/* Iter 55 UI — H2H Matchup Chip.  Surfaces the SAME payload the
+          prediction algorithms consumed (dominance, trend, venue split,
+          adjustments applied + audit) so users see the H2H at work. */}
+      {L["h2h"] && L["h2h"].status !== "no_data" && L["h2h"].status !== "engine_error" && (
+        <H2HMatchupChip h2h={L["h2h"]} homeName={home} awayName={away} />
       )}
 
       {/* Match-level context */}

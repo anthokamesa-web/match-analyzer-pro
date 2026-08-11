@@ -1515,81 +1515,148 @@ def build_gold_router(db, current_user_dep) -> APIRouter:
     # ─── H2H Deep Dive — bonus endpoint ────────────────────────
     @router.get("/h2h/{team_a}/{team_b}")
     async def h2h_deep_dive(team_a: int, team_b: int, gold=Depends(_gold_guard)):
-        """Iter 252 — head-to-head deep dive between two teams.
-        Uses real settled fixtures where the two teams meet.
+        """Iter 252 (rewritten Iter 55 UI) — head-to-head deep dive.
+
+        Backed by the shared `h2h_engine` so the Dossier UI sees the
+        SAME payload the prediction algorithms consume — dominance,
+        venue splits, recent trend, previous-season buckets, and the
+        full "adjustments applied" audit trail.
         """
-        cursor = db["matches"].find(
+        try:
+            from h2h_engine import build_h2h_payload
+        except Exception as _imp_e:
+            return {"title": "H2H Deep Dive", "team_a": team_a, "team_b": team_b,
+                    "status": "engine_error", "error": str(_imp_e)}
+
+        # Resolve upcoming context — best effort using any upcoming
+        # match between these two teams; otherwise default LEAGUE.
+        _upcoming_ctx = "LEAGUE"
+        _upcoming_kickoff = None
+        _upcoming = await db["matches"].find_one(
             {"$or": [
                 {"home_team.id": int(team_a), "away_team.id": int(team_b)},
                 {"home_team.id": int(team_b), "away_team.id": int(team_a)},
-             ], "status": {"$in": ["FT", "AET", "PEN"]}},
-            {"home_team": 1, "away_team": 1, "goals_home": 1, "goals_away": 1,
-             "date": 1, "league": 1, "venue": 1},
-        ).sort("date", -1).limit(30)
-        rows = [r async for r in cursor]
-        if not rows:
+            ], "status": {"$nin": ["FT", "AET", "PEN"]}},
+            {"date": 1, "league": 1},
+            sort=[("date", 1)],
+        )
+        if _upcoming:
+            _upcoming_kickoff = _upcoming.get("date")
+            try:
+                from competition_context import classify_context as _cx
+                _upcoming_ctx = _cx(_upcoming.get("league") or {})
+            except Exception:
+                pass
+
+        payload = await build_h2h_payload(
+            db,
+            home_id=int(team_a), away_id=int(team_b),
+            upcoming_ctx=_upcoming_ctx,
+            upcoming_kickoff_iso=_upcoming_kickoff,
+            max_history=25,
+        )
+        features = payload.get("features") or {}
+        adjustments = payload.get("adjustments") or {}
+        n = int(features.get("h2h_total_matches") or 0)
+        if n == 0:
             return {"title": "H2H Deep Dive", "team_a": team_a, "team_b": team_b,
                     "status": "no_data"}
-        a_wins = b_wins = draws = 0
-        a_goals = b_goals = 0
-        btts = over_25 = 0
-        for m in rows:
-            gh = int(m.get("goals_home") or 0)
-            ga = int(m.get("goals_away") or 0)
-            home_id = int((m.get("home_team") or {}).get("id") or 0)
-            a_is_home = home_id == team_a
-            if a_is_home:
-                a_goals += gh
-                b_goals += ga
-                if gh > ga:
-                    a_wins += 1
-                elif gh < ga:
-                    b_wins += 1
-                else:
-                    draws += 1
-            else:
-                a_goals += ga
-                b_goals += gh
-                if ga > gh:
-                    a_wins += 1
-                elif ga < gh:
-                    b_wins += 1
-                else:
-                    draws += 1
-            if gh >= 1 and ga >= 1:
-                btts += 1
-            if (gh + ga) > 2.5:
-                over_25 += 1
-        n = len(rows)
-        # Last 5 meetings summary
+
+        # Last-5 meeting summaries for the dossier list rendering.
+        from h2h_engine import fetch_h2h_meetings
+        meetings = await fetch_h2h_meetings(
+            db, int(team_a), int(team_b),
+            upcoming_kickoff_iso=_upcoming_kickoff, max_history=5,
+        )
         last5 = []
-        for m in rows[:5]:
-            gh = int(m.get("goals_home") or 0)
-            ga = int(m.get("goals_away") or 0)
+        for m in meetings:
+            gh = m.get("goals_home")
+            ga = m.get("goals_away")
+            if gh is None or ga is None:
+                g = m.get("goals") or {}
+                gh = g.get("home") if isinstance(g, dict) else None
+                ga = g.get("away") if isinstance(g, dict) else None
             last5.append({
                 "date": m.get("date"),
                 "home": (m.get("home_team") or {}).get("name"),
                 "away": (m.get("away_team") or {}).get("name"),
-                "score": f"{gh}-{ga}",
+                "score": f"{gh}-{ga}" if gh is not None and ga is not None else "?-?",
                 "league": (m.get("league") or {}).get("name"),
                 "venue": m.get("venue"),
             })
-        # Dominance score: -100 (B dominant) to +100 (A dominant)
-        dominance = round(100 * (a_wins - b_wins) / n, 1)
+
         return {
             "title": "H2H Deep Dive",
             "team_a": team_a, "team_b": team_b,
             "meetings": n,
-            "record": {"team_a_wins": a_wins, "team_b_wins": b_wins, "draws": draws},
+            "meetings_used": payload.get("meetings_used", 0),
+            "upcoming_ctx": _upcoming_ctx,
+            "record": {
+                "team_a_wins": int(features.get("h2h_home_wins") or 0),
+                "team_b_wins": int(features.get("h2h_away_wins") or 0),
+                "draws": int(features.get("h2h_draws") or 0),
+            },
             "goals": {
-                "team_a_total": a_goals, "team_b_total": b_goals,
-                "avg_total_per_match": round((a_goals + b_goals) / n, 2),
+                "avg_total_per_match": float(features.get("h2h_avg_total_goals") or 0.0),
+                "team_a_avg": float(features.get("h2h_avg_home_goals") or 0.0),
+                "team_b_avg": float(features.get("h2h_avg_away_goals") or 0.0),
+                "goal_diff_per_match": float(features.get("h2h_goal_diff_per_match") or 0.0),
             },
             "market_frequencies": {
-                "btts_pct": round(100 * btts / n, 1),
-                "over_2_5_pct": round(100 * over_25 / n, 1),
+                "btts_pct": round(float(features.get("h2h_btts_rate") or 0.0) * 100, 1),
+                "over_1_5_pct": round(float(features.get("h2h_over_15_rate") or 0.0) * 100, 1),
+                "over_2_5_pct": round(float(features.get("h2h_over_25_rate") or 0.0) * 100, 1),
+                "over_3_5_pct": round(float(features.get("h2h_over_35_rate") or 0.0) * 100, 1),
+                "under_2_5_pct": round(float(features.get("h2h_under_25_rate") or 0.0) * 100, 1),
+                "ht_over_0_5_pct": round(float(features.get("h2h_ht_over_05_rate") or 0.0) * 100, 1),
+                "ht_btts_pct": round(float(features.get("h2h_ht_btts_rate") or 0.0) * 100, 1),
+                "first_half_goal_pct": round(float(features.get("h2h_first_half_goal_rate") or 0.0) * 100, 1),
+                "second_half_goal_pct": round(float(features.get("h2h_second_half_goal_rate") or 0.0) * 100, 1),
             },
-            "dominance_score": dominance,
+            "dominance_score": float(features.get("h2h_dominance_score") or 0.0),
+            "long_term_trend": features.get("h2h_long_term_trend") or "no_evidence",
+            "recent_trend_delta_home_pp": float(features.get("h2h_recent_trend_delta_home_pp") or 0.0),
+            "venue_splits": {
+                "home_venue_matches": int(features.get("h2h_venue_home_matches") or 0),
+                "home_venue_home_wr": float(features.get("h2h_home_venue_win_rate") or 0.0),
+                "home_venue_home_wins": int(features.get("h2h_home_venue_home_wins") or 0),
+                "home_venue_away_wins": int(features.get("h2h_home_venue_away_wins") or 0),
+                "home_venue_draws": int(features.get("h2h_home_venue_draws") or 0),
+                "home_venue_avg_home_goals": float(features.get("h2h_home_venue_avg_home_goals") or 0.0),
+                "home_venue_avg_away_goals": float(features.get("h2h_home_venue_avg_away_goals") or 0.0),
+                "away_venue_matches": int(features.get("h2h_venue_away_matches") or 0),
+                "away_venue_home_wins": int(features.get("h2h_away_venue_home_wins") or 0),
+                "away_venue_away_wins": int(features.get("h2h_away_venue_away_wins") or 0),
+                "away_venue_draws": int(features.get("h2h_away_venue_draws") or 0),
+            },
+            "season_splits": {
+                "prev_season_matches": int(features.get("h2h_prev_season_matches") or 0),
+                "prev_season_home_wr": float(features.get("h2h_prev_season_home_wr") or 0.0),
+                "prev_season_avg_goals": float(features.get("h2h_prev_season_avg_goals") or 0.0),
+                "prev_two_seasons_matches": int(features.get("h2h_prev_two_seasons_matches") or 0),
+                "prev_two_seasons_avg_goals": float(features.get("h2h_prev_two_seasons_avg_goals") or 0.0),
+            },
+            "confidence": float(features.get("h2h_confidence") or 0.0),
+            "adjustments_applied": {
+                "one_x_two_pp": {
+                    "home": round(float(adjustments.get("p_home_delta") or 0.0) * 100, 2),
+                    "draw": round(float(adjustments.get("p_draw_delta") or 0.0) * 100, 2),
+                    "away": round(float(adjustments.get("p_away_delta") or 0.0) * 100, 2),
+                },
+                "xg_goals": {
+                    "home": float(adjustments.get("home_xg_delta") or 0.0),
+                    "away": float(adjustments.get("away_xg_delta") or 0.0),
+                },
+                "btts_yes_pp": round(float(adjustments.get("btts_yes_delta") or 0.0) * 100, 2),
+                "over_2_5_pp": round(float(adjustments.get("over_25_delta") or 0.0) * 100, 2),
+                "over_1_5_pp": round(float(adjustments.get("over_15_delta") or 0.0) * 100, 2),
+                "over_3_5_pp": round(float(adjustments.get("over_35_delta") or 0.0) * 100, 2),
+                "ht_over_0_5_pp": round(float(adjustments.get("ht_over_05_delta") or 0.0) * 100, 2),
+                "ht_btts_pp": round(float(adjustments.get("ht_btts_delta") or 0.0) * 100, 2),
+                "conflict_flag": bool(adjustments.get("conflict_flag") or False),
+                "conflict_note": adjustments.get("conflict_note"),
+                "audit": adjustments.get("audit") or [],
+            },
             "last_5_meetings": last5,
         }
 

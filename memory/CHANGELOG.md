@@ -3764,3 +3764,28 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - **39/39** combined unit tests (H2H + competition_context + precision_engine + classic_math) — no regressions.
 - **32/32** testing-agent E2E tests (18 endpoint + 14 unit) — 100% pass, no 500s across all prediction endpoints, real IFK Östersund vs Kubikenborg pair produces `meetings_used=3` in both quantum `meta.h2h` and full-market `h2h_intelligence`.
 - Report: `/app/test_reports/iteration_55.json`
+
+## Iter 55 UI — H2H Matchup Chip in Match Dossier
+
+**Context**: Follow-up to Iter 55 backend — surface the H2H intelligence engine's output in the Match Dossier UI so users see the same signals the prediction algorithm consumed.
+
+### Added
+- **Backend `/api/gold/h2h/:team_a/:team_b`** (rewritten) — now delegates to `h2h_engine.build_h2h_payload` and returns the full feature/adjustment payload: dominance, long-term trend, recent-trend delta, venue splits (home/away meeting counts + W-D-L + avg goals), season splits (prev/prev2), 9 market-frequency rates (BTTS, O1.5/2.5/3.5, U2.5, HT O0.5/BTTS, 1H/2H goals), confidence, and the full `adjustments_applied` block (1X2 pp per side, xG per side, BTTS/O-U/HT pp, conflict flag + note, audit lines).
+- **`H2HMatchupChip` React component** — luxury amber/black dossier chip:
+  - Trend pill (home_dominant / balanced / away_dominant + signed dominance score)
+  - Recent-trend arrow (up/down/neutral with pp delta)
+  - Confidence bar (green ≥66% / amber ≥33% / slate)
+  - Conflict warning banner when H2H disagrees with form (dampened 50%)
+  - Venue split bar (home venue W-D-L visualisation + avg goals when playing at home team's venue)
+  - Season split blocks (previous season / previous 2 seasons matches + g/g)
+  - "Adjustments applied" grid: 9 colour-coded pills (1X2 H/D/A pp, xG H/A, BTTS, O2.5, HT O0.5, HT BTTS) with directionality colour (green = boost, red = penalty)
+  - "See audit (n)" expandable list of the engine's actual audit strings
+  - Empty state for no-history matches
+  - Full `data-testid` coverage on all sub-elements for QA
+- Wired into `GoldMatchDossier.js` — chip sits between ML Ensemble decision and the match-level context grid, giving H2H prime dossier placement.
+
+### Verified
+- Screenshot confirms chip renders correctly on a real fixture (A. Italiano vs Ñublense, 1 meeting) with trend pill, venue bar, season splits, and adjustments-applied section.
+- Endpoint response includes every required key: `meetings`, `record`, `goals`, `market_frequencies`, `dominance_score`, `long_term_trend`, `recent_trend_delta_home_pp`, `venue_splits`, `season_splits`, `confidence`, `adjustments_applied.{one_x_two_pp, xg_goals, btts_yes_pp, over_2_5_pp, ht_over_0_5_pp, ht_btts_pp, conflict_flag, audit}`.
+- 39/39 unit tests (H2H + competition-context + precision-engine) still green.
+- Lint clean on `H2HMatchupChip.js`, `GoldMatchDossier.js`, `gold_routes.py`.
