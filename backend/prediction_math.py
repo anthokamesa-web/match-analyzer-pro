@@ -103,15 +103,23 @@ def compute_win_probs(
 
     p_h, p_d, p_a = _momentum_to_prob(home_mom, away_mom)
 
-    # H2H skew — historically last-5 H2H is a very noisy signal (rosters,
-    # tactics, venue rotate). Iter 248 audit — dropped per-meeting coefficient
-    # from 0.015 (± 7.5pp max) to 0.008 (± 4pp max) so H2H can't drown out
-    # form/xG evidence on small samples.
-    l5 = (h2h or {}).get("last_5_meetings") or {}
-    hw, aw = l5.get("home_wins", 0), l5.get("away_wins", 0)
-    h2h_skew = (hw - aw) * 0.008
-    p_h += h2h_skew
-    p_a -= h2h_skew
+    # ── H2H skew — Iter 55 rewrite ────────────────────────────────
+    # Prefer the rich H2H adjustment payload from `h2h_engine`
+    # (attached via `analyze_h2h_deep` when team IDs are known). Falls
+    # back to the classic small L5 skew for legacy callers that pass
+    # a bare `last_5_meetings` dict.
+    h2h_adj = (h2h or {}).get("h2h_adjustments")
+    if isinstance(h2h_adj, dict):
+        p_h += float(h2h_adj.get("p_home_delta") or 0.0)
+        p_d += float(h2h_adj.get("p_draw_delta") or 0.0)
+        p_a += float(h2h_adj.get("p_away_delta") or 0.0)
+    else:
+        # Legacy fallback — modest ±4pp cap on the L5 dominance skew.
+        l5 = (h2h or {}).get("last_5_meetings") or {}
+        hw, aw = l5.get("home_wins", 0), l5.get("away_wins", 0)
+        h2h_skew = (hw - aw) * 0.008
+        p_h += h2h_skew
+        p_a -= h2h_skew
 
     # Real odds, if present — Iter 248 audit reversed the blend.
     # Sharp bookmaker odds (post-vig implied probabilities) are the single

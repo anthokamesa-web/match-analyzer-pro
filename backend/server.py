@@ -347,27 +347,45 @@ async def analyze_deep_team_form(team_id: int, team_name: str, is_home: bool) ->
         return real
     return None
 
-async def analyze_h2h_deep(home_team: str, away_team: str) -> Optional[Dict[str, Any]]:
+async def analyze_h2h_deep(
+    home_team: str,
+    away_team: str,
+    *,
+    home_id: Optional[int] = None,
+    away_id: Optional[int] = None,
+    upcoming_ctx: str = "LEAGUE",
+    upcoming_kickoff_iso: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """REAL head-to-head analysis backed by `db.matches`.
     Returns None when fewer than 2 historical meetings are available so
     callers can skip rendering H2H rather than fabricating one.
 
     Iter 134j — removed the hardcoded "2W-1D-2W / 2-1, 1-1, 2-2" stub
     that previously surfaced identical H2H text on every prediction.
+
+    Iter 55 — Additionally attaches the full H2H feature + adjustment
+    payload from `h2h_engine` when team IDs are supplied.  Downstream
+    engines (Classic, Quantum, /gold) read `h2h_features` +
+    `h2h_adjustments` to make H2H a first-class prediction input.
     """
     if not home_team or not away_team:
         return None
     try:
+        # Iter 55 — Accept both schema shapes (legacy `status.short`
+        # nested doc AND newer `status: "FT"` string).
+        settled = {"$in": ["FT", "AET", "PEN"]}
         cursor = db.matches.find(
             {"$or": [
                 {"home_team.name": home_team, "away_team.name": away_team,
-                 "status.short": {"$in": ["FT", "AET", "PEN"]}},
+                 "$or": [{"status.short": settled}, {"status": settled}]},
                 {"home_team.name": away_team, "away_team.name": home_team,
-                 "status.short": {"$in": ["FT", "AET", "PEN"]}},
+                 "$or": [{"status.short": settled}, {"status": settled}]},
             ]},
-            {"_id": 0, "home_team": 1, "away_team": 1, "goals": 1, "score": 1, "date": 1},
-        ).sort([("timestamp", -1)]).limit(10)
-        meetings = await cursor.to_list(length=10)
+            {"_id": 0, "home_team": 1, "away_team": 1, "goals": 1, "score": 1,
+             "date": 1, "ht_home": 1, "ht_away": 1, "league": 1, "status": 1,
+             "goals_home": 1, "goals_away": 1},
+        ).sort([("date", -1)]).limit(25)
+        meetings = await cursor.to_list(length=25)
         if len(meetings) < 2:
             # Try deep_analyzer (API-Sports headtohead) as a fallback —
             # it returns None when no real data is available.
@@ -418,6 +436,41 @@ async def analyze_h2h_deep(home_team: str, away_team: str) -> Optional[Dict[str,
             if hg_cur >= 1 and ag_cur >= 1: btts += 1
             if (hg_cur + ag_cur) >= 3:      over25 += 1
         n = len(meetings)
+        # Iter 55 — compute the enriched H2H feature/adjustment payload
+        # whenever team IDs are available.  Backward compatible: legacy
+        # callers still see `last_5_meetings`; new callers read
+        # `h2h_features` + `h2h_adjustments`.
+        h2h_features = None
+        h2h_adj = None
+        try:
+            from h2h_engine import compute_h2h_features, compute_h2h_adjustments
+            _home_id = home_id
+            _away_id = away_id
+            if _home_id is None or _away_id is None:
+                # Best-effort resolution from the stored rows.
+                for m in meetings:
+                    ht = (m.get("home_team") or {})
+                    at = (m.get("away_team") or {})
+                    if ht.get("name") == home_team and _home_id is None:
+                        _home_id = ht.get("id")
+                    if at.get("name") == home_team and _home_id is None:
+                        _home_id = at.get("id")
+                    if ht.get("name") == away_team and _away_id is None:
+                        _away_id = ht.get("id")
+                    if at.get("name") == away_team and _away_id is None:
+                        _away_id = at.get("id")
+                    if _home_id and _away_id:
+                        break
+            if _home_id and _away_id:
+                h2h_features = compute_h2h_features(
+                    meetings, int(_home_id), int(_away_id),
+                    upcoming_ctx=upcoming_ctx,
+                    upcoming_kickoff_iso=upcoming_kickoff_iso,
+                )
+                h2h_adj = compute_h2h_adjustments(h2h_features)
+        except Exception as _e:
+            logger.debug(f"h2h_engine enrichment skipped for {home_team} vs {away_team}: {_e}")
+
         return {
             "last_5_meetings": {
                 "home_wins": h_wins, "draws": draws, "away_wins": a_wins,
@@ -427,12 +480,33 @@ async def analyze_h2h_deep(home_team: str, away_team: str) -> Optional[Dict[str,
                 "btts_percentage": round(btts * 100 / max(n, 1), 1),
                 "over_2_5_count":  over25,
             },
+            "h2h_features": h2h_features,
+            "h2h_adjustments": h2h_adj,
             "_sample_size": n,
             "_data_source": "db.matches",
         }
     except Exception as e:
         logger.debug(f"analyze_h2h_deep failed for {home_team} vs {away_team}: {e}")
         return None
+
+
+def _upcoming_ctx_for_match(match) -> str:
+    """Iter 55 — Return the competition_context bucket for a Match's
+    league.  Used so `analyze_h2h_deep` can weight historical friendlies
+    down when predicting a competitive fixture (and vice-versa).
+    """
+    try:
+        from competition_context import classify_context
+        lg = getattr(match, "league", None)
+        if lg is None:
+            return "LEAGUE"
+        return classify_context({
+            "name": getattr(lg, "name", "") or "",
+            "country": getattr(lg, "country", "") or "",
+            "type": "",
+        })
+    except Exception:
+        return "LEAGUE"
 
 
 async def analyze_tactical_matchup(home_team: str, away_team: str) -> Optional[Dict[str, Any]]:
@@ -614,10 +688,19 @@ async def calculate_expected_goals_advanced(home_form: Dict, away_form: Dict, h2
     # lifting.  Previously this raised KeyError and the entire
     # prediction returned None — wiping out predictions for any fixture
     # whose H2H history isn't ingested yet.
-    last5 = (h2h or {}).get("last_5_meetings") or {}
-    h2h_avg = last5.get("avg_goals")
-    if not isinstance(h2h_avg, (int, float)) or h2h_avg <= 0:
-        h2h_avg = 2.6  # global xG-volume prior
+    #
+    # Iter 55 — prefer the FULL H2H history's avg goals from
+    # `h2h_features` when available (up to 25 meetings) rather than the
+    # last-5 sample.  Also applies the per-side xG delta from
+    # `h2h_engine.compute_h2h_adjustments` (±0.25 g per side).
+    feats = (h2h or {}).get("h2h_features") or {}
+    if feats and feats.get("h2h_total_matches", 0) >= 3:
+        h2h_avg = float(feats.get("h2h_avg_total_goals") or 2.6)
+    else:
+        last5 = (h2h or {}).get("last_5_meetings") or {}
+        h2h_avg = last5.get("avg_goals")
+        if not isinstance(h2h_avg, (int, float)) or h2h_avg <= 0:
+            h2h_avg = 2.6  # global xG-volume prior
 
     # Home xG = home attack + away defensive leakiness + H2H volume signal
     home_xg = (
@@ -633,6 +716,12 @@ async def calculate_expected_goals_advanced(home_form: Dict, away_form: Dict, h2
 
     # Small home-field bump (~0.15 goals) — recognised empirical edge
     home_xg += 0.15
+
+    # Iter 55 — apply H2H-side xG shift (bounded to ±0.25 per side).
+    h2h_adj_calc = (h2h or {}).get("h2h_adjustments") or {}
+    if h2h_adj_calc:
+        home_xg += float(h2h_adj_calc.get("home_xg_delta") or 0.0)
+        away_xg += float(h2h_adj_calc.get("away_xg_delta") or 0.0)
 
     return {
         "home_xg": round(max(home_xg, 0.25), 2),
@@ -806,7 +895,13 @@ async def generate_prediction_with_external_sources(match: Match) -> Optional[Pr
             f"{match.home_team.name} vs {match.away_team.name}"
         )
         return None
-    h2h = await analyze_h2h_deep(match.home_team.name, match.away_team.name) or {}
+    h2h = await analyze_h2h_deep(
+        match.home_team.name, match.away_team.name,
+        home_id=getattr(match.home_team, "id", None),
+        away_id=getattr(match.away_team, "id", None),
+        upcoming_ctx=_upcoming_ctx_for_match(match),
+        upcoming_kickoff_iso=getattr(match, "date", None),
+    ) or {}
     tactical = await analyze_tactical_matchup(match.home_team.name, match.away_team.name) or {}
     try:
         xg = await calculate_expected_goals_advanced(home_form, away_form, h2h)
@@ -1073,7 +1168,13 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
     home_form = _ensure_form_keys(home_form)
     away_form = _ensure_form_keys(away_form)
     h2h      = _ensure_h2h_keys(await _safe_call(
-        analyze_h2h_deep(match.home_team.name, match.away_team.name)
+        analyze_h2h_deep(
+            match.home_team.name, match.away_team.name,
+            home_id=getattr(match.home_team, "id", None),
+            away_id=getattr(match.away_team, "id", None),
+            upcoming_ctx=_upcoming_ctx_for_match(match),
+            upcoming_kickoff_iso=getattr(match, "date", None),
+        )
     ) or {})
     tactical = await _safe_call(
         analyze_tactical_matchup(match.home_team.name, match.away_team.name)

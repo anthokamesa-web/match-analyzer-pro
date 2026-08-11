@@ -707,6 +707,7 @@ def build_quantum_router(db, get_current_admin) -> APIRouter:
             away_team_name=(m.get("away_team") or {}).get("name") or "Away",
             league_id=(m.get("league") or {}).get("id"),
             league_name=(m.get("league") or {}).get("name") or "",
+            upcoming_kickoff_iso=m.get("date"),
         )
         # Persist
         from datetime import datetime, timezone

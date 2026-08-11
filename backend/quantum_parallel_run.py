@@ -95,6 +95,7 @@ async def parallel_run_for_date(
                 away_team_name=(m.get("away_team") or {}).get("name") or "Away",
                 league_id=(m.get("league") or {}).get("id"),
                 league_name=(m.get("league") or {}).get("name") or "",
+                upcoming_kickoff_iso=m.get("date"),
             )
             # Iter 145bh — Also run the HT specialist sub-engine so
             # halftime panels (HT betslip, daily double HT legs,

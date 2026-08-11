@@ -172,6 +172,7 @@ async def _generate_quantum_for_fixture(db, m: Dict[str, Any]) -> None:
             away_team_name=away.get("name") or "Away",
             league_id=league.get("id"),
             league_name=league.get("name") or "",
+            upcoming_kickoff_iso=m.get("date"),
         )
         result["fixture_id"] = fid
         result["generated_at"] = datetime.now(timezone.utc).isoformat()

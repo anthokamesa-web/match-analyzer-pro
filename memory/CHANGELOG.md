@@ -3738,3 +3738,29 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - 6/6 pytest pass in `test_iter275n_competition_context.py` (2 new defensive tests added).
 - 3/3 live-endpoint smoke: `/api/predictions/top15`, `/api/schedule/day?date=$TODAY`, `/api/picks/performance?type=top20` — all HTTP 200 post-restart.
 - Testing agent report: `/app/test_reports/iteration_54.json` (25 e2e + 4 unit tests, 100% pass, 0 critical, 3 minor code-review items addressed).
+
+## Iter 55 (2026-02) — Head-to-Head becomes a first-class prediction input
+
+**Context**: Per user directive, H2H must not be a UI-only stat. It must become an actual algorithmic input to every prediction pipeline (Classic, Quantum, /gold) alongside form, xG, tactical, market and context features.
+
+### Added
+- **`h2h_engine.py`** — new comprehensive H2H intelligence module:
+  - `fetch_h2h_meetings(db, home_id, away_id, upcoming_kickoff_iso, max_history=25)` — pulls up to 25 prior settled meetings from `db.matches`, anti-leakage (only date < upcoming), schema-tolerant (`status.short` OR `status:"FT"` string).
+  - `compute_h2h_features(...)` — 35+ features: long-term W/D/L, venue splits (home_venue_home_wr, avg goals when upcoming home team WAS home), season buckets (`prev`, `prev2`, `older` via 12-month rolling windows), recent-vs-long-term trend delta (pp), dominance score (-100..+100), long-term-trend label, avg total/home/away goals, BTTS/O1.5/O2.5/O3.5/U2.5 rates, clean-sheet rates, HT/2H goal rates, HT BTTS/O0.5 rates, previous-season & previous-2-seasons goals, effective sample (competition-context weighted per Iter 275n), confidence 0..1.
+  - `compute_h2h_adjustments(features, ...)` — bounded output: ±5pp on 1X2 (dominance + trend + venue nudge), ±0.25 goals per side on xG (avg-goal-anchored + gd-split), ±6pp on BTTS/O2.5/O1.5/O3.5, ±5pp on HT O0.5 & HT BTTS, `conflict_flag` when H2H disagrees with form by ≥0.6 PPG (dampens 1X2 shift 50%), full audit trail.
+  - `apply_h2h_to_probs()` helper — renormalised probability triple.
+  - `build_h2h_payload()` one-shot convenience wrapper.
+
+### Wired into 3 engines
+- **Classic** (`server.analyze_h2h_deep` + `prediction_math.compute_win_probs` + `server.calculate_expected_goals_advanced`) — accepts `home_id`/`away_id`/`upcoming_ctx`/`upcoming_kickoff_iso`, attaches `h2h_features` & `h2h_adjustments` to returned payload; `compute_win_probs` prefers rich adjustments over legacy L5 skew; xG now blends full-history avg-goals + applies per-side xG delta.
+- **Quantum** (`quantum_engine/predictor.predict_match`) — fetches H2H payload, adds xG shift into `home_form_adj`/`away_form_adj` λ nudge, calls new `_apply_h2h_to_quantum_markets` post-blend helper to shift 1X2/BTTS/O-U/HT market confidences, stamps `meta.h2h`.
+- **Gold/Full-market** (`full_market_predictor.predict_all_markets`) — new H2H Intelligence Layer between context_layers and Dixon-Coles grid rebuild: applies 1X2 shift, mutates λ, rebuilds DC grid so every derived market (O/U, BTTS, team goals, HT, correct score) inherits the H2H signal; extra direct BTTS/O-U/HT nudges; returns `h2h_intelligence` field.
+
+### Competition-aware
+- H2H integrates cleanly with Iter 275n: historical friendlies are down-weighted when upcoming = league match, but weighted fully when upcoming = friendly (verified by unit test).
+
+### Verified
+- **14/14** new pytest unit tests in `test_iter55_h2h_engine.py` (blank features, home-dominant, balanced, season bucketing, BTTS/O-U rates, adjustments shape, small-sample zero-magnitude, conflict detection with dampening, competition-context friendly upweight, HT features, venue splits, apply-to-probs renormalise, build_h2h_payload shape).
+- **39/39** combined unit tests (H2H + competition_context + precision_engine + classic_math) — no regressions.
+- **32/32** testing-agent E2E tests (18 endpoint + 14 unit) — 100% pass, no 500s across all prediction endpoints, real IFK Östersund vs Kubikenborg pair produces `meetings_used=3` in both quantum `meta.h2h` and full-market `h2h_intelligence`.
+- Report: `/app/test_reports/iteration_55.json`

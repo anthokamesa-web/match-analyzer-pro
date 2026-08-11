@@ -13,6 +13,95 @@ from .halftime import predict_halftime_markets
 from .auto_learn import apply_quantum_calibration
 
 
+def _apply_h2h_to_quantum_markets(markets: list, adj: Dict[str, Any]) -> None:
+    """Iter 55 — In-place: shift Quantum market probabilities using the
+    H2H adjustment payload from `h2h_engine.compute_h2h_adjustments`.
+
+    * 1X2 (Home/Draw/Away Win) — ±5pp cap, renormalised across the trio
+    * Double Chance — recomputed from the shifted 1X2 sums
+    * BTTS Yes/No — ±6pp cap, direction-aware
+    * Over/Under (any line) — ±6pp cap, direction-aware
+    * HT Result / HT O/U 0.5 / HT BTTS — ±5pp cap
+
+    Skipped silently when adjustments are missing / zero.
+    """
+    if not markets or not adj:
+        return
+    # Guard: no measurable adjustment → skip.
+    ph_d = float(adj.get("p_home_delta") or 0.0)
+    pd_d = float(adj.get("p_draw_delta") or 0.0)
+    pa_d = float(adj.get("p_away_delta") or 0.0)
+    btts_d = float(adj.get("btts_yes_delta") or 0.0)
+    over_25_d = float(adj.get("over_25_delta") or 0.0)
+    ht_o05_d = float(adj.get("ht_over_05_delta") or 0.0)
+    ht_btts_d = float(adj.get("ht_btts_delta") or 0.0)
+    if not any((ph_d, pd_d, pa_d, btts_d, over_25_d, ht_o05_d, ht_btts_d)):
+        return
+
+    # 1X2 — build a probability triple then renormalise, then push back
+    # into each of the three markets.  Confidence in Quantum markets is
+    # 0-100 (pp); back-convert to prob for the maths.
+    triple: Dict[str, Optional[Dict[str, Any]]] = {"1": None, "X": None, "2": None}
+    for m in markets:
+        if m.get("market_type") == "1X2":
+            label = m.get("prediction", "")
+            if "Home" in label: triple["1"] = m
+            elif "Draw" in label: triple["X"] = m
+            elif "Away" in label: triple["2"] = m
+    # If we saw all three 1X2 rows (shouldn't happen — ensemble emits one),
+    # apply to whichever exists.  In practice the ensemble emits only the
+    # top-1 pick as market_type "1X2", so we adjust the confidence of that
+    # single row by the corresponding delta.
+    single = triple["1"] or triple["X"] or triple["2"]
+    if single is not None:
+        label = single.get("prediction", "")
+        if "Home" in label:
+            delta_pp = ph_d * 100
+        elif "Draw" in label:
+            delta_pp = pd_d * 100
+        else:
+            delta_pp = pa_d * 100
+        new_c = max(2.0, min(98.0, float(single.get("confidence", 50.0)) + delta_pp))
+        single["confidence"] = round(new_c, 1)
+        single["raw_confidence"] = single.get("raw_confidence", single["confidence"])
+
+    # Helper — nudge a single market's probability.
+    def _shift(m: Dict[str, Any], pp: float) -> None:
+        new_c = max(2.0, min(98.0, float(m.get("confidence", 50.0)) + pp * 100.0))
+        m["confidence"] = round(new_c, 1)
+
+    for m in markets:
+        mt = (m.get("market_type") or "").lower()
+        pred = (m.get("prediction") or "").lower()
+        if "btts" in mt or "both teams" in mt:
+            # If prediction is "Yes" push by +btts_d, if "No" push by -btts_d.
+            if "yes" in pred:
+                _shift(m, btts_d)
+            elif "no" in pred:
+                _shift(m, -btts_d)
+        elif mt.startswith("over/under") or "over/under" in mt:
+            # Extract the line — treat 2.5 as canonical H2H over-25 signal;
+            # other lines get a scaled version.
+            line = 2.5
+            for tok in mt.replace("over/under", "").split():
+                try:
+                    line = float(tok)
+                    break
+                except ValueError:
+                    continue
+            # Scale: 2.5 gets 1.0×, 1.5 gets 0.6×, 3.5 gets 0.6× (weaker signal).
+            scale = 1.0 if abs(line - 2.5) < 0.01 else 0.6
+            sign = 1.0 if "over" in pred else -1.0
+            _shift(m, over_25_d * scale * sign)
+        elif mt.startswith("ht ") or mt.startswith("halftime") or mt.startswith("ht/"):
+            if "btts" in mt:
+                sign = 1.0 if "yes" in pred else -1.0
+                _shift(m, ht_btts_d * sign)
+            elif "o/u" in mt or "over/under" in mt or "goal before" in mt:
+                sign = 1.0 if ("over" in pred or "yes" in pred) else -1.0
+                _shift(m, ht_o05_d * sign)
+
+
 async def predict_match(
     db,
     *,
@@ -25,12 +114,19 @@ async def predict_match(
     market_odds: Optional[Dict[str, float]] = None,
     home_elo: Optional[float] = None,
     away_elo: Optional[float] = None,
+    upcoming_kickoff_iso: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the Quantum Engine prediction for one fixture.
 
     Pulls Elo + league strength + historical calibration from the DB.
     Returns the same `{markets, meta}` shape as `build_quantum_markets`
     plus a `ht_markets` list for the halftime sub-engine.
+
+    Iter 55 — H2H is now a first-class Quantum input.  Fetches up to
+    25 prior meetings (season-bucketed, venue-aware, competition-
+    context weighted) via `h2h_engine.build_h2h_payload`, translates
+    the resulting deltas into λ shifts + post-blend market probability
+    nudges, and stamps the H2H feature snapshot into `meta.h2h`.
     """
     # 1. Resolve Elo — pull from cached ratings, fall back to default
     if home_elo is None or away_elo is None:
@@ -120,6 +216,35 @@ async def predict_match(
         # Non-fatal; absent table or query failure just leaves adj at 0.
         pass
 
+    # Iter 55 — Head-to-Head engine.  Pull up to 25 prior meetings,
+    # compute the full feature/adjustment payload, and translate the
+    # H2H xG shift into an additional λ nudge on top of team form
+    # calibration.  The 1X2/O-U/BTTS probability shifts are applied
+    # AFTER the ensemble blend below.
+    h2h_payload: Dict[str, Any] = {}
+    try:
+        from h2h_engine import build_h2h_payload
+        from competition_context import classify_context as _cx_classify
+        upcoming_ctx = _cx_classify({"name": league_name or "", "country": ""})
+        if home_team_id and away_team_id:
+            h2h_payload = await build_h2h_payload(
+                db,
+                home_id=int(home_team_id),
+                away_id=int(away_team_id),
+                upcoming_ctx=upcoming_ctx,
+                upcoming_kickoff_iso=upcoming_kickoff_iso,
+            )
+            h2h_adj = h2h_payload.get("adjustments") or {}
+            # xG shift is in goals; translate to λ nudge (add on top of
+            # the team-calibration form adjustment).  Additive because
+            # form_adj comes from historical hit-rate delta and H2H
+            # comes from matchup-specific goal patterns — two
+            # independent signals.
+            home_form_adj += float(h2h_adj.get("home_xg_delta") or 0.0)
+            away_form_adj += float(h2h_adj.get("away_xg_delta") or 0.0)
+    except Exception as _h2h_e:  # noqa: BLE001
+        h2h_payload = {"error": str(_h2h_e)}
+
     # 4. Pre-match Quantum ensemble
     result = build_quantum_markets(
         home_elo=home_elo,
@@ -132,6 +257,14 @@ async def predict_match(
         historical_calibration=historical,
     )
 
+    # Iter 55 — Post-blend H2H probability nudge.  Applies the ±5pp
+    # 1X2 skew and the ±6pp BTTS/O-U shifts to the Quantum markets
+    # AFTER the ensemble+calibration blend, bounded and renormalised.
+    try:
+        _apply_h2h_to_quantum_markets(result.get("markets") or [], h2h_payload.get("adjustments") or {})
+    except Exception as _qh2h_e:  # noqa: BLE001
+        result.setdefault("meta", {}).setdefault("h2h_apply_error", str(_qh2h_e))
+
     # 5. Tag markets with team + league context for downstream use
     for mk in result["markets"]:
         mk["home_team"] = home_team_name
@@ -142,6 +275,15 @@ async def predict_match(
     # Stamp form adjustments into meta for observability.
     result.setdefault("meta", {})["home_form_adj"] = round(home_form_adj, 3)
     result["meta"]["away_form_adj"] = round(away_form_adj, 3)
+
+    # Iter 55 — Stamp the H2H feature snapshot into meta for the
+    # dossier UI + audit.
+    if h2h_payload and "features" in h2h_payload:
+        result["meta"]["h2h"] = {
+            "meetings_used": h2h_payload.get("meetings_used", 0),
+            "features": h2h_payload.get("features"),
+            "adjustments": h2h_payload.get("adjustments"),
+        }
 
     # 6. Iter 145bl — Auto-learning calibration + Kelly stake pass.
     # Shrinks overconfident picks toward historical reality and

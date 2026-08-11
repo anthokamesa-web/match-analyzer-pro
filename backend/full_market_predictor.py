@@ -506,6 +506,54 @@ async def predict_all_markets(
     except Exception as _ctx_e:
         logger.debug("[layers10-16] skipped: %s", _ctx_e)
 
+    # Iter 55 — H2H Intelligence Layer.  Fetches up to 25 prior meetings
+    # (competition-aware, venue-split, previous-season bucketed) and
+    # returns bounded ±5pp 1X2 shifts, ±0.25 goal xG shifts, and ±6pp
+    # BTTS/O-U shifts.  Wired here so it composes cleanly with the
+    # ensemble + referee + context layers already applied above.
+    _h2h_snapshot: Dict[str, Any] = {}
+    try:
+        from h2h_engine import build_h2h_payload, apply_h2h_to_probs
+        from competition_context import classify_context as _cx_classify_layer
+        # Resolve upcoming context — fetch league doc if not cached.
+        _upcoming_ctx = "LEAGUE"
+        try:
+            if league_id:
+                _lg = await db["matches"].find_one(
+                    {"league.id": int(league_id)}, {"league": 1, "_id": 0}
+                )
+                if _lg and _lg.get("league"):
+                    _upcoming_ctx = _cx_classify_layer(_lg["league"])
+        except Exception:
+            pass
+        _h2h_payload = await build_h2h_payload(
+            db,
+            home_id=int(home_team_id or 0),
+            away_id=int(away_team_id or 0),
+            upcoming_ctx=_upcoming_ctx,
+            upcoming_kickoff_iso=kickoff_iso or None,
+            home_form_ppg=float(form_home.get("ppg") or 1.0),
+            away_form_ppg=float(form_away.get("ppg") or 1.0),
+        )
+        _h2h_adj = _h2h_payload.get("adjustments") or {}
+        # Apply 1X2 shift (bounded, renormalised).
+        (ens_h, ens_d, ens_a) = apply_h2h_to_probs((ens_h, ens_d, ens_a), _h2h_adj)
+        # Apply xG shift (regenerates every derived market — O/U, BTTS,
+        # team goals, HT, correct score — via the Dixon-Coles grid below).
+        home_xg = max(0.1, home_xg + float(_h2h_adj.get("home_xg_delta") or 0.0))
+        away_xg = max(0.1, away_xg + float(_h2h_adj.get("away_xg_delta") or 0.0))
+        # Rebuild the DC grid with the new lambdas.
+        grid_dc = _dixon_coles_grid(home_xg, away_xg)
+        _h2h_snapshot = {
+            "meetings_used": _h2h_payload.get("meetings_used", 0),
+            "features": _h2h_payload.get("features"),
+            "adjustments": _h2h_adj,
+            "upcoming_ctx": _upcoming_ctx,
+        }
+    except Exception as _h2h_e:
+        logger.debug("[layer-h2h] skipped: %s", _h2h_e)
+        _h2h_snapshot = {"error": str(_h2h_e)}
+
     picks = [("Home Win", ens_h), ("Draw", ens_d), ("Away Win", ens_a)]
     picks.sort(key=lambda x: -x[1])
     top_1x2_label, top_1x2_prob = picks[0]
@@ -559,6 +607,30 @@ async def predict_all_markets(
                     _referee_notes.append(
                         f"ref_goal_lean_under:avg={ag}_vs_league={round(league_avg,2)}_+{round(shift*100,1)}pp"
                     )
+
+    # Iter 55 — Apply direct H2H BTTS + O/U probability shifts on top
+    # of the xG-driven grid derivation. This is a bounded ±6pp nudge
+    # informed by the matchup's historical BTTS/O2.5 rate — an
+    # independent signal from raw xG (e.g. two teams that meet in
+    # tight defensive derbies despite having strong attacks league-wide).
+    try:
+        _h2h_adj_final = (_h2h_snapshot or {}).get("adjustments") or {}
+        if _h2h_adj_final:
+            _btts_d = float(_h2h_adj_final.get("btts_yes_delta") or 0.0)
+            if _btts_d:
+                btts_y = max(0.02, min(0.98, btts_y + _btts_d))
+                btts_n = 1.0 - btts_y
+            _o25_d = float(_h2h_adj_final.get("over_25_delta") or 0.0)
+            if _o25_d and "over_2_5" in ou_probs:
+                new_o25 = max(0.02, min(0.98, ou_probs["over_2_5"] + _o25_d))
+                ou_probs["over_2_5"] = round(new_o25, 4)
+                ou_probs["under_2_5"] = round(1.0 - new_o25, 4)
+            _ht_btts_d = float(_h2h_adj_final.get("ht_btts_delta") or 0.0)
+            if _ht_btts_d:
+                ht_btts_y = max(0.02, min(0.98, ht_btts_y + _ht_btts_d))
+                ht_btts_n = 1.0 - ht_btts_y
+    except Exception as _h2h_derived_e:  # noqa: BLE001
+        logger.debug("[h2h-derived-markets] skipped: %s", _h2h_derived_e)
     # Team goals
     team_goals = {
         "home_over_0_5": round(_team_goals_over(grid, "home", 0.5), 4),
@@ -648,6 +720,7 @@ async def predict_all_markets(
         "referee_adjustments": _referee_notes,
         "referee_bias": _referee_bias_snapshot,
         "context_layers_audit": _context_audit,
+        "h2h_intelligence": _h2h_snapshot,
         "markets": {
             "1x2": {
                 "prediction": top_1x2_label,
