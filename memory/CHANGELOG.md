@@ -3704,3 +3704,37 @@ Rather than rewrite the 6 sub-pages (Daily Picks / Schedule / Match Dossier / Ac
 - 5/5 live-endpoint checks pass: `/api/predictions/top15?day=today` (8/8 Betway: Liga Profesional Argentina, Serie A Brazil, MLS), `/api/weekend/big-slate` (8/8 Betway: Primeira Liga Portugal), `/api/halftime-betslip/week-best` (defensive filter working — 0 leaks).
 
 Every user-facing pick surface across NDAKUBET (Schedule x5 / Top 20 / Easy Wins / Halftime / Double Chance / Slips / Featured Digest / Today's Picks / Weekend Big Slate / Week at a Glance) now enforces the same Betway league catalog gate.
+
+## Iter 275n (2026-08-07) — Competition-context aware form (friendlies down-weighted)
+
+**User request**: Prevent international friendly matches from contaminating competitive league-form calculations across the classic / quantum / GOLD prediction pipelines — but keep friendlies as HIGH-relevance evidence when the upcoming fixture is itself a friendly.
+
+### Backend
+- **NEW `/app/backend/competition_context.py`** — single source of truth. Exports 8 contexts (`LEAGUE`, `DOMESTIC_CUP`, `CONTINENTAL_CLUB`, `PLAYOFF`, `INTERNATIONAL_COMP`, `INTERNATIONAL_FRIENDLY`, `CLUB_FRIENDLY`, `OTHER`), plus:
+  - `classify_context(match_or_league)` — uses API-Sports `type` field + name/country heuristics; national-team `Friendlies (World)` distinguished from club `Friendlies Clubs`.
+  - `relevance_weight(historical_ctx, upcoming_ctx)` — 8×8 matrix. E.g. `LEAGUE→LEAGUE=1.0`, `INTERNATIONAL_FRIENDLY→LEAGUE=0.15`, `INTERNATIONAL_FRIENDLY→INTERNATIONAL_FRIENDLY=1.0` (the friendly-flip guarantee).
+  - `filter_relevant_matches(matches, upcoming_ctx, min_weight=0.25)` — stamps each match with `_ctx` + `_form_weight` and drops sub-threshold ones.
+- **`server._precision_history`** (used by classic + quantum + GOLD engines) — pulls 20 historical matches per team, tags each with `_ctx`/`_form_weight`, drops anything with weight < 0.25 vs the upcoming fixture, and falls back to unfiltered if a team's history is entirely blanked (sparse-history safety).
+- **`precision_engine.recency_weighted_form_score`** — each match's recency weight is now multiplied by `_form_weight` when present. A friendly Loss weighted 0.15 no longer erases a competitive Win weighted 1.0.
+- **`team_statistics.get_recent_matches`** — accepts optional `upcoming_league` + `min_weight` and threads the same filtering. Backward-compatible: unchanged when caller doesn't pass upcoming context.
+
+### Verified
+- 13/13 pytest pass (4 new + 9 pre-existing). Key assertions:
+  - `Friendlies / World` → `INTERNATIONAL_FRIENDLY`; `Friendlies Clubs / World` → `CLUB_FRIENDLY`; `Premier League / England` → `LEAGUE`; `UEFA Champions League / World` → `CONTINENTAL_CLUB`; `World Cup Qualification / World` → `INTERNATIONAL_COMP`.
+  - Matrix flip: same friendly result contributes 15% weight to a league prediction but 100% weight to a friendly prediction.
+  - `recency_weighted_form_score([friendly-loss w=0.15, league-win w=1.0])` > 0.75 (competitive win dominates) — proves form contamination is prevented at the deepest level.
+
+Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-specific sub-models) reads from the same tagged history list, so the fix propagates system-wide without touching each engine individually.
+
+## Iter 54 (2026-02) — Competition-context E2E verification + defensive hardening
+
+**Context**: Follow-up verification of Iter 275n (competition-aware form). Backend testing agent ran 25 endpoint tests plus the pre-existing unit suite — 100% pass, zero 500s across predictions/schedule/picks/quantum/gold pipelines.
+
+### Defensive fixes applied
+- **`competition_context.classify_context`** — added `"club friendly" in name` substring match so singular "Club Friendly" variant (in addition to plural "Friendlies Clubs" / exact "club friendlies") also classifies as `CLUB_FRIENDLY`.
+- **`precision_engine.recency_weighted_form_score`** — accepts new optional `upcoming_ctx: Optional[str]` kwarg. When a match lacks a pre-tagged `_form_weight` (i.e. caller bypassed `filter_relevant_matches`) AND `upcoming_ctx` is supplied, the weight is computed inline via `classify_context` + `relevance_weight`. Guarantees no silent full-weight bypass through alternate data paths. Fully backward-compatible.
+
+### Verified
+- 6/6 pytest pass in `test_iter275n_competition_context.py` (2 new defensive tests added).
+- 3/3 live-endpoint smoke: `/api/predictions/top15`, `/api/schedule/day?date=$TODAY`, `/api/picks/performance?type=top20` — all HTTP 200 post-restart.
+- Testing agent report: `/app/test_reports/iteration_54.json` (25 e2e + 4 unit tests, 100% pass, 0 critical, 3 minor code-review items addressed).

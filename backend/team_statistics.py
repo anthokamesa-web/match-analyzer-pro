@@ -219,27 +219,49 @@ class TeamStatisticsAnalyzer:
         self.cache[cache_key] = result
         return result
     
-    def get_recent_matches(self, team_id: int, last_n: int = 8) -> List[Dict]:
-        """Get last N matches for a team"""
-        
-        cache_key = f"recent_{team_id}_{last_n}"
+    def get_recent_matches(self, team_id: int, last_n: int = 8,
+                            upcoming_league: Optional[Dict] = None,
+                            min_weight: float = 0.25) -> List[Dict]:
+        """Get last N matches for a team, filtered by competition context.
+
+        Iter 275n — When `upcoming_league` is provided the historical
+        list is filtered to keep matches whose competition context
+        carries at least `min_weight` toward the upcoming fixture.
+        This stops international friendlies (weight 0.15 vs LEAGUE)
+        from contaminating competitive league-form calculations.  When
+        `upcoming_league` is None we fall back to the original
+        friendly-blind behaviour to preserve callers that haven't been
+        threaded through yet.
+        """
+        cache_key = f"recent_{team_id}_{last_n}_{(upcoming_league or {}).get('id')}"
         if cache_key in self.cache:
             return self.cache[cache_key]
-        
+
+        # Pull a larger window when filtering — we may drop some friendlies.
+        fetch_n = last_n * 2 if upcoming_league else last_n
         matches = self._make_request("fixtures", {
             "team": team_id,
-            "last": last_n
+            "last": fetch_n,
         })
-        
+
         if not matches:
             return []
-        
+
+        upcoming_ctx = None
+        if upcoming_league is not None:
+            try:
+                from competition_context import classify_context, relevance_weight
+                upcoming_ctx = classify_context({"league": upcoming_league})
+            except Exception:
+                upcoming_ctx = None
+
         results = []
         for match in matches:
             home_goals = match["goals"]["home"]
             away_goals = match["goals"]["away"]
             home_id = match["teams"]["home"]["id"]
-            
+            match_league = match.get("league") or {}
+
             # Determine result from team's perspective
             if home_id == team_id:
                 if home_goals > away_goals:
@@ -265,14 +287,29 @@ class TeamStatisticsAnalyzer:
                     gd = 0
                 goals_for = away_goals
                 goals_against = home_goals
-            
-            results.append({
+
+            row = {
                 "result": result,
                 "goals_for": goals_for,
                 "goals_against": goals_against,
-                "goal_difference": gd
-            })
-        
+                "goal_difference": gd,
+                "league": match_league,
+            }
+            if upcoming_ctx:
+                try:
+                    ctx = classify_context({"league": match_league})
+                    w = relevance_weight(ctx, upcoming_ctx)
+                    row["_ctx"] = ctx
+                    row["_form_weight"] = w
+                    if w < min_weight:
+                        continue  # too irrelevant — skip
+                except Exception:
+                    pass
+
+            results.append(row)
+
+        # Slice back down to the requested last_n after filtering.
+        results = results[:last_n]
         self.cache[cache_key] = results
         return results
     

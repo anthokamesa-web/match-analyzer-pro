@@ -47,6 +47,15 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+try:  # Iter 275n — defensive import to auto-tag ctx weight when caller bypasses
+    from competition_context import (
+        classify_context as _competition_classify_context,
+        relevance_weight as _competition_relevance_weight,
+    )
+except Exception:  # pragma: no cover — competition_context is always present in prod
+    def _competition_classify_context(_m): return "LEAGUE"
+    def _competition_relevance_weight(_a, _b): return 1.0
+
 logger = logging.getLogger(__name__)
 
 # ---- Tuning constants (centralised so they're easy to retune) -------------
@@ -67,12 +76,27 @@ def recency_weighted_form_score(
     matches: List[Dict[str, Any]],
     *,
     half_life: float = RECENCY_HALFLIFE_MATCHES,
+    upcoming_ctx: Optional[str] = None,
 ) -> float:
     """
     Exponentially-weighted form, normalised to [0, 1].
 
     Each match contributes 3/1/0 points (W/D/L).  The most recent
     match has weight 1.0; weight halves every `half_life` matches.
+
+    Iter 275n — Additionally scales each match's contribution by
+    `_form_weight` if the caller tagged it (competition-context
+    filter).  A friendly with weight 0.15 vs a league upcoming will
+    therefore contribute at ~15% of its raw recency weight, keeping
+    the form score anchored to competitive fixtures.  Falls back to
+    the classic behaviour when no tags are present.
+
+    If `upcoming_ctx` is supplied and a match lacks a pre-tagged
+    `_form_weight`, the weight is computed on-the-fly via
+    `competition_context.classify_context` + `relevance_weight`, so
+    callers that bypass `filter_relevant_matches` still get the
+    competition-aware treatment (defensive choke-point per iter 54
+    testing-agent review).
 
     `matches` is a list ordered most-recent-first; each item has
     a `result` key in {"W", "D", "L"}.  Returns 0.5 when the input
@@ -85,6 +109,19 @@ def recency_weighted_form_score(
     den = 0.0
     for i, m in enumerate(matches[:20]):
         w = math.exp(-decay * i)
+        ctx_w = m.get("_form_weight")
+        if ctx_w is None and upcoming_ctx:
+            try:
+                ctx_w = _competition_relevance_weight(
+                    _competition_classify_context(m), upcoming_ctx
+                )
+            except Exception:
+                ctx_w = None
+        if ctx_w is not None:
+            try:
+                w *= max(0.0, min(1.0, float(ctx_w)))
+            except (TypeError, ValueError):
+                pass
         r = (m.get("result") or "").upper()
         pts = 3.0 if r == "W" else (1.0 if r == "D" else 0.0)
         num += w * pts

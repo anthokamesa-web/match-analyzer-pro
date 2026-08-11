@@ -1,0 +1,31 @@
+{
+  "summary": "Iter 275n — Backend endpoint verification after competition_context integration into precision_engine.py & team_statistics.py. Result: 25/25 tests pass on the new e2e suite (test_iter275n_endpoints_backend.py) AND the pre-existing 4/4 unit tests (test_iter275n_competition_context.py) still pass. Zero 500s across all prediction/schedule/picks/quantum/gold endpoints. No ImportError/AttributeError/TypeError/KeyError related to competition_context, _form_weight, or upcoming_league kwargs in backend logs.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/picks/performance", "issue": "Review request stated type=classic/quantum but endpoint actually accepts only Literal['top20','x5','easywin'] — 'classic'/'quantum' yield HTTP 422 (Pydantic validation), not 500. Adjusted test uses the correct values (all three pass). Consider aligning naming across docs if 'classic/quantum' terminology is expected externally."}
+    ]
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter275n_endpoints_backend.py",
+    "/app/backend/tests/test_iter275n_competition_context.py",
+    "/app/test_reports/pytest/iter275n_endpoints.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "competition_context._WEIGHTS matrix (L132-142) — INTERNATIONAL_FRIENDLY row weights friendly→league at 0.15 and CLUB_FRIENDLY→league at 0.05. This matches the design brief. However, the DOMESTIC_CUP col for CLUB_FRIENDLY is 0.05 (very low) — if a team has only played club friendlies + a domestic cup fixture is upcoming, effective sample size collapses to near-zero. team_statistics.py L303 tags rows via `_form_weight`, but the downstream aggregators need to gracefully handle 0-effective-sample cases (fallback to prior). Confirm precision_engine.py L95 fallback path handles ctx_w == 0.",
+    "competition_context.py classify_context (L83) matches 'friendlies clubs' via substring; API-Sports also returns 'Club Friendlies' (plural/spacing variant) which is handled at L83 via `name == 'club friendlies'` exact match. Not caught: 'Club Friendly' (singular). Low risk but worth a normalisation pass.",
+    "precision_engine.py L95 `ctx_w = m.get('_form_weight')` — if key missing, weight defaults to 1.0 implicitly. Historical matches loaded through paths that DON'T pass through team_statistics.filter_relevant_matches will silently be treated as fully-relevant. Recommend a single choke-point loader that always tags _form_weight, or default to relevance_weight(classify_context(m), upcoming_ctx) when tag missing."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter275n_endpoints_backend.py (new)"
+  ],
+  "success_rate": {"backend": "100% (25/25 endpoint tests + 4/4 unit tests)", "frontend": "N/A (backend-only per request)"},
+  "test_credentials": "not required — all tested endpoints are public GETs",
+  "seed_data_creation": "none",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "For picks/performance the accepted `type` values are exactly Literal['top20','x5','easywin'] (server.py picks_snapshot_routes.py L182). There is NO /api/predictions/quantum or /api/quantum/top15 route — quantum surface is accuracy/history routes: /api/quantum/accuracy/stats, /api/quantum/accuracy/track_record, /api/quantum/accuracy/by_league, /api/quantum/history/days, /api/quantum/history/day, /api/quantum/accuracy/calibration. Gold pipeline exposed at /api/gold/status, /api/gold/daily-picks, /api/gold/schedule, /api/gold/layer/{1..20}/... — daily-picks may return 401/403 if membership gate active but must not return 500. competition_context public API: classify_context, is_friendly, is_competitive, relevance_weight, filter_relevant_matches (NOT classify_match / _form_weight — _form_weight is a per-row dict field written by filter_relevant_matches and read by precision_engine).",
+  "rca of the issue": "N/A — no regression detected. Competition-context weighting is transparent at the HTTP layer: endpoints return same schemas, no crashes, no unhandled exceptions. Edge case of 'stat table with all-friendly history for a competitive upcoming match' was not directly reproduced in live traffic but should be validated by main agent via a unit test that constructs a team with 5 friendlies + 0 league games and verifies precision_engine falls back to prior/neutral rather than dividing by zero."
+}

@@ -6988,13 +6988,31 @@ async def get_precision_breakdown(fixture_id: int, base_probability: float = 0.5
                 "goals_against": ga,
                 "venue": "home" if is_home else "away",
                 "timestamp": m.get("timestamp"),
+                "league": m.get("league") or {},
                 # opponent_elo stub: leave None for now (ELO joins are heavy)
                 "opponent_elo": None,
             })
         return history
 
-    home_hist = await _last_n_results(home_id)
-    away_hist = await _last_n_results(away_id)
+    # Iter 275n — Competition-context filter: down-weight / drop historical
+    # matches whose competition context is irrelevant to the upcoming fixture
+    # (e.g., don't let international friendlies contaminate league-form).
+    from competition_context import (
+        classify_context, relevance_weight, filter_relevant_matches,
+    )
+    upcoming_ctx = classify_context(fixture)
+
+    home_hist_raw = await _last_n_results(home_id, limit=20)
+    away_hist_raw = await _last_n_results(away_id, limit=20)
+    home_hist = filter_relevant_matches(home_hist_raw, upcoming_ctx, min_weight=0.25)[:12]
+    away_hist = filter_relevant_matches(away_hist_raw, upcoming_ctx, min_weight=0.25)[:12]
+    # Fallback: if the filter blanked out a team (very sparse history), fall
+    # back to unfiltered so we still ship a prediction — friendlies are still
+    # tagged so downstream models can down-weight them.
+    if not home_hist:
+        home_hist = home_hist_raw[:12]
+    if not away_hist:
+        away_hist = away_hist_raw[:12]
 
     home_last_ts = home_hist[0].get("timestamp") if home_hist else None
     away_last_ts = away_hist[0].get("timestamp") if away_hist else None
