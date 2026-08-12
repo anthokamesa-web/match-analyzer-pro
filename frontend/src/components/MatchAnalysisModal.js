@@ -1,10 +1,15 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
 import { Card } from '../components/ui/card';
 import { X, TrendingUp, TrendingDown, Shield, Target, Users, AlertCircle, Cloud, Activity, Radio, Wifi } from 'lucide-react';
 import LiveStreamModal from './LiveStreamModal';
 import WhereToWatchSection from './WhereToWatchSection';
 import AsianHandicapInlineCard from './AsianHandicapInlineCard';
 import GoalTimingInlineCard from './GoalTimingInlineCard';
+import H2HMatchupChip from './H2HMatchupChip';
+import HardeningChip from './HardeningChip';
+
+const API = process.env.REACT_APP_BACKEND_URL;
 
 // Iter 134j — relative-time formatter for the "Last sync · 2 min ago" badge.
 const _sinceLabel = (iso) => {
@@ -22,12 +27,37 @@ const _sinceLabel = (iso) => {
 
 const MatchAnalysisModal = ({ analysis, onClose }) => {
   const [showStream, setShowStream] = useState(false);
+  const [h2hRich, setH2hRich] = useState(null);
+  const [hardening, setHardening] = useState(null);
   if (!analysis) return null;
 
   const { match_info, head_to_head, home_team_analysis, away_team_analysis,
           league_standings, attack_defense_matchup, key_factors,
           expert_commentary, prediction_breakdown,
           data_provenance } = analysis;
+
+  // Iter 59 UI — lazy-fetch H2H + hardening payloads for the two chips.
+  useEffect(() => {
+    let cancelled = false;
+    const fid = match_info?.fixture_id;
+    const homeId = match_info?.home_team_id || match_info?.home_id;
+    const awayId = match_info?.away_team_id || match_info?.away_id;
+    const tok = (typeof window !== 'undefined')
+      ? (localStorage.getItem('ndaku_token') || '')
+      : '';
+    const headers = tok ? { Authorization: `Bearer ${tok}` } : {};
+    if (homeId && awayId) {
+      axios.get(`${API}/api/gold/h2h/${homeId}/${awayId}`, { headers })
+        .then(r => { if (!cancelled) setH2hRich(r.data); })
+        .catch(() => {});
+    }
+    if (fid) {
+      axios.get(`${API}/api/gold/hardening/${fid}`, { headers })
+        .then(r => { if (!cancelled) setHardening(r.data); })
+        .catch(() => {});
+    }
+    return () => { cancelled = true; };
+  }, [match_info?.fixture_id, match_info?.home_team_id, match_info?.away_team_id, match_info?.home_id, match_info?.away_id]);
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
@@ -138,6 +168,26 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
             </div>
             <p className="text-gray-400 text-sm mt-3">Model: {prediction_breakdown.model}</p>
           </Card>
+
+          {/* Iter 59 UI — H2H Matchup + Hardening chips right at the top
+              of the analysis so users see the model's self-critique
+              without needing to open the /gold dossier. */}
+          {h2hRich && h2hRich.status !== 'no_data' && h2hRich.status !== 'engine_error' && (
+            <H2HMatchupChip
+              h2h={h2hRich}
+              homeName={match_info?.home_team || 'Home'}
+              awayName={match_info?.away_team || 'Away'}
+            />
+          )}
+          {hardening && (
+            <HardeningChip
+              hardening={hardening.hardening}
+              dataQuality={hardening.data_quality}
+              veto={hardening.veto}
+              lineup={hardening.lineup}
+              tactical={hardening.tactical}
+            />
+          )}
 
           {/* Head to Head */}
           <Card className="bg-gradient-to-br from-orange-900/30 to-red-900/30 border-orange-500/30 p-6">

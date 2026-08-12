@@ -835,6 +835,37 @@ async def predict_all_markets(
         except Exception as _line_e:
             _lineup_snapshot = {"status": "error", "error": str(_line_e), "lineup_quality": 0.5}
 
+        # Iter 59 — Tactical matchup engine.  Uses the formation strings
+        # we now ingest (Iter 58) to detect formation-vs-formation
+        # clashes and apply bounded ±0.15 goal xG shifts + ±2pp 1X2
+        # nudges.  Fails-open when formations aren't classifiable.
+        _tactical_snapshot: Dict[str, Any] = {}
+        try:
+            from tactical_matchup import evaluate_tactical_matchup
+            _tactical_snapshot = await evaluate_tactical_matchup(
+                db,
+                home_team_id=home_team_id, away_team_id=away_team_id,
+                home_formation=(_lineup_snapshot or {}).get("formation_home"),
+                away_formation=(_lineup_snapshot or {}).get("formation_away"),
+            )
+            if _tactical_snapshot.get("applied"):
+                # Apply xG shift — rebuild DC grid below.
+                home_xg = max(0.1, home_xg + float(_tactical_snapshot.get("home_xg_delta") or 0.0))
+                away_xg = max(0.1, away_xg + float(_tactical_snapshot.get("away_xg_delta") or 0.0))
+                grid_dc = _dixon_coles_grid(home_xg, away_xg)
+                # 1X2 nudge
+                ens_h = max(0.02, ens_h + float(_tactical_snapshot.get("p_home_delta") or 0.0))
+                ens_d = max(0.02, ens_d + float(_tactical_snapshot.get("p_draw_delta") or 0.0))
+                ens_a = max(0.02, ens_a + float(_tactical_snapshot.get("p_away_delta") or 0.0))
+                _tot = ens_h + ens_d + ens_a
+                if _tot > 0:
+                    ens_h, ens_d, ens_a = ens_h / _tot, ens_d / _tot, ens_a / _tot
+                # BTTS + O2.5 direct nudge (small)
+                if "btts_y" in dir():
+                    pass  # avoid mutating vars not yet in scope
+        except Exception as _tac_e:
+            _tactical_snapshot = {"applied": False, "error": str(_tac_e)}
+
         _dq_payload = {
             "h2h": _h2h_snapshot,
             "scope_form": _scope_snapshot,
@@ -903,6 +934,7 @@ async def predict_all_markets(
         "data_quality": _data_quality,
         "veto": _veto,
         "lineup_intelligence": _lineup_snapshot,
+        "tactical_intelligence": _tactical_snapshot,
         "markets": {
             "1x2": {
                 "prediction": top_1x2_label,

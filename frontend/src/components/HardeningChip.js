@@ -94,7 +94,7 @@ const RuleBadge = ({ rule }) => {
   );
 };
 
-export const HardeningChip = ({ hardening, dataQuality, veto, lineup }) => {
+export const HardeningChip = ({ hardening, dataQuality, veto, lineup, tactical }) => {
   const [expanded, setExpanded] = useState(false);
   const noHardening = !hardening || hardening?.error;
   if (noHardening && !dataQuality && !veto) {
@@ -253,6 +253,29 @@ export const HardeningChip = ({ hardening, dataQuality, veto, lineup }) => {
           )}
         </div>
       </div>
+
+      {/* Tactical clash — Iter 59 */}
+      {tactical && tactical.applied && (
+        <div
+          className="rounded-lg border border-cyan-500/30 bg-cyan-500/5 p-2 flex items-start gap-2"
+          data-testid="harden-tactical"
+        >
+          <Shield className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0 mt-0.5" />
+          <div className="text-[11px] leading-snug text-slate-300 flex-1">
+            <span className="uppercase tracking-widest text-[10px] text-cyan-500/70 mr-1">Tactical</span>
+            <span className="font-mono text-cyan-200">{tactical.home_formation}</span>
+            <span className="text-slate-500 mx-1">vs</span>
+            <span className="font-mono text-cyan-200">{tactical.away_formation}</span>
+            <span className="text-slate-500 mx-1">→</span>
+            <span className="text-cyan-300">{tactical.clash_type?.replace(/_/g, ' ') || 'matchup'}</span>
+            {(tactical.home_xg_delta || tactical.away_xg_delta) && (
+              <span className="block text-[10px] text-slate-400 mt-0.5 font-mono">
+                ΔxG H {signed(tactical.home_xg_delta, 2)}  A {signed(tactical.away_xg_delta, 2)}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Audit trail */}
       {expanded && audit.length > 0 && (

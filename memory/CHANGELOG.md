@@ -3867,3 +3867,25 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - **Frontend Playwright** verified chip renders on live fixture with 6 component bars, confidence banner (78.7% → 59.0%, 25% dampen), thin_evidence rule badge, oaf grid, formation "3-4-3 vs 4-2-3-1", and audit list expansion.
 - Fixed low-priority casing on `harden-oaf-{side}` testid so lowercase (`harden-oaf-home`/`harden-oaf-away`) is emitted.
 - Report: `/app/test_reports/iteration_58.json`
+
+## Iter 59 (2026-02) — Full Player Importance + Tactical Engine + Modal Chips + Calibration
+
+### Added
+- **Full player importance** (`lineups_ingest._get_key_players` rewrite): now fetches `players/topscorers` + `players/topassists` from API-Sports per (league, season), cached 24h in `db.key_players_cache`. Detects when the confirmed XI is missing the top scorer or top assist provider, not just GK.
+  - Verified live: fixture 1544674 correctly flags `top_assister:Joaquim Coulanges(2a)` as missing from the away XI, dropping lineup quality from 1.0 → 0.55.
+- **`tactical_matchup.py`** — new formation-vs-formation clash detector with a curated matrix of 6 tactical archetypes (`high_press_wide`, `low_block_counter`, `high_line_possession`, `balanced_transitional`, `mid_block_direct`, `balanced_narrow`) and 6 clash patterns. Emits bounded ±0.15g xG shift + ±2pp 1X2 nudge + BTTS/O2.5 nudges.
+  - Verified live: fixture 1493058 detects `clash=low_block_home_pressed` (home low-block pressed by away high-press).
+- **`calibration_analytics.py`** — computes Brier score, log-loss, and per-confidence-bucket reliability curves (50-55%, 55-60%, ..., 90-100%) from graded picks in `db.prediction_results`. Flags overconfident buckets (actual < expected by ≥5pp with n≥15). Full walk-forward replay deferred as multi-day infra.
+- **`/api/gold/calibration?days=&engine=`** new endpoint exposing the analytics.
+- **`/api/gold/hardening/{fixture_id}`** now returns `tactical` block in addition to hardening/data_quality/veto/lineup/scope.
+- **Modal chips** — H2HMatchupChip + HardeningChip now render inside `MatchAnalysisModal.js` (classic match analysis modal), lazy-fetching `/api/gold/h2h/:a/:b` and `/api/gold/hardening/:fixture_id` on mount. Users see the model's self-critique without needing to open the /gold dossier.
+- **HardeningChip** extended: new tactical row (cyan-themed) showing formation-vs-formation + clash label + ΔxG deltas.
+
+### Wired
+- `full_market_predictor.predict_all_markets` now calls `evaluate_tactical_matchup` after the lineup layer; when applied, rebuilds the Dixon-Coles grid with new lambdas so every derived market inherits the tactical signal.
+- Returns `tactical_intelligence` field in the response payload.
+
+### Verified
+- **8/8** new unit tests in `test_iter59_tactical_calibration.py` pass (tactical clash matrix + calibration Brier/reliability curves + overconfidence detection).
+- **44/44** combined tests (Iter 59 + 57 + 56 + 55) — no regressions.
+- All 3 new endpoints return HTTP 200. Real fixture verification shows tactical engine firing correctly and detecting the missing top assist provider from live API-Sports data.

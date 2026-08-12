@@ -138,27 +138,113 @@ async def fetch_lineup(db, fixture_id: int) -> Dict[str, Any]:
     return payload
 
 
-async def _get_key_players(db, team_id: int) -> Dict[str, Any]:
-    """Return {top_scorer_id, top_scorer_name, top_scorer_goals,
-    top_assister_id, top_assister_name, primary_gk_id, primary_gk_name}
-    from cached team-statistics data if available, else empty dict.
+async def _get_key_players(db, team_id: int, season: Optional[int] = None) -> Dict[str, Any]:
+    """Return the team's key attacking players — top scorer + top
+    assist provider — for the current season, cached 24h.
+
+    Iter 59 — expanded from the Iter 58 stub. Uses API-Sports
+    `players/topscorers` (per league+season) which is expensive, so
+    the result is cached per (team_id, season) in `db.key_players_cache`.
+    Falls back gracefully to `{}` on error/rate-limit.
+
+    Returned shape:
+      {top_scorer: {id, name, goals}, top_assister: {id, name, assists},
+       source: "api-sports"|"cache"|"unavailable"}
     """
+    if not team_id:
+        return {}
+    now = datetime.now(timezone.utc)
+    # Cache hit?
     try:
-        doc = await db["data_cache_24h"].find_one(
-            {"cache_key": {"$regex": f"^team_stats_{int(team_id)}_"}},
-            sort=[("cached_at", -1)],
+        doc = await db["key_players_cache"].find_one(
+            {"team_id": int(team_id), "season": season, "expires_at": {"$gt": now}},
+            {"_id": 0, "payload": 1},
+        )
+        if doc and doc.get("payload"):
+            payload = doc["payload"]
+            payload["source"] = "cache"
+            return payload
+    except Exception:
+        pass
+
+    # Determine season if not passed — infer from primary league of team.
+    if not season:
+        try:
+            row = await db["matches"].find_one(
+                {"$or": [{"home_team.id": int(team_id)}, {"away_team.id": int(team_id)}]},
+                {"_id": 0, "league": 1},
+                sort=[("date", -1)],
+            )
+            season = int(((row or {}).get("league") or {}).get("season") or 0)
+        except Exception:
+            season = None
+    if not season:
+        return {"source": "unavailable", "reason": "no_season"}
+    # Resolve league_id similarly.
+    league_id = None
+    try:
+        row = await db["matches"].find_one(
+            {"$or": [{"home_team.id": int(team_id)}, {"away_team.id": int(team_id)}]},
+            {"_id": 0, "league": 1},
+            sort=[("date", -1)],
+        )
+        league_id = int(((row or {}).get("league") or {}).get("id") or 0) or None
+    except Exception:
+        pass
+    if not league_id:
+        return {"source": "unavailable", "reason": "no_league"}
+
+    # Fetch topscorers + topassists in parallel via thread executor.
+    import asyncio
+    loop = asyncio.get_event_loop()
+    scorers, assisters = await asyncio.gather(
+        loop.run_in_executor(None, _api_sports_fetch, "players/topscorers",
+                              {"league": league_id, "season": season}),
+        loop.run_in_executor(None, _api_sports_fetch, "players/topassists",
+                              {"league": league_id, "season": season}),
+    )
+    payload = {"source": "api-sports", "team_id": int(team_id),
+               "league_id": league_id, "season": season}
+
+    def _pick_for_team(rows, stat_key):
+        """From a topscorers/topassists response, pick the top player
+        whose statistics.team.id equals our team_id."""
+        for entry in (rows or []):
+            player = entry.get("player") or {}
+            for st in (entry.get("statistics") or []):
+                team = (st.get("team") or {})
+                if int(team.get("id") or 0) == int(team_id):
+                    goals_or_asts = ((st.get("goals") or {}).get(stat_key) or 0) or 0
+                    if goals_or_asts:
+                        return {
+                            "id": int(player.get("id") or 0),
+                            "name": player.get("name") or "",
+                            "value": int(goals_or_asts),
+                        }
+            # Also check when entry-level (older shape).
+        return None
+
+    ts = _pick_for_team(scorers or [], "total")
+    ta = _pick_for_team(assisters or [], "assists")
+    if ts:
+        payload["top_scorer"] = ts
+    if ta:
+        payload["top_assister"] = ta
+
+    # Persist cache (24h)
+    try:
+        await db["key_players_cache"].update_one(
+            {"team_id": int(team_id), "season": season},
+            {"$set": {
+                "team_id": int(team_id), "season": season,
+                "payload": payload,
+                "expires_at": now + timedelta(hours=24),
+            }},
+            upsert=True,
         )
     except Exception:
-        return {}
-    if not doc:
-        return {}
-    data = (doc.get("data") or {}) if isinstance(doc, dict) else {}
-    lineups = data.get("lineups") or []
-    top_players = (data.get("cards") or {}).get("yellow") or {}
-    # API-Sports team-statistics doesn't expose scorers directly; try a
-    # secondary players/topscorers endpoint (cached under a different
-    # key by other agents) or fall back to empty.
-    return {"_source_present": bool(data)}
+        pass
+    return payload
 
 
 async def evaluate_lineup_quality(
@@ -170,12 +256,15 @@ async def evaluate_lineup_quality(
     """Compute a `lineup_quality` score ∈ [0, 1] + missing-key-player
     flags to feed algo_hardening's data-quality + veto path.
 
+    Iter 59 upgrade — now actually detects missing top scorer + top
+    assist provider (previously only detected missing GK).
+
     Grading rubric
     --------------
     * status="unavailable" → 0.5 (neutral prior — lineups not published yet)
     * status="ok" + no key players missing → 1.0
-    * status="ok" + top scorer OR GK missing on either side → 0.75
-    * status="ok" + BOTH sides have a key player missing → 0.55
+    * status="ok" + one side missing ANY key player (GK/top scorer/top assister) → 0.75
+    * status="ok" + BOTH sides missing a key player → 0.55
     * status="error" → 0.4
 
     Returns:
@@ -212,18 +301,25 @@ async def evaluate_lineup_quality(
     async def _check_side(team_id: Optional[int], xi_ids: set, side_label: str) -> List[str]:
         if not team_id:
             return []
-        key_players = await _get_key_players(db, int(team_id))
-        # Minimal MVP — key-player detection scaffolding.  Real
-        # implementation requires the players/topscorers endpoint feed,
-        # which is expensive on API-Sports.  For now we detect a
-        # missing GOALKEEPER as a proxy: if the XI has no player at
-        # position "G", flag as missing GK.
-        missing = []
+        missing: List[str] = []
+        # (a) Goalkeeper (proxy via pos)
         pos_list = [(p.get("pos") or "").upper() for p in (
             lineup.get(side_label, {}).get("startXI") or []
         )]
         if pos_list and "G" not in pos_list:
             missing.append("goalkeeper")
+        # (b) Top scorer / top assister — real check via api-sports.
+        try:
+            kp = await _get_key_players(db, int(team_id))
+            ts = kp.get("top_scorer") or {}
+            ta = kp.get("top_assister") or {}
+            if ts.get("id") and int(ts["id"]) not in xi_ids:
+                missing.append(f"top_scorer:{ts.get('name', '?')}({ts.get('value', 0)}g)")
+            if (ta.get("id") and int(ta["id"]) not in xi_ids and
+                    int(ta.get("id", 0)) != int(ts.get("id", 0))):
+                missing.append(f"top_assister:{ta.get('name', '?')}({ta.get('value', 0)}a)")
+        except Exception:
+            pass
         return missing
 
     out["home_missing_key"] = await _check_side(home_team_id, home_xi_ids, "home")
@@ -236,9 +332,14 @@ async def evaluate_lineup_quality(
         )
     elif out["home_missing_key"] and out["away_missing_key"]:
         out["lineup_quality"] = 0.55
-        out["audit"].append("lineup: BOTH sides missing key players — quality 0.55")
+        out["audit"].append(
+            f"lineup: BOTH sides missing key players "
+            f"(home={out['home_missing_key']}, away={out['away_missing_key']}) — quality 0.55"
+        )
     else:
         out["lineup_quality"] = 0.75
         missing_side = "home" if out["home_missing_key"] else "away"
-        out["audit"].append(f"lineup: {missing_side} side missing {out[missing_side + '_missing_key']} — quality 0.75")
+        out["audit"].append(
+            f"lineup: {missing_side} side missing {out[missing_side + '_missing_key']} — quality 0.75"
+        )
     return out

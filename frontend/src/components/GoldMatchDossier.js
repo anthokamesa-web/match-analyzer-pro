@@ -287,6 +287,7 @@ const DossierView = ({ token, fixture }) => {
           dataQuality={L["hardening"].data_quality}
           veto={L["hardening"].veto}
           lineup={L["hardening"].lineup}
+          tactical={L["hardening"].tactical}
         />
       )}
 

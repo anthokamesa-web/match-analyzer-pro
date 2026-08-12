@@ -1797,12 +1797,30 @@ def build_gold_router(db, current_user_dep) -> APIRouter:
                 "data_quality": p.get("data_quality"),
                 "veto": p.get("veto"),
                 "lineup": p.get("lineup_intelligence"),
+                "tactical": p.get("tactical_intelligence"),
                 "scope": p.get("scope_intelligence"),
             }
         except Exception as e:
             logger.warning("[hardening_deep_dive] failed: %s", e)
             return {"title": "Algorithm Hardening", "fixture_id": int(fixture_id),
                     "status": "error", "error": str(e)[:200]}
+
+    # ─── Iter 59 — Calibration analytics endpoint ─────────────────────
+    @router.get("/calibration")
+    async def calibration_stats(days: int = 90, engine: Optional[str] = None,
+                                 gold=Depends(_gold_guard)):
+        """Iter 59 — Brier score, log-loss, and per-confidence-bucket
+        reliability curve computed from `db.prediction_results`.  Used
+        to validate that the veto/hardening confidence numbers actually
+        reflect historical hit rates."""
+        try:
+            from calibration_analytics import compute_calibration
+            data = await compute_calibration(db, days=int(days), engine=engine)
+            return {"title": "Calibration Analytics", **data}
+        except Exception as e:
+            logger.warning("[calibration_stats] failed: %s", e)
+            return {"title": "Calibration Analytics", "status": "error",
+                    "error": str(e)[:200]}
 
     # ─── Fixture picker feed — today's + tomorrow's matches ─────
     @router.get("/fixtures/feed")
