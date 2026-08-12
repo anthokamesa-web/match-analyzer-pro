@@ -4,6 +4,7 @@ import { Card, CardContent } from "./ui/card";
 import { Button } from "./ui/button";
 import GoldLayerRenderer from "./GoldLayerRenderer";
 import H2HMatchupChip from "./H2HMatchupChip";
+import HardeningChip from "./HardeningChip";
 import {
   Home, Plane, MapPin, Trophy, Flag, CloudSun, LineChart, Users,
   Brain, Clock, Shield, Zap, Target, Activity, Layers, ChevronDown,
@@ -275,6 +276,18 @@ const DossierView = ({ token, fixture }) => {
           adjustments applied + audit) so users see the H2H at work. */}
       {L["h2h"] && L["h2h"].status !== "no_data" && L["h2h"].status !== "engine_error" && (
         <H2HMatchupChip h2h={L["h2h"]} homeName={home} awayName={away} />
+      )}
+
+      {/* Iter 57/58 UI — Hardening Chip.  Surfaces opponent-adjusted
+          form, data-quality score, veto rules fired, and confirmed
+          lineup status so users see the model's self-critique. */}
+      {L["hardening"] && (
+        <HardeningChip
+          hardening={L["hardening"].hardening}
+          dataQuality={L["hardening"].data_quality}
+          veto={L["hardening"].veto}
+          lineup={L["hardening"].lineup}
+        />
       )}
 
       {/* Match-level context */}

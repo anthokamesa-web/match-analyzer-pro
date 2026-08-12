@@ -819,13 +819,28 @@ async def predict_all_markets(
     # matchup shows H2H conflict, or the form is over-performing xG.
     _data_quality: Dict[str, Any] = {}
     _veto: Dict[str, Any] = {}
+    _lineup_snapshot: Dict[str, Any] = {}
     try:
         from algo_hardening import compute_data_quality, evaluate_prediction_veto
+        # Iter 58 — Lineup ingestion (minimal).  Fetches confirmed XI +
+        # detects missing key players; feeds the `lineup` component of
+        # data-quality (was hardcoded 0.5).  Fails-open if lineups not
+        # published yet.
+        try:
+            from lineups_ingest import evaluate_lineup_quality
+            _lineup_snapshot = await evaluate_lineup_quality(
+                db, int(fixture_id or 0),
+                home_team_id=home_team_id, away_team_id=away_team_id,
+            )
+        except Exception as _line_e:
+            _lineup_snapshot = {"status": "error", "error": str(_line_e), "lineup_quality": 0.5}
+
         _dq_payload = {
             "h2h": _h2h_snapshot,
             "scope_form": _scope_snapshot,
             "performance_form": None,  # /gold doesn't ingest per-match xG yet
             "market_odds": None,       # /gold uses market-anchored sub-model
+            "_lineup_quality": float(_lineup_snapshot.get("lineup_quality") or 0.5),
         }
         _data_quality = compute_data_quality(_dq_payload)
         _h2h_conflict = bool(((_h2h_snapshot or {}).get("adjustments") or {}).get("conflict_flag"))
@@ -887,6 +902,7 @@ async def predict_all_markets(
         "hardening_intelligence": _hardening_snapshot,
         "data_quality": _data_quality,
         "veto": _veto,
+        "lineup_intelligence": _lineup_snapshot,
         "markets": {
             "1x2": {
                 "prediction": top_1x2_label,

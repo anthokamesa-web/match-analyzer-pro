@@ -1699,7 +1699,7 @@ def build_gold_router(db, current_user_dep) -> APIRouter:
             l7_home, l7_away, l8_home, l8_away, l10_venue, l11_weather,
             l12_home, l12_away, l13_home, l13_away, l14_patterns,
             l15_home, l15_away, l16_home, l16_away, l17_market,
-            l18_ml, l9_ref, h2h,
+            l18_ml, l9_ref, h2h, _hardening_layer,
         ) = await _asyncio.gather(
             _safe(layer_acquisition(gold)),
             _safe(layer_league_intel(league_id, gold)) if league_id else _safe(_asyncio.sleep(0)),
@@ -1726,6 +1726,7 @@ def build_gold_router(db, current_user_dep) -> APIRouter:
             _safe(layer_ml(fixture_id, gold)),
             _safe(layer_referee(referee, gold)) if referee else _safe(_asyncio.sleep(0)),
             _safe(h2h_deep_dive(home_id, away_id, gold)) if (home_id and away_id) else _safe(_asyncio.sleep(0)),
+            _safe(hardening_deep_dive(fixture_id, gold)),
         )
 
         return {
@@ -1764,8 +1765,44 @@ def build_gold_router(db, current_user_dep) -> APIRouter:
                 "17_market": l17_market,
                 "18_ensemble": l18_ml,
                 "h2h": h2h,
+                "hardening": _hardening_layer,
             },
         }
+
+    # ─── Iter 58 — Hardening endpoint (opp-adj form + data-quality + veto + lineup)
+    @router.get("/hardening/{fixture_id}")
+    async def hardening_deep_dive(fixture_id: int, gold=Depends(_gold_guard)):
+        """Iter 57/58 — Institutional-grade hardening layer for a
+        fixture: opponent-adjusted form, data-quality score, veto rules
+        fired, and confirmed lineup status.  Runs `predict_all_markets`
+        and returns just the hardening-related blocks for the dossier
+        chip."""
+        m = await db["matches"].find_one({"fixture_id": int(fixture_id)})
+        if not m:
+            raise HTTPException(status_code=404, detail="Fixture not found")
+        try:
+            from full_market_predictor import predict_all_markets
+            p = await predict_all_markets(
+                db,
+                fixture_id=int(fixture_id),
+                league_id=int((m.get("league") or {}).get("id") or 0),
+                home_team_id=int((m.get("home_team") or {}).get("id") or 0),
+                away_team_id=int((m.get("away_team") or {}).get("id") or 0),
+                kickoff_iso=m.get("date"),
+            )
+            return {
+                "title": "Algorithm Hardening",
+                "fixture_id": int(fixture_id),
+                "hardening": p.get("hardening_intelligence"),
+                "data_quality": p.get("data_quality"),
+                "veto": p.get("veto"),
+                "lineup": p.get("lineup_intelligence"),
+                "scope": p.get("scope_intelligence"),
+            }
+        except Exception as e:
+            logger.warning("[hardening_deep_dive] failed: %s", e)
+            return {"title": "Algorithm Hardening", "fixture_id": int(fixture_id),
+                    "status": "error", "error": str(e)[:200]}
 
     # ─── Fixture picker feed — today's + tomorrow's matches ─────
     @router.get("/fixtures/feed")

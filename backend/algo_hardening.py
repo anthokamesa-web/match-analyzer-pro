@@ -454,7 +454,9 @@ def compute_data_quality(payload: Dict[str, Any]) -> Dict[str, Any]:
     perf = payload.get("performance_form") or {}
     comp["xg"] = 1.0 if perf.get("xg_available", 0) > 0 else 0.3
 
-    # Lineup — data source not ingested yet
+    # Lineup — Iter 58: read `_lineup_quality` from payload (fed by
+    # `lineups_ingest.evaluate_lineup_quality`) when available; falls
+    # back to neutral prior 0.5 when lineups not yet published.
     comp["lineup"] = float(payload.get("_lineup_quality") or 0.5)
 
     # Scope (continental readiness)

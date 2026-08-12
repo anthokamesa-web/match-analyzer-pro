@@ -3839,3 +3839,31 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - **61/61** testing-agent E2E checks (42 regression + 12 endpoint + 7 direct-invocation) — 100% pass, zero critical/minor bugs.
 - Real fixture verification (team_id 2430 vs 3943): Quantum returns `meta.hardening.opponent_adjusted_home.adjusted_ppg=2.07` (outperf +0.27 vs raw 1.80), `data_quality.score=0.355`, `veto.dampen_total_pct=32.5` (2 rules: data_quality_low + opponent_adj_disagreement). /gold returns `hardening_intelligence.league_norm.ratio=1.222` (Primera B avg 2.17 vs global 2.65), `data_quality.score=0.61`, veto dampens 36.7% → 33.0%.
 - Report: `/app/test_reports/iteration_57.json`
+
+## Iter 58 (2026-02) — Hardening Chip UI + Lineup Ingestion (MVP)
+
+### Added
+- **`lineups_ingest.py`** — new minimal viable lineup pipeline:
+  - `fetch_lineup(db, fixture_id)` async, calls API-Sports `/fixtures/lineups?fixture=` via thread executor to keep the event loop free. Cached 30 min in `db.lineups_cache` (with `expires_at` TTL).
+  - `evaluate_lineup_quality(db, fixture_id, home_team_id, away_team_id)` returns `lineup_quality ∈ [0,1]`, `status ∈ {ok, unavailable, error}`, formation strings, `home_missing_key` + `away_missing_key` lists (currently detects missing GK by absence of `pos="G"` in the confirmed XI — MVP scope).
+- **`/api/gold/hardening/{fixture_id}`** new endpoint returning full hardening/data_quality/veto/lineup payload; also wired into `/api/gold/dossier/{fixture_id}` via the parallel gather block so `layers.hardening` is available in the dossier.
+- **`HardeningChip` React component** (`/app/frontend/src/components/HardeningChip.js`):
+  - Confidence banner showing original → adjusted pp with dampening delta
+  - Veto rule badges (thin evidence / H2H vs form / over-performing xG / opp-adj gap)
+  - Opponent-adjusted outperformance cards side-by-side (raw ppg / adjusted / SoS Elo)
+  - Data-quality bars per component (h2h/form/xg/lineup/scope/odds)
+  - Lineup line with formation + missing-key-player flags
+  - Expandable audit trail
+  - Full `data-testid` coverage
+- Wired into `GoldMatchDossier.js` beneath the H2H chip.
+
+### Updated
+- `algo_hardening.compute_data_quality` now reads `_lineup_quality` from payload (was hardcoded 0.5).
+- `full_market_predictor.predict_all_markets` calls `evaluate_lineup_quality`, feeds the score into data-quality, and returns `lineup_intelligence` field.
+
+### Verified
+- **11/11 pytest** tests pass in `test_iter58_hardening.py` + `test_iter58_direct_invocation.py`.
+- **12 endpoint tests** all HTTP 200/404-as-expected. Real fixture 1544674 returned full hardening payload (7 home + 5 away OAF matches, dampening banner, formation strings from live API-Sports data).
+- **Frontend Playwright** verified chip renders on live fixture with 6 component bars, confidence banner (78.7% → 59.0%, 25% dampen), thin_evidence rule badge, oaf grid, formation "3-4-3 vs 4-2-3-1", and audit list expansion.
+- Fixed low-priority casing on `harden-oaf-{side}` testid so lowercase (`harden-oaf-home`/`harden-oaf-away`) is emitted.
+- Report: `/app/test_reports/iteration_58.json`

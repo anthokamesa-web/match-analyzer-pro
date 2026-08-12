@@ -1,0 +1,44 @@
+{
+  "summary": "Iter 58 verification: (1) GET /api/gold/hardening/{fixture_id} returns the full expected payload (hardening/data_quality/veto/lineup blocks); 404 works for non-existent fixture; auth is enforced. (2) Direct-invocation of lineups_ingest.fetch_lineup / evaluate_lineup_quality / full_market_predictor.predict_all_markets all return correct shapes; data_quality.components.lineup == lineup_intelligence.lineup_quality (linkage verified). (3) Regression endpoints /api/predictions/top15, /api/schedule/day (today/±1), /api/quantum/history/days, /api/quantum/accuracy/stats all return 200. (4) Dossier /api/gold/dossier/{fixture_id} contains layers.hardening. (5) Frontend Playwright: after admin login, clicked a fixture in /gold/dossier, HardeningChip rendered with 6 component bars (h2h/form/xg/lineup/scope/odds), confidence-banner (78.7% → 59.0%, 25% dampen), THIN_EVIDENCE rule badge, oaf-grid, lineup line ('confirmed (100% quality) · 3-4-3 vs 4-2-3-1'), and audit list expansion. 11/11 pytest tests pass.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {
+        "component": "HardeningChip.OutperfCard",
+        "issue": "data-testid is emitted as `harden-oaf-Home` / `harden-oaf-Away` (capitalized) because `<OutperfCard side=\"Home\" .../>` interpolates the raw prop into `data-testid={`harden-oaf-${side}`}`. Spec/tests expect lowercase `harden-oaf-home` / `harden-oaf-away`. Same issue for the `-empty` variant. Fix: pass `side` in lowercase in GoldMatchDossier/HardeningChip (or lower-case the interpolation).",
+        "selector": "[data-testid='harden-oaf-Home'] / [data-testid='harden-oaf-Home-empty']",
+        "priority": "LOW"
+      }
+    ],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter58_hardening.py",
+    "/app/backend/tests/test_iter58_direct_invocation.py",
+    "/app/test_reports/pytest/iter58_results.xml"
+  ],
+  "action_items": [
+    "(Optional, LOW) Normalize HardeningChip OutperfCard `data-testid` to lowercase (`harden-oaf-home`/`harden-oaf-away`) to match spec — currently emits `harden-oaf-Home`/`harden-oaf-Away`."
+  ],
+  "critical_code_review_comments": [
+    "lineups_ingest.fetch_lineup uses `side = 'home' if len(parsed) == 3 else 'away'` to distinguish teams — this relies on API-Sports response ordering (first row = home). This is fragile; safer would be to compare team.id against the fixture's home_team_id from the fixtures cache. Currently works in practice per API-Sports docs but is a latent bug if API ever reverses order.",
+    "lineups_ingest._get_key_players is a stub — it only returns `{_source_present: bool}` and does no actual top-scorer/GK lookup. The MVP effectively only detects a missing GK by absence of pos='G' in startXI. Documented but worth flagging: the 'key player missing' signal is currently minimal.",
+    "gold_routes hardening_deep_dive route pattern: at /api/gold/hardening/{fixture_id} — fixture_id typed as int; a non-numeric path would 422 not 404, but 999999999 correctly returns 404 (verified). OK.",
+    "HardeningChip: harden-oaf-Home casing (see UI issue)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter58_hardening.py (new)",
+    "/app/backend/tests/test_iter58_direct_invocation.py (new)"
+  ],
+  "success_rate": {"backend": "100% (11/11)", "frontend": "95% (chip + all 6 bars + banner + rules + lineup + audit render; only casing mismatch on oaf-side testids)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (from /app/memory/test_credentials.md)",
+  "seed_data_creation": "None. Used live fixture 1544674 + a fixture selected from /gold/dossier 'today' tab (dossier-fixture-1493059 — Talleres Cordoba vs Lanus).",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 58 shipped clean. Backend hardening endpoint + lineup pipeline verified end-to-end with real API-Sports lineup data (formations rendered on screen). Only nit is the harden-oaf-Home casing (spec asked for lowercase). All 11 pytest cases pass. Test files at /app/backend/tests/test_iter58_hardening.py and test_iter58_direct_invocation.py.",
+  "rca of the issue": "N/A — no critical issues. Minor casing on OutperfCard testid: `<OutperfCard side=\"Home\" .../>` in HardeningChip.js line ~196 passes 'Home' (capitalized) directly into `data-testid={`harden-oaf-${side}`}` at line 58, yielding `harden-oaf-Home`. Spec/existing testid convention is lowercase. Two-char fix: pass `side=\"home\"` and title-case in the label element, or lowercase in the testid template."
+}
