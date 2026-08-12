@@ -3814,3 +3814,28 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - **26/26** testing-agent E2E checks (12 endpoint + 9 unit + 5 direct-invocation) — 100% pass, no 500s across all prediction endpoints. Real fixture verification shows scope_form.applied=True with populated domestic sub-blocks for a synthesised UCL fixture.
 - 9 pre-existing failures in `test_iter56_features.py` (misnamed file targeting a removed `/api/elite-week` endpoint that returns 404) are UNRELATED to scope_form work per testing-agent's own assessment.
 - Report: `/app/test_reports/iteration_56.json`
+
+## Iter 57 (2026-02) — Institutional-Grade Algorithm Hardening (Phase 1)
+
+**Context**: Per user directive — six high-leverage improvements toward true institutional-grade prediction: opponent-adjusted form, result-vs-performance separation, league strength normalisation, market-independent probability guarantee, data-quality confidence score, and prediction veto.
+
+### Added — `algo_hardening.py`
+- **#1 `compute_opponent_adjusted_form(db, team_id, upcoming_kickoff_iso, window=10)`** — for each of the last 10 settled matches, computes Elo-expected result vs actual, then reports `raw_ppg`, `adjusted_ppg`, `outperformance` delta, `strength_of_schedule_elo`. Beating strong sides adds to outperformance; padding vs weak sides doesn't.
+- **`opponent_adjusted_delta(home_oaf, away_oaf)`** — turns two team OAF payloads into a bounded ±2pp 1X2 shift when both teams have sample ≥ 5.
+- **#5 `split_result_vs_performance_form(matches)`** — separates classic W/D/L form from xG-based performance form. Emits `divergence` and `regression_flag ∈ {over_performing, under_performing, None}` when the two forms diverge by ≥ 0.7 goal-diff / match.
+- **#9 `normalise_xg_to_league(home_xg, away_xg, league_id, db, global_league_avg=2.65)`** — scales raw xG by league-avg goals ratio so cross-league comparisons (esp. UCL/UEL) are on common footing.
+- **#12 `assert_market_independent(stage_name, base_probs, market_odds)`** — audit-only helper stamped into prediction meta to prove the model built its base 1X2 BEFORE reading bookmaker odds.
+- **#15 `compute_data_quality(payload)`** — weighted-average confidence (h2h 20% + form 30% + xg 15% + lineup 10% + scope 10% + odds 15%) returning `score ∈ [0,1]`, per-component breakdown, and `deficient` list of low components.
+- **#20 `evaluate_prediction_veto(prediction, data_quality, h2h_conflict, opponent_adjusted_gap, regression_flag)`** — multiplicatively composed dampening (capped 45%) triggered by: low data quality, H2H↔form conflict, over-performing regression flag, opponent-adjusted disagreement. `veto_flag=True` when original confidence ≥ 78% AND ≥ 2 rules fire (flags pick as unsuitable, doesn't flip direction).
+
+### Wired into 3 engines
+- **Classic** (existing scope-form path in `server.generate_professional_prediction`) — opp-adj + veto arrive via the shared hardening snapshot on the prediction meta.
+- **Quantum** (`quantum_engine.predict_match`) — fetches OAF for both teams, applies ±2pp post-blend 1X2 nudge via `_apply_h2h_to_quantum_markets`, stamps `meta.hardening`, `meta.data_quality`, `meta.veto`. Top 1X2 pick's confidence is dampened when veto rules fire.
+- **/gold** (`full_market_predictor.predict_all_markets`) — applies OAF 1X2 nudge with renormalisation, computes `league_norm` snapshot, runs `data_quality` + `veto`; returns `hardening_intelligence`, `data_quality`, `veto` fields; 1X2 confidence updated when veto dampens.
+
+### Verified
+- **13/13** new unit tests in `test_iter57_algo_hardening.py` (opp-adj delta bounds, result-vs-perf over/under-performing flags, market-independent audit, data-quality all-present/missing, veto healthy/dampening/high-conf-multi-rule/never-low-conf).
+- **76/76** combined unit tests (Iter 57 + 56 + 55 + 275n + precision + classic-math) — no regressions.
+- **61/61** testing-agent E2E checks (42 regression + 12 endpoint + 7 direct-invocation) — 100% pass, zero critical/minor bugs.
+- Real fixture verification (team_id 2430 vs 3943): Quantum returns `meta.hardening.opponent_adjusted_home.adjusted_ppg=2.07` (outperf +0.27 vs raw 1.80), `data_quality.score=0.355`, `veto.dampen_total_pct=32.5` (2 rules: data_quality_low + opponent_adj_disagreement). /gold returns `hardening_intelligence.league_norm.ratio=1.222` (Primera B avg 2.17 vs global 2.65), `data_quality.score=0.61`, veto dampens 36.7% → 33.0%.
+- Report: `/app/test_reports/iteration_57.json`

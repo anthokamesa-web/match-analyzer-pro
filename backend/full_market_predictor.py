@@ -635,6 +635,57 @@ async def predict_all_markets(
         logger.debug("[layer-h2h] skipped: %s", _h2h_e)
         _h2h_snapshot = {"error": str(_h2h_e)}
 
+    # Iter 57 — Algorithm hardening (opponent-adjusted form + league
+    # normalisation + data-quality + veto).  Bounded, informational
+    # for /gold — the DC grid is not rebuilt again; instead 1X2 is
+    # nudged ±2pp via opp-adj-delta and confidence is dampened by veto.
+    _hardening_snapshot: Dict[str, Any] = {}
+    try:
+        from algo_hardening import (
+            compute_opponent_adjusted_form, opponent_adjusted_delta,
+            normalise_xg_to_league, compute_data_quality,
+            evaluate_prediction_veto,
+        )
+        _oaf_h = await compute_opponent_adjusted_form(
+            db, int(home_team_id or 0), kickoff_iso or None, window=10,
+        )
+        _oaf_a = await compute_opponent_adjusted_form(
+            db, int(away_team_id or 0), kickoff_iso or None, window=10,
+        )
+        _oad = opponent_adjusted_delta(_oaf_h, _oaf_a)
+        if _oad.get("applied"):
+            ens_h = max(0.02, ens_h + float(_oad.get("p_home_delta") or 0.0))
+            ens_d = max(0.02, ens_d + float(_oad.get("p_draw_delta") or 0.0))
+            ens_a = max(0.02, ens_a + float(_oad.get("p_away_delta") or 0.0))
+            _tot = ens_h + ens_d + ens_a
+            if _tot > 0:
+                ens_h, ens_d, ens_a = ens_h / _tot, ens_d / _tot, ens_a / _tot
+        # League norm — informational (Gold already uses league_avg internally)
+        _league_norm = {}
+        if league_id:
+            _league_norm = await normalise_xg_to_league(home_xg, away_xg, int(league_id), db)
+        _hardening_snapshot = {
+            "opponent_adjusted_home": {
+                "sample": _oaf_h.get("sample"), "raw_ppg": _oaf_h.get("raw_ppg"),
+                "adjusted_ppg": _oaf_h.get("adjusted_ppg"),
+                "outperformance": _oaf_h.get("outperformance"),
+                "sos_elo": _oaf_h.get("strength_of_schedule_elo"),
+            },
+            "opponent_adjusted_away": {
+                "sample": _oaf_a.get("sample"), "raw_ppg": _oaf_a.get("raw_ppg"),
+                "adjusted_ppg": _oaf_a.get("adjusted_ppg"),
+                "outperformance": _oaf_a.get("outperformance"),
+                "sos_elo": _oaf_a.get("strength_of_schedule_elo"),
+            },
+            "opponent_adj_delta": _oad,
+            "league_norm": _league_norm,
+            "audit": ((_oaf_h.get("audit") or []) + (_oaf_a.get("audit") or [])
+                      + (_oad.get("audit") or []) + (_league_norm.get("audit") or [])),
+        }
+    except Exception as _harden_e:
+        logger.debug("[layer-hardening] skipped: %s", _harden_e)
+        _hardening_snapshot = {"error": str(_harden_e)}
+
     picks = [("Home Win", ens_h), ("Draw", ens_d), ("Away Win", ens_a)]
     picks.sort(key=lambda x: -x[1])
     top_1x2_label, top_1x2_prob = picks[0]
@@ -763,6 +814,36 @@ async def predict_all_markets(
     value_score = _value_score(top_1x2_prob, market_prob)
     risk = _risk_rating(confidence)
 
+    # Iter 57 — Data-quality score + veto for the top 1X2 pick.  Dampens
+    # (never flips) confidence when supporting evidence is thin, the
+    # matchup shows H2H conflict, or the form is over-performing xG.
+    _data_quality: Dict[str, Any] = {}
+    _veto: Dict[str, Any] = {}
+    try:
+        from algo_hardening import compute_data_quality, evaluate_prediction_veto
+        _dq_payload = {
+            "h2h": _h2h_snapshot,
+            "scope_form": _scope_snapshot,
+            "performance_form": None,  # /gold doesn't ingest per-match xG yet
+            "market_odds": None,       # /gold uses market-anchored sub-model
+        }
+        _data_quality = compute_data_quality(_dq_payload)
+        _h2h_conflict = bool(((_h2h_snapshot or {}).get("adjustments") or {}).get("conflict_flag"))
+        _oad_snap = (_hardening_snapshot or {}).get("opponent_adj_delta") or {}
+        _oad_gap = abs(float(_oad_snap.get("p_home_delta") or 0.0)
+                        - float(_oad_snap.get("p_away_delta") or 0.0)) * 100.0
+        _veto = evaluate_prediction_veto(
+            {"confidence": confidence},
+            data_quality=_data_quality,
+            h2h_conflict=_h2h_conflict,
+            opponent_adjusted_gap=_oad_gap,
+        )
+        if _veto.get("dampen_total_pct", 0) > 0:
+            confidence = _veto["adjusted_confidence_pct"]
+            risk = _risk_rating(confidence)
+    except Exception as _veto_e:  # noqa: BLE001
+        logger.debug("[layer-veto] skipped: %s", _veto_e)
+
     # Iter 270 — Phase D — Real corners / cards / goal-timing / next-goal.
     _stat_markets: Dict[str, Any] = {}
     try:
@@ -803,6 +884,9 @@ async def predict_all_markets(
         "context_layers_audit": _context_audit,
         "h2h_intelligence": _h2h_snapshot,
         "scope_intelligence": _scope_snapshot,
+        "hardening_intelligence": _hardening_snapshot,
+        "data_quality": _data_quality,
+        "veto": _veto,
         "markets": {
             "1x2": {
                 "prediction": top_1x2_label,

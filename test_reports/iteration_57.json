@@ -1,0 +1,38 @@
+{
+  "summary": "Iter 57 algo_hardening backend verification. 42/42 regression unit tests pass (iter57 hardening 13 + iter56 scope-form 9 + iter55 h2h 14 + iter275n competition-context 6). 12/12 live endpoint smoke tests pass (top15, schedule/day today+yesterday+tomorrow, picks/performance top20/easywin/x5, quantum history/days, accuracy/stats, accuracy/track_record, quantum history/day, gold/status). 7/7 direct-invocation checks pass covering OAF, opponent_adjusted_delta bounds, normalise_xg_to_league, compute_data_quality (0.95 populated / 0.275 empty with correct deficient list h2h+form+xg), evaluate_prediction_veto (dampens 82%->45.1% capped at 45% with 3 rules fired), quantum_engine.predict_match (meta contains hardening + data_quality + veto), full_market_predictor.predict_all_markets (contains hardening_intelligence + data_quality + veto). No hardening-related tracebacks in backend.err.log.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter57_algo_hardening.py",
+    "/app/backend/tests/test_iter57_endpoints.py",
+    "/app/backend/tests/test_iter57_direct_invocation.py",
+    "/app/test_reports/pytest/iter57_regression.xml",
+    "/app/test_reports/pytest/iter57_endpoints.xml",
+    "/app/test_reports/pytest/iter57_direct.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "compute_data_quality's h2h path reads payload['h2h']['features']['h2h_total_matches'] but Iter 55 h2h payload also stores the key under h2h.h2h_features — code handles both, good defensive lookup.",
+    "normalise_xg_to_league inner db call swallows 'Event loop is closed' as an audit string and returns applied=False. Not a bug in prod (single event loop), but worth adding a defensive try/except path around DB access so audit says 'db_error' explicitly.",
+    "predict_all_markets requires positional args (fixture_id, league_id, home_team_id, away_team_id) whereas predict_match uses kw-only args — inconsistent API style across sibling modules; suggest normalising for maintainability.",
+    "algo_hardening.py is 549 lines — still under the 700 threshold but nearing it. Consider splitting into hardening/opponent_form.py, hardening/data_quality.py, hardening/veto.py if more helpers are added."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter57_endpoints.py (created)",
+    "/app/backend/tests/test_iter57_direct_invocation.py (created)"
+  ],
+  "success_rate": {"backend": "100%", "frontend": "n/a (backend-only test)"},
+  "test_credentials": "admin@ndakubet.com / adminpass123 (not required for these tests — all endpoints were public GETs)",
+  "seed_data_creation": "None — used existing team ids 2430 & 3943 and league 131 as provided in the request context.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter 57 hardening (algo_hardening.py) is fully verified. Endpoints healthy. quantum meta and full_market payload both include hardening_intelligence/hardening + data_quality + veto keys. Direct invocation of predict_match requires kw-only args (home_team_name/away_team_name); predict_all_markets requires positional fixture_id/league_id — see test_iter57_direct_invocation.py for correct call signatures. Reuse test_iter57_endpoints.py for regression on public endpoints. All 76+ combined tests from Iter 55/56/57/275n pass.",
+  "rca of the issue": "No unresolved issue. Only fixture-scoping quirk in my test harness (module-scoped motor client stale across asyncio.run) — resolved by instantiating a fresh AsyncIOMotorClient inside each async runner. Not a product bug."
+}

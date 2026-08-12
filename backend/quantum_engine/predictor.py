@@ -276,6 +276,58 @@ async def predict_match(
     except Exception as _scope_e:  # noqa: BLE001
         scope_delta = {"error": str(_scope_e)}
 
+    # Iter 57 — Algorithm hardening (opponent-adjusted form, league norm,
+    # data-quality score, veto).  Bounded, additive to the existing
+    # ensemble+H2H+scope stack.
+    hardening_snapshot: Dict[str, Any] = {}
+    try:
+        from algo_hardening import (
+            compute_opponent_adjusted_form, opponent_adjusted_delta,
+            normalise_xg_to_league, compute_data_quality,
+            evaluate_prediction_veto,
+        )
+        # #1 Opponent-adjusted form
+        oaf_home = await compute_opponent_adjusted_form(
+            db, int(home_team_id or 0), upcoming_kickoff_iso, window=10,
+        )
+        oaf_away = await compute_opponent_adjusted_form(
+            db, int(away_team_id or 0), upcoming_kickoff_iso, window=10,
+        )
+        oaf_delta = opponent_adjusted_delta(oaf_home, oaf_away)
+        # #9 League normalisation snapshot (informational — the ensemble
+        # already uses league_avg_goals for its Poisson λ scaling).
+        league_norm = {}
+        if league_id:
+            # Report only — Quantum's Poisson step is already league-tuned.
+            league_norm = await normalise_xg_to_league(
+                float(home_form_adj + 1.4), float(away_form_adj + 1.2),
+                int(league_id), db,
+            )
+        hardening_snapshot = {
+            "opponent_adjusted_home": {
+                "sample": oaf_home.get("sample"),
+                "raw_ppg": oaf_home.get("raw_ppg"),
+                "adjusted_ppg": oaf_home.get("adjusted_ppg"),
+                "outperformance": oaf_home.get("outperformance"),
+                "sos_elo": oaf_home.get("strength_of_schedule_elo"),
+            },
+            "opponent_adjusted_away": {
+                "sample": oaf_away.get("sample"),
+                "raw_ppg": oaf_away.get("raw_ppg"),
+                "adjusted_ppg": oaf_away.get("adjusted_ppg"),
+                "outperformance": oaf_away.get("outperformance"),
+                "sos_elo": oaf_away.get("strength_of_schedule_elo"),
+            },
+            "opponent_adj_delta": oaf_delta,
+            "league_norm": league_norm,
+            "audit": ((oaf_home.get("audit") or [])
+                      + (oaf_away.get("audit") or [])
+                      + (oaf_delta.get("audit") or [])
+                      + (league_norm.get("audit") or [])),
+        }
+    except Exception as _harden_e:  # noqa: BLE001
+        hardening_snapshot = {"error": str(_harden_e)}
+
     # 4. Pre-match Quantum ensemble
     result = build_quantum_markets(
         home_elo=home_elo,
@@ -308,6 +360,18 @@ async def predict_match(
             })
     except Exception as _qscope_e:  # noqa: BLE001
         result.setdefault("meta", {}).setdefault("scope_apply_error", str(_qscope_e))
+
+    # Iter 57 — Post-blend opponent-adjusted 1X2 nudge (±2pp cap).
+    try:
+        _oad = (hardening_snapshot or {}).get("opponent_adj_delta") or {}
+        if _oad.get("applied"):
+            _apply_h2h_to_quantum_markets(result.get("markets") or [], {
+                "p_home_delta": _oad.get("p_home_delta") or 0.0,
+                "p_draw_delta": _oad.get("p_draw_delta") or 0.0,
+                "p_away_delta": _oad.get("p_away_delta") or 0.0,
+            })
+    except Exception as _oad_e:  # noqa: BLE001
+        result.setdefault("meta", {}).setdefault("oad_apply_error", str(_oad_e))
 
     # 5. Tag markets with team + league context for downstream use
     for mk in result["markets"]:
@@ -363,6 +427,45 @@ async def predict_match(
             },
             "audit": (scope_delta.get("audit") or []) + (scope_form_home.get("audit") or []),
         }
+
+    # Iter 57 — Stamp the hardening snapshot + apply data-quality/veto
+    # to the top 1X2 pick's confidence.  The veto NEVER flips the pick
+    # direction, only dampens the confidence when supporting evidence
+    # is thin, form is over-performing xG, or opponent-adjusted signal
+    # disagrees.
+    if hardening_snapshot:
+        result["meta"]["hardening"] = hardening_snapshot
+        try:
+            from algo_hardening import compute_data_quality, evaluate_prediction_veto
+            _dq = compute_data_quality({
+                "h2h": result["meta"].get("h2h"),
+                "scope_form": result["meta"].get("scope_form"),
+                "performance_form": None,  # perf-form not yet wired for Quantum
+                "market_odds": market_odds,
+            })
+            result["meta"]["data_quality"] = _dq
+            # Top 1X2 pick
+            _top = next(
+                (mk for mk in (result.get("markets") or []) if (mk.get("market_type") == "1X2")),
+                None,
+            )
+            if _top is not None:
+                _oad = (hardening_snapshot or {}).get("opponent_adj_delta") or {}
+                _h2h_conflict = bool(((result["meta"].get("h2h") or {}).get("adjustments") or {}).get("conflict_flag"))
+                _oad_gap = abs(float(_oad.get("p_home_delta") or 0.0)
+                                - float(_oad.get("p_away_delta") or 0.0)) * 100.0
+                veto = evaluate_prediction_veto(
+                    {"confidence": _top.get("confidence", 50.0)},
+                    data_quality=_dq,
+                    h2h_conflict=_h2h_conflict,
+                    opponent_adjusted_gap=_oad_gap,
+                )
+                if veto.get("dampen_total_pct", 0) > 0:
+                    _top["confidence"] = veto["adjusted_confidence_pct"]
+                _top["veto"] = veto
+                result["meta"]["veto"] = veto
+        except Exception as _veto_e:  # noqa: BLE001
+            result["meta"]["hardening_apply_error"] = str(_veto_e)
 
     # 6. Iter 145bl — Auto-learning calibration + Kelly stake pass.
     # Shrinks overconfident picks toward historical reality and
