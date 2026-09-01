@@ -1,5 +1,6 @@
 import "@/App.css";
 import "./lib/i18n";
+import "./lib/analysisLangInterceptor";
 import { installBundleHealer } from "./lib/bundleHealer";
 import { startLiveEventsSocket } from "./lib/liveEventsSocket";
 import { BrowserRouter, Routes, Route } from "react-router-dom";

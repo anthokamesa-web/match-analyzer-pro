@@ -24,6 +24,33 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 61 (Feb 2026) — Journalist-style Expert Analysis + multi-language
+
+- **`backend/expert_narrative.py`** (NEW) — deterministic ~300-400 word Markdown
+  narrative builder in senior-analyst voice. 7 sections (Match Snapshot, Form &
+  Momentum, Home vs Away, Head-to-Head, Tactical Read, Key Factors, Verdict) +
+  a "Where the Signals Disagree" section when form and H2H contradict the model
+  pick. Forbidden-phrase guard rejects "as an AI", "it is worth noting", etc.
+- **`backend/expert_translation.py`** (NEW) — Claude Sonnet 4.5 (Emergent LLM
+  key + `emergentintegrations`) translates the canonical English narrative into
+  FR / ES / LN. Preserves Markdown structure and every numeric value.
+  Mongo-cached in `db.expert_commentary_translations` keyed by
+  `sha256(text) + lang`. Warm-cache reads ~1.5 s.
+- **`backend/match_analyzer.py`** — `_generate_expert_commentary` delegates to
+  the new module. `generate_comprehensive_analysis` computes the hardening veto
+  BEFORE the narrative so dampening can be surfaced in prose.
+- **`backend/server.py::/api/predictions/{id}/analysis`** — new `?lang=` query
+  param (also honours Accept-Language); response now carries
+  `expert_commentary_lang`.
+- **Frontend** — `react-markdown` renders the narrative in
+  `MatchAnalysisModal.js`. New `lib/analysisLangInterceptor.js` appends the
+  active i18next language to every analysis call automatically.
+- **Tests** — `tests/test_iter61_journalist_commentary.py`, 7/7 pytest green.
+
+Verified live: Wallsend vs Newcastle Croatia narrative in English, then same
+fixture translated to Spanish/French with structure and numbers preserved.
+
+
 ## Iter 268 (Feb 2026) — Miss Analyzer / Self-Learning Feedback Loop
 
 Every graded miss (from `gold_daily_picks.*_picks`) is now put under a

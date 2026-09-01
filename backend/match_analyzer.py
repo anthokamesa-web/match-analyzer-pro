@@ -67,16 +67,23 @@ class MatchAnalyzer:
         # 7. WEATHER IMPACT (placeholder)
         weather_analysis = self._analyze_weather(match)
         
-        # 8. EXPERT COMMENTARY
-        expert_commentary = self._generate_expert_commentary(
-            home_team_name, away_team_name, home_form, away_form, 
-            h2h, prediction_data, key_factors
-        )
-        
-        # 9. PREDICTION BREAKDOWN
+        # 9. PREDICTION BREAKDOWN (computed BEFORE the expert commentary so
+        # the journalist narrative can reference the hardening veto in prose).
         prediction_breakdown = self._explain_prediction(
             prediction_data, key_factors,
             home_form=home_form, away_form=away_form, h2h=h2h,
+        )
+        hardening_veto = prediction_breakdown.get("hardening_veto") if isinstance(prediction_breakdown, dict) else None
+
+        # 8. EXPERT COMMENTARY (Iter 61 — journalist rewrite)
+        expert_commentary = self._generate_expert_commentary(
+            home_team_name, away_team_name, home_form, away_form,
+            h2h, prediction_data, key_factors,
+            match_meta={
+                "league": match.get("league"),
+                "venue": match.get("venue"),
+            },
+            hardening_veto=hardening_veto,
         )
         
         return {
@@ -471,11 +478,44 @@ class MatchAnalyzer:
             "available": False,
         }
     
-    def _generate_expert_commentary(self, home_team, away_team, home_form, away_form, h2h, prediction_data, key_factors) -> str:
-        """Iter 60 — Rich, well-formatted match analysis using real
-        form + xG + H2H data.  Replaces the previous ~10-sentence
-        template with a full multi-section markdown breakdown.
+    def _generate_expert_commentary(self, home_team, away_team, home_form, away_form, h2h, prediction_data, key_factors,
+                                     match_meta: Optional[Dict] = None,
+                                     tactical: Optional[Dict] = None,
+                                     hardening_veto: Optional[Dict] = None) -> str:
+        """Iter 61 — Journalist-style narrative.
+
+        Delegates to `expert_narrative.build_expert_narrative`, which
+        produces a ~350-450 word Markdown analysis in senior-analyst
+        voice with zero robotic AI phrasing, native sample-size caveats,
+        and transparent handling of conflicting signals.
         """
+        try:
+            from expert_narrative import build_expert_narrative
+            league = None
+            venue = None
+            if match_meta:
+                league = (match_meta.get("league") or {}).get("name") if isinstance(match_meta.get("league"), dict) else match_meta.get("league")
+                venue = match_meta.get("venue")
+            return build_expert_narrative(
+                home_team=home_team,
+                away_team=away_team,
+                league=league,
+                venue=venue,
+                home_form=home_form or {},
+                away_form=away_form or {},
+                h2h=h2h or {},
+                prediction_data=prediction_data or {},
+                key_factors=key_factors or [],
+                hardening_veto=hardening_veto,
+                tactical=tactical,
+            )
+        except Exception as e:
+            logger.warning("Journalist commentary failed (%s) — falling back to legacy template", e)
+            # Legacy fallback (previous iter 60 template) — retained defensively.
+            return self._legacy_expert_commentary(home_team, away_team, home_form, away_form, h2h, prediction_data, key_factors)
+
+    def _legacy_expert_commentary(self, home_team, away_team, home_form, away_form, h2h, prediction_data, key_factors) -> str:
+        """Retained fallback path — Iter 60 markdown template."""
         h = home_form or {}
         a = away_form or {}
         hn, an = home_team, away_team

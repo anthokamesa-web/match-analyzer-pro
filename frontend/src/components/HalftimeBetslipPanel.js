@@ -10,6 +10,7 @@
  */
 import { useEffect, useState, useCallback } from "react";
 import axios from "axios";
+import { useTranslation } from "react-i18next";
 import { API } from "../App";
 import {
   Crown, ShieldCheck, Sparkles, Lock, RefreshCcw,
@@ -267,14 +268,16 @@ export default function HalftimeBetslipPanel() {
   const [analysisOpen, setAnalysisOpen] = useState(false);
   const [analysisData, setAnalysisData] = useState(null);
   const [analysisLoadingFid, setAnalysisLoadingFid] = useState(null);
+  const { i18n } = useTranslation();
 
   const openAnalysis = useCallback(async (fixtureId) => {
     if (!fixtureId) return;
     setAnalysisLoadingFid(fixtureId);
     try {
+      const lang = (i18n?.language || 'en').split('-')[0];
       const { data } = await axios.get(
         `${API}/predictions/${fixtureId}/analysis`,
-        { timeout: 30000 }
+        { timeout: 30000, params: { lang } }
       );
       setAnalysisData(data);
       setAnalysisOpen(true);
@@ -288,7 +291,7 @@ export default function HalftimeBetslipPanel() {
     } finally {
       setAnalysisLoadingFid(null);
     }
-  }, []);
+  }, [i18n]);
 
   // Iter 275f — Widened from 7 → 14 days so the horizontally-scrollable
   // week strip surfaces the previous ~12 days of hit-rate history

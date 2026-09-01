@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
+import ReactMarkdown from 'react-markdown';
 import { Card } from '../components/ui/card';
 import { X, TrendingUp, TrendingDown, Shield, Target, Users, AlertCircle, Cloud, Activity, Radio, Wifi } from 'lucide-react';
 import LiveStreamModal from './LiveStreamModal';
@@ -136,14 +137,37 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
             </div>
           )}
 
-          {/* Expert Commentary */}
-          <Card className="bg-gradient-to-br from-purple-900/30 to-blue-900/30 border-purple-500/30 p-6">
+          {/* Expert Commentary — Iter 61 journalist-style Markdown */}
+          <Card className="bg-gradient-to-br from-purple-900/30 to-blue-900/30 border-purple-500/30 p-6" data-testid="expert-analysis-card">
             <div className="flex items-center gap-2 mb-4">
               <Users className="w-6 h-6 text-purple-400" />
               <h3 className="text-2xl font-bold text-white">Expert Analysis</h3>
             </div>
-            <div className="text-gray-300 whitespace-pre-line leading-relaxed">
-              {expert_commentary}
+            <div className="text-gray-200 leading-relaxed expert-analysis-markdown" data-testid="expert-analysis-body">
+              <ReactMarkdown
+                components={{
+                  h2: ({ node, ...props }) => (
+                    <h2 className="text-2xl font-bold text-white mt-1 mb-3 tracking-tight" {...props} />
+                  ),
+                  h3: ({ node, ...props }) => (
+                    <h3 className="text-lg font-semibold text-purple-200 mt-5 mb-2 uppercase tracking-wide" {...props} />
+                  ),
+                  p: ({ node, ...props }) => (
+                    <p className="text-gray-200 leading-7 mb-3" {...props} />
+                  ),
+                  strong: ({ node, ...props }) => (
+                    <strong className="text-white font-semibold" {...props} />
+                  ),
+                  ul: ({ node, ...props }) => (
+                    <ul className="list-disc pl-5 space-y-1 mb-3 text-gray-200" {...props} />
+                  ),
+                  li: ({ node, ...props }) => (
+                    <li className="leading-6" {...props} />
+                  ),
+                }}
+              >
+                {expert_commentary || ''}
+              </ReactMarkdown>
             </div>
           </Card>
 

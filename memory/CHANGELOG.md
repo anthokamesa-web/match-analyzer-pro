@@ -1,5 +1,70 @@
 # NDAKUBET — Changelog
 
+## Iter 61 — Feb 2026 — Journalist-style Expert Analysis (multi-language)
+
+### User request
+> Redesign and improve the "Expert Analysis" generation so that it reads like a
+> professional football journalist / senior match analyst wrote it. Build a
+> narrative (Match Snapshot, Form & Momentum, Home vs Away, H2H, Tactical Read,
+> Key Factors, Verdict), handle conflicting data transparently, weave sample-size
+> warnings natively, and strictly avoid robotic AI phrasing.
+
+Additional: auto-detect user language.
+
+### What shipped
+
+**Backend — `expert_narrative.py` (NEW)**
+- Deterministic ~300-400 word Markdown narrative builder with senior-analyst voice.
+- 7 sections: Match Snapshot, Form & Momentum, Home vs Away, Head-to-Head,
+  Tactical Read, Key Factors, Verdict. Adds a "Where the Signals Disagree" section
+  when form and H2H contradict the model pick.
+- Streak detection (WWW / LLL / four-in-five patterns), pace inference from H2H
+  goals, dampening-aware conviction phrasing, sample-size caveats woven into prose.
+- Forbidden phrase list + `contains_forbidden_phrases()` guard used by tests.
+
+**Backend — `expert_translation.py` (NEW)**
+- Runs the canonical English narrative through Claude Sonnet 4.5
+  (`emergentintegrations` + Emergent LLM key) for FR / ES / LN, preserving all
+  Markdown structure and numeric values.
+- Mongo-cached in `db.expert_commentary_translations` by `sha256(text) + lang`;
+  cold call ~22 s, warm call ~1.5 s.
+- Translation failures fall back to English (never breaks the API).
+
+**Backend — `match_analyzer.py`**
+- `_generate_expert_commentary` now delegates to `expert_narrative.build_expert_narrative`,
+  with a preserved legacy Iter-60 fallback.
+- `generate_comprehensive_analysis` computes `prediction_breakdown` BEFORE the
+  commentary so the hardening veto can be surfaced in the prose.
+
+**Backend — `server.py::/api/predictions/{id}/analysis`**
+- New `?lang=` query param (also reads Accept-Language). Attaches
+  `expert_commentary_lang` to the response.
+
+**Frontend**
+- `react-markdown` installed and used in `MatchAnalysisModal.js` to render the
+  Expert Analysis with typographic hierarchy (H2/H3, bold, bullets).
+- New global axios interceptor `lib/analysisLangInterceptor.js` that appends the
+  current i18next language to every `/predictions/*/analysis` call.
+- `MatchDetailsPage.js` + `HalftimeBetslipPanel.js` also pass lang explicitly.
+
+**Tests — `tests/test_iter61_journalist_commentary.py`**
+- 7 pytest cases: section presence, no robotic phrasing, word-count band,
+  thin-sample caveat woven natively, verdict bolds the pick, conflict note fires
+  on form/H2H mismatch, deterministic output. **7/7 green.**
+
+### Verified live (preview, Sep 1)
+- `GET /api/predictions/1532570/analysis` → English narrative, ~320 words, 7
+  clean sections, no forbidden phrases.
+- `?lang=es` → returns full Spanish narrative in native sports-journalist voice
+  ("recibe a…", "tres victorias consecutivas", etc.), Markdown structure
+  preserved.
+- `?lang=fr` → French translation; second call served from Mongo cache
+  (22 s → 1.6 s).
+- Screenshot of the Match Analysis Modal shows headings, bold, bullets rendering
+  correctly (previous plain-text render replaced).
+
+
+
 
 ## Iter 273 — Feb 2026 — GOLD → multi-page section + Accuracy Tracker per-market breakdown
 

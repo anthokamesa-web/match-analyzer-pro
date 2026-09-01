@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import axios from "axios";
 import { API } from "../App";
 import { countryToFlag } from "../lib/countryFlag";
@@ -30,6 +31,7 @@ const MatchDetailsPage = () => {
   const { matchId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const { i18n } = useTranslation();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [showAnalysisModal, setShowAnalysisModal] = useState(false);
@@ -78,7 +80,8 @@ const MatchDetailsPage = () => {
   const fetchDetailedAnalysis = async () => {
     setLoadingAnalysis(true);
     try {
-      setAnalysisData((await axios.get(`${API}/predictions/${matchId}/analysis`)).data);
+      const lang = (i18n?.language || 'en').split('-')[0];
+      setAnalysisData((await axios.get(`${API}/predictions/${matchId}/analysis`, { params: { lang } })).data);
       setShowAnalysisModal(true);
     } catch { toast.error("Failed to load detailed analysis"); }
     finally { setLoadingAnalysis(false); }

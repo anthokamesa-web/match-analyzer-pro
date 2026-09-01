@@ -4352,9 +4352,21 @@ async def get_cache_status():
         raise HTTPException(status_code=500, detail=str(e))
 
 @api_router.get("/predictions/{match_id}/analysis")
-async def get_match_analysis(match_id: str):
-    """Get comprehensive analysis for a specific match"""
+async def get_match_analysis(match_id: str, lang: Optional[str] = None, request: Request = None):
+    """Get comprehensive analysis for a specific match.
+
+    Iter 61 — Accepts `?lang=fr|es|ln|en` (or Accept-Language header)
+    and translates the journalist Expert Analysis narrative on-demand
+    via Claude Sonnet 4.5.  English is the canonical output and served
+    unchanged.  Translations are Mongo-cached per (lang, text-hash).
+    """
     try:
+        # Resolve preferred language (query param > header > default 'en').
+        if not lang and request is not None:
+            try:
+                lang = (request.headers.get("accept-language") or "").split(",")[0].strip()
+            except Exception:
+                lang = None
         # Get match — lookup by stable `id` first, then fall back to
         # `fixture_id` because `id` can be regenerated on fixtures re-sync
         # while `fixture_id` is stable. Also accept numeric fixture_id strings.
@@ -4577,6 +4589,20 @@ async def get_match_analysis(match_id: str):
                 "policy": "ndakubet.com never renders fabricated stats — when a real "
                           "source is unavailable the section is omitted.",
             }
+
+            # Iter 61 — Translate the Expert Analysis narrative into the
+            # caller's language when it's a supported non-English locale.
+            try:
+                from expert_translation import translate_commentary, _normalise_lang
+                effective_lang = _normalise_lang(lang)
+                if effective_lang != "en" and analysis.get("expert_commentary"):
+                    analysis["expert_commentary"] = await translate_commentary(
+                        db, analysis["expert_commentary"], effective_lang
+                    )
+                analysis["expert_commentary_lang"] = effective_lang
+            except Exception as _te:
+                logger.warning("expert commentary translation skipped: %s", _te)
+                analysis["expert_commentary_lang"] = "en"
 
             return analysis
             
