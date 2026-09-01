@@ -1424,7 +1424,7 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
           <button
             key={`${p.match_id}-${p.market_type}-${i}`}
             type="button"
-            onClick={() => onPickFixture?.(p.fixture_id || p.match_id)}
+            onClick={() => onPickFixture?.({ match_id: p.match_id, fixture_id: p.fixture_id }, p.league_id)}
             data-testid={`top20elite-pick-${i}`}
             className="w-full text-left group"
           >
