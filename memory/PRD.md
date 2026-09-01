@@ -24,6 +24,31 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 63 (Feb 2026) — Top 20 Elite (new) Schedule sub-view
+
+- **`backend/top20_elite.py`** (NEW) — historical-market-driven selector.
+  Aggregates ~16k `prediction_results` outcomes into `(league_id ×
+  market_type × prediction)` profiles with 30-min in-memory cache.
+  Applies the 16-rule spec: hard confidence gate (≥82), risk gate (no
+  High), 3-tier classification (ELITE ≥92%+n≥20+conf≥88+Low /
+  VERY_STRONG ≥88%+n≥20+conf≥85+not-High / STRONG ≥85%+n≥30+conf≥85+Low),
+  statistical shrinkage (prior=0.60, k=15), recency downgrades from a
+  DESC-ordered recent-20 / recent-10 window, contradiction detection,
+  1-pick-per-fixture diversification, composite 0-100 quality score.
+  Willingly returns fewer than 20 picks — never pads.
+- **`backend/schedule_routes.py`** — new
+  `GET /api/schedule/top20-elite?date=YYYY-MM-DD&engine=…` endpoint.
+- **`frontend/src/components/ScheduleSubViews.js`** — new
+  `<Top20EliteList>` component (tier badges, historical %, n, recent-20/10 %,
+  quality score, contradiction line, friendly empty state).
+- **`frontend/src/pages/SchedulePage.js`** — amber-highlighted
+  **"Top 20 Elite (new)"** sub-tab between "Top 20 Picks" and "x5 Odds".
+- **Tests** — `tests/test_iter63_top20_elite.py`, 10/10 pytest green.
+
+Verified live: Sep 1 returns 1 elite pick, Sep 2 returns 3 (2 VERY_STRONG +
+1 STRONG) — proving the "quality over quantity" contract holds.
+
+
 ## Iter 61 (Feb 2026) — Journalist-style Expert Analysis + multi-language
 
 - **`backend/expert_narrative.py`** (NEW) — deterministic ~300-400 word Markdown

@@ -1369,6 +1369,31 @@ def build_schedule_router(
                 ),
             )
 
+    # Iter 63 — Top 20 Elite selector.  Historical-market-driven,
+    # tier-based, willing to return fewer than 20 when the corpus
+    # doesn't support more.
+    @router.get("/schedule/top20-elite")
+    async def schedule_top20_elite(
+        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        engine: str = Query("standard", regex="^(standard|gold)$"),
+    ):
+        try:
+            payload = await get_day_schedule(db, date, engine=engine)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("[/api/schedule/top20-elite] %s failed: %s", date, exc)
+            raise HTTPException(status_code=503, detail="Elite selection unavailable — retry in a moment.")
+
+        # Convert Pydantic DTO → dict for the pure-function selector.
+        if hasattr(payload, "model_dump"):
+            payload_dict = payload.model_dump()
+        else:
+            payload_dict = payload
+
+        from top20_elite import select_top20_elite
+        return await select_top20_elite(db, payload_dict)
+
     # Iter 145l — SSE live-tick stream.  Pushes a compact live-only
     # delta payload every 15s so the SchedulePage can update score +
     # minute + outcome stripes without re-fetching the full

@@ -1,5 +1,68 @@
 # NDAKUBET — Changelog
 
+## Iter 63 — Feb 2026 — Top 20 Elite (new)
+
+### User request
+> Add a new Schedule sub-menu "Top 20 Elite (new)" that selects up to 20
+> historically validated, current-match strong picks. Never manufacture picks
+> to fill the list. Quality > quantity. Historical accuracy must be
+> market-specific (league × market × prediction), not league-only. Enforce
+> statistical shrinkage on small samples, recency downgrades, contradiction
+> checks, tier classification (ELITE / VERY_STRONG / STRONG), and
+> 1-pick-per-fixture diversification.
+
+### What shipped
+
+**Backend — `top20_elite.py` (NEW)**
+- `compute_market_profiles(db)` builds `(league_id × market_type × prediction) →
+  { n, accuracy, recent_20_acc, recent_10_acc, shrunk_acc }` from all
+  ~16k settled results in `prediction_results`.  Ordered DESC by
+  `settled_at` so the recent-20 / recent-10 slices fall out naturally.
+  Cached in memory for 30 min; recomputes lazily on first call after TTL.
+- `select_top20_elite(db, day_payload)` applies all 16 spec rules:
+  hard confidence gate (≥82 default), risk gate (no High), tier
+  classification, statistical shrinkage prior (rate=0.60 / k=15), recency
+  downgrades, contradiction detection (recent slump, thin sample, High-risk
+  flag), 1-pick-per-fixture diversification (relaxed to 2 if pool is short),
+  and a composite 0–100 quality score (35% shrunk historical accuracy /
+  20% sample reliability / 15% recent / 20% confidence / 5% risk / 5%
+  consistency).  Willingly returns fewer than 20 picks.
+
+**Backend — new endpoint**
+- `GET /api/schedule/top20-elite?date=YYYY-MM-DD&engine=standard|gold` →
+  `{ count, cap, criteria_version, profile_count, candidates_considered,
+     tier_counts, picks: [...] }`.  Each pick carries `tier`,
+  `historical_accuracy`, `sample_size`, `recent_20_accuracy`,
+  `recent_10_accuracy`, `quality_score`, `contradictions[]`,
+  `elite_rationale` (human-readable).
+
+**Frontend — new Schedule sub-tab**
+- Amber-highlighted **"Top 20 Elite (new)"** tab in
+  `SchedulePage.js` between "Top 20 Picks" and "x5 Odds".
+- New `<Top20EliteList>` component in `ScheduleSubViews.js` — fetches the
+  new endpoint, renders each pick with tier badge (ELITE / VERY STRONG /
+  STRONG), historical %, sample size (n), recent-20/10 %, quality score,
+  and any contradiction line.  Also renders an amber diagnostic header
+  showing tier counts + `X elite picks · cap 20`, or a friendly empty
+  state when no candidate cleared the bar.
+
+**Tests — `tests/test_iter63_top20_elite.py` (10/10 green)**
+- Tier gating (confidence, risk, sample size, recency).
+- Rule §3 exceptional-recent smaller-sample path.
+- Contradiction detection (recent slump, thin sample, High-risk flag).
+- Quality-score monotonicity (large sample beats small; Low beats Medium).
+
+### Verified live (preview, Sep 1)
+- Sep 1 → 1 elite pick (VERY_STRONG, HT BTTS No, 89.5% n=38, recent-20 95%).
+- Sep 2 → 3 elite picks (2 VERY_STRONG + 1 STRONG), all HT BTTS No because
+  those (league × market × prediction) profiles cleared the sample+recency
+  bars.  Endpoint reports 12,877 profiles evaluated from ~200k historical
+  outcomes.
+- Rule §15 confirmed working: the API returns 1 pick when only 1 qualifies,
+  never pads.
+
+
+
 ## Iter 61 — Feb 2026 — Journalist-style Expert Analysis (multi-language)
 
 ### User request

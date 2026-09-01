@@ -1256,3 +1256,185 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
   );
 };
 
+
+
+// =============================================================================
+// Top 20 Elite (Iter 63) — historical-market-driven selector ==================
+// =============================================================================
+// Fetches the backend `/schedule/top20-elite` endpoint which enforces the
+// 16-rule elite specification: hard confidence gates, tier classification
+// (ELITE / VERY_STRONG / STRONG) against historical (league × market ×
+// prediction) profiles with statistical shrinkage, recency downgrade,
+// contradiction checks, 1-per-fixture diversification, and — critically —
+// is willing to return fewer than 20 picks when the corpus doesn't support
+// more.  Quality > quantity.
+//
+// The endpoint returns:
+//   { count, cap, criteria_version, profile_count, candidates_considered,
+//     tier_counts: { ELITE, VERY_STRONG, STRONG }, picks: [{...}] }
+
+const TIER_STYLES = {
+  ELITE:       "bg-amber-500/20 text-amber-200 border-amber-500/40",
+  VERY_STRONG: "bg-violet-500/15 text-violet-200 border-violet-500/40",
+  STRONG:      "bg-sky-500/15 text-sky-200 border-sky-500/40",
+};
+
+const TIER_LABELS = {
+  ELITE: "ELITE",
+  VERY_STRONG: "VERY STRONG",
+  STRONG: "STRONG",
+};
+
+export const Top20EliteList = ({ date, onPickFixture }) => {
+  const [payload, setPayload] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    (async () => {
+      try {
+        const url = `${API_URL}/api/schedule/top20-elite?date=${date}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        if (!cancelled) setPayload(j);
+      } catch (e) {
+        if (!cancelled) setError(e.message || "Failed to load");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [date]);
+
+  if (loading) {
+    return (
+      <div className="text-sm text-muted-foreground" data-testid="top20elite-loading">
+        Evaluating today's markets against historical profiles…
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="text-sm text-rose-300" data-testid="top20elite-error">
+        Elite selector unavailable ({error}) — retry in a moment.
+      </div>
+    );
+  }
+  const picks = payload?.picks || [];
+  const tierCounts = payload?.tier_counts || {};
+
+  return (
+    <div className="space-y-3" data-testid="top20elite-container">
+      {/* Header / diagnostics */}
+      <Card className="border-amber-500/20 bg-amber-500/[0.03]">
+        <CardContent className="p-4 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <div className="flex items-center gap-2">
+            <Trophy className="w-5 h-5 text-amber-300" />
+            <div>
+              <div className="text-sm font-semibold text-amber-100">
+                {picks.length} elite pick{picks.length === 1 ? "" : "s"}
+                <span className="text-muted-foreground font-normal"> · cap 20</span>
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                Historical-market-driven · quality {'>'} quantity · we'll never manufacture picks to fill the list.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap text-[11px]">
+            <Badge className={TIER_STYLES.ELITE}>ELITE · {tierCounts.ELITE || 0}</Badge>
+            <Badge className={TIER_STYLES.VERY_STRONG}>VERY STRONG · {tierCounts.VERY_STRONG || 0}</Badge>
+            <Badge className={TIER_STYLES.STRONG}>STRONG · {tierCounts.STRONG || 0}</Badge>
+          </div>
+        </CardContent>
+      </Card>
+
+      {picks.length === 0 && (
+        <Card className="border-white/10">
+          <CardContent className="p-8 text-center text-sm text-muted-foreground" data-testid="top20elite-empty">
+            No candidate cleared the elite criteria for {date}. We considered
+            {" "}{payload?.candidates_considered ?? 0} markets against
+            {" "}{payload?.profile_count ?? 0} historical league × market × prediction profiles.
+            Quality-first — check back when the schedule matures, or try tomorrow.
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Pick rows */}
+      {picks.map((p, i) => {
+        const flag = countryToFlag(p.league_country) || "🌍";
+        return (
+          <button
+            key={`${p.match_id}-${p.market_type}-${i}`}
+            type="button"
+            onClick={() => onPickFixture?.(p.fixture_id || p.match_id)}
+            data-testid={`top20elite-pick-${i}`}
+            className="w-full text-left group"
+          >
+            <Card className="border-white/10 hover:border-amber-500/30 transition">
+              <CardContent className="p-4 space-y-2">
+                {/* Row 1 — tier + market + confidence */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-muted-foreground w-6 tabular-nums">#{i + 1}</span>
+                  <Badge className={["text-[10px] uppercase tracking-wide font-bold border", TIER_STYLES[p.tier] || ""].join(" ")}>
+                    {TIER_LABELS[p.tier] || p.tier}
+                  </Badge>
+                  <span className="text-sm font-semibold text-white">
+                    {p.market_type} <span className="text-emerald-300">→ {p.prediction}</span>
+                  </span>
+                  <span className="ml-auto flex items-center gap-2">
+                    <Badge className={RISK_COLORS[p.risk_level] || ""}>
+                      {p.risk_level}
+                    </Badge>
+                    <Badge variant="outline" className="text-xs font-bold border-white/20">
+                      {Math.round(p.confidence)}%
+                    </Badge>
+                  </span>
+                </div>
+
+                {/* Row 2 — fixture + kickoff */}
+                <div className="flex items-center gap-2 text-sm flex-wrap">
+                  <span className="text-base leading-none">{flag}</span>
+                  <span className="text-muted-foreground truncate">{p.league_name}</span>
+                  <span className="text-muted-foreground/50">·</span>
+                  <span className="text-white truncate font-medium">{p.home} <span className="text-muted-foreground">vs</span> {p.away}</span>
+                  {p.kickoff_iso && <span className="text-muted-foreground ml-auto">{fmtKickoff(p.kickoff_iso)}</span>}
+                </div>
+
+                {/* Row 3 — historical corpus */}
+                <div className="flex items-center gap-3 text-[11px] flex-wrap pt-1 border-t border-white/[0.06]">
+                  <span className="text-amber-200/90">
+                    Historical <span className="font-bold">{p.historical_accuracy}%</span>
+                    <span className="text-muted-foreground/70"> · n={p.sample_size}</span>
+                  </span>
+                  {p.recent_20_accuracy != null && (
+                    <span className="text-violet-200/90">
+                      Recent 20 <span className="font-bold">{p.recent_20_accuracy}%</span>
+                    </span>
+                  )}
+                  {p.recent_10_accuracy != null && (
+                    <span className="text-sky-200/90">
+                      Recent 10 <span className="font-bold">{p.recent_10_accuracy}%</span>
+                    </span>
+                  )}
+                  <span className="ml-auto text-white/80 text-xs">
+                    Q-score <span className="font-bold">{p.quality_score}</span>
+                  </span>
+                </div>
+
+                {p.contradictions?.length > 0 && (
+                  <div className="text-[11px] text-amber-300/80">
+                    ⚠ {p.contradictions.join(" · ")}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
