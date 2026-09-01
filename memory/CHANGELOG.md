@@ -1,5 +1,26 @@
 # NDAKUBET — Changelog
 
+## Iter 65 — Feb 2026 — Top 20 Elite: hit tracker parity with Top 20 Picks
+
+- `SnapshotType` Literal + settler + purge widened to include `top20elite`
+  (`routes/picks_snapshot_routes.py`, `picks_snapshot_settler.py`).
+- `Top20EliteList` now:
+  1. Fetches today's fresh elite picks (metadata + composite score).
+  2. Idempotently POSTs them as a `top20elite` snapshot for the day.
+  3. Fetches the SERVER snapshot to pull any outcomes already stamped by
+     the `picks-snapshot-settle` cron.
+  4. Merges outcomes onto the render list via a `match_id||market||prediction`
+     key.
+- New UI elements above the elite list:
+  - **`<PerformancePanel type="top20elite" days={30}/>`** rolling 30-day
+    hit-rate strip (identical component used by Top 20 Picks).
+  - **`<HitMissBar>`** in the header showing today's live hit-rate.
+  - Per-row outcome tinting + Won/Lost pills matching Top 20 Picks styling.
+- Live proof (Sep 1): Elite portfolio scored **14W · 4L · 2 pending → 77.8%**
+  automatically via the settler cron — no manual work needed.
+
+
+
 ## Iter 64 — Feb 2026 — Top 20 Elite (dynamic scoring, always 20)
 
 ### User request

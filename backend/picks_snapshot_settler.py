@@ -36,7 +36,7 @@ async def settle_snapshots_for_date_range(
     `(fixture_id | match_id, market_type, prediction)` so it works
     even when `db.matches` has been purged for the day.
     """
-    snap_types = snap_types or ["x5", "top20", "easywin"]
+    snap_types = snap_types or ["x5", "top20", "easywin", "top20elite"]
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
     cursor = db[PICKS_COL].find({
@@ -156,7 +156,7 @@ async def purge_future_x5_snapshots(db, *, keep_from: Optional[str] = None) -> D
     else:
         tomorrow = keep_from
 
-    types_to_purge = ["x5", "top20", "easywin"]
+    types_to_purge = ["x5", "top20", "easywin", "top20elite"]
     marker_key = "picks_betway_filter_purge_v2"
 
     try:

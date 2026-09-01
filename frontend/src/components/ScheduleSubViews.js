@@ -1291,18 +1291,54 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [outcomeMap, setOutcomeMap] = useState({}); // key → true|false|null
+
+  // Merge server-settled outcomes onto the fresh elite payload so the
+  // HitMissBar can score today's picks the moment the settler flips them.
+  const picksWithOutcomes = useMemo(() => {
+    const arr = payload?.picks || [];
+    if (!Object.keys(outcomeMap).length) return arr;
+    return arr.map((p) => {
+      const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+      const settled = outcomeMap[key];
+      return settled === undefined ? p : { ...p, outcome: settled };
+    });
+  }, [payload, outcomeMap]);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setOutcomeMap({});
+
     (async () => {
       try {
-        const url = `${API_URL}/api/schedule/top20-elite?date=${date}`;
-        const res = await fetch(url);
+        // 1. Fetch today's fresh elite selection (metadata + composite score).
+        const res = await fetch(`${API_URL}/api/schedule/top20-elite?date=${date}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const j = await res.json();
-        if (!cancelled) setPayload(j);
+        if (cancelled) return;
+        setPayload(j);
+
+        // 2. Snapshot the fresh picks idempotently for hit-tracking.
+        snapshotPicks(date, "top20elite", j.picks || []);
+
+        // 3. Pull the SERVER snapshot so we get any outcomes already
+        //    stamped by the picks_snapshot_settler cron.
+        try {
+          const snapRes = await fetch(`${API_URL}/api/picks/snapshot/top20elite/${date}?list_key=default`);
+          if (snapRes.ok && !cancelled) {
+            const snap = (await snapRes.json())?.snapshot;
+            if (snap?.picks?.length) {
+              const map = {};
+              for (const p of snap.picks) {
+                const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+                map[key] = p.outcome === true ? true : p.outcome === false ? false : null;
+              }
+              setOutcomeMap(map);
+            }
+          }
+        } catch { /* snapshot fetch is best-effort */ }
       } catch (e) {
         if (!cancelled) setError(e.message || "Failed to load");
       } finally {
@@ -1326,11 +1362,14 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
       </div>
     );
   }
-  const picks = payload?.picks || [];
+  const picks = picksWithOutcomes;
   const tierCounts = payload?.tier_counts || {};
 
   return (
     <div className="space-y-3" data-testid="top20elite-container">
+      {/* Rolling 30-day performance panel — same as Top 20 Picks */}
+      <PerformancePanel type="top20elite" days={30} />
+
       {/* Header / diagnostics */}
       <Card className="border-amber-500/20 bg-amber-500/[0.03]">
         <CardContent className="p-4 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
@@ -1346,11 +1385,14 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 flex-wrap text-[11px]">
-            <Badge className={TIER_STYLES.A}>Tier A · {tierCounts.A || 0}</Badge>
-            <Badge className={TIER_STYLES.B}>Tier B · {tierCounts.B || 0}</Badge>
-            <Badge className={TIER_STYLES.C}>Tier C · {tierCounts.C || 0}</Badge>
-            <Badge className={TIER_STYLES.D}>Tier D · {tierCounts.D || 0}</Badge>
+          <div className="flex flex-col items-end gap-2">
+            <HitMissBar picks={picks} testid="top20elite-hitmiss" />
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+              <Badge className={TIER_STYLES.A}>Tier A · {tierCounts.A || 0}</Badge>
+              <Badge className={TIER_STYLES.B}>Tier B · {tierCounts.B || 0}</Badge>
+              <Badge className={TIER_STYLES.C}>Tier C · {tierCounts.C || 0}</Badge>
+              <Badge className={TIER_STYLES.D}>Tier D · {tierCounts.D || 0}</Badge>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -1369,6 +1411,15 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
       {/* Pick rows */}
       {picks.map((p, i) => {
         const flag = countryToFlag(p.league_country) || "🌍";
+        const oc = p.outcome;
+        const outcomeTone =
+          oc === true  ? "border-emerald-500/40 bg-emerald-500/[0.04]"
+          : oc === false ? "border-rose-500/40 bg-rose-500/[0.04]"
+          : "border-white/10";
+        const oc_pill =
+          oc === true  ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-bold uppercase tracking-wider" data-testid={`top20elite-outcome-${i}`}>Won</span>
+          : oc === false ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-200 font-bold uppercase tracking-wider" data-testid={`top20elite-outcome-${i}`}>Lost</span>
+          : null;
         return (
           <button
             key={`${p.match_id}-${p.market_type}-${i}`}
@@ -1377,7 +1428,7 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
             data-testid={`top20elite-pick-${i}`}
             className="w-full text-left group"
           >
-            <Card className="border-white/10 hover:border-amber-500/30 transition">
+            <Card className={["hover:border-amber-500/30 transition", outcomeTone].join(" ")}>
               <CardContent className="p-4 space-y-2">
                 {/* Row 1 — tier + market + confidence */}
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1389,6 +1440,7 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
                     {p.market_type} <span className="text-emerald-300">→ {p.prediction}</span>
                   </span>
                   <span className="ml-auto flex items-center gap-2">
+                    {oc_pill}
                     <Badge className={RISK_COLORS[p.risk_level] || ""}>
                       {p.risk_level}
                     </Badge>
