@@ -24,6 +24,28 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 64 (Feb 2026) — Top 20 Elite: dynamic scoring, always exactly 20
+
+- **Contract change**: the selector now ALWAYS returns 20 picks when 20+
+  Betway-eligible markets exist. Iter 63 returned 1-3 picks on real days
+  because of hard gates; Iter 64 uses a 6-stage progressive-relaxation
+  ladder (A-preferred → B-strong → C-acceptable → D-fallback-1/2/3) that
+  gracefully degrades quality until the pool is wide enough.
+- **Composite scoring** per user spec §15: 30% historical market strength
+  (edge above per-market baseline × shrunk accuracy) / 15% sample reliability
+  (log-saturating) / 15% recent (weighted recent-30/20/10) / 20% current
+  confidence / 10% match support / 5% risk / 5% consistency. Penalty points
+  subtract for recent slumps, thin samples, Medium-risk flag.
+- **Per-market baselines** so a 92% Home Win pick is compared to Home Win
+  market average, not to HT BTTS. Surfaces real edges instead of markets
+  with naturally high baselines.
+- **Tier bands** now A / B / C / D from composite score (78 / 70 / 62).
+- **Diversification** kept at 1 pick per fixture with graceful 2-per-fixture
+  fallback when the pool is short.
+- **Live proof**: Sep 1/2/3 all return 20 picks with clean tier distributions.
+- **Tests**: 11/11 green in `tests/test_iter63_top20_elite.py`.
+
+
 ## Iter 63 (Feb 2026) — Top 20 Elite (new) Schedule sub-view
 
 - **`backend/top20_elite.py`** (NEW) — historical-market-driven selector.

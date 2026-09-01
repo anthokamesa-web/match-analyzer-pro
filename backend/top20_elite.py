@@ -1,41 +1,45 @@
 """
-Iter 63 — Top 20 Elite selector.
+Iter 64 — Top 20 Elite selector (dynamic-scoring rewrite).
 
-Implements the 16-rule specification for selecting up to 20 elite football
-picks per day.  A pick must clear BOTH:
-  1. Historical reliability — the specific (league × market × prediction)
-     combination has strong, sample-backed accuracy in our
-     `prediction_results` corpus.
-  2. Current-match strength — today's market carries high confidence at
-     acceptable risk.
+Contract change vs Iter 63:
+    Iter 63 returned "up to 20" picks — hard gates often cut the list to
+    1–3.  Iter 64 ALWAYS returns EXACTLY 20 picks when there are 20+
+    Betway-eligible markets available today.
 
-Key ideas
-─────────
-- Historical accuracy is computed at the (league_id, market_type,
-  prediction) level, never league-only or market-only.
-- Statistical shrinkage pulls small samples toward a neutral prior so a
-  2/2 record cannot masquerade as elite.
-- Recency ratios (last 10, last 20) are computed independently and
-  downgrade profiles that have decayed.
-- 3-tier candidate build (ELITE → VERY STRONG → STRONG); Tier 3 fills
-  only when Tier 1/2 run out.
-- 1 pick per fixture by default (diversification), relaxed only when
-  the pool is too thin.
-- Willingly returns fewer than 20 picks when the corpus doesn't support
-  more.
+How it does it:
+    1. Compute historical profiles at (league × market × prediction) plus
+       per-market baselines so we can compare a 92% Home Win pick vs a 92%
+       BTTS pick fairly (BTTS has a higher baseline, so its 92% is
+       *relatively* less impressive).
+    2. Compute a **relative strength score** per profile (0-1) that blends
+       shrunk accuracy, sample reliability, recency, and consistency.
+    3. Compute a **current-match support score** per today's market (0-1)
+       from confidence + risk_level.
+    4. Compute a **composite score** per §15 weights:
+           30% historical strength    (of league × market × prediction)
+           15% sample reliability
+           15% recent historical performance
+           20% current confidence
+           10% current-match statistical support
+            5% risk
+            5% market consistency  (low volatility)
+       Apply penalties for red flags (recent slump, thin sample, etc.).
+    5. Build a wide candidate pool (target 100+), then progressively
+       expand thresholds until we have ≥20 valid candidates.  Never use
+       High risk to reach 20.
+    6. Rank by composite score DESC, diversify 1 pick/fixture (relax to
+       2 if pool is short), select EXACTLY 20.
+    7. Assign display tier A/B/C/D from the composite score.
 
-Public API
-──────────
+Public API (unchanged from Iter 63):
     await select_top20_elite(db, day_payload) -> Dict
-        day_payload is the raw `/api/schedule/day` response.
-
-The response includes each pick's tier, historical accuracy, sample
-size, recent accuracy, and a human-readable rationale line.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import statistics
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,19 +48,43 @@ logger = logging.getLogger(__name__)
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# Constants (defined explicitly so operators can tune without touching logic)
+# Constants
 # ────────────────────────────────────────────────────────────────────────────
-CONFIDENCE_MIN_DEFAULT = 82           # rule §1 minimum
-CONFIDENCE_MIN_PREFERRED = 85         # rule §1 preferred
-SHRINKAGE_PRIOR_RATE = 0.60           # neutral prior
-SHRINKAGE_PRIOR_STRENGTH = 15         # pseudo-count k for shrinkage
+TARGET_PICKS = 20
+TARGET_POOL_MIN = 100
+
+# Preferred / soft floors — the selector expands these when it can't hit 20.
+CONFIDENCE_SOFT_FLOOR = 80
+CONFIDENCE_HARD_FLOOR = 70          # never lower than this
+MIN_SAMPLE_PREFERRED = 20
+MIN_SAMPLE_ACCEPTABLE = 10
+MIN_SAMPLE_LAST_RESORT = 5          # only if we can't fill 20 otherwise
+
+SHRINKAGE_PRIOR_RATE = 0.60
+SHRINKAGE_PRIOR_STRENGTH = 15
 RECENT_WINDOW_LARGE = 20
 RECENT_WINDOW_SMALL = 10
-MAX_PER_FIXTURE_TIGHT = 1             # diversification default
-MAX_PER_FIXTURE_RELAXED = 2           # only when we run short
 
-# In-memory cache for market profiles (recomputed every 30 min).
-_PROFILE_CACHE: Dict[str, Any] = {"stamp": 0.0, "data": None}
+MAX_PER_FIXTURE_TIGHT = 1
+MAX_PER_FIXTURE_RELAXED = 2
+
+# Composite weights (§15).
+W_HIST_STRENGTH      = 0.30
+W_SAMPLE_RELIABILITY = 0.15
+W_RECENT             = 0.15
+W_CONFIDENCE         = 0.20
+W_MATCH_SUPPORT      = 0.10
+W_RISK               = 0.05
+W_CONSISTENCY        = 0.05
+
+# Tier bands for display (§19).
+TIER_A_MIN = 78
+TIER_B_MIN = 70
+TIER_C_MIN = 62
+# below TIER_C_MIN → Tier D
+
+# In-memory cache for market profiles.
+_PROFILE_CACHE: Dict[str, Any] = {"stamp": 0.0, "data": None, "baselines": None}
 _PROFILE_TTL_SECONDS = 30 * 60
 
 
@@ -64,33 +92,20 @@ _PROFILE_TTL_SECONDS = 30 * 60
 # 1. Historical profile aggregation
 # ────────────────────────────────────────────────────────────────────────────
 def _norm_pred(pred: Any) -> str:
-    """Normalise a prediction string for grouping."""
-    if not pred:
-        return ""
-    return str(pred).strip().lower()
+    return "" if not pred else str(pred).strip().lower()
 
 
 async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -> Dict[Tuple[int, str, str], Dict[str, Any]]:
-    """Aggregate `prediction_results` into per (league, market, prediction) profiles.
-
-    Returns a dict keyed by `(league_id, market_type, prediction_norm)`:
-        {
-            "wins": int, "n": int, "accuracy": float,
-            "recent_20_wins": int, "recent_20_n": int, "recent_20_acc": float,
-            "recent_10_wins": int, "recent_10_n": int, "recent_10_acc": float,
-            "shrunk_acc": float,   # rule §10 shrinkage
-        }
-    """
+    """Aggregate `prediction_results` into per (league, market, prediction) profiles."""
     now = time.time()
     if _PROFILE_CACHE["data"] is not None and (now - _PROFILE_CACHE["stamp"]) < ttl_seconds:
         return _PROFILE_CACHE["data"]
 
-    # We stream through prediction_results.results ordered by settled_at DESC so
-    # the "recent N" windows fall out naturally without extra sorting.
     profiles: Dict[Tuple[int, str, str], Dict[str, Any]] = defaultdict(lambda: {
         "wins": 0, "n": 0,
         "recent_20_wins": 0, "recent_20_n": 0,
         "recent_10_wins": 0, "recent_10_n": 0,
+        "recent_30_wins": 0, "recent_30_n": 0,
         "_seen": 0,
     })
 
@@ -106,7 +121,7 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
         for r in doc.get("results") or []:
             outcome = r.get("outcome")
             if outcome not in (True, False):
-                continue  # skip pending/void
+                continue
             mt = r.get("market_type")
             pred = _norm_pred(r.get("prediction"))
             if not mt or not pred:
@@ -116,152 +131,214 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
             p["n"] += 1
             if outcome:
                 p["wins"] += 1
-            # Recent windows — since we iterate DESC, the first RECENT_WINDOW
-            # rows per profile are the most recent.
-            if p["_seen"] < RECENT_WINDOW_LARGE:
+            seen = p["_seen"]
+            if seen < 30:
+                p["recent_30_n"] += 1
+                if outcome:
+                    p["recent_30_wins"] += 1
+            if seen < RECENT_WINDOW_LARGE:
                 p["recent_20_n"] += 1
                 if outcome:
                     p["recent_20_wins"] += 1
-            if p["_seen"] < RECENT_WINDOW_SMALL:
+            if seen < RECENT_WINDOW_SMALL:
                 p["recent_10_n"] += 1
                 if outcome:
                     p["recent_10_wins"] += 1
             p["_seen"] += 1
 
-    # Finalise ratios + shrunk accuracy.
-    for key, p in profiles.items():
+    # Finalise per-profile ratios + shrunk accuracy.
+    for _key, p in profiles.items():
         n = p["n"]
         p["accuracy"] = (p["wins"] / n) if n else 0.0
+        p["recent_30_acc"] = (p["recent_30_wins"] / p["recent_30_n"]) if p["recent_30_n"] else None
         p["recent_20_acc"] = (p["recent_20_wins"] / p["recent_20_n"]) if p["recent_20_n"] else None
         p["recent_10_acc"] = (p["recent_10_wins"] / p["recent_10_n"]) if p["recent_10_n"] else None
-        # James-Stein-ish shrinkage toward the neutral prior.
         p["shrunk_acc"] = (
             (p["wins"] + SHRINKAGE_PRIOR_RATE * SHRINKAGE_PRIOR_STRENGTH)
             / (n + SHRINKAGE_PRIOR_STRENGTH)
         )
+        # Consistency: how far recent windows drift from long-term.  Lower is better.
+        drifts = []
+        for r in (p["recent_30_acc"], p["recent_20_acc"], p["recent_10_acc"]):
+            if r is not None:
+                drifts.append(abs(r - p["accuracy"]))
+        p["volatility"] = statistics.mean(drifts) if drifts else 0.0
+        p["consistency_score"] = max(0.0, 1.0 - min(1.0, p["volatility"] * 3.0))
         p.pop("_seen", None)
+
+    # Per-market_type baselines so we can compare across markets fairly.
+    baselines: Dict[str, float] = {}
+    per_mt = defaultdict(lambda: [0, 0])  # [wins, n]
+    for (_lg, mt, _pr), p in profiles.items():
+        per_mt[mt][0] += p["wins"]
+        per_mt[mt][1] += p["n"]
+    for mt, (w, n) in per_mt.items():
+        baselines[mt] = (w / n) if n else 0.5
 
     _PROFILE_CACHE["stamp"] = now
     _PROFILE_CACHE["data"] = dict(profiles)
-    logger.info("[top20-elite] profiles built: %d league×market×pred combos over %d results",
-                len(profiles), sum(p["n"] for p in profiles.values()))
+    _PROFILE_CACHE["baselines"] = baselines
+    logger.info(
+        "[top20-elite v2] profiles built: %d combos over %d results, %d market baselines",
+        len(profiles), sum(p["n"] for p in profiles.values()), len(baselines),
+    )
     return _PROFILE_CACHE["data"]
 
 
-# ────────────────────────────────────────────────────────────────────────────
-# 2. Tier classification (rules §4, §13)
-# ────────────────────────────────────────────────────────────────────────────
-def _classify_tier(profile: Dict[str, Any], confidence: float, risk: str) -> Optional[str]:
-    """Return 'ELITE' / 'VERY_STRONG' / 'STRONG' / None."""
-    n = profile.get("n", 0)
-    acc = profile.get("accuracy", 0.0)
-    recent = profile.get("recent_20_acc") if profile.get("recent_20_n", 0) >= 10 else None
-    # Rule §5 recency downgrade — if recent is dramatically worse, refuse ELITE.
-    recency_ok_elite = recent is None or recent >= 0.85
-    recency_ok_vs   = recent is None or recent >= 0.80
-    recency_ok_str  = recent is None or recent >= 0.75
-
-    if (
-        acc >= 0.92 and n >= 20 and confidence >= 88
-        and risk == "Low" and recency_ok_elite
-    ):
-        return "ELITE"
-    if (
-        acc >= 0.88 and n >= 20 and confidence >= 85
-        and risk != "High" and recency_ok_vs
-    ):
-        return "VERY_STRONG"
-    if (
-        acc >= 0.85 and n >= 30 and confidence >= 85
-        and risk == "Low" and recency_ok_str
-    ):
-        return "STRONG"
-
-    # Rule §3 exceptional-recent path.
-    if (
-        n >= 10 and acc >= 0.90 and confidence >= 90 and risk == "Low"
-        and (recent is None or recent >= 0.85)
-    ):
-        return "VERY_STRONG"
-
-    return None
+def _baselines() -> Dict[str, float]:
+    return _PROFILE_CACHE.get("baselines") or {}
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# 3. Quality score (rule §10)
+# 2. Scoring building blocks (all normalised to 0–1)
 # ────────────────────────────────────────────────────────────────────────────
-def _quality_score(profile: Dict[str, Any], confidence: float, risk: str) -> float:
-    """Composite 0–100 score.
+def _sample_reliability(n: int) -> float:
+    """Log-scaled saturating at n=100 → 1.0."""
+    if n <= 0:
+        return 0.0
+    return min(1.0, math.log10(n + 1) / math.log10(101))
 
-    Weights per rule §10:
-        35% historical (shrunk) accuracy
-        20% sample reliability (log-scaled saturating at ~60)
-        15% recent accuracy (falls back to shrunk when unavailable)
-        20% current confidence
-         5% risk level
-         5% current-match consistency (approx = risk agreement w/ shrunk_acc)
-    """
+
+def _recent_score(profile: Dict[str, Any]) -> float:
+    """Weighted blend of last-10 / last-20 / last-30, fall back to shrunk_acc."""
+    r10, r20, r30 = profile.get("recent_10_acc"), profile.get("recent_20_acc"), profile.get("recent_30_acc")
+    parts, weights = [], []
+    if r30 is not None:
+        parts.append(r30); weights.append(0.4)
+    if r20 is not None:
+        parts.append(r20); weights.append(0.35)
+    if r10 is not None:
+        parts.append(r10); weights.append(0.25)
+    if parts:
+        total_w = sum(weights)
+        return sum(p * w for p, w in zip(parts, weights)) / total_w
+    return profile.get("shrunk_acc", 0.60)
+
+
+def _hist_strength_score(profile: Dict[str, Any], market_type: str) -> float:
+    """0–1 score for the (league × market × prediction) profile, normalised
+    against the per-market baseline so different markets compete fairly."""
+    baseline = _baselines().get(market_type, 0.60)
     shrunk = profile.get("shrunk_acc", 0.60)
-    n = profile.get("n", 0)
-    # Sample reliability: 0 at n=0, ~1.0 at n>=60. log-based curve.
-    import math
-    sample_score = min(1.0, math.log10(max(n, 1) + 1) / math.log10(61))
-    recent = profile.get("recent_20_acc")
-    if recent is None:
-        recent = profile.get("recent_10_acc")
-    if recent is None:
-        recent = shrunk
+    edge = shrunk - baseline
+    # A profile that is 10pp above its market baseline gets ~0.75; 20pp+ saturates at 1.0.
+    edge_component = max(0.0, min(1.0, 0.5 + edge * 2.5))
+    # Blend edge with absolute accuracy so pure high-accuracy still counts.
+    return 0.6 * edge_component + 0.4 * shrunk
 
-    risk_score = {"Low": 1.0, "Medium": 0.5, "High": 0.0}.get(risk, 0.5)
 
-    # "Current-match consistency": if the model's own confidence is well
-    # above the shrunk historical, they don't agree — small penalty.
-    conf01 = max(0.0, min(1.0, confidence / 100.0))
-    consistency = 1.0 - min(0.5, abs(conf01 - shrunk))  # in [0.5, 1.0]
+def _confidence_score(confidence: float) -> float:
+    """Map [60, 100] to [0, 1] linearly; anything below 60 crashes fast."""
+    c = max(0.0, min(100.0, float(confidence or 0)))
+    return max(0.0, min(1.0, (c - 60) / 40.0))
 
-    score = (
-        0.35 * shrunk +
-        0.20 * sample_score +
-        0.15 * recent +
-        0.20 * conf01 +
-        0.05 * risk_score +
-        0.05 * consistency
-    ) * 100.0
-    return round(score, 2)
+
+def _risk_score(risk: str) -> float:
+    return {"Low": 1.0, "Medium": 0.55, "High": 0.0}.get(risk or "", 0.4)
+
+
+def _match_support_score(market: Dict[str, Any], profile: Dict[str, Any]) -> float:
+    """A cheap current-match support proxy: leverage the risk_level (which the
+    backend already computes from form/injuries/xG) plus the delta between
+    the model's confidence and the shrunk historical accuracy.  If they
+    agree, support is strong; if the model is way above the historical
+    rate, we discount.
+    """
+    conf = float(market.get("confidence") or 0) / 100.0
+    shrunk = profile.get("shrunk_acc", 0.60)
+    agreement = 1.0 - min(0.5, abs(conf - shrunk))  # 0.5–1.0 range
+    risk_weight = _risk_score(market.get("risk_level") or "")
+    # Risk carries most of the "current-match support" signal because the
+    # backend derives it from form + injuries + rotation + xG.
+    return 0.55 * risk_weight + 0.45 * agreement
+
+
+def _composite_score(market: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[float, Dict[str, float]]:
+    """Return (0-100 composite, per-component breakdown)."""
+    hist = _hist_strength_score(profile, market["market_type"])
+    sample = _sample_reliability(profile.get("n", 0))
+    recent = _recent_score(profile)
+    conf = _confidence_score(float(market.get("confidence") or 0))
+    match_support = _match_support_score(market, profile)
+    risk = _risk_score(market.get("risk_level") or "")
+    consistency = profile.get("consistency_score", 0.5)
+
+    raw = (
+        W_HIST_STRENGTH      * hist +
+        W_SAMPLE_RELIABILITY * sample +
+        W_RECENT             * recent +
+        W_CONFIDENCE         * conf +
+        W_MATCH_SUPPORT      * match_support +
+        W_RISK               * risk +
+        W_CONSISTENCY        * consistency
+    )
+    return round(raw * 100.0, 2), {
+        "hist_strength": round(hist, 3),
+        "sample_reliability": round(sample, 3),
+        "recent": round(recent, 3),
+        "confidence": round(conf, 3),
+        "match_support": round(match_support, 3),
+        "risk": round(risk, 3),
+        "consistency": round(consistency, 3),
+    }
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# 4. Contradiction check (rule §7)
+# 3. Penalties / red flags (§11)
 # ────────────────────────────────────────────────────────────────────────────
-def _detect_contradictions(profile: Dict[str, Any], market: Dict[str, Any]) -> List[str]:
-    """Return a list of plain-language contradictions.  Any hit → downgrade."""
-    issues: List[str] = []
-    # 1. Recent form crumbling badly against a supposedly strong profile.
+def _penalties(market: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[float, List[str]]:
+    """Return (penalty_points_0_to_15, list_of_reason_strings)."""
+    penalty = 0.0
+    reasons: List[str] = []
+
     acc = profile.get("accuracy", 0)
     r20 = profile.get("recent_20_acc")
-    if acc >= 0.85 and r20 is not None and r20 < 0.65:
-        issues.append(f"Recent 20-game accuracy has fallen to {r20:.0%} against historical {acc:.0%}")
     r10 = profile.get("recent_10_acc")
-    if r10 is not None and r10 < 0.50:
-        issues.append(f"Cold streak: last 10 same-profile results at {r10:.0%}")
-    # 2. Suspiciously small sample masquerading as elite.
+
+    # Recent slump against strong historical
+    if acc >= 0.85 and r20 is not None and r20 < acc - 0.15:
+        penalty += 5.0
+        reasons.append(f"Recent 20 slumped to {r20:.0%} (historical {acc:.0%})")
+    if r10 is not None and r10 < 0.55:
+        penalty += 3.0
+        reasons.append(f"Cold last 10 ({r10:.0%})")
+
+    # Thin sample
     n = profile.get("n", 0)
-    if n < 10:
-        issues.append(f"Insufficient sample (only {n} historical results)")
-    # 3. Current risk contradicts historical stability.
-    if market.get("risk_level") == "High":
-        issues.append("Market carries High-risk flag from the engine")
-    return issues
+    if n < MIN_SAMPLE_ACCEPTABLE:
+        penalty += 3.0
+        reasons.append(f"Small sample (n={n})")
+    elif n < MIN_SAMPLE_PREFERRED:
+        penalty += 1.0
+
+    # High risk on a strong historical → still red-flag it visibly
+    if (market.get("risk_level") or "") == "Medium":
+        penalty += 1.0
+
+    return penalty, reasons
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# 5. Flatten today's schedule payload (mirror of frontend flattenMarkets)
+# 4. Tier assignment (display only)
+# ────────────────────────────────────────────────────────────────────────────
+def _assign_tier(composite: float) -> str:
+    if composite >= TIER_A_MIN:
+        return "A"
+    if composite >= TIER_B_MIN:
+        return "B"
+    if composite >= TIER_C_MIN:
+        return "C"
+    return "D"
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# 5. Flatten today's schedule payload
 # ────────────────────────────────────────────────────────────────────────────
 def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for lg in (payload or {}).get("leagues") or []:
         if lg.get("betway_eligible") is False:
-            continue  # rule §1
+            continue
         for f in lg.get("fixtures") or []:
             if not f.get("has_prediction"):
                 continue
@@ -287,116 +364,176 @@ def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# 6. Main selector
+# 6. Candidate build (progressive relaxation §14, §20)
 # ────────────────────────────────────────────────────────────────────────────
-async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Return up to 20 elite picks + diagnostics."""
-    profiles = await compute_market_profiles(db)
-    markets = _flatten_day(day_payload)
+def _basic_valid(m: Dict[str, Any]) -> bool:
+    if not m.get("market_type") or not m.get("prediction"):
+        return False
+    if m.get("league_id") is None or m.get("match_id") is None:
+        return False
+    if m.get("confidence") is None:
+        return False
+    return True
 
-    # ── Rule §1: hard gates ───────────────────────────────────────────────
-    def _basic_valid(m: Dict[str, Any]) -> bool:
-        try:
-            if not m.get("market_type") or not m.get("prediction"):
-                return False
-            if m.get("league_id") is None or m.get("match_id") is None:
-                return False
-            c = float(m.get("confidence") or 0)
-            if c < CONFIDENCE_MIN_DEFAULT:
-                return False
-            if m.get("risk_level") == "High":
-                return False
-            return True
-        except (TypeError, ValueError):
-            return False
 
-    candidates: List[Dict[str, Any]] = []
+def _build_candidates(
+    markets: List[Dict[str, Any]],
+    profiles: Dict[Tuple[int, str, str], Dict[str, Any]],
+    stage_name: str,
+    min_confidence: float,
+    min_sample: int,
+    allow_medium_risk: bool,
+    require_profile: bool = True,
+) -> List[Dict[str, Any]]:
+    """Return every market that passes THIS stage's thresholds."""
+    out: List[Dict[str, Any]] = []
     for m in markets:
         if not _basic_valid(m):
             continue
+        if (m.get("risk_level") or "") == "High":
+            continue
+        if not allow_medium_risk and (m.get("risk_level") or "") == "Medium":
+            continue
+        if float(m.get("confidence") or 0) < min_confidence:
+            continue
+
         key = (int(m["league_id"]), str(m["market_type"]), _norm_pred(m["prediction"]))
         profile = profiles.get(key)
-        if not profile or profile["n"] < 10:
-            continue  # rule §3 hard floor
-        tier = _classify_tier(profile, float(m["confidence"]), m.get("risk_level") or "")
-        if tier is None:
+        if profile is None:
+            if require_profile:
+                continue
+            profile = {"n": 0, "wins": 0, "accuracy": 0.0, "shrunk_acc": SHRINKAGE_PRIOR_RATE,
+                       "recent_10_acc": None, "recent_20_acc": None, "recent_30_acc": None,
+                       "consistency_score": 0.5, "volatility": 0.0}
+        if profile.get("n", 0) < min_sample and require_profile:
             continue
-        contradictions = _detect_contradictions(profile, m)
-        # Any contradiction on an ELITE downgrades one tier; on VERY_STRONG excludes.
-        if contradictions:
-            if tier == "ELITE":
-                tier = "VERY_STRONG"
-            elif tier == "VERY_STRONG":
-                # keep only if the contradiction is the risk-level flag and
-                # historicals are still overwhelming.
-                if len(contradictions) > 1 or profile["accuracy"] < 0.90:
-                    continue
 
-        q = _quality_score(profile, float(m["confidence"]), m.get("risk_level") or "")
+        composite, breakdown = _composite_score(m, profile)
+        penalty, red_flags = _penalties(m, profile)
+        composite -= penalty
+        composite = max(0.0, min(100.0, composite))
 
-        candidates.append({
+        recent = profile.get("recent_20_acc") if profile.get("recent_20_n", 0) >= 10 else profile.get("recent_10_acc")
+
+        out.append({
             **m,
-            "tier": tier,
-            "historical_accuracy": round(profile["accuracy"] * 100, 1),
-            "shrunk_accuracy": round(profile["shrunk_acc"] * 100, 1),
-            "sample_size": profile["n"],
-            "recent_20_accuracy": None if profile["recent_20_acc"] is None else round(profile["recent_20_acc"] * 100, 1),
-            "recent_10_accuracy": None if profile["recent_10_acc"] is None else round(profile["recent_10_acc"] * 100, 1),
-            "quality_score": q,
-            "contradictions": contradictions,
+            "tier": _assign_tier(composite),
+            "quality_score": round(composite, 2),
+            "score_breakdown": breakdown,
+            "red_flags": red_flags,
+            "historical_accuracy": round(profile.get("accuracy", 0.0) * 100, 1) if profile.get("n") else None,
+            "shrunk_accuracy": round(profile.get("shrunk_acc", 0.0) * 100, 1),
+            "sample_size": profile.get("n", 0),
+            "recent_10_accuracy": None if profile.get("recent_10_acc") is None else round(profile["recent_10_acc"] * 100, 1),
+            "recent_20_accuracy": None if profile.get("recent_20_acc") is None else round(profile["recent_20_acc"] * 100, 1),
+            "recent_30_accuracy": None if profile.get("recent_30_acc") is None else round(profile["recent_30_acc"] * 100, 1),
+            "consistency_score": round(profile.get("consistency_score", 0.5) * 100, 1),
+            "_stage": stage_name,
         })
+    return out
 
-    # ── Rule §16: sort by quality score DESC ──────────────────────────────
-    tier_rank = {"ELITE": 0, "VERY_STRONG": 1, "STRONG": 2}
-    candidates.sort(key=lambda c: (tier_rank.get(c["tier"], 9), -c["quality_score"], -c["confidence"]))
 
-    # ── Rule §12: diversification (1 pick per fixture, then relax) ───────
-    def _pick(cap: int, source: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        seen: Dict[Any, int] = defaultdict(int)
-        picked: List[Dict[str, Any]] = []
-        for c in source:
-            if len(picked) >= 20:
-                break
+# ────────────────────────────────────────────────────────────────────────────
+# 7. Diversification
+# ────────────────────────────────────────────────────────────────────────────
+def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, Any]]:
+    """Pick up to `target` candidates with 1-per-fixture; relax to 2 if short."""
+    seen: Dict[Any, int] = defaultdict(int)
+    picked: List[Dict[str, Any]] = []
+
+    def _run(cap: int) -> None:
+        for c in candidates:
+            if len(picked) >= target:
+                return
             fid = c["match_id"]
             if seen[fid] >= cap:
                 continue
             picked.append(c)
             seen[fid] += 1
-        return picked
 
-    # Fill by tier, tightest diversification first.
-    by_tier = {"ELITE": [], "VERY_STRONG": [], "STRONG": []}
-    for c in candidates:
-        by_tier[c["tier"]].append(c)
+    # Reset before each cap-run to avoid double-adding.
+    _run(MAX_PER_FIXTURE_TIGHT)
+    if len(picked) < target:
+        # Fill remaining slots by allowing a 2nd pick from the strongest
+        # remaining fixtures — but only markets not already selected.
+        already_ids = {(p["match_id"], p["market_type"], p["prediction"]) for p in picked}
+        for c in candidates:
+            if len(picked) >= target:
+                break
+            fid = c["match_id"]
+            if seen[fid] >= MAX_PER_FIXTURE_RELAXED:
+                continue
+            key = (fid, c["market_type"], c["prediction"])
+            if key in already_ids:
+                continue
+            picked.append(c)
+            seen[fid] += 1
+    return picked[:target]
 
-    ordered_pool = by_tier["ELITE"] + by_tier["VERY_STRONG"] + by_tier["STRONG"]
-    picked = _pick(MAX_PER_FIXTURE_TIGHT, ordered_pool)
-    # If we didn't reach 20 with 1-per-fixture, relax to 2-per-fixture — but
-    # still from the same tier-ordered pool.
-    if len(picked) < 20:
-        picked = _pick(MAX_PER_FIXTURE_RELAXED, ordered_pool)
 
-    # ── Rule §15: NEVER pad.  Cap at 20; return fewer if not enough. ─────
-    picked = picked[:20]
+# ────────────────────────────────────────────────────────────────────────────
+# 8. Main selector
+# ────────────────────────────────────────────────────────────────────────────
+async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
+    profiles = await compute_market_profiles(db)
+    markets = _flatten_day(day_payload)
 
-    # ── Human-readable rationale line per pick ────────────────────────────
-    for c in picked:
-        recent = c["recent_20_accuracy"] if c["recent_20_accuracy"] is not None else c["recent_10_accuracy"]
-        parts = [
-            f"{c['tier'].replace('_', ' ').title()} tier",
-            f"{c['historical_accuracy']:.0f}% historical ({c['sample_size']} sample)",
-        ]
+    # Progressive relaxation ladder — each stage relaxes ONE constraint at a
+    # time.  We stop as soon as the pooled candidate list crosses TARGET_POOL_MIN
+    # OR we've reached the last stage.
+    stages = [
+        # (name, min_conf, min_sample, allow_medium, require_profile)
+        ("A-preferred",   85, MIN_SAMPLE_PREFERRED,   False, True),
+        ("B-strong",      82, MIN_SAMPLE_PREFERRED,   False, True),
+        ("C-acceptable",  80, MIN_SAMPLE_ACCEPTABLE,  False, True),
+        ("D-fallback-1",  78, MIN_SAMPLE_ACCEPTABLE,  True,  True),   # allow Medium
+        ("D-fallback-2",  76, MIN_SAMPLE_LAST_RESORT, True,  True),   # smaller samples
+        ("D-fallback-3",  CONFIDENCE_HARD_FLOOR, 0,   True,  False),  # profileless allowed
+    ]
+
+    pool: List[Dict[str, Any]] = []
+    seen_keys: set = set()
+    stage_counts: Dict[str, int] = {}
+    for name, conf, sample, medium, require_profile in stages:
+        cand = _build_candidates(markets, profiles, name, conf, sample, medium, require_profile)
+        for c in cand:
+            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"]))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pool.append(c)
+        stage_counts[name] = len(pool)
+        if len(pool) >= TARGET_POOL_MIN:
+            break
+
+    # Rank the entire pool by quality_score DESC (higher = safer opportunity).
+    pool.sort(key=lambda c: (-c["quality_score"], -float(c.get("confidence") or 0)))
+
+    picks = _diversify(pool, TARGET_PICKS)
+
+    # Human-readable rationale line per pick.
+    for c in picks:
+        recent = c.get("recent_20_accuracy") or c.get("recent_10_accuracy") or c.get("recent_30_accuracy")
+        parts = [f"Tier {c['tier']}"]
+        if c.get("historical_accuracy") is not None:
+            parts.append(f"{c['historical_accuracy']:.0f}% historical (n={c['sample_size']})")
+        else:
+            parts.append("no historical profile yet")
         if recent is not None:
             parts.append(f"recent {recent:.0f}%")
-        parts.append(f"current confidence {c['confidence']:.0f}%")
+        parts.append(f"confidence {c['confidence']:.0f}%")
+        parts.append(f"score {c['quality_score']}")
         c["elite_rationale"] = " · ".join(parts)
 
+    # Diagnostics
     return {
-        "count": len(picked),
-        "cap": 20,
-        "criteria_version": "iter63-v1",
+        "count": len(picks),
+        "cap": TARGET_PICKS,
+        "criteria_version": "iter64-v2",
         "profile_count": len(profiles),
-        "candidates_considered": len(candidates),
-        "tier_counts": {k: sum(1 for c in picked if c["tier"] == k) for k in ("ELITE", "VERY_STRONG", "STRONG")},
-        "picks": picked,
+        "market_baselines": _baselines(),
+        "candidates_considered": len(pool),
+        "stage_progression": stage_counts,
+        "tier_counts": {t: sum(1 for c in picks if c["tier"] == t) for t in ("A", "B", "C", "D")},
+        "picks": picks,
     }

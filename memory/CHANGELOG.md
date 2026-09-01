@@ -1,5 +1,72 @@
 # NDAKUBET — Changelog
 
+## Iter 64 — Feb 2026 — Top 20 Elite (dynamic scoring, always 20)
+
+### User request
+> The old selector was too rigid — Sep 1 returned 1 pick, Sep 2 returned 3. The
+> new contract: **always produce exactly 20 picks** when there are 20+ Betway
+> markets available. Optimize for `P(all 20 win)`, not for `max(confidence)` or
+> `max(historical accuracy)`. Combine historical league × market × prediction
+> intelligence with current-match evidence via a composite score, and use
+> graceful tier degradation (A → B → C → D) instead of hard eliminations.
+
+### What shipped
+
+**Backend — `top20_elite.py` (REWRITTEN, `criteria_version: iter64-v2`)**
+- Historical profiles now also compute **per-market baselines** so a 92% Home
+  Win pick is compared to Home Win market average (not to HT BTTS average).
+  This surfaces genuine edges instead of just markets with naturally high
+  baselines.
+- New scoring building blocks (all 0-1 normalised):
+  `_hist_strength_score` (edge over baseline blended with shrunk accuracy),
+  `_sample_reliability` (log-saturating at n=100), `_recent_score`
+  (0.4/0.35/0.25 weighted over recent-30/20/10), `_confidence_score`,
+  `_risk_score`, `_match_support_score`.
+- **Composite score** per §15 weights: 30% historical strength / 15% sample
+  reliability / 15% recent / 20% confidence / 10% match support / 5% risk /
+  5% consistency, minus penalty points for recent slump, thin sample,
+  Medium-risk flag.
+- **Progressive-relaxation ladder** (§20) with 6 stages: A-preferred (conf≥85,
+  n≥20, Low only) → B-strong → C-acceptable → D-fallback-1 (allow Medium) →
+  D-fallback-2 (n≥5) → D-fallback-3 (allow profileless + conf≥70).  Stops as
+  soon as the pool ≥100 (§14).
+- **Diversification**: 1 pick per fixture first pass, relax to 2 per fixture
+  if we still need to hit 20 (§17).
+- Display tier assigned from composite:
+  A ≥ 78 · B ≥ 70 · C ≥ 62 · D < 62.
+- Response now includes `stage_progression` (running pool count after each
+  ladder stage) and `market_baselines` (per market_type historical average)
+  for full observability.
+
+**Frontend — `Top20EliteList`**
+- Tier badges updated A / B / C / D with distinct colour treatment
+  (amber / violet / sky / slate).
+- Header switched from "cap 20" to "target 20" with the new tagline
+  "Historical market intelligence × current-match evidence · graceful tier
+  degradation · goal is 20 safest opportunities, not 20 highest confidences."
+- Per-pick red-flag line renders from `red_flags[]` (renamed from
+  `contradictions[]`).
+
+**Tests — `test_iter63_top20_elite.py`, 11/11 green**
+- Scoring building-block unit tests (sample reliability curve, baseline-edge
+  favouritism, confidence mapping, risk ordering).
+- Composite proves: 91% conf + 96% historical beats 96% conf + 82% historical
+  (§16).
+- Penalty engine detects recent slumps and thin samples.
+- End-to-end selector hits exactly 20 via graceful degradation on a
+  synthetic 30-fixture schedule.
+- Returns 8 when only 8 markets exist (never fabricates).
+- Never picks a High-risk market even under starvation.
+
+### Verified live (preview, Sep 1)
+- Sep 1: 20 picks (Tier A: 3, B: 4, C: 13, D: 0) from a pool of 106.
+- Sep 2: 20 picks (Tier A: 4, B: 8, C: 8, D: 0) from a pool of 177.
+- Sep 3: 20 picks (Tier A: 1, B: 8, C: 10, D: 1) from a pool of 85.
+- The `stage_progression` field shows the exact ladder each day walked to
+  reach 20 (e.g. Sep 1: 3 → 4 → 14 → 17 → 32 → 106).
+
+
+
 ## Iter 63 — Feb 2026 — Top 20 Elite (new)
 
 ### User request

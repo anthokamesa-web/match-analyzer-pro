@@ -1274,15 +1274,17 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
 //     tier_counts: { ELITE, VERY_STRONG, STRONG }, picks: [{...}] }
 
 const TIER_STYLES = {
-  ELITE:       "bg-amber-500/20 text-amber-200 border-amber-500/40",
-  VERY_STRONG: "bg-violet-500/15 text-violet-200 border-violet-500/40",
-  STRONG:      "bg-sky-500/15 text-sky-200 border-sky-500/40",
+  A: "bg-amber-500/25 text-amber-100 border-amber-400/60",
+  B: "bg-violet-500/20 text-violet-100 border-violet-400/60",
+  C: "bg-sky-500/20 text-sky-100 border-sky-400/60",
+  D: "bg-slate-500/20 text-slate-100 border-slate-400/40",
 };
 
 const TIER_LABELS = {
-  ELITE: "ELITE",
-  VERY_STRONG: "VERY STRONG",
-  STRONG: "STRONG",
+  A: "TIER A",
+  B: "TIER B",
+  C: "TIER C",
+  D: "TIER D",
 };
 
 export const Top20EliteList = ({ date, onPickFixture }) => {
@@ -1337,17 +1339,18 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
             <div>
               <div className="text-sm font-semibold text-amber-100">
                 {picks.length} elite pick{picks.length === 1 ? "" : "s"}
-                <span className="text-muted-foreground font-normal"> · cap 20</span>
+                <span className="text-muted-foreground font-normal"> · target 20</span>
               </div>
               <div className="text-[11px] text-muted-foreground">
-                Historical-market-driven · quality {'>'} quantity · we'll never manufacture picks to fill the list.
+                Historical market intelligence × current-match evidence · graceful tier degradation · goal is 20 safest opportunities, not 20 highest confidences.
               </div>
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap text-[11px]">
-            <Badge className={TIER_STYLES.ELITE}>ELITE · {tierCounts.ELITE || 0}</Badge>
-            <Badge className={TIER_STYLES.VERY_STRONG}>VERY STRONG · {tierCounts.VERY_STRONG || 0}</Badge>
-            <Badge className={TIER_STYLES.STRONG}>STRONG · {tierCounts.STRONG || 0}</Badge>
+            <Badge className={TIER_STYLES.A}>Tier A · {tierCounts.A || 0}</Badge>
+            <Badge className={TIER_STYLES.B}>Tier B · {tierCounts.B || 0}</Badge>
+            <Badge className={TIER_STYLES.C}>Tier C · {tierCounts.C || 0}</Badge>
+            <Badge className={TIER_STYLES.D}>Tier D · {tierCounts.D || 0}</Badge>
           </div>
         </CardContent>
       </Card>
@@ -1425,9 +1428,9 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
                   </span>
                 </div>
 
-                {p.contradictions?.length > 0 && (
+                {p.red_flags?.length > 0 && (
                   <div className="text-[11px] text-amber-300/80">
-                    ⚠ {p.contradictions.join(" · ")}
+                    ⚠ {p.red_flags.join(" · ")}
                   </div>
                 )}
               </CardContent>

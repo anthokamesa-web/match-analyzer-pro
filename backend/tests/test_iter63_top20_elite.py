@@ -1,94 +1,221 @@
-"""Iter 63 — Top 20 Elite selector unit tests."""
+"""Iter 64 — dynamic-scoring Top 20 Elite selector."""
+import asyncio
+from unittest.mock import MagicMock
+
 import pytest
 
-from top20_elite import _classify_tier, _quality_score, _detect_contradictions
+import top20_elite as te
 
 
-def _profile(n=30, wins=27, r20_wins=20, r20_n=20, r10_wins=10, r10_n=10):
+def _profile(n=30, wins=27, r20_wins=18, r20_n=20, r10_wins=9, r10_n=10, r30_wins=27, r30_n=30):
     acc = wins / n if n else 0
-    r20 = r20_wins / r20_n if r20_n else None
-    r10 = r10_wins / r10_n if r10_n else None
-    return {
+    p = {
         "n": n, "wins": wins, "accuracy": acc,
-        "recent_20_wins": r20_wins, "recent_20_n": r20_n, "recent_20_acc": r20,
-        "recent_10_wins": r10_wins, "recent_10_n": r10_n, "recent_10_acc": r10,
+        "recent_30_wins": r30_wins, "recent_30_n": r30_n,
+        "recent_20_wins": r20_wins, "recent_20_n": r20_n,
+        "recent_10_wins": r10_wins, "recent_10_n": r10_n,
+        "recent_30_acc": (r30_wins/r30_n) if r30_n else None,
+        "recent_20_acc": (r20_wins/r20_n) if r20_n else None,
+        "recent_10_acc": (r10_wins/r10_n) if r10_n else None,
         "shrunk_acc": (wins + 0.60*15) / (n + 15),
+        "consistency_score": 0.85,
+        "volatility": 0.05,
+    }
+    return p
+
+
+def _seed_cache(profiles_dict, baselines):
+    te._PROFILE_CACHE["data"] = profiles_dict
+    te._PROFILE_CACHE["baselines"] = baselines
+    te._PROFILE_CACHE["stamp"] = 9999999999  # very fresh
+
+
+# ── Scoring building blocks ────────────────────────────────────────────────
+def test_sample_reliability_saturates():
+    assert 0.0 == te._sample_reliability(0)
+    assert te._sample_reliability(10) < te._sample_reliability(100)
+    assert te._sample_reliability(200) == 1.0
+    assert te._sample_reliability(100) == pytest.approx(1.0, abs=0.001)
+
+
+def test_hist_strength_favours_edge_over_baseline():
+    _seed_cache({}, {"HT BTTS": 0.85})
+    # 92% accuracy in a market where baseline is 85% → high edge
+    high_edge = te._hist_strength_score(_profile(n=100, wins=92), "HT BTTS")
+    # 92% accuracy in a market where baseline is 95% → weak edge
+    _seed_cache({}, {"HT BTTS": 0.95})
+    low_edge = te._hist_strength_score(_profile(n=100, wins=92), "HT BTTS")
+    assert high_edge > low_edge
+
+
+def test_confidence_score_maps_expected_range():
+    assert te._confidence_score(60) == 0.0
+    assert te._confidence_score(100) == 1.0
+    assert te._confidence_score(80) == pytest.approx(0.5, abs=0.001)
+    assert te._confidence_score(50) == 0.0  # clamped
+
+
+def test_risk_score_ordering():
+    assert te._risk_score("Low") > te._risk_score("Medium") > te._risk_score("High")
+    assert te._risk_score("High") == 0.0
+
+
+def test_composite_high_hist_beats_high_confidence_alone():
+    """§16 — 91% conf + 96% historical > 96% conf + 82% historical."""
+    _seed_cache({}, {"HT BTTS": 0.75})
+    strong_hist = _profile(n=65, wins=62, r20_wins=19)   # 95% historical
+    weak_hist   = _profile(n=100, wins=82, r20_wins=17)  # 82% historical
+    market_low_conf = {"market_type": "HT BTTS", "confidence": 91, "risk_level": "Low"}
+    market_high_conf = {"market_type": "HT BTTS", "confidence": 96, "risk_level": "Low"}
+    s_strong, _ = te._composite_score(market_low_conf, strong_hist)
+    s_weak,   _ = te._composite_score(market_high_conf, weak_hist)
+    assert s_strong > s_weak
+
+
+# ── Penalty engine ─────────────────────────────────────────────────────────
+def test_penalty_recent_slump():
+    p = _profile(n=40, wins=36, r20_wins=12)  # 90% hist, 60% recent → slump
+    penalty, reasons = te._penalties({"risk_level": "Low"}, p)
+    assert penalty > 0
+    assert any("slumped" in r.lower() for r in reasons)
+
+
+def test_penalty_thin_sample():
+    p = _profile(n=6, wins=6, r20_wins=6, r20_n=6, r10_wins=6, r10_n=6, r30_wins=6, r30_n=6)
+    penalty, reasons = te._penalties({"risk_level": "Low"}, p)
+    assert penalty > 0
+    assert any("Small sample" in r for r in reasons)
+
+
+# ── Tier bands ─────────────────────────────────────────────────────────────
+def test_tier_bands():
+    assert te._assign_tier(85) == "A"
+    assert te._assign_tier(72) == "B"
+    assert te._assign_tier(64) == "C"
+    assert te._assign_tier(50) == "D"
+
+
+# ── End-to-end selector — should reach 20 via graceful degradation ─────────
+class FakeCursor:
+    def __init__(self, docs):
+        self.docs = docs
+    def sort(self, *_a, **_kw):
+        return self
+    def __aiter__(self):
+        self._i = 0
+        return self
+    async def __anext__(self):
+        if self._i >= len(self.docs):
+            raise StopAsyncIteration
+        d = self.docs[self._i]; self._i += 1
+        return d
+
+
+class FakeCollection:
+    def __init__(self, docs): self.docs = docs
+    def find(self, *_a, **_kw): return FakeCursor(self.docs)
+
+
+class FakeDB:
+    def __init__(self, results_docs):
+        self.prediction_results = FakeCollection(results_docs)
+
+
+def _mk_result_doc(league_id, market, prediction, outcome, ts="2026-09-01T00:00:00+00:00"):
+    return {
+        "league_id": league_id,
+        "settled_at": ts,
+        "results": [{"market_type": market, "prediction": prediction, "outcome": outcome}],
     }
 
 
-# ── Tier classification ────────────────────────────────────────────────────
-def test_tier_elite_needs_all_bars():
-    p = _profile(n=25, wins=24, r20_wins=19, r20_n=20)  # 96% acc, 95% recent
-    assert _classify_tier(p, confidence=90, risk="Low") == "ELITE"
-    # Same profile but Medium risk → drops to VERY_STRONG
-    assert _classify_tier(p, confidence=90, risk="Medium") == "VERY_STRONG"
-    # Confidence too low → drops out entirely (still ≥85 so VERY_STRONG survives)
-    assert _classify_tier(p, confidence=84, risk="Low") is None
+def _mk_market(match_id, league_id, market_type, prediction, confidence, risk="Low", betway=True):
+    return {
+        "match_id": match_id, "fixture_id": match_id, "league_id": league_id,
+        "league_name": f"L{league_id}", "league_country": "Test",
+        "home": f"H{match_id}", "away": f"A{match_id}",
+        "kickoff_iso": "2026-09-01T18:00:00+00:00",
+        "market_type": market_type, "prediction": prediction,
+        "confidence": confidence, "risk_level": risk,
+        "outcome": None, "rationale": "", "betway_eligible": betway,
+    }
 
 
-def test_tier_recency_downgrade():
-    # 92% historical but recent 20 collapsed to 60%
-    p = _profile(n=25, wins=23, r20_wins=12, r20_n=20)
-    tier = _classify_tier(p, confidence=90, risk="Low")
-    # Rule §5 — recency < 0.85 blocks ELITE. VERY_STRONG requires ≥0.80 so also blocked.
-    # STRONG requires n≥30 which we don't have → None.
-    assert tier is None
+def _payload_from_markets(markets):
+    """Group flat markets back into the schedule payload shape."""
+    leagues = {}
+    for m in markets:
+        lg = leagues.setdefault(m["league_id"], {
+            "league_id": m["league_id"], "league_name": m["league_name"],
+            "league_country": m["league_country"], "betway_eligible": True,
+            "fixtures": {},
+        })
+        f = lg["fixtures"].setdefault(m["match_id"], {
+            "match_id": m["match_id"], "fixture_id": m["fixture_id"],
+            "home_team": {"name": m["home"]}, "away_team": {"name": m["away"]},
+            "kickoff_iso": m["kickoff_iso"], "has_prediction": True,
+            "markets": [],
+        })
+        f["markets"].append({
+            "market_type": m["market_type"], "prediction": m["prediction"],
+            "confidence": m["confidence"], "risk_level": m["risk_level"],
+            "outcome": None, "rationale": "",
+        })
+    return {"leagues": [{**lg, "fixtures": list(lg["fixtures"].values())} for lg in leagues.values()]}
 
 
-def test_exceptional_recent_smaller_sample():
-    """Rule §3 exceptional path: n≥10, acc≥90%, conf≥90, Low risk, recent≥85%."""
-    p = _profile(n=10, wins=9, r20_wins=9, r20_n=10, r10_wins=9, r10_n=10)
-    p["accuracy"] = 0.90
-    p["recent_20_acc"] = 0.90
-    assert _classify_tier(p, confidence=91, risk="Low") == "VERY_STRONG"
+def test_selector_hits_exactly_20_via_graceful_degradation():
+    """A schedule with 30 varied fixtures must yield exactly 20 picks."""
+    # Reset cache so the FakeDB drives the profiles.
+    te._PROFILE_CACHE.update({"stamp": 0.0, "data": None, "baselines": None})
+
+    results_docs = []
+    markets = []
+    for i in range(30):
+        league_id = 1000 + i
+        # Every profile: 24 wins / 30 tries = 80% for HT BTTS "No"
+        for outcome in [True] * 24 + [False] * 6:
+            results_docs.append(_mk_result_doc(league_id, "HT BTTS", "No", outcome,
+                                                ts=f"2026-09-01T{(i%23):02d}:00:00+00:00"))
+        # Today's market — varying confidence
+        conf = 92 if i < 5 else 85 if i < 15 else 78
+        markets.append(_mk_market(i, league_id, "HT BTTS", "No", conf, "Low"))
+
+    payload = _payload_from_markets(markets)
+    db = FakeDB(results_docs)
+
+    result = asyncio.run(te.select_top20_elite(db, payload))
+    assert result["count"] == 20, f"expected 20, got {result['count']}"
+    # Higher-composite picks must come first.
+    scores = [p["quality_score"] for p in result["picks"]]
+    assert scores == sorted(scores, reverse=True)
 
 
-def test_tier_none_when_sample_too_small():
-    p = _profile(n=5, wins=5, r20_wins=5, r20_n=5, r10_wins=5, r10_n=5)
-    p["recent_20_acc"] = None
-    p["recent_10_acc"] = None
-    assert _classify_tier(p, confidence=95, risk="Low") is None
+def test_selector_returns_available_when_pool_smaller():
+    """A schedule with only 8 markets — return all 8 (never fabricate)."""
+    te._PROFILE_CACHE.update({"stamp": 0.0, "data": None, "baselines": None})
+    results_docs = []
+    markets = []
+    for i in range(8):
+        for outcome in [True] * 25 + [False] * 5:
+            results_docs.append(_mk_result_doc(2000 + i, "HT BTTS", "No", outcome))
+        markets.append(_mk_market(i, 2000 + i, "HT BTTS", "No", 88, "Low"))
+    payload = _payload_from_markets(markets)
+    db = FakeDB(results_docs)
+    result = asyncio.run(te.select_top20_elite(db, payload))
+    assert result["count"] == 8
 
 
-# ── Contradictions ─────────────────────────────────────────────────────────
-def test_contradiction_recent_slump():
-    p = _profile(n=40, wins=36, r20_wins=12, r20_n=20)  # 90% hist, 60% recent
-    issues = _detect_contradictions(p, {"risk_level": "Low"})
-    assert any("Recent 20" in i for i in issues)
-
-
-def test_contradiction_thin_sample():
-    p = _profile(n=6, wins=6, r20_wins=6, r20_n=6, r10_wins=6, r10_n=6)
-    p["recent_20_acc"] = 1.0
-    p["recent_10_acc"] = 1.0
-    issues = _detect_contradictions(p, {"risk_level": "Low"})
-    assert any("Insufficient sample" in i for i in issues)
-
-
-def test_contradiction_high_risk_flag():
-    p = _profile()
-    issues = _detect_contradictions(p, {"risk_level": "High"})
-    assert any("High-risk flag" in i for i in issues)
-
-
-# ── Quality score ──────────────────────────────────────────────────────────
-def test_quality_score_bounds():
-    p = _profile()
-    q = _quality_score(p, confidence=90, risk="Low")
-    assert 0 <= q <= 100
-
-
-def test_quality_score_favours_large_sample():
-    small = _profile(n=15, wins=14)
-    big   = _profile(n=200, wins=180)  # slightly lower rate, huge sample
-    q_small = _quality_score(small, confidence=88, risk="Low")
-    q_big   = _quality_score(big,   confidence=88, risk="Low")
-    # 90% × 200 sample should still beat 93% × 15 sample thanks to shrinkage
-    assert q_big > q_small
-
-
-def test_quality_score_low_risk_beats_medium():
-    p = _profile()
-    q_low = _quality_score(p, confidence=88, risk="Low")
-    q_med = _quality_score(p, confidence=88, risk="Medium")
-    assert q_low > q_med
+def test_high_risk_never_selected():
+    te._PROFILE_CACHE.update({"stamp": 0.0, "data": None, "baselines": None})
+    results_docs = []
+    markets = []
+    for i in range(25):
+        for outcome in [True] * 25 + [False] * 5:
+            results_docs.append(_mk_result_doc(3000 + i, "HT BTTS", "No", outcome))
+        # ALL markets today are High risk
+        markets.append(_mk_market(i, 3000 + i, "HT BTTS", "No", 92, "High"))
+    payload = _payload_from_markets(markets)
+    db = FakeDB(results_docs)
+    result = asyncio.run(te.select_top20_elite(db, payload))
+    assert result["count"] == 0
