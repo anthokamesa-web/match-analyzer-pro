@@ -257,7 +257,7 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
           {/* Team Analysis - Side by Side */}
           <div className="grid md:grid-cols-2 gap-6">
             {/* Home Team */}
-            <Card className="bg-gradient-to-br from-blue-900/30 to-cyan-900/30 border-blue-500/30 p-6">
+            <Card className="bg-gradient-to-br from-blue-900/30 to-cyan-900/30 border-blue-500/30 p-6" data-testid="home-team-analysis-card">
               <div className="flex items-center gap-2 mb-4">
                 <Shield className="w-6 h-6 text-blue-400" />
                 <h3 className="text-xl font-bold text-white">{home_team_analysis.team_name}</h3>
@@ -268,19 +268,36 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
                 <p className="text-blue-300 font-semibold">{home_team_analysis.form_assessment}</p>
                 <p className="text-gray-300 text-sm">{home_team_analysis.record}</p>
                 <p className="text-gray-400 text-sm">Win Rate: {home_team_analysis.win_percentage?.toFixed(0)}%</p>
+                {home_team_analysis.using_season_fallback && (
+                  <p className="text-amber-300 text-xs mt-1">Showing season averages — venue-specific sample too thin</p>
+                )}
               </div>
 
               <div className="space-y-3">
                 <div>
                   <p className="text-gray-400 text-sm mb-1">⚽ Attack</p>
-                  <p className="text-white">{home_team_analysis.attack.rating} - {home_team_analysis.attack.scoring_consistency?.toFixed(0)}% scoring consistency</p>
-                  <p className="text-gray-400 text-sm">Avg: {home_team_analysis.goals[`${home_team_analysis.location.toLowerCase()}_avg_scored`]?.toFixed(1)} goals</p>
+                  <p className="text-white">
+                    {home_team_analysis.attack.rating}
+                    {home_team_analysis.attack.rating !== "Not enough data" && (
+                      <> — {home_team_analysis.attack.scoring_consistency?.toFixed(0)}% scoring consistency</>
+                    )}
+                  </p>
+                  {home_team_analysis.sample_size >= 5 && (
+                    <p className="text-gray-400 text-sm">Avg: {home_team_analysis.goals[`${home_team_analysis.location.toLowerCase()}_avg_scored`]?.toFixed(1)} goals</p>
+                  )}
                 </div>
                 
                 <div>
                   <p className="text-gray-400 text-sm mb-1">🛡️ Defense</p>
-                  <p className="text-white">{home_team_analysis.defense.rating} - {home_team_analysis.defense.clean_sheet_percentage?.toFixed(0)}% clean sheets</p>
-                  <p className="text-gray-400 text-sm">Concedes: {home_team_analysis.goals[`${home_team_analysis.location.toLowerCase()}_avg_conceded`]?.toFixed(1)} goals</p>
+                  <p className="text-white">
+                    {home_team_analysis.defense.rating}
+                    {home_team_analysis.defense.rating !== "Not enough data" && (
+                      <> — {home_team_analysis.defense.clean_sheet_percentage?.toFixed(0)}% clean sheets</>
+                    )}
+                  </p>
+                  {home_team_analysis.sample_size >= 5 && (
+                    <p className="text-gray-400 text-sm">Concedes: {home_team_analysis.goals[`${home_team_analysis.location.toLowerCase()}_avg_conceded`]?.toFixed(1)} goals</p>
+                  )}
                 </div>
 
                 <div className="border-t border-blue-500/30 pt-3 mt-3">
@@ -292,7 +309,8 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
                   </ul>
                 </div>
 
-                {home_team_analysis.weaknesses[0] !== "No major weaknesses identified" && (
+                {home_team_analysis.weaknesses[0] !== "No major weaknesses identified" &&
+                 home_team_analysis.weaknesses[0] !== "Awaiting more matches to identify weaknesses" && (
                   <div>
                     <p className="text-orange-400 text-sm font-semibold mb-2">⚠️ Weaknesses:</p>
                     <ul className="text-gray-300 text-sm space-y-1">
@@ -306,7 +324,7 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
             </Card>
 
             {/* Away Team */}
-            <Card className="bg-gradient-to-br from-red-900/30 to-pink-900/30 border-red-500/30 p-6">
+            <Card className="bg-gradient-to-br from-red-900/30 to-pink-900/30 border-red-500/30 p-6" data-testid="away-team-analysis-card">
               <div className="flex items-center gap-2 mb-4">
                 <Shield className="w-6 h-6 text-red-400" />
                 <h3 className="text-xl font-bold text-white">{away_team_analysis.team_name}</h3>
@@ -317,19 +335,36 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
                 <p className="text-red-300 font-semibold">{away_team_analysis.form_assessment}</p>
                 <p className="text-gray-300 text-sm">{away_team_analysis.record}</p>
                 <p className="text-gray-400 text-sm">Win Rate: {away_team_analysis.win_percentage?.toFixed(0)}%</p>
+                {away_team_analysis.using_season_fallback && (
+                  <p className="text-amber-300 text-xs mt-1">Showing season averages — venue-specific sample too thin</p>
+                )}
               </div>
 
               <div className="space-y-3">
                 <div>
                   <p className="text-gray-400 text-sm mb-1">⚽ Attack</p>
-                  <p className="text-white">{away_team_analysis.attack.rating} - {away_team_analysis.attack.scoring_consistency?.toFixed(0)}% scoring consistency</p>
-                  <p className="text-gray-400 text-sm">Avg: {away_team_analysis.goals[`${away_team_analysis.location.toLowerCase()}_avg_scored`]?.toFixed(1)} goals</p>
+                  <p className="text-white">
+                    {away_team_analysis.attack.rating}
+                    {away_team_analysis.attack.rating !== "Not enough data" && (
+                      <> — {away_team_analysis.attack.scoring_consistency?.toFixed(0)}% scoring consistency</>
+                    )}
+                  </p>
+                  {away_team_analysis.sample_size >= 5 && (
+                    <p className="text-gray-400 text-sm">Avg: {away_team_analysis.goals[`${away_team_analysis.location.toLowerCase()}_avg_scored`]?.toFixed(1)} goals</p>
+                  )}
                 </div>
                 
                 <div>
                   <p className="text-gray-400 text-sm mb-1">🛡️ Defense</p>
-                  <p className="text-white">{away_team_analysis.defense.rating} - {away_team_analysis.defense.clean_sheet_percentage?.toFixed(0)}% clean sheets</p>
-                  <p className="text-gray-400 text-sm">Concedes: {away_team_analysis.goals[`${away_team_analysis.location.toLowerCase()}_avg_conceded`]?.toFixed(1)} goals</p>
+                  <p className="text-white">
+                    {away_team_analysis.defense.rating}
+                    {away_team_analysis.defense.rating !== "Not enough data" && (
+                      <> — {away_team_analysis.defense.clean_sheet_percentage?.toFixed(0)}% clean sheets</>
+                    )}
+                  </p>
+                  {away_team_analysis.sample_size >= 5 && (
+                    <p className="text-gray-400 text-sm">Concedes: {away_team_analysis.goals[`${away_team_analysis.location.toLowerCase()}_avg_conceded`]?.toFixed(1)} goals</p>
+                  )}
                 </div>
 
                 <div className="border-t border-red-500/30 pt-3 mt-3">
@@ -341,7 +376,8 @@ const MatchAnalysisModal = ({ analysis, onClose }) => {
                   </ul>
                 </div>
 
-                {away_team_analysis.weaknesses[0] !== "No major weaknesses identified" && (
+                {away_team_analysis.weaknesses[0] !== "No major weaknesses identified" &&
+                 away_team_analysis.weaknesses[0] !== "Awaiting more matches to identify weaknesses" && (
                   <div>
                     <p className="text-orange-400 text-sm font-semibold mb-2">⚠️ Weaknesses:</p>
                     <ul className="text-gray-300 text-sm space-y-1">

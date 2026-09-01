@@ -159,49 +159,80 @@ class MatchAnalyzer:
         }
     
     def _analyze_team_form(self, form: Dict, team_name: str, is_home: bool) -> Dict:
-        """Analyze team's recent form"""
+        """Analyze a team's form for the H2H Team Analysis cards.
+
+        Iter 62 fix — the earlier version rendered venue-split counts even
+        when the venue sample was 0-1 matches, producing contradictory
+        cards (e.g. "Clinical 100% scoring consistency · Avg 0.0 goals" and
+        "Consistent scoring" strength alongside "Struggles to score"
+        weakness).  We now:
+          • Fall back to season totals when the venue sample is < 5.
+          • Suppress strength/weakness/rating labels that require a real sample.
+          • Never emit contradictory pairs (Strong-attack + Struggles-to-score).
+        """
         location = "home" if is_home else "away"
 
-        # Iter 134i — Prefer VENUE-SPLIT counts so the "Home record"
-        # shows e.g. "11W-2D-5L" at home rather than the season total.
-        wins   = form.get(f"{location}_wins")
-        draws  = form.get(f"{location}_draws")
-        losses = form.get(f"{location}_losses")
-        venue_matches = form.get(f"{location}_matches")
-        if wins is None or draws is None or losses is None:
-            wins   = form.get("wins", 0)
-            draws  = form.get("draws", 0)
-            losses = form.get("losses", 0)
-            matches = form.get("matches_played", 10)
+        # ── Venue split first, season fallback when thin ──────────────────
+        venue_wins   = form.get(f"{location}_wins")
+        venue_draws  = form.get(f"{location}_draws")
+        venue_losses = form.get(f"{location}_losses")
+        venue_matches_raw = form.get(f"{location}_matches")
+        if venue_matches_raw is None and None not in (venue_wins, venue_draws, venue_losses):
+            venue_matches_raw = (venue_wins or 0) + (venue_draws or 0) + (venue_losses or 0)
+        venue_ok = (
+            venue_matches_raw is not None
+            and venue_matches_raw >= 5
+            and None not in (venue_wins, venue_draws, venue_losses)
+        )
+
+        if venue_ok:
+            wins, draws, losses, matches = venue_wins, venue_draws, venue_losses, venue_matches_raw
+            using_season_fallback = False
         else:
-            matches = venue_matches or (wins + draws + losses) or 1
-        win_pct = round((wins / max(matches, 1)) * 100, 1)
+            wins = form.get("wins", 0) or 0
+            draws = form.get("draws", 0) or 0
+            losses = form.get("losses", 0) or 0
+            matches = form.get("matches_played") or (wins + draws + losses) or 0
+            using_season_fallback = True
+
+        win_pct = round((wins / max(matches, 1)) * 100, 1) if matches else 0.0
 
         goals_scored = form.get("goals_scored", 0)
         goals_conceded = form.get("goals_conceded", 0)
         goal_diff = form.get("goal_difference", 0)
 
-        # Location-specific stats
-        location_goals_scored = form.get(f"{location}_avg_scored", 0)
-        location_goals_conceded = form.get(f"{location}_avg_conceded", 0)
-
-        # Prefer venue-split clean sheets when present
-        clean_sheets_venue = form.get(f"{location}_clean_sheets")
-        if clean_sheets_venue is not None:
-            clean_sheets = clean_sheets_venue
-            clean_sheet_pct = round((clean_sheets / max(matches, 1)) * 100, 1)
+        # Location-specific per-game averages: only trust when the venue
+        # sample is real; otherwise use season averages.
+        if venue_ok:
+            location_goals_scored = form.get(f"{location}_avg_scored", 0) or 0
+            location_goals_conceded = form.get(f"{location}_avg_conceded", 0) or 0
         else:
-            clean_sheets = form.get("clean_sheets", 0)
-            clean_sheet_pct = form.get("clean_sheet_percentage", 0)
-        scoring_consistency = form.get("scoring_consistency", 0)
-        
-        # Form assessment
-        # Iter 60 — Require ≥ 5-match sample before assigning a
-        # confidence-shaped label.  Small samples produce misleading
-        # "Excellent" (1W/1) or "Poor" (1L/1) labels that don't reflect
-        # true team shape.  Users flagged this on production
-        # /match/1550103 (Lecce 0W-0D-1L → "Poor form") and
-        # /match/1575477 (SC Braga 1W-0D-0L → "Excellent form").
+            location_goals_scored = form.get("avg_goals_scored", 0) or 0
+            location_goals_conceded = form.get("avg_goals_conceded", 0) or 0
+
+        # Clean sheets — same rule
+        if venue_ok:
+            clean_sheets_venue = form.get(f"{location}_clean_sheets")
+            if clean_sheets_venue is not None:
+                clean_sheets = clean_sheets_venue
+                clean_sheet_pct = round((clean_sheets / max(matches, 1)) * 100, 1)
+            else:
+                clean_sheets = form.get("clean_sheets", 0) or 0
+                clean_sheet_pct = form.get("clean_sheet_percentage", 0) or 0
+        else:
+            clean_sheets = form.get("clean_sheets", 0) or 0
+            clean_sheet_pct = form.get("clean_sheet_percentage", 0) or 0
+
+        scoring_consistency = form.get("scoring_consistency", 0) or 0
+        # Guard: if we effectively have no goals AND no per-game data, the
+        # scoring_consistency figure is meaningless.
+        _per_game = form.get("avg_goals_scored") or 0
+        _avg_goals_all = (goals_scored / matches) if matches else 0
+        _has_scoring_data = max(_per_game, _avg_goals_all, location_goals_scored) > 0
+        if not _has_scoring_data:
+            scoring_consistency = 0
+
+        # ── Form assessment (unchanged rule: ≥5 to label) ─────────────────
         _sample_ok = matches >= 5
         if not _sample_ok:
             form_assessment = f"Insufficient sample ({matches} match{'es' if matches != 1 else ''})"
@@ -213,53 +244,92 @@ class MatchAnalyzer:
             form_assessment = "Average form"
         else:
             form_assessment = "Poor form"
-        
-        # Strength assessment
-        strengths = []
-        weaknesses = []
-        
-        if location_goals_scored >= 1.5:
-            strengths.append(f"Strong attacking at {location} ({location_goals_scored:.1f} goals/game)")
-        if location_goals_conceded <= 1.0:
-            strengths.append(f"Solid defense at {location} ({location_goals_conceded:.1f} conceded/game)")
-        if clean_sheet_pct >= 40:
-            strengths.append(f"Good defensive record ({clean_sheet_pct:.0f}% clean sheets)")
-        if scoring_consistency >= 75:
-            strengths.append(f"Consistent scoring ({scoring_consistency:.0f}% of games)")
-        
-        if location_goals_scored < 1.0:
-            weaknesses.append(f"Struggles to score at {location}")
-        if location_goals_conceded > 1.5:
-            weaknesses.append(f"Defensive issues at {location}")
-        if clean_sheet_pct < 20:
-            weaknesses.append("Rarely keeps clean sheets")
-        if scoring_consistency < 50:
-            weaknesses.append("Inconsistent in front of goal")
-        
+
+        # ── Strengths / Weaknesses (only when sample supports a claim) ────
+        strengths: List[str] = []
+        weaknesses: List[str] = []
+        # Which surface are we describing? — venue if we're using venue data,
+        # otherwise say "overall".
+        surface = location if venue_ok else "overall"
+
+        if _sample_ok:
+            if location_goals_scored >= 1.5:
+                strengths.append(f"Strong attacking {surface} ({location_goals_scored:.1f} goals/game)")
+            if location_goals_conceded and location_goals_conceded <= 1.0:
+                strengths.append(f"Solid defense {surface} ({location_goals_conceded:.1f} conceded/game)")
+            if clean_sheet_pct >= 40:
+                strengths.append(f"Good defensive record ({clean_sheet_pct:.0f}% clean sheets)")
+            if scoring_consistency >= 75 and _has_scoring_data and max(_avg_goals_all, _per_game) >= 0.8:
+                strengths.append(f"Consistent scoring ({scoring_consistency:.0f}% of games)")
+
+            if location_goals_scored < 1.0 and _avg_goals_all < 1.0 and _per_game < 1.0:
+                weaknesses.append(f"Struggles to score {surface}")
+            if location_goals_conceded > 1.5:
+                weaknesses.append(f"Defensive issues {surface}")
+            if clean_sheet_pct < 20 and matches >= 8:
+                weaknesses.append("Rarely keeps clean sheets")
+            if scoring_consistency and scoring_consistency < 50 and max(_avg_goals_all, _per_game) >= 0.5:
+                weaknesses.append("Inconsistent in front of goal")
+
+            # Kill contradictions — a team can't be both "Strong attacking"
+            # AND "Struggles to score" on the same surface.
+            def _has(prefix: str, arr: List[str]) -> bool:
+                return any(x.startswith(prefix) for x in arr)
+            if _has("Strong attacking", strengths) and _has("Struggles to score", weaknesses):
+                weaknesses = [w for w in weaknesses if not w.startswith("Struggles to score")]
+            if _has("Solid defense", strengths) and _has("Defensive issues", weaknesses):
+                weaknesses = [w for w in weaknesses if not w.startswith("Defensive issues")]
+            if _has("Consistent scoring", strengths) and any(w.startswith("Inconsistent in front of goal") for w in weaknesses):
+                weaknesses = [w for w in weaknesses if not w.startswith("Inconsistent in front of goal")]
+
+        # ── Attack / Defense ratings — only when we have data ─────────────
+        if _sample_ok and _has_scoring_data:
+            attack_rating = ("Clinical" if scoring_consistency >= 75
+                             else "Good" if scoring_consistency >= 60
+                             else "Inconsistent")
+        else:
+            attack_rating = "Not enough data"
+        if _sample_ok:
+            defense_rating = ("Strong" if clean_sheet_pct >= 40
+                              else "Average" if clean_sheet_pct >= 25
+                              else "Weak")
+        else:
+            defense_rating = "Not enough data"
+
+        # ── Fallback placeholder lists when we truly have nothing ─────────
+        if not strengths:
+            strengths = (["Awaiting more matches to identify strengths"]
+                         if not _sample_ok else ["No standout strengths identified"])
+        if not weaknesses:
+            weaknesses = (["Awaiting more matches to identify weaknesses"]
+                          if not _sample_ok else ["No major weaknesses identified"])
+
         return {
             "team_name": team_name,
             "location": location.capitalize(),
             "form_assessment": form_assessment,
             "record": f"{wins}W - {draws}D - {losses}L",
             "win_percentage": win_pct,
+            "using_season_fallback": using_season_fallback,
+            "sample_size": matches,
             "goals": {
                 "scored": goals_scored,
                 "conceded": goals_conceded,
                 "difference": goal_diff,
                 f"{location}_avg_scored": location_goals_scored,
-                f"{location}_avg_conceded": location_goals_conceded
+                f"{location}_avg_conceded": location_goals_conceded,
             },
             "defense": {
                 "clean_sheets": clean_sheets,
                 "clean_sheet_percentage": clean_sheet_pct,
-                "rating": "Strong" if clean_sheet_pct >= 40 else "Average" if clean_sheet_pct >= 25 else "Weak"
+                "rating": defense_rating,
             },
             "attack": {
                 "scoring_consistency": scoring_consistency,
-                "rating": "Clinical" if scoring_consistency >= 75 else "Good" if scoring_consistency >= 60 else "Inconsistent"
+                "rating": attack_rating,
             },
-            "strengths": strengths if strengths else ["No standout strengths identified"],
-            "weaknesses": weaknesses if weaknesses else ["No major weaknesses identified"]
+            "strengths": strengths,
+            "weaknesses": weaknesses,
         }
     
     def _analyze_standings(self, home_standings: Dict, away_standings: Dict, home_team: str, away_team: str) -> Dict:
