@@ -84,7 +84,68 @@ def test_penalty_thin_sample():
     p = _profile(n=6, wins=6, r20_wins=6, r20_n=6, r10_wins=6, r10_n=6, r30_wins=6, r30_n=6)
     penalty, reasons = te._penalties({"risk_level": "Low"}, p)
     assert penalty > 0
-    assert any("Small sample" in r for r in reasons)
+    assert any(("Thin sample" in r) or ("Small sample" in r) for r in reasons)
+
+
+# ── Iter 66 regression tests — Sep-1 miss post-mortem ─────────────────────
+def test_penalty_cooling_slope_caught():
+    """Úrvalsdeild pattern: 83% → 80% → 70% must be flagged as cooling."""
+    p = _profile(n=44, wins=37,
+                 r30_wins=25, r30_n=30,
+                 r20_wins=16, r20_n=20,
+                 r10_wins=7, r10_n=10)
+    penalty, reasons = te._penalties({"risk_level": "Low", "market_type": "HT O/U 0.5", "prediction": "Over 0.5"}, p)
+    # Should be heavily penalised: recent-10 at 70% (borderline) + cooling
+    assert penalty >= 8, f"expected heavy penalty, got {penalty} with {reasons}"
+    assert any("Cooling trend" in r or "Weak last 10" in r or "cold" in r.lower() for r in reasons)
+
+
+def test_recent10_below_70_gets_massive_penalty():
+    """Anything with r10 < 70% must be hit hard."""
+    p = _profile(n=30, wins=24, r30_wins=22, r30_n=30, r20_wins=15, r20_n=20, r10_wins=6, r10_n=10)
+    penalty, reasons = te._penalties({"risk_level": "Low"}, p)
+    assert penalty >= 10
+    assert any("Cold last 10" in r for r in reasons)
+
+
+def test_asymmetric_market_needs_baseline_edge():
+    """HT O/U 0.5 Over must show +5pp edge over its market baseline."""
+    te._seed_cache = lambda pd, bl: None  # noqa (keep helper reference stable)
+    te._PROFILE_CACHE["baselines"] = {"HT O/U 0.5": 0.82}
+    # Profile at 82% — no edge over baseline
+    p = _profile(n=30, wins=25, r30_wins=25, r30_n=30, r20_wins=17, r20_n=20, r10_wins=8, r10_n=10)
+    p["shrunk_acc"] = 0.82
+    market = {"risk_level": "Low", "market_type": "HT O/U 0.5", "prediction": "Over 0.5"}
+    penalty, reasons = te._penalties(market, p)
+    assert any("Asymmetric" in r or "no edge" in r.lower() for r in reasons)
+
+
+def test_hard_floor_rejects_69pct_profile():
+    """National League 69.2% pattern — must not enter the pool at any stage."""
+    te._PROFILE_CACHE["data"] = None
+    te._PROFILE_CACHE["baselines"] = {"HT O/U 0.5": 0.80}
+    # Reproduce the profile directly.
+    profiles = {
+        (43, "HT O/U 0.5", "over 0.5"): _profile(
+            n=13, wins=9, r30_wins=9, r30_n=13, r20_wins=9, r20_n=13, r10_wins=7, r10_n=10
+        )
+    }
+    profiles[(43, "HT O/U 0.5", "over 0.5")]["shrunk_acc"] = 0.75
+    markets = [{
+        "match_id": 1, "fixture_id": 1, "league_id": 43,
+        "league_name": "National League", "league_country": "England",
+        "home": "Halifax", "away": "Hartlepool",
+        "kickoff_iso": "2026-09-01T18:00:00+00:00",
+        "market_type": "HT O/U 0.5", "prediction": "Over 0.5",
+        "confidence": 83.1, "risk_level": "Low", "outcome": None,
+        "rationale": "", "betway_eligible": True,
+    }]
+    # Try the loosest stage — hard floors should STILL reject it.
+    out = te._build_candidates(
+        markets, profiles, "D-fallback-3",
+        min_confidence=70, min_sample=0, allow_medium_risk=True, require_profile=True,
+    )
+    assert out == [], f"hard floor should have rejected but got {out}"
 
 
 # ── Tier bands ─────────────────────────────────────────────────────────────

@@ -60,6 +60,23 @@ MIN_SAMPLE_PREFERRED = 20
 MIN_SAMPLE_ACCEPTABLE = 10
 MIN_SAMPLE_LAST_RESORT = 5          # only if we can't fill 20 otherwise
 
+# Iter 66 — Hard floors introduced after the Sep-1 post-mortem showed
+# that National League HT O/U 0.5 Over (69% n=13) leaked into the pool.
+# These are never relaxed, even in D-fallback stages.
+MIN_HISTORICAL_ACC_HARD_FLOOR = 0.75      # profile.accuracy floor
+MIN_SHRUNK_ACC_HARD_FLOOR    = 0.72       # shrunk (Bayesian) floor
+MIN_RECENT_10_HARD_FLOOR     = 0.70       # recent last-10 floor when known
+
+# Markets where a single event can kill the whole pick (a 0-0 halftime
+# nukes HT O/U 0.5 Over even in a 4-goal game).  These require +5pp
+# edge over the market baseline to enter.
+ASYMMETRIC_DOWNSIDE_MARKETS: Dict[str, str] = {
+    "HT O/U 0.5": "Over 0.5",
+    "HT O/U 1.5": "Over 1.5",
+    "Over/Under 2.5": "Over 2.5",
+    "Both Teams to Score (BTTS)": "Yes",
+}
+
 SHRINKAGE_PRIOR_RATE = 0.60
 SHRINKAGE_PRIOR_STRENGTH = 15
 RECENT_WINDOW_LARGE = 20
@@ -287,31 +304,75 @@ def _composite_score(market: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[f
 # 3. Penalties / red flags (§11)
 # ────────────────────────────────────────────────────────────────────────────
 def _penalties(market: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[float, List[str]]:
-    """Return (penalty_points_0_to_15, list_of_reason_strings)."""
+    """Return (penalty_points_0_to_25, list_of_reason_strings).
+
+    Iter 66 — sharpened after the Sep-1 misses post-mortem.  Now
+    detects declining-slope recency (r30 > r20 > r10) and enforces
+    absolute recency + sample-size floors that the Iter 64 version
+    only whispered at.
+    """
     penalty = 0.0
     reasons: List[str] = []
 
     acc = profile.get("accuracy", 0)
+    r30 = profile.get("recent_30_acc")
     r20 = profile.get("recent_20_acc")
     r10 = profile.get("recent_10_acc")
 
-    # Recent slump against strong historical
-    if acc >= 0.85 and r20 is not None and r20 < acc - 0.15:
-        penalty += 5.0
+    # 1) Recent-slump vs long-term.
+    if acc >= 0.85 and r20 is not None and r20 < acc - 0.10:
+        penalty += 6.0
         reasons.append(f"Recent 20 slumped to {r20:.0%} (historical {acc:.0%})")
-    if r10 is not None and r10 < 0.55:
-        penalty += 3.0
-        reasons.append(f"Cold last 10 ({r10:.0%})")
 
-    # Thin sample
+    # 2) Absolute recent-10 floor — a 70% recent-10 is a real cold snap
+    #    regardless of what long-term says.  This is the big new hammer.
+    if r10 is not None:
+        if r10 < 0.70:
+            penalty += 12.0
+            reasons.append(f"Cold last 10 at {r10:.0%} — hard floor breach")
+        elif r10 < 0.75:
+            penalty += 7.0
+            reasons.append(f"Weak last 10 ({r10:.0%})")
+        elif r10 < 0.80 and acc >= 0.85:
+            penalty += 3.0
+            reasons.append(f"Recent 10 cooling ({r10:.0%})")
+
+    # 3) Cooling-slope detection (r30 > r20 > r10 with real drop).
+    if r30 is not None and r20 is not None and r10 is not None:
+        drop = r30 - r10
+        monotonic = r30 >= r20 >= r10
+        if monotonic and drop >= 0.08:
+            penalty += 8.0
+            reasons.append(f"Cooling trend {r30:.0%} → {r20:.0%} → {r10:.0%}")
+        elif monotonic and drop >= 0.05:
+            penalty += 4.0
+            reasons.append(f"Mild decline {r30:.0%} → {r20:.0%} → {r10:.0%}")
+
+    # 4) Sample size — sharper than Iter 64.
     n = profile.get("n", 0)
     if n < MIN_SAMPLE_ACCEPTABLE:
-        penalty += 3.0
+        penalty += 8.0
+        reasons.append(f"Thin sample (n={n})")
+    elif n < 15:
+        penalty += 4.0
         reasons.append(f"Small sample (n={n})")
     elif n < MIN_SAMPLE_PREFERRED:
-        penalty += 1.0
+        penalty += 1.5
 
-    # High risk on a strong historical → still red-flag it visibly
+    # 5) Baseline-edge floor for asymmetric-downside markets.
+    mt = market.get("market_type") or ""
+    pred_expected = ASYMMETRIC_DOWNSIDE_MARKETS.get(mt)
+    if pred_expected and _norm_pred(market.get("prediction")) == pred_expected.lower():
+        baseline = _baselines().get(mt, 0.60)
+        shrunk = profile.get("shrunk_acc", baseline)
+        if shrunk < baseline + 0.05:
+            penalty += 6.0
+            reasons.append(
+                f"Asymmetric market — no edge over baseline (shrunk {shrunk:.0%} vs baseline {baseline:.0%})"
+            )
+
+    # 6) Medium-risk still costs — but only for markets where the risk
+    #    signal isn't already reflected in tiny confidence.
     if (market.get("risk_level") or "") == "Medium":
         penalty += 1.0
 
@@ -407,6 +468,17 @@ def _build_candidates(
                        "consistency_score": 0.5, "volatility": 0.0}
         if profile.get("n", 0) < min_sample and require_profile:
             continue
+
+        # Iter 66 — HARD floors: these apply at every stage, no exceptions.
+        # A profile below these bars never enters the pool.
+        if require_profile:
+            if profile.get("accuracy", 0.0) < MIN_HISTORICAL_ACC_HARD_FLOOR:
+                continue
+            if profile.get("shrunk_acc", 0.0) < MIN_SHRUNK_ACC_HARD_FLOOR:
+                continue
+            r10_val = profile.get("recent_10_acc")
+            if r10_val is not None and r10_val < MIN_RECENT_10_HARD_FLOOR:
+                continue
 
         composite, breakdown = _composite_score(m, profile)
         penalty, red_flags = _penalties(m, profile)

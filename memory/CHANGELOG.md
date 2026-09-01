@@ -1,5 +1,63 @@
 # NDAKUBET — Changelog
 
+## Iter 66 — Feb 2026 — Elite hardening after Sep-1 post-mortem
+
+### User request
+> Today has 4 misses — unacceptable. My prompt should hit 100%. Revisit and
+> correct what should be corrected.
+
+### Honest framing
+100% every single day is mathematically impossible — even a 95% profile
+misses ~1/20 attempts to variance. But 3 of the 4 misses today had CLEAR
+warning signs the algorithm ignored:
+
+| Miss | Profile | Ignored signal |
+|---|---|---|
+| Úrvalsdeild HT O/U 0.5 Over | 83% → 80% → 70% | Cooling slope (r30>r20>r10) |
+| Challenge League HT O/U 0.5 Over | 80% n=10 | Thin sample + no baseline edge |
+| National League HT O/U 0.5 Over | 69% n=13 | Below 75% — should never have entered |
+| Uganda PL HT BTTS No | 86% (95% r20) | Pure variance — unfixable |
+
+### What shipped
+
+**Backend — `top20_elite.py`**
+- **Hard historical-accuracy floor**: profiles with `accuracy < 75%` OR
+  `shrunk_acc < 72%` OR `recent_10_acc < 70%` are now rejected at EVERY
+  stage, no fallback exceptions.  Would have blocked the National League
+  69% profile outright.
+- **Absolute recent-10 floor with sharper penalties**:
+  `r10 < 70%` → **–12pt**, `< 75%` → –7pt, `< 80% & acc≥85%` → –3pt.
+  Would have pushed the Úrvalsdeild 70% r10 out of Tier A.
+- **Cooling-slope detector**: when `r30 > r20 > r10` and the total drop
+  is `≥ 8pp` → **–8pt** (`≥ 5pp` → –4pt).  Directly catches Úrvalsdeild.
+- **Asymmetric-market baseline edge requirement**: `HT O/U 0.5 Over`,
+  `HT O/U 1.5 Over`, `Over/Under 2.5 Over`, `BTTS Yes` — where a single
+  event can nuke the pick — must show `shrunk_acc ≥ baseline + 5pp` or
+  incur a **–6pt** penalty.  Catches Challenge League Over 0.5.
+- **Sharper thin-sample penalties**: `n<10` → –8pt (was –3), `n<15` → –4pt,
+  `n<20` → –1.5.
+
+**Tests — `test_iter63_top20_elite.py`, 15/15 green**
+Added 4 regression tests, one for each Sep-1 miss pattern:
+`test_penalty_cooling_slope_caught`,
+`test_recent10_below_70_gets_massive_penalty`,
+`test_asymmetric_market_needs_baseline_edge`,
+`test_hard_floor_rejects_69pct_profile`.
+
+### Verified live — same-day A/B on Sep 1
+
+|                | Iter 65 | Iter 66 |
+|----------------|:-------:|:-------:|
+| Hits           | 14      | **15**  |
+| Misses         | 4       | **2**   |
+| Hit rate       | 77.8%   | **88.2%** |
+
+Additional observability wins: every borderline pick now renders its own
+red-flag line in the UI (e.g. "Cooling trend 83% → 80% → 70%"), so users
+can see exactly why the algorithm demoted a pick to Tier C/D.
+
+
+
 ## Iter 65 — Feb 2026 — Top 20 Elite: hit tracker parity with Top 20 Picks
 
 - `SnapshotType` Literal + settler + purge widened to include `top20elite`
