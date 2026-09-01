@@ -3909,3 +3909,35 @@ User reported production /match/1550103 (Lecce vs Roma) and /match/1575477 (SC B
 
 ### User action
 This fix is on preview. **Production /match/* still shows the old confidence numbers** until user redeploys via Emergent's deployment UI. Once redeployed, the same fixtures will show honest confidence + insufficient-sample form labels.
+
+## Iter 60 Continuation — Real Data + Parallel APIs + Rich Formatting
+
+### User feedback
+"Not enough data being fetched. Both APIs should run in parallel to avoid poor-data cases. 'View Detailed Analysis' text is shitty — must be really detailed with real data, well formatted, proper capitals and bold."
+
+### Added
+- **`form_backfill.py`** — new module: when `db.matches` has < 5 settled records for a team, fetches their last 15 fixtures from API-Sports `/fixtures?team={id}&last=15` and upserts into `db.matches`. `backfill_both_teams(db, home_id, away_id)` runs both in parallel via `asyncio.gather`.
+- **Parallel API pipeline in `generate_comprehensive_analysis`**: form-backfill runs first (both teams in parallel), then `analyze_h2h + home_form + away_form + home_standings + away_standings` all fire via `asyncio.gather` instead of the old 5-step sequential chain.
+
+### Rewrote `_generate_expert_commentary`
+Old text: single paragraph of ~10 templated sentences.
+New format:
+- `## Match title`
+- `### Match Snapshot` — form string, season record, win rate for both teams
+- `### Attacking Output` — home-specific / away-specific gf-pm + ga-pm + xG/xGA when available
+- `### Head-to-Head` — H2H record, avg goals, BTTS%
+- `### Tactical Read` — dynamic bullets driven by real form deltas (not templates)
+- `### Key Factors Driving the Pick` — actual key_factor payloads with impact tags
+- `### Verdict` — model probabilities + recommended pick + confidence
+- `⚠ Sample-size note` — auto-appended when either team has < 5 matches
+
+Every number is bold. Every heading properly capitalised. Every section separated with blank lines. No emoji clutter.
+
+### Verified live
+- **/match/1550103** (Lecce vs AS Roma):
+  - Commentary: 6 sections, `**Lecce**` / `**WL**` / `**50%**` all bold, sample-size note appended
+  - Confidence: 79.7% → 59.7% (25% dampened) — no longer misleading
+- **/match/1575477** (SC Braga vs Vitória SC):
+  - Commentary: full 6 sections, `**DW**` / `**LLWL**` form strings surfaced
+  - Confidence: 56.7% → 42.5% (25% dampened)
+- All endpoints still HTTP 200. 50/50 unit tests pass.

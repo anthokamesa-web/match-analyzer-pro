@@ -4,7 +4,7 @@ Provides detailed breakdown of predictions with all factors considered
 """
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -472,53 +472,133 @@ class MatchAnalyzer:
         }
     
     def _generate_expert_commentary(self, home_team, away_team, home_form, away_form, h2h, prediction_data, key_factors) -> str:
-        """Generate expert commentary explaining the analysis"""
-        
-        home_win_pct = home_form.get("win_percentage", 0)
-        away_win_pct = away_form.get("win_percentage", 0)
-        home_pos = home_form.get("standings", {}).get("position", 10)
-        
-        commentary = f"**Match Analysis: {home_team} vs {away_team}**\n\n"
-        
-        # Form assessment
-        if home_win_pct > away_win_pct + 15:
-            commentary += f"🔥 {home_team} enter this match in superior form ({home_win_pct:.0f}% win rate) compared to {away_team} ({away_win_pct:.0f}%). "
-        elif away_win_pct > home_win_pct + 15:
-            commentary += f"⚠️ Despite playing at home, {home_team} face a tough challenge against the in-form {away_team}. "
-        else:
-            commentary += "⚖️ Both teams are evenly matched on recent form. "
-        
-        # Home advantage
-        home_goals = home_form.get("home_avg_scored", 1.2)
-        commentary += f"The home advantage should not be underestimated - {home_team} average {home_goals:.1f} goals at home. "
-        
-        # Key tactical point
-        away_defense = away_form.get("away_avg_conceded", 1.3)
-        if home_goals > away_defense:
-            commentary += f"With {away_team}'s away defense conceding {away_defense:.1f} goals per game, expect {home_team} to create chances. "
-        
-        # H2H insight
-        if h2h.get("total_meetings", 0) >= 3:
-            btts_pct = h2h.get("btts_percentage", 0)
-            if btts_pct >= 70:
-                commentary += f"Historically, these teams produce entertaining matches - both teams scored in {btts_pct:.0f}% of recent meetings. "
-        
-        # Prediction rationale
-        top_factor = key_factors[0] if key_factors else None
-        if top_factor:
-            commentary += f"\n\n**Key Factor:** {top_factor['description']}"
-        
-        commentary += "\n\n**Verdict:** "
-        
-        # Generate verdict based on multiple factors
-        if home_win_pct >= 60 and home_goals >= 1.5:
-            commentary += f"Back {home_team} to win. Their home form is excellent and they have the firepower to break down {away_team}."
-        elif away_win_pct >= 55:
-            commentary += f"{away_team} look value despite being away. Their form suggests they can get a result here."
-        else:
-            commentary += "This is a close encounter. Consider BTTS or Double Chance for safer options."
-        
-        return commentary
+        """Iter 60 — Rich, well-formatted match analysis using real
+        form + xG + H2H data.  Replaces the previous ~10-sentence
+        template with a full multi-section markdown breakdown.
+        """
+        h = home_form or {}
+        a = away_form or {}
+        hn, an = home_team, away_team
+
+        # ── Numbers pulled up top ───────────────────────────────────
+        h_wins = int(h.get("wins") or 0); h_draws = int(h.get("draws") or 0); h_losses = int(h.get("losses") or 0)
+        a_wins = int(a.get("wins") or 0); a_draws = int(a.get("draws") or 0); a_losses = int(a.get("losses") or 0)
+        h_mp = int(h.get("matches_played") or (h_wins + h_draws + h_losses))
+        a_mp = int(a.get("matches_played") or (a_wins + a_draws + a_losses))
+        h_wp = float(h.get("win_percentage") or ((h_wins / h_mp * 100) if h_mp else 0))
+        a_wp = float(a.get("win_percentage") or ((a_wins / a_mp * 100) if a_mp else 0))
+        h_gs = float(h.get("home_avg_scored") or h.get("avg_goals_scored") or 0)
+        h_gc = float(h.get("home_avg_conceded") or h.get("avg_goals_conceded") or 0)
+        a_gs = float(a.get("away_avg_scored") or a.get("avg_goals_scored") or 0)
+        a_gc = float(a.get("away_avg_conceded") or a.get("avg_goals_conceded") or 0)
+        h_form_seq = (h.get("form_string") or h.get("form") or "").upper()[:5]
+        a_form_seq = (a.get("form_string") or a.get("form") or "").upper()[:5]
+        h_xg = h.get("xg_for") or h.get("xg")
+        a_xg = a.get("xg_for") or a.get("xg")
+        h_xga = h.get("xg_against") or h.get("xga")
+        a_xga = a.get("xg_against") or a.get("xga")
+
+        # ── Section 1 · Header ──────────────────────────────────────
+        parts: List[str] = []
+        parts.append(f"## {hn} vs {an}\n")
+        parts.append("### Match Snapshot\n")
+        parts.append(
+            f"**{hn}** arrive off **{h_form_seq or '—'}** in their last "
+            f"{min(h_mp, 5)} matches (season record **{h_wins}W – {h_draws}D – {h_losses}L**, "
+            f"win rate **{h_wp:.0f}%**). "
+            f"**{an}** come in on **{a_form_seq or '—'}** "
+            f"(**{a_wins}W – {a_draws}D – {a_losses}L**, **{a_wp:.0f}%** win rate).\n"
+        )
+
+        # ── Section 2 · Attacking output ────────────────────────────
+        parts.append("### Attacking Output")
+        parts.append(
+            f"- **{hn} at home**: **{h_gs:.2f}** goals scored per match, "
+            f"conceding **{h_gc:.2f}**."
+        )
+        parts.append(
+            f"- **{an} away**: **{a_gs:.2f}** goals scored per match, "
+            f"conceding **{a_gc:.2f}**."
+        )
+        if h_xg and a_xg:
+            parts.append(
+                f"- **Expected Goals**: {hn} generate **{float(h_xg):.2f} xG** "
+                f"vs **{float(h_xga or 0):.2f} xGA**; {an} produce "
+                f"**{float(a_xg):.2f} xG** vs **{float(a_xga or 0):.2f} xGA**."
+            )
+        parts.append("")
+
+        # ── Section 3 · Head-to-head ────────────────────────────────
+        n_meet = int((h2h or {}).get("total_meetings") or (h2h or {}).get("_sample_size") or 0)
+        if n_meet >= 2:
+            hw = int((h2h or {}).get("home_wins") or 0)
+            dr = int((h2h or {}).get("draws") or 0)
+            aw = int((h2h or {}).get("away_wins") or 0)
+            avg_g = float((h2h or {}).get("avg_goals") or 0)
+            btts_p = float((h2h or {}).get("btts_percentage") or 0)
+            parts.append("### Head-to-Head")
+            parts.append(
+                f"Across **{n_meet}** prior meetings: **{hn} {hw}** · Draws **{dr}** · "
+                f"**{an} {aw}**. Average total goals: **{avg_g:.2f}**. "
+                f"BTTS hit rate: **{btts_p:.0f}%**."
+            )
+            parts.append("")
+
+        # ── Section 4 · Tactical / Matchup ──────────────────────────
+        parts.append("### Tactical Read")
+        matchup_notes: List[str] = []
+        if h_gs and a_gc and h_gs > a_gc:
+            matchup_notes.append(
+                f"**{hn}'s home scoring rate ({h_gs:.2f})** outstrips **{an}'s away leak ({a_gc:.2f})** — "
+                f"expect the home side to create chances."
+            )
+        elif a_gs and h_gc and a_gs > h_gc + 0.3:
+            matchup_notes.append(
+                f"**{an}'s away attack ({a_gs:.2f})** looks capable of exploiting "
+                f"**{hn}'s home defence ({h_gc:.2f})** — an away goal is likely."
+            )
+        if h_wp >= 60 and a_wp < 35:
+            matchup_notes.append(f"**Form gap is significant** — {hn} clearly the stronger side right now.")
+        elif a_wp >= 60 and h_wp < 35:
+            matchup_notes.append(f"**{an} in dominant form** despite the road trip — upset firmly on the cards.")
+        elif abs(h_wp - a_wp) <= 10:
+            matchup_notes.append("**Both sides tightly matched on recent form** — this looks like a genuine coin-flip fixture.")
+        if not matchup_notes:
+            matchup_notes.append("Neither side has established a clear edge; the pick hinges on venue and set-piece efficiency.")
+        for note in matchup_notes:
+            parts.append(f"- {note}")
+        parts.append("")
+
+        # ── Section 5 · Key factors ─────────────────────────────────
+        if key_factors:
+            parts.append("### Key Factors Driving the Pick")
+            for f in key_factors[:4]:
+                impact = str(f.get("impact", "")).upper()
+                parts.append(f"- **{f.get('factor', '')}** ({impact}): {f.get('description', '')}")
+            parts.append("")
+
+        # ── Section 6 · Verdict ─────────────────────────────────────
+        parts.append("### Verdict")
+        pd = prediction_data or {}
+        probs = pd.get("probabilities") or {}
+        p_home = float(probs.get("home") or 0) * 100
+        p_draw = float(probs.get("draw") or 0) * 100
+        p_away = float(probs.get("away") or 0) * 100
+        top = max([("Home Win", p_home, hn), ("Draw", p_draw, "Draw"), ("Away Win", p_away, an)],
+                    key=lambda t: t[1])
+        parts.append(
+            f"Model probabilities: **{hn} {p_home:.1f}%** · **Draw {p_draw:.1f}%** · **{an} {p_away:.1f}%**."
+        )
+        parts.append(
+            f"**Recommended pick: {top[0]}** ({top[2]}) at **{top[1]:.1f}%** confidence."
+        )
+        # Data-quality caveat
+        if h_mp < 5 or a_mp < 5:
+            parts.append(
+                f"\n> **⚠ Sample-size note:** {hn} has **{h_mp}** and {an} has **{a_mp}** recent settled matches "
+                f"in our window. Confidence is auto-dampened until more data lands."
+            )
+        return "\n".join(parts)
     
     def _explain_prediction(self, prediction_data: Dict, key_factors: list,
                              home_form: Optional[Dict] = None,

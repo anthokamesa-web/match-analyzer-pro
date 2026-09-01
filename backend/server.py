@@ -4443,11 +4443,34 @@ async def get_match_analysis(match_id: str):
             # Iter 134i — derive season from match (was hardcoded 2024)
             from deep_analyzer import season_from_match
             season = season_from_match(match)
-            h2h = deep_analyzer.analyze_h2h(home_team_id, away_team_id)
-            home_form = await deep_analyzer.analyze_team_form(home_team_id, league_id, season=season)
-            away_form = await deep_analyzer.analyze_team_form(away_team_id, league_id, season=season)
-            home_standings = deep_analyzer.analyze_league_standings(home_team_id, league_id, season=season)
-            away_standings = deep_analyzer.analyze_league_standings(away_team_id, league_id, season=season)
+
+            # Iter 60 — Parallel API calls + backfill.  When db.matches
+            # has a thin sample for either team, fetch their last-15
+            # fixtures from API-Sports and upsert BEFORE we compute
+            # form so the classic algorithm sees a full window
+            # (previously produced "1W-0D-0L Excellent form" nonsense
+            # on prod /match/1550103 & /match/1575477).
+            from form_backfill import backfill_both_teams
+            _backfill_result = await backfill_both_teams(
+                db, home_team_id, away_team_id, min_needed=5,
+            )
+            logger.info(
+                f"[iter60] form-backfill for {home_team_name}/{away_team_name}: "
+                f"home={_backfill_result.get('home')} away={_backfill_result.get('away')}"
+            )
+
+            # Parallel: h2h + both team forms + both standings.
+            import asyncio as _asyncio_inline
+            (h2h, home_form, away_form, home_standings, away_standings) = await _asyncio_inline.gather(
+                _asyncio_inline.get_event_loop().run_in_executor(
+                    None, deep_analyzer.analyze_h2h, home_team_id, away_team_id),
+                deep_analyzer.analyze_team_form(home_team_id, league_id, season=season),
+                deep_analyzer.analyze_team_form(away_team_id, league_id, season=season),
+                _asyncio_inline.get_event_loop().run_in_executor(
+                    None, deep_analyzer.analyze_league_standings, home_team_id, league_id, season),
+                _asyncio_inline.get_event_loop().run_in_executor(
+                    None, deep_analyzer.analyze_league_standings, away_team_id, league_id, season),
+            )
 
             # Iter 207 — `analyze_team_form` now returns None when no
             # real provider data is available (rather than a fabricated
