@@ -1439,6 +1439,14 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
                   <span className="text-sm font-semibold text-white">
                     {p.market_type} <span className="text-emerald-300">→ {p.prediction}</span>
                   </span>
+                  {/* Live indicators — same LivePickTracker used by Top 20 Picks / x5 / Easy Wins. */}
+                  <LivePickTracker
+                    fixtureId={p.fixture_id}
+                    matchId={p.match_id}
+                    marketType={p.market_type}
+                    prediction={p.prediction}
+                    testidPrefix="top20elite-live"
+                  />
                   <span className="ml-auto flex items-center gap-2">
                     {oc_pill}
                     <Badge className={RISK_COLORS[p.risk_level] || ""}>
