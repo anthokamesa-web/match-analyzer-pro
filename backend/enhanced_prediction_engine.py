@@ -394,8 +394,8 @@ class EnhancedPredictionEngine:
             "home_team": (match.get("home_team") or {}).get("name") if isinstance(match.get("home_team"), dict) else match.get("home_team"),
             "away_team": (match.get("away_team") or {}).get("name") if isinstance(match.get("away_team"), dict) else match.get("away_team"),
             "match_date": match.get("date") or match.get("match_date") or context.get("match_date"),
-            "home_form": team_stats.get("home_form") or context.get("home_form"),
-            "away_form": team_stats.get("away_form") or context.get("away_form"),
+            "home_form": (context.get("team_stats") or {}).get("home_form") or context.get("home_form"),
+            "away_form": (context.get("team_stats") or {}).get("away_form") or context.get("away_form"),
         }
         forebet = self.integrate_forebet_data(match.get('id'), fb_ctx)
         

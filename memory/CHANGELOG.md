@@ -3889,3 +3889,23 @@ Every downstream feature (SOS, dominance, momentum trend, ELO delta, market-spec
 - **8/8** new unit tests in `test_iter59_tactical_calibration.py` pass (tactical clash matrix + calibration Brier/reliability curves + overconfidence detection).
 - **44/44** combined tests (Iter 59 + 57 + 56 + 55) — no regressions.
 - All 3 new endpoints return HTTP 200. Real fixture verification shows tactical engine firing correctly and detecting the missing top assist provider from live API-Sports data.
+
+## Iter 60 (2026-02) — Classic Analysis Bug Fix (thin-sample confidence)
+
+### Bug
+User reported production /match/1550103 (Lecce vs Roma) and /match/1575477 (SC Braga vs Vitória) predictions "make no sense". Root cause:
+1. `match_analyzer._analyze_team_form` labelled 1-match samples as "Excellent form" or "Poor form" — pure win% thresholds without sample-size gate.
+2. `_explain_prediction` returned 79.7% confidence for the classic analysis endpoint off those tiny samples — Iter 57 hardening veto was NOT wired into this endpoint (only into Quantum + /gold).
+
+### Fix
+- **Form label sample gate**: samples < 5 matches now labelled `"Insufficient sample (N match)"` instead of Excellent/Poor.
+- **Wired Iter 57 veto into classic `/api/predictions/{id}/analysis`**: `_explain_prediction` now receives `home_form`, `away_form`, `h2h` and computes `data_quality` + `evaluate_prediction_veto`. Confidence is dampened (never flipped) when data_quality rules fire.
+
+### Verified live
+- **1550103**: `Away Win 79.7% → 59.7%` (25% dampened, rules=[data_quality_low], deficient=[h2h/form/xg])
+- **1575477**: `Home Win 56.7% → 42.5%` (25% dampened, rules=[data_quality_low])
+- Explanation text now shows the dampening banner: `⚠️ Confidence dampened from 79.7% (25.0% off) due to: data_quality_low`
+- **50/50 unit tests pass** — no regressions.
+
+### User action
+This fix is on preview. **Production /match/* still shows the old confidence numbers** until user redeploys via Emergent's deployment UI. Once redeployed, the same fixtures will show honest confidence + insufficient-sample form labels.

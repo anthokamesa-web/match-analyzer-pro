@@ -394,7 +394,8 @@ async def analyze_h2h_deep(
                 hid = _find_id(home_team)
                 aid = _find_id(away_team)
                 if hid and aid:
-                    h2h_raw = deep_analyzer.analyze_h2h(hid, aid) if deep_analyzer else None
+                    _deep = globals().get("deep_analyzer")
+                    h2h_raw = _deep.analyze_h2h(hid, aid) if _deep else None
                     if h2h_raw and h2h_raw.get("total_meetings", 0) >= 2:
                         return {
                             "last_5_meetings": {

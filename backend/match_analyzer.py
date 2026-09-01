@@ -4,7 +4,7 @@ Provides detailed breakdown of predictions with all factors considered
 """
 
 import logging
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,10 @@ class MatchAnalyzer:
         )
         
         # 9. PREDICTION BREAKDOWN
-        prediction_breakdown = self._explain_prediction(prediction_data, key_factors)
+        prediction_breakdown = self._explain_prediction(
+            prediction_data, key_factors,
+            home_form=home_form, away_form=away_form, h2h=h2h,
+        )
         
         return {
             "match_info": {
@@ -186,7 +189,16 @@ class MatchAnalyzer:
         scoring_consistency = form.get("scoring_consistency", 0)
         
         # Form assessment
-        if win_pct >= 60:
+        # Iter 60 — Require ≥ 5-match sample before assigning a
+        # confidence-shaped label.  Small samples produce misleading
+        # "Excellent" (1W/1) or "Poor" (1L/1) labels that don't reflect
+        # true team shape.  Users flagged this on production
+        # /match/1550103 (Lecce 0W-0D-1L → "Poor form") and
+        # /match/1575477 (SC Braga 1W-0D-0L → "Excellent form").
+        _sample_ok = matches >= 5
+        if not _sample_ok:
+            form_assessment = f"Insufficient sample ({matches} match{'es' if matches != 1 else ''})"
+        elif win_pct >= 60:
             form_assessment = "Excellent form"
         elif win_pct >= 40:
             form_assessment = "Good form"
@@ -508,9 +520,21 @@ class MatchAnalyzer:
         
         return commentary
     
-    def _explain_prediction(self, prediction_data: Dict, key_factors: list) -> Dict:
-        """Explain how we arrived at the prediction"""
-        
+    def _explain_prediction(self, prediction_data: Dict, key_factors: list,
+                             home_form: Optional[Dict] = None,
+                             away_form: Optional[Dict] = None,
+                             h2h: Optional[Dict] = None) -> Dict:
+        """Explain how we arrived at the prediction.
+
+        Iter 60 — Applies the Iter 57 hardening veto to the top pick's
+        confidence when the underlying evidence is thin.  Previously
+        the classic /api/predictions/{id}/analysis endpoint returned
+        79.7% confidence off a 1-match team form sample (surfaced on
+        production /match/1550103 Lecce-Roma), which the user rightly
+        flagged as "makes no sense".  The veto dampens the confidence
+        proportional to data-quality deficiencies without ever flipping
+        the pick direction.
+        """
         main_prediction = "N/A"
         confidence = 0
         
@@ -531,8 +555,52 @@ class MatchAnalyzer:
             else:
                 main_prediction = "Draw"
                 confidence = draw_prob * 100
-        
+
+        # Iter 60 — Apply hardening veto based on team-form sample sizes.
+        veto_info: Dict[str, Any] = {}
+        try:
+            from algo_hardening import compute_data_quality, evaluate_prediction_veto
+            home_matches = int((home_form or {}).get("matches_played") or 0)
+            away_matches = int((away_form or {}).get("matches_played") or 0)
+            h2h_n = int(((h2h or {}).get("last_5_meetings") or {}).get("home_wins", 0)
+                        + ((h2h or {}).get("last_5_meetings") or {}).get("draws", 0)
+                        + ((h2h or {}).get("last_5_meetings") or {}).get("away_wins", 0))
+            dq_payload = {
+                "h2h": {"features": {"h2h_total_matches": h2h_n}},
+                "scope_form": {
+                    "scope_ready": min(home_matches, away_matches) >= 5,
+                    "home_domestic": {"matches": home_matches},
+                    "away_domestic": {"matches": away_matches},
+                },
+                "market_odds": {"present": True},   # classic path always has odds
+            }
+            dq = compute_data_quality(dq_payload)
+            veto = evaluate_prediction_veto(
+                {"confidence": confidence},
+                data_quality=dq,
+                h2h_conflict=False,
+            )
+            if veto.get("dampen_total_pct", 0) > 0:
+                original = confidence
+                confidence = veto["adjusted_confidence_pct"]
+                veto_info = {
+                    "original_confidence": round(original, 1),
+                    "adjusted_confidence": round(confidence, 1),
+                    "dampen_pct": veto["dampen_total_pct"],
+                    "rules_fired": veto["rules_fired"],
+                    "data_quality_score": dq["score"],
+                    "data_quality_deficient": dq["deficient"],
+                }
+        except Exception as _e:
+            veto_info = {"error": str(_e)}
+
         explanation = f"Our model predicts **{main_prediction}** with {confidence:.1f}% confidence.\n\n"
+        if veto_info.get("dampen_pct"):
+            explanation += (
+                f"⚠️ Confidence dampened from {veto_info['original_confidence']}% "
+                f"({veto_info['dampen_pct']:.1f}% off) due to: "
+                f"{', '.join(veto_info['rules_fired'])}.\n\n"
+            )
         explanation += "This prediction is based on:\n"
         
         for i, factor in enumerate(key_factors[:3], 1):
@@ -542,7 +610,8 @@ class MatchAnalyzer:
             "main_prediction": main_prediction,
             "confidence": round(confidence, 1),
             "explanation": explanation,
-            "model": "ELO + Bivariate Poisson with Deep Analysis"
+            "model": "ELO + Bivariate Poisson with Deep Analysis + Iter 57 Veto",
+            "hardening_veto": veto_info,
         }
     
     def _calculate_confidence_factors(self, key_factors: list) -> Dict:
