@@ -74,9 +74,16 @@ async def analyze_losses(db, lookback_days: int = 90) -> Dict:
     insights doc + populate the in-memory filter set."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
 
+    # Iter 74 — Historical-backfill baseline rows explode all outcomes
+    # per fixture (Home/Draw/Away, Over/Under, etc.) so the profile
+    # aggregator can learn league base rates.  Every downstream pipeline
+    # here must exclude them; otherwise loss patterns collapse to the
+    # market's natural base rate and drown out real algorithm signals.
+    _live_only = {"origin": {"$ne": "historical_backfill"}}
+
     # === Axis 1: per-(market, conf_bucket) accuracy with inversion check ===
     bucket_pipeline = [
-        {"$match": {"settled_at": {"$gte": cutoff}}},
+        {"$match": {**_live_only, "settled_at": {"$gte": cutoff}}},
         {"$unwind": "$results"},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$project": {
@@ -102,7 +109,7 @@ async def analyze_losses(db, lookback_days: int = 90) -> Dict:
     # in EPL can stay strong but the same bucket in lower-volume Asian
     # leagues gets shrunk individually.
     pair_pipeline = [
-        {"$match": {"settled_at": {"$gte": cutoff}}},
+        {"$match": {**_live_only, "settled_at": {"$gte": cutoff}}},
         {"$unwind": "$results"},
         {"$match": {
             "results.outcome": {"$in": [True, False]},
@@ -222,7 +229,7 @@ async def analyze_losses(db, lookback_days: int = 90) -> Dict:
 
     # === Axis 4: per-(country, market) blind spots ===
     country_pipeline = [
-        {"$match": {"settled_at": {"$gte": cutoff}}},
+        {"$match": {**_live_only, "settled_at": {"$gte": cutoff}}},
         {"$unwind": "$results"},
         {"$match": {
             "results.outcome": {"$in": [True, False]},
@@ -256,7 +263,7 @@ async def analyze_losses(db, lookback_days: int = 90) -> Dict:
     cutoff_37d = (now - timedelta(days=37)).isoformat()
 
     async def _accuracy_window(start_iso: str, end_iso: Optional[str] = None):
-        match = {"settled_at": {"$gte": start_iso}}
+        match = {**_live_only, "settled_at": {"$gte": start_iso}}
         if end_iso:
             match["settled_at"]["$lt"] = end_iso
         pipe = [

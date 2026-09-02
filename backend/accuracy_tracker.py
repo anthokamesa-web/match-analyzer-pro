@@ -997,6 +997,14 @@ async def rebuild_accuracy_summary(db) -> Dict:
     Iter 209d — Markets disabled via `market_settings` are excluded from
     the totals/by_market/by_risk_level breakdown (soft-off: engine still
     generates + grades, only hidden from reports).
+
+    Iter 74 — Exclude the historical-backfill baseline rows.  The Iter 71
+    backfill exploded ~415k fixtures × ~22 outcomes into 9.3M rows so the
+    profile aggregator could learn per-league market base rates.  Those
+    rows have `origin: "historical_backfill"` and MUST NOT be counted as
+    algorithm accuracy — otherwise the summary collapses to the market
+    base rate (1X2 → 33.3%, BTTS → 50%, DC → 66.7% etc.) instead of the
+    algorithm's real hit rate.
     """
     from market_settings import get_disabled_markets
     disabled = await get_disabled_markets(db, "classic")
@@ -1006,7 +1014,10 @@ async def rebuild_accuracy_summary(db) -> Dict:
     total = 0
     correct = 0
 
-    cursor = db.prediction_results.find({}, {"_id": 0, "results": 1})
+    cursor = db.prediction_results.find(
+        {"origin": {"$ne": "historical_backfill"}},
+        {"_id": 0, "results": 1},
+    )
     async for doc in cursor:
         for r in doc.get("results", []) or []:
             outcome = r.get("outcome")
@@ -1078,6 +1089,14 @@ async def get_track_record(db, days: int = 30) -> Dict:
 
     Iter 209d — Markets disabled in `market_settings` (Classic engine)
     are excluded from the public track record.
+
+    Iter 74 — Also excludes `origin: "historical_backfill"` docs.  The
+    historical seasons backfill writes both sides of every market per
+    fixture (Home/Draw/Away for 1X2, Yes/No for BTTS, Over/Under for
+    O/U, etc.) so the profile aggregator can learn league base rates.
+    Counting those in the public track record would collapse every
+    market to its natural base rate (1X2 → 33%, BTTS → 50%, DC → 67%)
+    and mask the algorithm's actual hit rate.
     """
     from market_settings import get_disabled_markets
     disabled = await get_disabled_markets(db, "classic")
@@ -1085,7 +1104,10 @@ async def get_track_record(db, days: int = 30) -> Dict:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
     cursor = db.prediction_results.find(
-        {"settled_at": {"$gte": cutoff}},
+        {
+            "settled_at": {"$gte": cutoff},
+            "origin": {"$ne": "historical_backfill"},
+        },
         {"_id": 0, "results": 1, "settled_at": 1},
     )
 

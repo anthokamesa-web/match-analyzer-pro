@@ -1,5 +1,85 @@
 # NDAKUBET — Changelog
 
+## Iter 74 — Feb 2026 — Accuracy page: real algo rate vs market baseline
+
+### User report
+Screenshot of the Accuracy page showed suspicious "algorithm accuracy":
+```
+1X2 Match Result   33.4%   ← exactly 1/3
+HT Result          33.4%   ← exactly 1/3
+BTTS               50.4%   ← exactly 1/2
+Over/Under 2.5     50.0%   ← exactly 1/2
+Over/Under 1.5     50.0%   ← exactly 1/2
+Over/Under 3.5     50.0%   ← exactly 1/2
+HT O/U 0.5         50.3%   ← exactly 1/2
+HT BTTS            50.4%   ← exactly 1/2
+HT O/U 1.5         50.0%   ← exactly 1/2
+```
+The 33 / 50 / 66 pattern is exactly the market's natural base rate,
+NOT the algorithm's hit rate.
+
+### Root cause
+The Iter 71 historical-seasons backfill writes ~415k API-Sports
+fixtures into `db.prediction_results` with `origin: "historical_backfill"`
+and ~22 rows per doc — one row per (market, outcome) pair so the
+profile aggregator can learn league base rates.  Example: every
+fixture emits three 1X2 rows (Home Win / Draw / Away Win) — exactly
+one of which is True.
+
+`rebuild_accuracy_summary` and `get_track_record` were grouping across
+ALL docs, so 9.3M baseline rows drowned out the 105k live picks:
+
+| Market | Mixed (bug) | Live-only (fix) |
+|--------|-------------|-----------------|
+| Double Chance | 66.7% | **70.5%** |
+| HT BTTS | 50.4% | **70.2%** |
+| HT O/U 0.5 | 50.3% | **65.7%** |
+| DNB | (n/a mixed) | **61.9%** |
+| Over/Under 2.5 | 50.0% | **54.9%** |
+| 1X2 | 33.4% | **47.6%** |
+| BTTS | 50.4% | 48.1% |
+| HT Result | 33.4% | 43.8% |
+| Cards | 46.7% | 46.7% |
+| Asian Handicap | 44.7% | 44.7% |
+| Correct Score | 27.4% | 27.4% |
+| Corners | 11.8% | 11.8% |
+| **Overall win rate** | **~50%** | **57.6%** |
+
+### Fix
+Added `origin: {$ne: "historical_backfill"}` filter to every
+user-facing accuracy pipeline:
+- `accuracy_tracker.rebuild_accuracy_summary`
+- `accuracy_tracker.get_track_record`
+- `loss_analyzer.analyze_recent_losses` (4 aggregation stages)
+- `daily_archive.list_archive_days` + reconstruction fallback
+
+The profile aggregator, calibration builder, and backtester continue
+to see BOTH cohorts — they NEED the baselines.
+
+### Regression tests
+`tests/test_iter74_live_only_accuracy.py` — 4 tests:
+- Pure-backfill corpus → summary/track_record show 0 settled (not 33/50%).
+- Mixed corpus → only live picks counted; DC 70% instead of 66.7% baseline.
+- Track record filter locks the same guarantee.
+Full suite: **35/35 green**.
+
+### What's genuinely underperforming (post-fix numbers)
+- **Corners 11.8%** — n=68 only; sample too small to conclude.
+- **BTTS 48.1%** — below random (50%). Real signal problem.
+- **1X2 47.6%** — better than 33% baseline but weaker than expected.
+- **HT Result 43.8%** — better than 33% baseline; niche market.
+- **Asian Handicap 44.7%** — likely quarter-line pushes deflating.
+- **Correct Score 27.4%** — actually strong (baseline for CS is ~5-10%).
+These are candidates for the future backtest harness to investigate.
+
+### Deploy note
+Iter 74 lives on preview.  Prod picks up the live-only filter after
+the next Save & Deploy.  On prod, run
+`POST /api/admin/accuracy/rebuild` (or wait for the daily rebuild)
+so the cached summary reflects the filter.
+
+
+
 ## Iter 73 — Feb 2026 — Prediction engine audit + Canonical profile keys
 
 ### User request

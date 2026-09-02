@@ -183,8 +183,15 @@ async def list_archive_days(db, max_days: int = 1825) -> List[Dict]:
     # pruned but db.prediction_results still carries the settled history.
     # Without this fallback, anything older than the rolling
     # `sync_fixtures` window drops off the History list.
+    #
+    # Iter 74 — Exclude historical-backfill baseline docs from the
+    # History list count.  Those fixtures were re-derived from
+    # API-Sports for the profile aggregator, not shown to end users.
     pr_pipeline = [
-        {"$match": {"settled_at": {"$gte": cutoff_dt.isoformat()}}},
+        {"$match": {
+            "settled_at": {"$gte": cutoff_dt.isoformat()},
+            "origin": {"$ne": "historical_backfill"},
+        }},
         {"$project": {
             "_id": 0,
             "fixture_id": 1,
@@ -283,7 +290,10 @@ async def backfill_day_from_predictions(db, date_iso: str, day_key: str = "yeste
         # the History page still shows past archive days.
         pr_compact = []
         async for r in db.prediction_results.find(
-            {"settled_at": {"$regex": f"^{date_iso}"}},
+            {
+                "settled_at": {"$regex": f"^{date_iso}"},
+                "origin": {"$ne": "historical_backfill"},
+            },
             {"_id": 0},
         ):
             fid = r.get("fixture_id")
