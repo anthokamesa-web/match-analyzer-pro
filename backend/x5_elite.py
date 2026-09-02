@@ -91,7 +91,7 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     stage_counts: Dict[str, int] = {}
     for name, conf, sample, medium, require_profile in stages:
         for c in _build_candidates(markets, profiles, name, conf, sample, medium, require_profile):
-            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"]))
+            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"], c["market_type"]))
             if key in seen:
                 continue
             seen.add(key)
@@ -142,7 +142,7 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         "target_product": TARGET_PARLAY_ODDS,
         "product": round(product, 3),
         "hit_target": hit_target,
-        "criteria_version": "iter72-x5-ht-hardening",
+        "criteria_version": "iter73-x5-canonical-profiles",
         "profile_count": len(profiles),
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,

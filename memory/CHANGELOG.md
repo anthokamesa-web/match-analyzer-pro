@@ -1,5 +1,116 @@
 # NDAKUBET — Changelog
 
+## Iter 73 — Feb 2026 — Prediction engine audit + Canonical profile keys
+
+### User request
+> Verify: (1) prediction engine — no arbitrary defaults; (2) result matching
+> — each prediction compared against actual result correctly; (3) market
+> classification — DNB, DC, BTTS, O/U, HT each with correct win/loss logic;
+> (4) accuracy calculation — wins ÷ settled, excluding void / postponed.
+
+### Audit findings (all four gates)
+
+**✅ (1) Prediction engine — no arbitrary defaults**
+- `server.py:generate_prediction_with_external_sources` returns `None`
+  when `analyze_deep_team_form` / `analyze_h2h_deep` produce no real
+  data (Iter 134j).
+- `_safe_form_default`, `_safe_h2h_default`, `_safe_tactical_default`,
+  `_safe_stakes_default` were removed and now `raise RuntimeError`
+  so a regression that tries to fabricate baselines fails loudly
+  instead of silently.
+- Callers `MUST skip` un-predictable fixtures (confirmed in
+  `weekly_predictor`, `daily_compiler`).
+
+**✅ (2) Result-matching engine**
+- `accuracy_tracker._evaluate_prediction` covers every one of the
+  15 market types stored in `prediction_results.results.market_type`.
+  Void handling is explicit: DNB draw → `None`, quarter-line push
+  → `None`, missing HT scores → `None`, missing stats (Corners/Cards)
+  → `None`.
+- `update_results_for_finished_matches` walks a 48h window PLUS an
+  idempotent backlog scan (Iter 209e/f) so no settled match falls
+  through the cracks.
+
+**✅ (3) Market classification**
+- 1X2 Match Result, DNB, Double Chance, BTTS, HT BTTS, HT O/U 0.5 /
+  1.5, HT Result, Over/Under 1.5 / 2.5 / 3.5, Team Goals, Clean Sheet,
+  HT/FT, Asian Handicap (incl. quarter lines), Correct Score, Corners,
+  Cards — each has its own dedicated grader branch.
+
+**✅ (4) Accuracy calculation**
+- `rebuild_accuracy_summary` skips `outcome is None` (void /
+  ungradable) from BOTH numerator and denominator.
+- `get_track_record` separately counts `won / lost / void`; win_rate
+  = won / (won + lost).
+- Disabled markets (via `market_settings.get_disabled_markets`) are
+  excluded from public totals.
+
+### 🔴 Two real bugs surfaced by the audit (both fixed)
+
+**Bug A — Live/historical prediction strings had incompatible schema.**
+The DB stored the SAME betting outcome under two different profile
+keys:
+
+| Source | DC prediction string | Row count |
+|--------|----------------------|-----------|
+| Historical backfill | `"Home or Draw"`, `"Draw or Away"`, `"Home or Away"` | 414,734 each |
+| Live engine        | `"Home Win or Draw"`, `"Away Win or Draw"`         | 9,740 / 6,525 |
+
+Same for HT Result (`"Home"` vs `"Home Win"`, 388k vs 1.2k).
+Elite scored live picks on the shallow live-only bucket while the
+deep 414k historical corpus was invisible.
+
+**Fix** — `_norm_pred(pred, market_type)` now canonicalises to a
+single form per market:
+- DC: everything → `"home or draw"` / `"draw or away"` / `"home or away"`
+- 1X2 + HT Result: everything → `"home win"` / `"draw"` / `"away win"`
+- DNB: `"home"` / `"away"` (draw is void anyway).
+All 4 call sites (profile aggregator + 2 candidate builders + 1 pool
+dedupe) now pass `market_type` so the merge is uniform.
+
+Profile count dropped from **25,761 → 24,229** — the extra 1,532
+were dupes.  Post-fix examples:
+- Championship DC "Home or Draw" — n=1,676 acc 70.0%
+- J1 League DC "Home or Draw" — n=1,088 acc 68.0%
+- Serie A DC "Home or Draw" — n=1,154 acc 74.3%
+
+**Bug B — D-fallback-3 leaked sub-75% picks through the gate.**
+The D-fallback-3 stage runs with `require_profile=False` so
+profile-less markets (new leagues) can still be considered.  Pre-73
+this bypassed the Iter 66 hard floors entirely.  Post-73 canonicalisation
+merged rich historical data into most buckets — and D-fallback-3
+started admitting Championship / J1 DC picks at 66-70% historical
+accuracy because the floor check was skipped.
+
+**Fix** — `_build_candidates` now enforces
+`MIN_HISTORICAL_ACC_HARD_FLOOR`, `MIN_SHRUNK_ACC_HARD_FLOOR`, and
+`MIN_RECENT_10_HARD_FLOOR` whenever `profile.n > 0`, regardless of
+`require_profile`.  Truly profile-less markets still slip through the
+D-fallback-3 gate (that's the whole point of the stage).
+
+### Preview verification
+Today's Top 20 Elite — 20 picks, 11A/2B/3C/4D, **zero picks below 75%
+historical accuracy** (Championship 70% picks correctly filtered).
+The 4 D-tier picks are `n=0 hist=None` genuine profile-less "Cup"
+league entries.  `criteria_version = iter73-canonical-profiles`.
+
+### Regression tests
+`tests/test_iter73_canonical_profiles.py` — 9 tests:
+- 5 canonicalisation tests (DC long/short, 1X2 long/short, HT Result,
+  DNB, unknown market fallback).
+- 4 D-fallback-3 tests (blocks 70% DC leak, admits profile-less
+  markets, admits 78% DC, canonical key harmony end-to-end).
+
+Full test suite: **31/31 green** (15 Iter 63 + 7 Iter 72 + 9 Iter 73).
+
+### Deploy note
+Iter 73 lives on preview.  Prod picks up canonicalisation + the
+D-fallback-3 floor fix after the next Save & Deploy.  Prod will also
+need `flush-cache` (or a natural 5-min pod refresh) so the merged
+profile bundle rebuilds against the enlarged corpus.
+
+
+
 ## Iter 72 — Feb 2026 — HT Market Hardening (Miss Post-mortem v2)
 
 ### User request

@@ -147,8 +147,77 @@ _MEM_REFRESH_SECONDS = 5 * 60          # 5-min in-proc mirror of the Mongo doc
 _STALE_ROW_DELTA = 250                 # rebuild if raw corpus grew > 250 new rows
 
 
-def _norm_pred(pred: Any) -> str:
-    return "" if not pred else str(pred).strip().lower()
+def _norm_pred(pred: Any, market_type: Any = None) -> str:
+    """Canonical, lowercased prediction string.
+
+    Iter 73 — Predictions arrive in two forms depending on the source:
+      * Historical backfill emits short form ("Home or Draw", "Home",
+        "Away") — because those are what most bookmakers display.
+      * Live prediction engine emits long form ("Home Win or Draw",
+        "Home Win", "Away Win") — to be unambiguous in rationales.
+
+    Before Iter 73 the profile aggregator keyed on the raw string so
+    the 414k historical "Home or Draw" outcomes lived in a separate
+    bucket from the 9k live "Home Win or Draw" picks — Elite ended up
+    scoring live picks on a shallow 9k corpus while ignoring the deep
+    historical evidence.  This function collapses both aliases to one
+    canonical form per market so the profile bundle sees a single
+    coherent history.
+
+    Passing `market_type` is REQUIRED at every call site touched by
+    Iter 73.  The optional signature stays only so `_norm_pred(pred)`
+    calls in unit tests keep working (they exercise other invariants
+    and don't need canonicalisation).
+    """
+    if not pred:
+        return ""
+    raw = str(pred).strip().lower()
+    if not market_type:
+        return raw
+    mt = str(market_type)
+
+    # Double Chance — collapse "Home Win or Draw" → "Home or Draw" etc.
+    if "Double Chance" in mt:
+        aliases = {
+            "home win or draw": "home or draw",
+            "draw or home win":  "home or draw",
+            "home or draw":      "home or draw",
+            "away win or draw":  "draw or away",
+            "draw or away win":  "draw or away",
+            "draw or away":      "draw or away",
+            "home win or away win": "home or away",
+            "home or away":      "home or away",
+            "1x":                "home or draw",
+            "x2":                "draw or away",
+            "12":                "home or away",
+        }
+        return aliases.get(raw, raw)
+
+    # 1X2 / HT Result — collapse "Home"/"1" → "home win" etc.
+    if "1X2" in mt or "HT Result" in mt or "1X2 Match Result" in mt:
+        aliases = {
+            "home":     "home win",
+            "home win": "home win",
+            "1":        "home win",
+            "away":     "away win",
+            "away win": "away win",
+            "2":        "away win",
+            "draw":     "draw",
+            "x":        "draw",
+        }
+        return aliases.get(raw, raw)
+
+    # DNB (Draw No Bet) — same aliases as 1X2 (draw is void anyway).
+    if "DNB" in mt or "Draw No Bet" in mt:
+        aliases = {
+            "home":     "home",
+            "home win": "home",
+            "away":     "away",
+            "away win": "away",
+        }
+        return aliases.get(raw, raw)
+
+    return raw
 
 
 async def _load_persisted_profiles(db) -> Optional[Dict[str, Any]]:
@@ -274,7 +343,7 @@ async def compute_market_profiles(db, ttl_seconds: int = _MEM_REFRESH_SECONDS) -
             if outcome not in (True, False):
                 continue
             mt = r.get("market_type")
-            pred = _norm_pred(r.get("prediction"))
+            pred = _norm_pred(r.get("prediction"), mt)
             if not mt or not pred:
                 continue
             key = (int(league_id), str(mt), pred)
@@ -516,7 +585,7 @@ def _penalties(market: Dict[str, Any], profile: Dict[str, Any]) -> Tuple[float, 
     # 5) Baseline-edge floor for asymmetric-downside markets.
     mt = market.get("market_type") or ""
     pred_expected = ASYMMETRIC_DOWNSIDE_MARKETS.get(mt)
-    if pred_expected and _norm_pred(market.get("prediction")) == pred_expected.lower():
+    if pred_expected and _norm_pred(market.get("prediction"), mt) == pred_expected.lower():
         baseline = _baselines().get(mt, 0.60)
         shrunk = profile.get("shrunk_acc", baseline)
         if shrunk < baseline + 0.05:
@@ -612,7 +681,7 @@ def _build_candidates(
         if float(m.get("confidence") or 0) < min_confidence:
             continue
 
-        key = (int(m["league_id"]), str(m["market_type"]), _norm_pred(m["prediction"]))
+        key = (int(m["league_id"]), str(m["market_type"]), _norm_pred(m["prediction"], m["market_type"]))
         profile = profiles.get(key)
         if profile is None:
             if require_profile:
@@ -623,9 +692,23 @@ def _build_candidates(
         if profile.get("n", 0) < min_sample and require_profile:
             continue
 
-        # Iter 66 — HARD floors: these apply at every stage, no exceptions.
+        # Iter 66 + 73 — HARD floors: apply at every stage, no exceptions.
         # A profile below these bars never enters the pool.
-        if require_profile:
+        #
+        # Iter 73 note: pre-canonicalisation, live picks often had zero
+        # historical profile so the D-fallback-3 stage ran with
+        # `require_profile=False` — the profile dict was faked out with
+        # `accuracy=0.0` and the floors were intentionally skipped so
+        # profile-less markets could still be considered.  Post-Iter-73
+        # the merged corpus means EVERY common market gets a real
+        # profile — and D-fallback-3 was leaking Championship/J1 DC
+        # picks with 66-70% historical accuracy through the gate.
+        # Solution: whenever we hold a REAL profile (n > 0), enforce
+        # the hard floors regardless of the stage's `require_profile`
+        # flag.  The only path that legitimately bypasses is a truly
+        # profile-less market (new league, brand-new market bucket).
+        has_real_profile = profile.get("n", 0) > 0
+        if require_profile or has_real_profile:
             if profile.get("accuracy", 0.0) < MIN_HISTORICAL_ACC_HARD_FLOOR:
                 continue
             if profile.get("shrunk_acc", 0.0) < MIN_SHRUNK_ACC_HARD_FLOOR:
@@ -786,7 +869,7 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     for name, conf, sample, medium, require_profile in stages:
         cand = _build_candidates(markets, profiles, name, conf, sample, medium, require_profile)
         for c in cand:
-            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"]))
+            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"], c["market_type"]))
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -818,7 +901,7 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "count": len(picks),
         "cap": TARGET_PICKS,
-        "criteria_version": "iter72-ht-hardening",
+        "criteria_version": "iter73-canonical-profiles",
         "profile_count": len(profiles),
         "corpus_total": _PROFILE_CACHE.get("corpus_total", 0),
         "history_window": "all-time",
