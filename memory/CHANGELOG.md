@@ -1,5 +1,75 @@
 # NDAKUBET — Changelog
 
+## Iter 72 — Feb 2026 — HT Market Hardening (Miss Post-mortem v2)
+
+### User request
+> I should not have lost in my Top 20 Picks (new) and x5 Odds (DC + HT) (new).
+
+### Loss analysis (Aug 31 → Sep 2 window)
+Pulled every miss from `daily_picks_snapshots` on prod:
+
+| Date | League | Market | Prediction | Conf |
+|------|--------|--------|------------|------|
+| 08-31 | MLS Next Pro (US minor) | HT O/U 0.5 | Over 0.5 | 81 |
+| 09-01 | Uganda Premier League | HT BTTS | No | 86 |
+| 09-02 | UEFA Euro Women Cup | HT BTTS | No | 81 |
+
+Common thread: **all halftime markets in exotic / thin-corpus leagues**.
+HT samples only 45 min of play → variance ≈ 2× vs full-match.
+
+### Changes shipped
+**`top20_elite.py`**
+- New `HT_MARKETS` set: `{HT O/U 0.5, HT O/U 1.5, HT BTTS, HT Result}`.
+- New hard floors (never relaxed) applied **inside `_build_candidates`**
+  before any HT candidate can enter the pool:
+  - `HT_MIN_SAMPLE_HARD_FLOOR = 25`   (was 10 acceptable)
+  - `HT_MIN_HISTORICAL_ACC_FLOOR = 0.82`   (was 0.75)
+  - `HT_MIN_SHRUNK_ACC_FLOOR = 0.80`   (was 0.72)
+  - `HT_MIN_RECENT_20_FLOOR = 0.80`   (r20 must exist AND clear this)
+  - `HT_MIN_RECENT_10_FLOOR = 0.80`   (fallback when r20 undefined)
+  - HT markets with **no** recent form signal at all → rejected outright.
+- New `HT_MAX_SHARE_OF_TARGET = 0.30` — the diversifier caps HT picks
+  at 30% of `target` (6 of 20 for Top20, ~4 of 14 for x5).  Prevents
+  overexposure to variance-heavy HT markets.
+- `criteria_version` bumped to `iter72-ht-hardening`; response now
+  exposes `ht_picks` and `ht_cap` in diagnostics.
+
+**`x5_elite.py`**
+- Inherits all HT floors via `_build_candidates`; `criteria_version`
+  bumped to `iter72-x5-ht-hardening`.  HT cap is not enforced for x5
+  because DC/HT are its bread and butter, but the stricter floors
+  eliminate the exotic-league HT picks that caused the misses.
+
+### Regression tests
+`tests/test_iter72_ht_hardening.py` — 7 tests, all green.
+Each of the 3 real prod misses is reproduced and confirmed **rejected**:
+- Thin-sample HT O/U 0.5 (Aug 31)
+- Weak-historical HT BTTS (Sep 1)
+- Missing-recent-form HT BTTS (Sep 2)
+Plus a positive control (deep-corpus HT still admitted) and the HT-cap
+verification.  Existing `tests/test_iter63_top20_elite.py` also passes
+(15/15 green after switching two graceful-degradation tests to Double
+Chance so they don't inadvertently probe HT floors).
+
+### Preview verification
+- Top 20 Elite today (2026-09-02) — 20 picks, tier mix 12A / 2B / 4C / 2D.
+  All 6 HT picks now have n≥670 in top-tier leagues (Serie D 1757,
+  Persian Gulf 670, Primera Nacional 2159, First League 884) with r20
+  90-100%.  Zero exotic-league HT picks.
+- x5 Elite today — 14 legs all Tier A, product 5.32×.
+
+### Recompile-week (dossiers)
+Fired `POST /api/admin/schedule/recompile-week?days=7&force=true` on
+both prod and preview so every schedule dossier for the next 7 days
+regenerates on the new 9.5M all-time corpus.  Background job; ~15-20
+min per environment.
+
+### Deploy note
+Iter 72 code lives on preview.  Prod picks up the hardening after the
+next `Save & Deploy`.
+
+
+
 ## Feb 2026 — Prod Historical Backfill (2023, 2024, 2025) — COMPLETED
 
 ### User request

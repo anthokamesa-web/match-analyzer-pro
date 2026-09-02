@@ -68,6 +68,20 @@ MIN_HISTORICAL_ACC_HARD_FLOOR = 0.75      # profile.accuracy floor
 MIN_SHRUNK_ACC_HARD_FLOOR    = 0.72       # shrunk (Bayesian) floor
 MIN_RECENT_10_HARD_FLOOR     = 0.70       # recent last-10 floor when known
 
+# Iter 72 — HT market hardening, based on the Aug-31 → Sep-2 miss
+# post-mortem.  ALL three Top-20-Elite misses in the window were
+# halftime markets (HT O/U 0.5 Over and HT BTTS No) in exotic
+# leagues (MLS Next Pro, Uganda PL, Women's Euro).  HT markets sample
+# only 45 min of play, so variance is ~2x higher than full-match;
+# they need larger samples and stronger recent form to be trustworthy.
+HT_MARKETS = {"HT O/U 0.5", "HT O/U 1.5", "HT BTTS", "HT Result"}
+HT_MIN_SAMPLE_HARD_FLOOR         = 25     # never allow HT n < 25
+HT_MIN_HISTORICAL_ACC_FLOOR      = 0.82   # HT profile.accuracy floor
+HT_MIN_SHRUNK_ACC_FLOOR          = 0.80   # HT shrunk floor
+HT_MIN_RECENT_20_FLOOR           = 0.80   # HT recent-20 floor when known
+HT_MIN_RECENT_10_FLOOR           = 0.80   # HT recent-10 floor when known and no r20
+HT_MAX_SHARE_OF_TARGET           = 0.30   # max 30% of picks may be HT
+
 # Markets where a single event can kill the whole pick (a 0-0 halftime
 # nukes HT O/U 0.5 Over even in a 4-goal game).  These require +5pp
 # edge over the market baseline to enter.
@@ -620,6 +634,34 @@ def _build_candidates(
             if r10_val is not None and r10_val < MIN_RECENT_10_HARD_FLOOR:
                 continue
 
+        # Iter 72 — HT market hardening.  HT markets sample only 45
+        # min of play so variance is ~2x higher than full-match; require
+        # larger corpora AND explicit recent form corroboration.  When
+        # the profile is missing (D-fallback-3), HT markets are banned
+        # outright — we never bet HT on faith alone.
+        mt = m.get("market_type") or ""
+        if mt in HT_MARKETS:
+            if not require_profile or profile.get("n", 0) < HT_MIN_SAMPLE_HARD_FLOOR:
+                continue
+            if profile.get("accuracy", 0.0) < HT_MIN_HISTORICAL_ACC_FLOOR:
+                continue
+            if profile.get("shrunk_acc", 0.0) < HT_MIN_SHRUNK_ACC_FLOOR:
+                continue
+            r20_val = profile.get("recent_20_acc")
+            r10_val = profile.get("recent_10_acc")
+            if r20_val is not None:
+                if r20_val < HT_MIN_RECENT_20_FLOOR:
+                    continue
+            elif r10_val is not None:
+                if r10_val < HT_MIN_RECENT_10_FLOOR:
+                    continue
+            else:
+                # HT market with no recent-form signal at all → skip.
+                # Recent form is our strongest defence against variance
+                # spikes for exotic leagues (MLS Next Pro, Uganda PL,
+                # Women's Euro were all miss sources in the Sep post-mortem).
+                continue
+
         composite, breakdown = _composite_score(m, profile)
         penalty, red_flags = _penalties(m, profile)
         composite -= penalty
@@ -649,22 +691,38 @@ def _build_candidates(
 # 7. Diversification
 # ────────────────────────────────────────────────────────────────────────────
 def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, Any]]:
-    """Pick up to `target` candidates with 1-per-fixture; relax to 2 if short."""
+    """Pick up to `target` candidates with 1-per-fixture; relax to 2 if short.
+
+    Iter 72 — Also enforces `HT_MAX_SHARE_OF_TARGET` so HT (variance-heavy)
+    markets never exceed 30% of the picks list.  Once the HT quota is
+    reached, remaining HT candidates are held back and only used as
+    filler if we can't reach `target` any other way.
+    """
     seen: Dict[Any, int] = defaultdict(int)
     picked: List[Dict[str, Any]] = []
+    ht_cap = max(1, int(math.floor(target * HT_MAX_SHARE_OF_TARGET)))
+    ht_count = 0
 
-    def _run(cap: int) -> None:
+    def _is_ht(c: Dict[str, Any]) -> bool:
+        return (c.get("market_type") or "") in HT_MARKETS
+
+    def _run(cap: int, enforce_ht_cap: bool) -> None:
+        nonlocal ht_count
         for c in candidates:
             if len(picked) >= target:
                 return
             fid = c["match_id"]
             if seen[fid] >= cap:
                 continue
+            if enforce_ht_cap and _is_ht(c) and ht_count >= ht_cap:
+                continue
             picked.append(c)
             seen[fid] += 1
+            if _is_ht(c):
+                ht_count += 1
 
     # Reset before each cap-run to avoid double-adding.
-    _run(MAX_PER_FIXTURE_TIGHT)
+    _run(MAX_PER_FIXTURE_TIGHT, enforce_ht_cap=True)
     if len(picked) < target:
         # Fill remaining slots by allowing a 2nd pick from the strongest
         # remaining fixtures — but only markets not already selected.
@@ -677,6 +735,25 @@ def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, 
                 continue
             key = (fid, c["market_type"], c["prediction"])
             if key in already_ids:
+                continue
+            if _is_ht(c) and ht_count >= ht_cap:
+                continue
+            picked.append(c)
+            seen[fid] += 1
+            if _is_ht(c):
+                ht_count += 1
+    # Last resort — if we still have slots left, relax the HT cap.
+    # This should almost never fire when the pool is healthy.
+    if len(picked) < target:
+        already_keys = {(p["match_id"], p["market_type"], p["prediction"]) for p in picked}
+        for c in candidates:
+            if len(picked) >= target:
+                break
+            fid = c["match_id"]
+            if seen[fid] >= MAX_PER_FIXTURE_RELAXED:
+                continue
+            key = (fid, c["market_type"], c["prediction"])
+            if key in already_keys:
                 continue
             picked.append(c)
             seen[fid] += 1
@@ -741,7 +818,7 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "count": len(picks),
         "cap": TARGET_PICKS,
-        "criteria_version": "iter64-v2",
+        "criteria_version": "iter72-ht-hardening",
         "profile_count": len(profiles),
         "corpus_total": _PROFILE_CACHE.get("corpus_total", 0),
         "history_window": "all-time",
@@ -749,5 +826,7 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,
         "tier_counts": {t: sum(1 for c in picks if c["tier"] == t) for t in ("A", "B", "C", "D")},
+        "ht_picks": sum(1 for c in picks if (c.get("market_type") or "") in HT_MARKETS),
+        "ht_cap": max(1, int(math.floor(TARGET_PICKS * HT_MAX_SHARE_OF_TARGET))),
         "picks": picks,
     }

@@ -226,7 +226,13 @@ def _payload_from_markets(markets):
 
 
 def test_selector_hits_exactly_20_via_graceful_degradation():
-    """A schedule with 30 varied fixtures must yield exactly 20 picks."""
+    """A schedule with 30 varied fixtures must yield exactly 20 picks.
+
+    Iter 72 — Test uses Double Chance (non-HT market) so the new HT
+    hardening floors (n≥25, acc≥82%, r20≥80%) don't apply.  The intent
+    of this test remains: given a healthy 30-market pool, the selector
+    must always return exactly 20.
+    """
     # Reset cache so the FakeDB drives the profiles.
     te._PROFILE_CACHE.update({"stamp": 0.0, "data": None, "baselines": None})
 
@@ -234,13 +240,13 @@ def test_selector_hits_exactly_20_via_graceful_degradation():
     markets = []
     for i in range(30):
         league_id = 1000 + i
-        # Every profile: 24 wins / 30 tries = 80% for HT BTTS "No"
+        # Every profile: 24 wins / 30 tries = 80% for Double Chance
         for outcome in [True] * 24 + [False] * 6:
-            results_docs.append(_mk_result_doc(league_id, "HT BTTS", "No", outcome,
+            results_docs.append(_mk_result_doc(league_id, "Double Chance", "Home Win or Draw", outcome,
                                                 ts=f"2026-09-01T{(i%23):02d}:00:00+00:00"))
         # Today's market — varying confidence
         conf = 92 if i < 5 else 85 if i < 15 else 78
-        markets.append(_mk_market(i, league_id, "HT BTTS", "No", conf, "Low"))
+        markets.append(_mk_market(i, league_id, "Double Chance", "Home Win or Draw", conf, "Low"))
 
     payload = _payload_from_markets(markets)
     db = FakeDB(results_docs)
@@ -259,8 +265,8 @@ def test_selector_returns_available_when_pool_smaller():
     markets = []
     for i in range(8):
         for outcome in [True] * 25 + [False] * 5:
-            results_docs.append(_mk_result_doc(2000 + i, "HT BTTS", "No", outcome))
-        markets.append(_mk_market(i, 2000 + i, "HT BTTS", "No", 88, "Low"))
+            results_docs.append(_mk_result_doc(2000 + i, "Double Chance", "Home Win or Draw", outcome))
+        markets.append(_mk_market(i, 2000 + i, "Double Chance", "Home Win or Draw", 88, "Low"))
     payload = _payload_from_markets(markets)
     db = FakeDB(results_docs)
     result = asyncio.run(te.select_top20_elite(db, payload))
@@ -273,9 +279,9 @@ def test_high_risk_never_selected():
     markets = []
     for i in range(25):
         for outcome in [True] * 25 + [False] * 5:
-            results_docs.append(_mk_result_doc(3000 + i, "HT BTTS", "No", outcome))
+            results_docs.append(_mk_result_doc(3000 + i, "Double Chance", "Home Win or Draw", outcome))
         # ALL markets today are High risk
-        markets.append(_mk_market(i, 3000 + i, "HT BTTS", "No", 92, "High"))
+        markets.append(_mk_market(i, 3000 + i, "Double Chance", "Home Win or Draw", 92, "High"))
     payload = _payload_from_markets(markets)
     db = FakeDB(results_docs)
     result = asyncio.run(te.select_top20_elite(db, payload))

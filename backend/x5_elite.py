@@ -142,7 +142,7 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         "target_product": TARGET_PARLAY_ODDS,
         "product": round(product, 3),
         "hit_target": hit_target,
-        "criteria_version": "iter69-x5-elite",
+        "criteria_version": "iter72-x5-ht-hardening",
         "profile_count": len(profiles),
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,
