@@ -2,7 +2,7 @@
 Accuracy routes — wraps accuracy_tracker functions.
 """
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 from accuracy_tracker import (
@@ -114,6 +114,7 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
         min_samples: int = 5,
         limit: int = 500,
         include_hidden: bool = False,
+        include_baseline: bool = False,
     ):
         """Per-league accuracy over the last `days` settled days.
 
@@ -121,29 +122,29 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
         the "All time" tab so operators can compare a league's genuine
         long-run performance rather than an arbitrary 180-day slice.
 
-        Aggregates `prediction_results.results[]` by `league_name`, filters
-        to leagues with `>= min_samples` graded markets, and returns:
-          - `total`, `correct`, `accuracy_pct`
-          - `by_market`: { market_type: { total, correct, accuracy_pct } }
-          - `country` (from the first row)
-          - `last_settled_at`
-
-        Sorted by `accuracy_pct DESC` so the strongest leagues lead.
-
-        Iter 145bk — Admin can blacklist leagues via
-        `POST /api/admin/accuracy/league/hide`.  Hidden leagues are
-        filtered out by default; pass `include_hidden=true` to surface
-        them (admin UI uses this to render the "Hidden leagues" panel).
+        Iter 68 — By default, only rows from NDAKUBET's own live
+        predictions are aggregated.  Rows created by the historical
+        seasons backfill (`origin == "historical_backfill"`) represent
+        market base rates (how often each outcome happens regardless of
+        any predictor) and would DISTORT the by-league display average.
+        Pass `include_baseline=true` to fold them in — the Top 20 Elite
+        selector always uses the full corpus internally.
         """
         from datetime import datetime, timezone, timedelta
         # Iter 67 — allow days=0 to mean "all-time" (no cutoff).
+        base_filter: Dict[str, Any] = {}
+        if not include_baseline:
+            base_filter["origin"] = {"$ne": "historical_backfill"}
+
         if days == 0:
-            match_stage = {"$match": {"results": {"$exists": True, "$ne": []}}}
+            base_filter["results"] = {"$exists": True, "$ne": []}
+            match_stage = {"$match": base_filter}
         else:
             if days < 1 or days > 3650:
                 raise HTTPException(status_code=400, detail="days must be 0 (all-time), or 1..3650")
             cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-            match_stage = {"$match": {"settled_at": {"$gte": cutoff}}}
+            base_filter["settled_at"] = {"$gte": cutoff}
+            match_stage = {"$match": base_filter}
 
         # Iter 145bk — Pull hidden-league set once per request.
         hidden_cfg = await db.system_config.find_one(

@@ -6886,6 +6886,69 @@ async def admin_injuries_backfill(
     )
 
 
+# ─── Iter 68 — Historical seasons backfill ────────────────────────────────
+class HistoricalBackfillReq(BaseModel):
+    league_ids: List[int] = []
+    seasons: List[int] = []
+    top_leagues_only: bool = False  # convenience: use a curated 25-league seed
+
+
+# Curated seed used when top_leagues_only=True — a mix of the world's best-known
+# domestic leagues.  These are the leagues where users care about historical
+# accuracy the most.  Anyone can pass their own league_ids to override.
+_CURATED_TOP_LEAGUES = [
+    39, 40, 41, 42, 43,      # England: PL, Championship, League 1, League 2, National
+    140, 141,                 # Spain: La Liga, Segunda
+    135, 136, 138,            # Italy: Serie A, Serie B, Serie C
+    78, 79, 80,               # Germany: Bundesliga, 2.Bundesliga, 3.Liga
+    61, 62,                   # France: Ligue 1, Ligue 2
+    88, 89,                   # Netherlands: Eredivisie, Eerste Divisie
+    94,                       # Portugal: Primeira Liga
+    203, 204,                 # Turkey: Süper Lig, 1. Lig
+    71, 72,                   # Brazil: Serie A, Serie B
+    128,                      # Argentina Primera División
+    253, 254,                 # USA: MLS, USL Championship
+    2, 3,                     # UEFA: Champions League, Europa League
+]
+
+
+@app.post("/api/admin/historical/backfill")
+async def admin_historical_backfill(
+    req: HistoricalBackfillReq,
+    admin=Depends(build_admin_dep(db)),
+):
+    """Kick off the (league, season) historical fixture backfill.
+
+    Body examples:
+        { "league_ids": [135, 136], "seasons": [2024, 2023] }
+        { "top_leagues_only": true, "seasons": [2024, 2023] }
+    """
+    from historical_seasons_backfill import run_backfill, get_status
+    from background_jobs import launch_background_job
+
+    league_ids = req.league_ids or (_CURATED_TOP_LEAGUES if req.top_leagues_only else [])
+    seasons = req.seasons or [datetime.now(timezone.utc).year - 1]
+    if not league_ids:
+        raise HTTPException(status_code=400, detail="Provide league_ids OR set top_leagues_only=true")
+    pairs = [(lg, s) for lg in league_ids for s in seasons]
+
+    async def _run():
+        return await run_backfill(db, pairs)
+
+    return launch_background_job(
+        "historical-seasons-backfill", _run,
+        params={"pairs": len(pairs), "league_ids": league_ids, "seasons": seasons},
+    )
+
+
+@app.get("/api/admin/historical/backfill/status")
+async def admin_historical_backfill_status(admin=Depends(build_admin_dep(db))):
+    from historical_seasons_backfill import get_status
+    return get_status()
+
+
+
+
 @app.on_event("startup")
 async def startup_sync_fixtures():
     """Auto-sync fixtures on backend boot + every 6 hours.

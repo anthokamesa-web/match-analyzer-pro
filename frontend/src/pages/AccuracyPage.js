@@ -631,9 +631,14 @@ const AccuracyPage = () => {
               </table>
             </div>
           ) : byLeague ? (
-            <p className="text-muted-foreground text-sm text-center py-6">
-              No leagues with ≥{byLeagueMinSamples} settled markets {byLeagueDays === 0 ? "on record" : `in the last ${byLeagueDays} days`} yet.
-            </p>
+            <div className="text-center py-6 space-y-2" data-testid="accuracy-by-league-empty">
+              <p className="text-muted-foreground text-sm">
+                No leagues with ≥{byLeagueMinSamples} settled markets {byLeagueDays === 0 ? "on record" : `in the last ${byLeagueDays} days`} yet.
+              </p>
+              <p className="text-xs text-muted-foreground/70 max-w-xl mx-auto">
+                <strong>Note:</strong> Rows here reflect our own live predictions only. NDAKUBET started grading picks on <strong>2026-06-19</strong>, so competitions with few fixtures since then will appear thin. The Top 20 Elite selector separately uses a much larger historical-base-rate corpus for its market intelligence.
+              </p>
+            </div>
           ) : (
             <p className="text-muted-foreground text-sm text-center py-6">Loading league accuracy…</p>
           )}
