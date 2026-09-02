@@ -275,11 +275,11 @@ async def run_backfill(db, pairs: List[Tuple[int, int]]) -> Dict[str, Any]:
             # Rate-limit courtesy — ~10 rps.
             await asyncio.sleep(0.1)
 
-    # Purge the elite in-memory profile cache so the next request re-aggregates.
+    # Purge the persisted profile cache so ALL pods rebuild profiles
+    # (and pick up the freshly-backfilled fixtures) on the next request.
     try:
-        from top20_elite import _PROFILE_CACHE
-        _PROFILE_CACHE["data"] = None
-        _PROFILE_CACHE["stamp"] = 0.0
+        from top20_elite import invalidate_persisted_profiles
+        await invalidate_persisted_profiles(db)
     except Exception:  # noqa: BLE001
         pass
 

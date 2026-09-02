@@ -6956,19 +6956,22 @@ async def admin_historical_backfill_status(admin=Depends(build_admin_dep(db))):
 
 @app.post("/api/admin/historical/backfill/flush-cache")
 async def admin_historical_backfill_flush_cache(admin=Depends(build_admin_dep(db))):
-    """Force every pod to re-aggregate market profiles on the next Elite
-    request.  Idempotent — safe to call after every backfill run.
+    """Iter 71 — Force a full rebuild of the (league × market × prediction)
+    profile bundle on the next Elite request.
 
-    Iter 70b — After the full-history backfill lands on Mongo, per-pod
-    in-memory `_PROFILE_CACHE` still holds stale n= counts until the
-    30-min TTL expires.  This endpoint flushes THIS pod's cache; because
-    prod is load-balanced across multiple pods you may need to call it
-    a few times (each hits a different pod) or wait ≤ 30 min for the
-    natural TTL to clear the rest.
+    Drops both:
+      • The Mongo-persisted `elite_market_profiles_cache` doc (shared by
+        every pod).
+      • The current pod's in-process cache.
+
+    Because prod is load-balanced, other pods still hold their in-proc
+    copy until it naturally refreshes (default `_MEM_REFRESH_SECONDS = 5min`).
+    That refresh reads from Mongo — which is now empty — so the first pod
+    to hit the endpoint rebuilds and repopulates the shared doc.
     """
-    from top20_elite import flush_profile_cache
-    flush_profile_cache()
-    return {"flushed": True, "hint": "prod is load-balanced — call a few times to hit every pod"}
+    from top20_elite import invalidate_persisted_profiles
+    await invalidate_persisted_profiles(db)
+    return {"flushed": True, "hint": "shared Mongo cache dropped; pods refresh their 5-min in-proc mirror on next call"}
 
 
 

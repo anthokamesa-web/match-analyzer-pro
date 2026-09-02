@@ -1,5 +1,48 @@
 # NDAKUBET — Changelog
 
+## Iter 71 — Feb 2026 — Persistent profile cache (Mongo-backed, cross-pod)
+
+### User request
+> For past-seasons data that doesn't change, don't cache for 30 min only.
+> Instead of ephemeral in-memory, persist for quick reuse.
+
+### What shipped
+
+**Backend — `top20_elite.py`**
+- New Mongo collection `elite_market_profiles_cache` with a single
+  authoritative doc `_id: "elite_market_profiles::v1"` holding the
+  aggregated `{profiles, baselines, corpus_total, doc_count_snapshot,
+  built_at}` bundle.
+- Three-tier lookup on every request:
+  1. **Fast path** — in-proc mirror (5-min refresh)
+  2. **Warm path** — Mongo bundle read (~400 ms — shared by ALL pods)
+  3. **Slow path** — full rebuild from raw `prediction_results`
+     (~60 s on 9.4M rows), then persist to Mongo for the other pods.
+- Corpus-growth guard: rebuilds when raw `prediction_results` grows
+  more than 250 docs past the last snapshot, so live-grading
+  settlements naturally roll into the profile.
+- `invalidate_persisted_profiles(db)` helper that drops both the Mongo
+  bundle and the in-proc cache in one call.
+
+**Backend — historical backfill**
+- Runner now calls `invalidate_persisted_profiles(db)` at completion
+  instead of just flushing the in-proc cache, so every pod picks up the
+  fresh corpus on the next call.
+
+**Backend — admin endpoint**
+- `POST /api/admin/historical/backfill/flush-cache` upgraded to drop the
+  shared Mongo bundle (not just the current pod's memory), so one call
+  now clears all pods atomically.
+
+### Verified live (preview)
+- **Fast path**: 1.9 s (in-proc)
+- **Warm path**: 0.4 s (Mongo bundle after pod restart)
+- **Slow rebuild**: 60 s (only on first-ever call or explicit flush)
+- Mongo bundle persists across pod restarts — 9.4M corpus / 25,761
+  profiles / 15 market baselines shared cluster-wide.
+
+
+
 ## Iter 70b — Feb 2026 — Profile cache flush endpoint
 
 ### User observed

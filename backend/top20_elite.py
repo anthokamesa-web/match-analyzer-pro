@@ -42,6 +42,7 @@ import math
 import statistics
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -119,16 +120,124 @@ def flush_profile_cache() -> None:
 # ────────────────────────────────────────────────────────────────────────────
 # 1. Historical profile aggregation
 # ────────────────────────────────────────────────────────────────────────────
+# Iter 71 — Profiles are persisted to Mongo (`elite_market_profiles_cache`)
+# so every pod shares one canonical aggregated copy.  Historical data is
+# append-only (past-season outcomes never change), so we only recompute
+# when the raw corpus grows past a threshold (e.g. after live grading
+# adds fixtures, or after a backfill run explicitly invalidates).  The
+# in-process cache above sticks around only to save a Mongo round-trip
+# on hot paths — it's refreshed against the Mongo doc every
+# `_MEM_REFRESH_SECONDS`.
+_CACHE_DOC_ID = "elite_market_profiles::v1"
+_MEM_REFRESH_SECONDS = 5 * 60          # 5-min in-proc mirror of the Mongo doc
+_STALE_ROW_DELTA = 250                 # rebuild if raw corpus grew > 250 new rows
+
+
 def _norm_pred(pred: Any) -> str:
     return "" if not pred else str(pred).strip().lower()
 
 
-async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -> Dict[Tuple[int, str, str], Dict[str, Any]]:
-    """Aggregate `prediction_results` into per (league, market, prediction) profiles."""
+async def _load_persisted_profiles(db) -> Optional[Dict[str, Any]]:
+    """Return the last-built profile bundle from Mongo, or None."""
+    try:
+        doc = await db.elite_market_profiles_cache.find_one({"_id": _CACHE_DOC_ID})
+        if not doc:
+            return None
+        return doc
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[top20-elite] failed to read persisted profiles: %s", e)
+        return None
+
+
+async def _persist_profiles(db, profiles: Dict[Any, Any], baselines: Dict[str, float],
+                             corpus_total: int) -> None:
+    """Write the aggregated profiles to Mongo so all pods can share them."""
+    try:
+        # Mongo can't use tuple keys — serialise to `lg||market||pred`.
+        serialised = {"::".join(str(x) for x in k): v for k, v in profiles.items()}
+        await db.elite_market_profiles_cache.update_one(
+            {"_id": _CACHE_DOC_ID},
+            {"$set": {
+                "built_at": datetime.now(timezone.utc).isoformat() if False else time.time(),
+                "corpus_total": corpus_total,
+                "profile_count": len(profiles),
+                "profiles": serialised,
+                "baselines": baselines,
+            }},
+            upsert=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[top20-elite] failed to persist profiles: %s", e)
+
+
+def _deserialise_profiles(serialised: Dict[str, Any]) -> Dict[Tuple[int, str, str], Dict[str, Any]]:
+    out: Dict[Tuple[int, str, str], Dict[str, Any]] = {}
+    for k, v in (serialised or {}).items():
+        parts = k.split("::")
+        if len(parts) < 3:
+            continue
+        try:
+            key = (int(parts[0]), parts[1], "::".join(parts[2:]))
+        except ValueError:
+            continue
+        out[key] = v
+    return out
+
+
+async def invalidate_persisted_profiles(db) -> None:
+    """Drop the Mongo-persisted profile bundle AND the in-proc cache.
+
+    Called after a historical backfill run so the next request rebuilds
+    from the enlarged corpus.  Live-grading settler can call this too
+    when new fixtures settle, though we generally let corpus-growth
+    detection handle that automatically.
+    """
+    try:
+        await db.elite_market_profiles_cache.delete_one({"_id": _CACHE_DOC_ID})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[top20-elite] invalidate failed: %s", e)
+    flush_profile_cache()
+
+
+async def compute_market_profiles(db, ttl_seconds: int = _MEM_REFRESH_SECONDS) -> Dict[Tuple[int, str, str], Dict[str, Any]]:
+    """Return the (league × market × prediction) profile bundle.
+
+    Fast path — in-proc cache hits (typical after warm-up).
+    Warm path — read the Mongo-persisted bundle (~50 ms, all pods share it).
+    Slow path — recompute from raw `prediction_results` (~5-20 s), then
+    persist to Mongo so other pods can skip the slow path.
+    """
     now = time.time()
+    # 1. In-proc cache still fresh?
     if _PROFILE_CACHE["data"] is not None and (now - _PROFILE_CACHE["stamp"]) < ttl_seconds:
         return _PROFILE_CACHE["data"]
 
+    # 2. Try the Mongo-persisted bundle first — every pod shares it.
+    persisted = await _load_persisted_profiles(db)
+    if persisted:
+        # Corpus-growth guard: if raw prediction_results has ballooned
+        # past `_STALE_ROW_DELTA` rows since the bundle was built, force
+        # a rebuild so live-graded settlements make it in.
+        try:
+            live_total = await db.prediction_results.estimated_document_count()
+            # We stored corpus_total = SUM of results.n across profiles, not
+            # doc count.  So we compare against `built_at` freshness AND a
+            # small delta window (persisted_docs ≥ live_total - delta).
+            fresh_enough = True
+            persisted_docs = persisted.get("doc_count_snapshot") or 0
+            if persisted_docs and (live_total - persisted_docs) > _STALE_ROW_DELTA:
+                fresh_enough = False
+            if fresh_enough:
+                profiles = _deserialise_profiles(persisted.get("profiles") or {})
+                _PROFILE_CACHE["data"] = profiles
+                _PROFILE_CACHE["baselines"] = persisted.get("baselines") or {}
+                _PROFILE_CACHE["corpus_total"] = persisted.get("corpus_total") or 0
+                _PROFILE_CACHE["stamp"] = now
+                return profiles
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[top20-elite] freshness check failed, will rebuild: %s", e)
+
+    # 3. Slow path — recompute from raw prediction_results.
     profiles: Dict[Tuple[int, str, str], Dict[str, Any]] = defaultdict(lambda: {
         "wins": 0, "n": 0,
         "recent_20_wins": 0, "recent_20_n": 0,
@@ -174,7 +283,6 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
                     p["recent_10_wins"] += 1
             p["_seen"] += 1
 
-    # Finalise per-profile ratios + shrunk accuracy.
     for _key, p in profiles.items():
         n = p["n"]
         p["accuracy"] = (p["wins"] / n) if n else 0.0
@@ -185,7 +293,6 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
             (p["wins"] + SHRINKAGE_PRIOR_RATE * SHRINKAGE_PRIOR_STRENGTH)
             / (n + SHRINKAGE_PRIOR_STRENGTH)
         )
-        # Consistency: how far recent windows drift from long-term.  Lower is better.
         drifts = []
         for r in (p["recent_30_acc"], p["recent_20_acc"], p["recent_10_acc"]):
             if r is not None:
@@ -194,24 +301,45 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
         p["consistency_score"] = max(0.0, 1.0 - min(1.0, p["volatility"] * 3.0))
         p.pop("_seen", None)
 
-    # Per-market_type baselines so we can compare across markets fairly.
     baselines: Dict[str, float] = {}
-    per_mt = defaultdict(lambda: [0, 0])  # [wins, n]
+    per_mt = defaultdict(lambda: [0, 0])
     for (_lg, mt, _pr), p in profiles.items():
         per_mt[mt][0] += p["wins"]
         per_mt[mt][1] += p["n"]
     for mt, (w, n) in per_mt.items():
         baselines[mt] = (w / n) if n else 0.5
 
+    profiles_dict = dict(profiles)
+    corpus_total = sum(p["n"] for p in profiles_dict.values())
+
     _PROFILE_CACHE["stamp"] = now
-    _PROFILE_CACHE["data"] = dict(profiles)
+    _PROFILE_CACHE["data"] = profiles_dict
     _PROFILE_CACHE["baselines"] = baselines
-    _PROFILE_CACHE["corpus_total"] = sum(p["n"] for p in profiles.values())
+    _PROFILE_CACHE["corpus_total"] = corpus_total
+
+    # Persist for the other pods — they'll pick it up next call.
+    try:
+        doc_count_snapshot = await db.prediction_results.estimated_document_count()
+        await db.elite_market_profiles_cache.update_one(
+            {"_id": _CACHE_DOC_ID},
+            {"$set": {
+                "built_at": now,
+                "corpus_total": corpus_total,
+                "profile_count": len(profiles_dict),
+                "doc_count_snapshot": doc_count_snapshot,
+                "profiles": {"::".join(str(x) for x in k): v for k, v in profiles_dict.items()},
+                "baselines": baselines,
+            }},
+            upsert=True,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[top20-elite] failed to persist profiles: %s", e)
+
     logger.info(
-        "[top20-elite v2] profiles built: %d combos over %d results, %d market baselines",
-        len(profiles), sum(p["n"] for p in profiles.values()), len(baselines),
+        "[top20-elite v3] profiles rebuilt: %d combos over %d results, %d market baselines",
+        len(profiles_dict), corpus_total, len(baselines),
     )
-    return _PROFILE_CACHE["data"]
+    return profiles_dict
 
 
 def _baselines() -> Dict[str, float]:
