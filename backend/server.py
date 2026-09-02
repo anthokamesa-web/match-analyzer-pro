@@ -6954,6 +6954,23 @@ async def admin_historical_backfill_status(admin=Depends(build_admin_dep(db))):
     return get_status()
 
 
+@app.post("/api/admin/historical/backfill/flush-cache")
+async def admin_historical_backfill_flush_cache(admin=Depends(build_admin_dep(db))):
+    """Force every pod to re-aggregate market profiles on the next Elite
+    request.  Idempotent — safe to call after every backfill run.
+
+    Iter 70b — After the full-history backfill lands on Mongo, per-pod
+    in-memory `_PROFILE_CACHE` still holds stale n= counts until the
+    30-min TTL expires.  This endpoint flushes THIS pod's cache; because
+    prod is load-balanced across multiple pods you may need to call it
+    a few times (each hits a different pod) or wait ≤ 30 min for the
+    natural TTL to clear the rest.
+    """
+    from top20_elite import flush_profile_cache
+    flush_profile_cache()
+    return {"flushed": True, "hint": "prod is load-balanced — call a few times to hit every pod"}
+
+
 
 
 @app.on_event("startup")

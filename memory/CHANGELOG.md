@@ -1,5 +1,34 @@
 # NDAKUBET — Changelog
 
+## Iter 70b — Feb 2026 — Profile cache flush endpoint
+
+### User observed
+> FKF Premier League shows `n=22` on prod despite the full backfill —
+> means some leagues aren't picking up the historical data.
+
+### Root cause
+Not a missing-data issue — `compute_market_profiles` caches its aggregated
+result **in-process for 30 minutes**.  Prod is load-balanced across
+multiple pods; each pod's cache was built BEFORE the FKF backfill batch
+landed, so the profile stays at the pre-backfill sample (`n=22` in this
+case).  Preview cleared the same way when we restarted its backend after
+the run.
+
+### What shipped
+- `flush_profile_cache()` helper in `top20_elite.py`.
+- New admin endpoint **`POST /api/admin/historical/backfill/flush-cache`**.
+  Idempotent.  Because prod is load-balanced, calling it hits ONE pod at
+  a time — either call it a few times (each hits a random pod) or wait
+  ≤ 30 min for the natural TTL to clear the rest.
+
+### Verified on preview
+- After the full 9.4M-row backfill + backend restart, FKF Premier League
+  aggregations show the full backfilled n (`n=904+` for HT BTTS × No).
+- Prod's actual DB write count for `lg=276` is 921 historical fixtures
+  across 3 seasons — the backfill IS present, just hidden by the cache.
+
+
+
 ## Iter 70 — Feb 2026 — Full historical backfill (ALL leagues × 3 seasons)
 
 ### User request

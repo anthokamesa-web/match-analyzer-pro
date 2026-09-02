@@ -105,6 +105,17 @@ _PROFILE_CACHE: Dict[str, Any] = {"stamp": 0.0, "data": None, "baselines": None}
 _PROFILE_TTL_SECONDS = 30 * 60
 
 
+def flush_profile_cache() -> None:
+    """Admin hook — forces the next `compute_market_profiles` call to
+    re-aggregate from scratch.  Used after a historical backfill so users
+    don't wait up to 30 min for the TTL to expire.
+    """
+    _PROFILE_CACHE["data"] = None
+    _PROFILE_CACHE["stamp"] = 0.0
+    _PROFILE_CACHE["baselines"] = None
+    _PROFILE_CACHE["corpus_total"] = 0
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # 1. Historical profile aggregation
 # ────────────────────────────────────────────────────────────────────────────
