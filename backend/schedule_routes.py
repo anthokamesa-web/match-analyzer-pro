@@ -1394,6 +1394,30 @@ def build_schedule_router(
         from top20_elite import select_top20_elite
         return await select_top20_elite(db, payload_dict)
 
+    # Iter 69 — x5 Elite selector.  Same Elite scoring engine restricted
+    # to Double Chance + HT BTTS + HT O/U 0.5, targeting a cumulative
+    # implied-odds product ≥ 5.0x.
+    @router.get("/schedule/x5-elite")
+    async def schedule_x5_elite(
+        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        engine: str = Query("standard", regex="^(standard|gold)$"),
+    ):
+        try:
+            payload = await get_day_schedule(db, date, engine=engine)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("[/api/schedule/x5-elite] %s failed: %s", date, exc)
+            raise HTTPException(status_code=503, detail="x5 Elite selection unavailable — retry in a moment.")
+
+        if hasattr(payload, "model_dump"):
+            payload_dict = payload.model_dump()
+        else:
+            payload_dict = payload
+
+        from x5_elite import select_x5_elite
+        return await select_x5_elite(db, payload_dict)
+
     # Iter 145l — SSE live-tick stream.  Pushes a compact live-only
     # delta payload every 15s so the SchedulePage can update score +
     # minute + outcome stripes without re-fetching the full

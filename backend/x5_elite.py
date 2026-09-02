@@ -1,0 +1,151 @@
+"""
+Iter 69 — x5 Odds Elite selector.
+
+Same historical-market-driven Elite engine used by Top 20 Elite, but
+restricted to the 3 Double Chance / Halftime markets that power the
+existing x5 accumulator (Double Chance, HT BTTS, HT O/U 0.5) and
+targeted at a cumulative implied-odds product ≥ 5.0x rather than a
+fixed pick count.
+
+Design
+──────
+- Reuses `top20_elite.compute_market_profiles(db)` for the (league ×
+  market × prediction) historical strength store.
+- Reuses `top20_elite._composite_score(...)` and `_penalties(...)` so the
+  quality scoring, tier bands, red-flag detection and shrinkage logic
+  are identical to the Top 20 Elite selector.
+- Applies the same progressive-relaxation ladder (A-preferred →
+  B-strong → C-acceptable → D-fallback-1/2/3) so we always fill enough
+  legs to reach the 5.0x product when the schedule permits.
+- 1 leg per fixture, ranked by quality_score DESC.  Stops accumulating
+  the moment `product ≥ TARGET_PARLAY_ODDS`.
+- Never selects High risk.  Never returns a leg that fails the
+  Elite hard floors (75% acc / 72% shrunk / 70% recent-10).
+
+Public API
+──────────
+    await select_x5_elite(db, day_payload) -> Dict
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from typing import Any, Dict, List, Optional
+
+from top20_elite import (
+    compute_market_profiles,
+    _assign_tier,
+    _baselines,
+    _build_candidates,
+    _norm_pred,
+    _penalties,
+    _composite_score,
+    _flatten_day,
+    ASYMMETRIC_DOWNSIDE_MARKETS,
+    MIN_SAMPLE_ACCEPTABLE,
+    MIN_SAMPLE_LAST_RESORT,
+    MIN_SAMPLE_PREFERRED,
+    CONFIDENCE_HARD_FLOOR,
+)
+
+logger = logging.getLogger(__name__)
+
+# ── x5 constants ─────────────────────────────────────────────────────────
+X5_MARKETS = {"Double Chance", "HT BTTS", "HT O/U 0.5"}
+TARGET_PARLAY_ODDS = 5.0
+MAX_LEGS = 25
+
+
+def _implied_odds(confidence: float) -> float:
+    """Same simple mapping the existing x5 UI uses: `100 / confidence`.
+
+    A 95% confident leg is priced at 1.053; a 62% leg at 1.613.  The
+    parlay product is the cumulative implied return of every leg.
+    """
+    c = max(1.0, min(100.0, float(confidence or 0)))
+    return round(100.0 / c, 3)
+
+
+async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the x5-Elite accumulator (DC + HT markets, product ≥ 5.0x)."""
+    profiles = await compute_market_profiles(db)
+    # Filter today's markets to the x5 subset before feeding the
+    # candidate builder so we don't pay to score irrelevant markets.
+    markets = [m for m in _flatten_day(day_payload) if m.get("market_type") in X5_MARKETS]
+
+    # Progressive relaxation ladder — same 6 stages as Top 20 Elite.
+    # Every stage still respects the hard floors baked into
+    # `_build_candidates`, so we never accept a sub-75% profile.
+    stages = [
+        ("A-preferred",   85, MIN_SAMPLE_PREFERRED,   False, True),
+        ("B-strong",      82, MIN_SAMPLE_PREFERRED,   False, True),
+        ("C-acceptable",  80, MIN_SAMPLE_ACCEPTABLE,  False, True),
+        ("D-fallback-1",  78, MIN_SAMPLE_ACCEPTABLE,  True,  True),
+        ("D-fallback-2",  76, MIN_SAMPLE_LAST_RESORT, True,  True),
+        ("D-fallback-3",  CONFIDENCE_HARD_FLOOR, 0,   True,  False),
+    ]
+
+    pool: List[Dict[str, Any]] = []
+    seen: set = set()
+    stage_counts: Dict[str, int] = {}
+    for name, conf, sample, medium, require_profile in stages:
+        for c in _build_candidates(markets, profiles, name, conf, sample, medium, require_profile):
+            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            pool.append(c)
+        stage_counts[name] = len(pool)
+        # For x5, we can stop widening as soon as we have plenty of DC/HT
+        # legs to hit 5x — but be generous (10x pool) so tier ordering
+        # can push cleaner picks up front.
+        if len(pool) >= 30:
+            break
+
+    pool.sort(key=lambda c: (-c["quality_score"], -float(c.get("confidence") or 0)))
+
+    # Accumulate 1 leg per fixture until product >= TARGET_PARLAY_ODDS.
+    used_fixtures: Dict[Any, int] = defaultdict(int)
+    legs: List[Dict[str, Any]] = []
+    product = 1.0
+    for c in pool:
+        if len(legs) >= MAX_LEGS:
+            break
+        if used_fixtures[c["match_id"]] >= 1:
+            continue
+        odds = _implied_odds(c["confidence"])
+        legs.append({**c, "implied_odds": odds})
+        used_fixtures[c["match_id"]] += 1
+        product *= odds
+        if product >= TARGET_PARLAY_ODDS:
+            break
+
+    # Human-readable rationale line per leg (identical style to
+    # Top 20 Elite so the two tabs read as siblings).
+    for c in legs:
+        recent = c.get("recent_20_accuracy") or c.get("recent_10_accuracy") or c.get("recent_30_accuracy")
+        parts = [f"Tier {c['tier']}"]
+        if c.get("historical_accuracy") is not None:
+            parts.append(f"{c['historical_accuracy']:.0f}% historical (n={c['sample_size']})")
+        else:
+            parts.append("no historical profile yet")
+        if recent is not None:
+            parts.append(f"recent {recent:.0f}%")
+        parts.append(f"confidence {c['confidence']:.0f}%")
+        parts.append(f"odds {c['implied_odds']:.2f}")
+        c["elite_rationale"] = " · ".join(parts)
+
+    hit_target = product >= TARGET_PARLAY_ODDS
+    return {
+        "count": len(legs),
+        "target_product": TARGET_PARLAY_ODDS,
+        "product": round(product, 3),
+        "hit_target": hit_target,
+        "criteria_version": "iter69-x5-elite",
+        "profile_count": len(profiles),
+        "candidates_considered": len(pool),
+        "stage_progression": stage_counts,
+        "tier_counts": {t: sum(1 for l in legs if l["tier"] == t) for t in ("A", "B", "C", "D")},
+        "picks": legs,
+    }

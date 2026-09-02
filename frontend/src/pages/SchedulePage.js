@@ -27,7 +27,7 @@ import { countryToFlag } from "../lib/countryFlag";
 import ConfidenceTrendSparkline from "../components/ConfidenceTrendSparkline";
 import QuantumCompareBadge, { useQuantumComparison } from "../components/QuantumCompareBadge";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs";
-import { Top20PicksList, X5OddsBuilder, EasyWinsList, Top20EliteList } from "../components/ScheduleSubViews";
+import { Top20PicksList, X5OddsBuilder, EasyWinsList, Top20EliteList, X5EliteBuilder } from "../components/ScheduleSubViews";
 import { formatLiveMinute } from "../lib/liveMinute";
 
 const TODAY_LOCAL = () => {
@@ -448,6 +448,13 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
                 x5 Odds (DC + HT)
               </TabsTrigger>
               <TabsTrigger
+                value="x5elite"
+                className="data-[state=active]:bg-amber-500/20 data-[state=active]:text-amber-200 data-[state=active]:shadow-none"
+                data-testid="schedule-subtab-x5elite"
+              >
+                x5 Odds (DC + HT) <span className="ml-1 text-[10px] uppercase tracking-wide">(new)</span>
+              </TabsTrigger>
+              <TabsTrigger
                 value="easywin"
                 className="data-[state=active]:bg-emerald-500/15 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
                 data-testid="schedule-subtab-easywin"
@@ -483,6 +490,10 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
 
             <TabsContent value="x5" className="mt-0">
               <X5OddsBuilder data={data} date={date} onPickFixture={onPickFixture} />
+            </TabsContent>
+
+            <TabsContent value="x5elite" className="mt-0">
+              <X5EliteBuilder date={date} onPickFixture={onPickFixture} />
             </TabsContent>
 
             <TabsContent value="easywin" className="mt-0">

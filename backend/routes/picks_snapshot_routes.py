@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 PICKS_COL = "daily_picks_snapshots"
 
-SnapshotType = Literal["top20", "x5", "easywin", "top20elite"]
+SnapshotType = Literal["top20", "x5", "easywin", "top20elite", "x5elite"]
 
 
 # ── Pydantic ───────────────────────────────────────────────────────────

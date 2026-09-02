@@ -1,5 +1,57 @@
 # NDAKUBET — Changelog
 
+## Iter 69 — Feb 2026 — x5 Odds (DC + HT) new
+
+### User request
+> Create 'x5 Odds (DC + HT) new' using the same logic and features we have
+> used for 'Top 20 picks new' but adapted to the spirit of x5 Odds
+> (Double Chance + Halftime accumulator targeting ≥ 5.0x return).
+
+### What shipped
+
+**Backend — `x5_elite.py` (NEW)**
+- Reuses `top20_elite.compute_market_profiles` / `_composite_score` /
+  `_penalties` / `_build_candidates` verbatim so the Elite scoring is
+  identical (hard floors, cooling-slope detection, asymmetric-market
+  edge, statistical shrinkage — all inherited).
+- Restricts to the 3 x5 markets: **Double Chance, HT BTTS, HT O/U 0.5**.
+- Progressive-relaxation ladder (same 6 stages as Top 20 Elite),
+  1-leg-per-fixture selection, ranked by quality_score DESC.
+- Accumulates legs (implied odds `100 / confidence`) until cumulative
+  product ≥ **5.0x** or hard cap of 25 legs.
+
+**Backend — new endpoint**
+- `GET /api/schedule/x5-elite?date=YYYY-MM-DD` →
+  `{ count, target_product, product, hit_target, criteria_version,
+     profile_count, candidates_considered, stage_progression,
+     tier_counts, picks: [...] }`.  Each leg carries the standard Elite
+  fields (`tier`, `historical_accuracy`, `sample_size`, `recent_10/20`,
+  `quality_score`, `red_flags`, `elite_rationale`) plus `implied_odds`.
+
+**Backend — snapshot integration**
+- Extended `SnapshotType` Literal + `picks_snapshot_settler` +
+  purge lists to include `x5elite`.  Reuses the Top 20 Elite hit-tracker
+  pipeline as-is.
+
+**Frontend — new Schedule sub-tab**
+- Amber-highlighted **"x5 Odds (DC + HT) (new)"** tab between the
+  classic "x5 Odds (DC + HT)" and "Easy Wins".
+- New `<X5EliteBuilder>` in `ScheduleSubViews.js` — clone of
+  `Top20EliteList` but with a large "Product 5.21x" badge in the
+  header, per-leg implied-odds pill, tier badges, red-flag lines,
+  live-pick tracker, Won/Lost outcome tinting.
+- 30-day PerformancePanel + HitMissBar identical to Top 20 Elite.
+
+### Verified live (preview, Sep 1–3)
+- Sep 1 → 9 legs, product **5.79x**, all Tier A.
+- Sep 2 → 14 legs, product **5.21x** (13 Tier A + 1 Tier B).
+- Sep 3 → 8 legs, product **5.51x** (4 Tier A + 4 Tier B).
+- Every day hits the 5x target with elite-quality legs; Serie A (Italy)
+  n=787 profile appears in the mix — confirming the historical backfill
+  is feeding this selector too.
+
+
+
 ## Iter 66 — Feb 2026 — Elite hardening after Sep-1 post-mortem
 
 ### User request

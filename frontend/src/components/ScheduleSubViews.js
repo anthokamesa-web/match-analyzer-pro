@@ -1507,3 +1507,227 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
     </div>
   );
 };
+
+// =============================================================================
+// x5 Elite Builder (Iter 69) — Elite-scoring DC + HT accumulator ==============
+// =============================================================================
+// Same architecture as `Top20EliteList` (fetch → snapshot → merge outcomes) but
+// the backend selector restricts to Double Chance + HT BTTS + HT O/U 0.5 and
+// stops accumulating legs the moment cumulative implied odds >= 5.0x.
+
+export const X5EliteBuilder = ({ date, onPickFixture }) => {
+  const [payload, setPayload] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [outcomeMap, setOutcomeMap] = useState({});
+
+  const legsWithOutcomes = useMemo(() => {
+    const arr = payload?.picks || [];
+    if (!Object.keys(outcomeMap).length) return arr;
+    return arr.map((p) => {
+      const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+      const settled = outcomeMap[key];
+      return settled === undefined ? p : { ...p, outcome: settled };
+    });
+  }, [payload, outcomeMap]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setOutcomeMap({});
+
+    (async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/schedule/x5-elite?date=${date}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        if (cancelled) return;
+        setPayload(j);
+        snapshotPicks(date, "x5elite", j.picks || []);
+        try {
+          const snapRes = await fetch(`${API_URL}/api/picks/snapshot/x5elite/${date}?list_key=default`);
+          if (snapRes.ok && !cancelled) {
+            const snap = (await snapRes.json())?.snapshot;
+            if (snap?.picks?.length) {
+              const map = {};
+              for (const p of snap.picks) {
+                const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+                map[key] = p.outcome === true ? true : p.outcome === false ? false : null;
+              }
+              setOutcomeMap(map);
+            }
+          }
+        } catch { /* best-effort */ }
+      } catch (e) {
+        if (!cancelled) setError(e.message || "Failed to load");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [date]);
+
+  if (loading) {
+    return (
+      <div className="text-sm text-muted-foreground" data-testid="x5elite-loading">
+        Evaluating DC + HT markets against historical profiles…
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="text-sm text-rose-300" data-testid="x5elite-error">
+        x5 Elite unavailable ({error}) — retry in a moment.
+      </div>
+    );
+  }
+  const legs = legsWithOutcomes;
+  const tierCounts = payload?.tier_counts || {};
+  const product = payload?.product || 1;
+  const hitTarget = payload?.hit_target;
+  const target = payload?.target_product || 5;
+
+  return (
+    <div className="space-y-3" data-testid="x5elite-container">
+      <PerformancePanel type="x5elite" days={30} />
+
+      {/* Header */}
+      <Card className="border-amber-500/20 bg-amber-500/[0.03]">
+        <CardContent className="p-4 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <div className="flex items-center gap-2">
+            <Trophy className="w-5 h-5 text-amber-300" />
+            <div>
+              <div className="text-sm font-semibold text-amber-100">
+                {legs.length} elite leg{legs.length === 1 ? "" : "s"}
+                <span className="text-muted-foreground font-normal"> · DC + HT accumulator</span>
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                Same historical-market intelligence as Top 20 Elite, restricted to
+                Double Chance + HT BTTS + HT O/U 0.5, stopping the moment we clear {target}x implied return.
+              </div>
+              {payload?.corpus_total > 0 && (
+                <div className="text-[10px] text-muted-foreground/70 mt-0.5">
+                  Trained on <span className="font-semibold text-amber-200/70">{payload.corpus_total.toLocaleString()} all-time historical picks</span>.
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-col items-end gap-2">
+            <div className="flex items-center gap-3 text-right">
+              <div>
+                <div className="text-[10px] uppercase tracking-widest text-muted-foreground">Product</div>
+                <div className={["text-xl font-black tabular-nums", hitTarget ? "text-emerald-300" : "text-amber-300"].join(" ")} data-testid="x5elite-product">
+                  {product.toFixed(2)}x
+                </div>
+              </div>
+              <HitMissBar picks={legs} testid="x5elite-hitmiss" />
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+              <Badge className={TIER_STYLES.A}>Tier A · {tierCounts.A || 0}</Badge>
+              <Badge className={TIER_STYLES.B}>Tier B · {tierCounts.B || 0}</Badge>
+              <Badge className={TIER_STYLES.C}>Tier C · {tierCounts.C || 0}</Badge>
+              <Badge className={TIER_STYLES.D}>Tier D · {tierCounts.D || 0}</Badge>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {legs.length === 0 && (
+        <Card className="border-white/10">
+          <CardContent className="p-8 text-center text-sm text-muted-foreground" data-testid="x5elite-empty">
+            No DC / HT candidate cleared the elite criteria for {date}.
+            {" "}Considered {payload?.candidates_considered ?? 0} markets. Check back later or try tomorrow.
+          </CardContent>
+        </Card>
+      )}
+
+      {legs.map((p, i) => {
+        const flag = countryToFlag(p.league_country) || "🌍";
+        const oc = p.outcome;
+        const outcomeTone =
+          oc === true  ? "border-emerald-500/40 bg-emerald-500/[0.04]"
+          : oc === false ? "border-rose-500/40 bg-rose-500/[0.04]"
+          : "border-white/10";
+        const oc_pill =
+          oc === true  ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-bold uppercase tracking-wider" data-testid={`x5elite-outcome-${i}`}>Won</span>
+          : oc === false ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-200 font-bold uppercase tracking-wider" data-testid={`x5elite-outcome-${i}`}>Lost</span>
+          : null;
+        return (
+          <button
+            key={`${p.match_id}-${p.market_type}-${i}`}
+            type="button"
+            onClick={() => onPickFixture?.({ match_id: p.match_id, fixture_id: p.fixture_id }, p.league_id)}
+            data-testid={`x5elite-pick-${i}`}
+            className="w-full text-left group"
+          >
+            <Card className={["hover:border-amber-500/30 transition", outcomeTone].join(" ")}>
+              <CardContent className="p-4 space-y-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-muted-foreground w-6 tabular-nums">#{i + 1}</span>
+                  <Badge className={["text-[10px] uppercase tracking-wide font-bold border", TIER_STYLES[p.tier] || ""].join(" ")}>
+                    {TIER_LABELS[p.tier] || p.tier}
+                  </Badge>
+                  <span className="text-sm font-semibold text-white">
+                    {p.market_type} <span className="text-emerald-300">→ {p.prediction}</span>
+                  </span>
+                  <LivePickTracker
+                    fixtureId={p.fixture_id}
+                    matchId={p.match_id}
+                    marketType={p.market_type}
+                    prediction={p.prediction}
+                    testidPrefix="x5elite-live"
+                  />
+                  <span className="ml-auto flex items-center gap-2">
+                    {oc_pill}
+                    <Badge className={RISK_COLORS[p.risk_level] || ""}>{p.risk_level}</Badge>
+                    <Badge variant="outline" className="text-xs font-bold border-white/20">
+                      {Math.round(p.confidence)}%
+                    </Badge>
+                    <Badge variant="outline" className="text-xs font-bold border-amber-500/40 text-amber-200">
+                      {p.implied_odds}x
+                    </Badge>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-sm flex-wrap">
+                  <span className="text-base leading-none">{flag}</span>
+                  <span className="text-muted-foreground truncate">{p.league_name}</span>
+                  <span className="text-muted-foreground/50">·</span>
+                  <span className="text-white truncate font-medium">
+                    {p.home} <span className="text-muted-foreground">vs</span> {p.away}
+                  </span>
+                  {p.kickoff_iso && <span className="text-muted-foreground ml-auto">{fmtKickoff(p.kickoff_iso)}</span>}
+                </div>
+                <div className="flex items-center gap-3 text-[11px] flex-wrap pt-1 border-t border-white/[0.06]">
+                  <span className="text-amber-200/90">
+                    All-time <span className="font-bold">{p.historical_accuracy}%</span>
+                    <span className="text-muted-foreground/70"> · n={p.sample_size}</span>
+                  </span>
+                  {p.recent_20_accuracy != null && (
+                    <span className="text-violet-200/90">
+                      Recent 20 <span className="font-bold">{p.recent_20_accuracy}%</span>
+                    </span>
+                  )}
+                  {p.recent_10_accuracy != null && (
+                    <span className="text-sky-200/90">
+                      Recent 10 <span className="font-bold">{p.recent_10_accuracy}%</span>
+                    </span>
+                  )}
+                  <span className="ml-auto text-white/80 text-xs">
+                    Q-score <span className="font-bold">{p.quality_score}</span>
+                  </span>
+                </div>
+                {p.red_flags?.length > 0 && (
+                  <div className="text-[11px] text-amber-300/80">
+                    ⚠ {p.red_flags.join(" · ")}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
