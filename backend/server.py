@@ -6891,6 +6891,7 @@ class HistoricalBackfillReq(BaseModel):
     league_ids: List[int] = []
     seasons: List[int] = []
     top_leagues_only: bool = False  # convenience: use a curated 25-league seed
+    all_leagues: bool = False       # Iter 68c — every league in matches + prediction_results
 
 
 # Curated seed used when top_leagues_only=True — a mix of the world's best-known
@@ -6926,10 +6927,16 @@ async def admin_historical_backfill(
     from historical_seasons_backfill import run_backfill, get_status
     from background_jobs import launch_background_job
 
-    league_ids = req.league_ids or (_CURATED_TOP_LEAGUES if req.top_leagues_only else [])
+    if req.all_leagues:
+        # Union of every league we track in matches + prediction_results.
+        ids_matches = await db.matches.distinct("league.id")
+        ids_results = await db.prediction_results.distinct("league_id")
+        league_ids = sorted({int(x) for x in (ids_matches + ids_results) if isinstance(x, int)})
+    else:
+        league_ids = req.league_ids or (_CURATED_TOP_LEAGUES if req.top_leagues_only else [])
     seasons = req.seasons or [datetime.now(timezone.utc).year - 1]
     if not league_ids:
-        raise HTTPException(status_code=400, detail="Provide league_ids OR set top_leagues_only=true")
+        raise HTTPException(status_code=400, detail="Provide league_ids OR top_leagues_only OR all_leagues=true")
     pairs = [(lg, s) for lg in league_ids for s in seasons]
 
     async def _run():

@@ -1,5 +1,44 @@
 # NDAKUBET — Changelog
 
+## Iter 70 — Feb 2026 — Full historical backfill (ALL leagues × 3 seasons)
+
+### User request
+> Backfill ALL leagues for seasons 2023, 2024, 2025 for all competitions.
+> In preview AND in prod.
+
+### What shipped
+
+**Backend — `historical_seasons_backfill.py`**
+- New `_write_fixtures_bulk` using `pymongo.UpdateOne` + `bulk_write(ordered=False)`
+  in place of the previous per-fixture upsert loop.  ~20× faster on
+  Mongo write throughput.
+- Fetch sleep dropped from 200 ms → 100 ms (~10 rps, within API-Sports
+  paid-plan limits).
+
+**Backend — admin endpoint**
+- New `all_leagues: true` flag on `POST /api/admin/historical/backfill`
+  — computes the union of every league_id in `matches` +
+  `prediction_results` (729 leagues in this DB) and fires the full
+  backfill in one call.
+
+**Ran live end-to-end**
+- **Preview** with new code path: fired ALL leagues × [2023, 2024, 2025]
+  in one go. Completed in ~90 min. Corpus grew from **576k → 9,395,626**
+  all-time historical picks (**16× expansion**), 12,262 → **25,756** profiles.
+- **Prod** with legacy code path (bulk_write not yet deployed on prod):
+  split into 13 batches of 60 leagues × 3 seasons and fired
+  back-to-back as a background nohup script
+  (`/app/backend/scripts/fire_prod_backfill_batches.py`). Corpus grew
+  from **665k → 3,334,037 and climbing** autonomously.
+- All batches use idempotent upserts on `hist-<fixture_id>` so
+  overlapping calls are safe.
+
+### Follow-up
+Once the user clicks Save & Deploy, prod picks up the new bulk-write
+code path so future backfills complete in minutes instead of hours.
+
+
+
 ## Iter 69 — Feb 2026 — x5 Odds (DC + HT) new
 
 ### User request

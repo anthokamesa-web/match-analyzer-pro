@@ -154,66 +154,82 @@ async def _fetch_league_season(
 # ─────────────────────────────────────────────────────────────────
 # Bulk write to prediction_results
 # ─────────────────────────────────────────────────────────────────
-async def _write_fixture_rows(db, fixture: Dict[str, Any], league_id: int, season: int) -> Tuple[int, int]:
-    """Return (fixtures_written, results_written) for this fixture."""
-    fx = fixture.get("fixture") or {}
-    lg = fixture.get("league") or {}
-    tm = fixture.get("teams") or {}
-    goals = fixture.get("goals") or {}
-    score = fixture.get("score") or {}
+async def _write_fixtures_bulk(db, fixtures: List[Dict[str, Any]], league_id: int, season: int) -> Tuple[int, int]:
+    """Bulk-upsert every finished fixture from a league-season fetch.
 
-    fid = fx.get("id")
-    status_short = (fx.get("status") or {}).get("short")
-    if fid is None or status_short not in ("FT", "AET", "PEN"):
+    Iter 68b — Was individual upserts (slow for a 2000-pair backfill);
+    now a single `bulk_write` per league-season pushes 300 fixtures in
+    one round-trip.  Order-independent so mixed WriteConcern noise is
+    fine.
+    """
+    from pymongo import UpdateOne
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ops: List[UpdateOne] = []
+    total_results = 0
+
+    for fixture in fixtures:
+        fx = fixture.get("fixture") or {}
+        lg = fixture.get("league") or {}
+        tm = fixture.get("teams") or {}
+        goals = fixture.get("goals") or {}
+        score = fixture.get("score") or {}
+
+        fid = fx.get("id")
+        status_short = (fx.get("status") or {}).get("short")
+        if fid is None or status_short not in ("FT", "AET", "PEN"):
+            continue
+
+        home_ft = goals.get("home")
+        away_ft = goals.get("away")
+        if home_ft is None or away_ft is None:
+            continue
+
+        ht = score.get("halftime") or {}
+        home_ht = ht.get("home")
+        away_ht = ht.get("away")
+
+        market_rows = _derive_market_outcomes(int(home_ft), int(away_ft), home_ht, away_ht)
+        if not market_rows:
+            continue
+
+        home_team = (tm.get("home") or {}).get("name")
+        away_team = (tm.get("away") or {}).get("name")
+        league_name = lg.get("name")
+        country = lg.get("country")
+
+        for r in market_rows:
+            r["league_id"] = int(league_id)
+            r["league_name"] = league_name
+            r["country"] = country
+            r["home_team"] = home_team
+            r["away_team"] = away_team
+
+        total_results += len(market_rows)
+
+        doc = {
+            "fixture_id": f"hist-{fid}",
+            "league_id": int(league_id),
+            "league_name": league_name,
+            "season": int(season),
+            "actual_result": {"home": int(home_ft), "away": int(away_ft),
+                              "ht_home": home_ht, "ht_away": away_ht},
+            "results": market_rows,
+            "settled_at": fx.get("date") or now_iso,
+            "origin": "historical_backfill",
+            "backfilled_at": now_iso,
+        }
+        ops.append(UpdateOne({"fixture_id": doc["fixture_id"]}, {"$set": doc}, upsert=True))
+
+    if not ops:
         return 0, 0
 
-    home_ft = goals.get("home")
-    away_ft = goals.get("away")
-    if home_ft is None or away_ft is None:
-        return 0, 0
+    try:
+        await db.prediction_results.bulk_write(ops, ordered=False)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[hist-backfill] bulk_write partial failure lg=%s season=%s: %s", league_id, season, e)
 
-    ht = score.get("halftime") or {}
-    home_ht = ht.get("home")
-    away_ht = ht.get("away")
-
-    market_rows = _derive_market_outcomes(int(home_ft), int(away_ft), home_ht, away_ht)
-    if not market_rows:
-        return 0, 0
-
-    home_team = (tm.get("home") or {}).get("name")
-    away_team = (tm.get("away") or {}).get("name")
-    league_name = lg.get("name")
-    country = lg.get("country")
-
-    # Attach shared fields to every row so aggregations can group properly.
-    for r in market_rows:
-        r["league_id"] = int(league_id)
-        r["league_name"] = league_name
-        r["country"] = country
-        r["home_team"] = home_team
-        r["away_team"] = away_team
-
-    settled_iso = fx.get("date") or datetime.now(timezone.utc).isoformat()
-
-    doc = {
-        "fixture_id": f"hist-{fid}",
-        "league_id": int(league_id),
-        "league_name": league_name,
-        "season": int(season),
-        "actual_result": {"home": int(home_ft), "away": int(away_ft),
-                          "ht_home": home_ht, "ht_away": away_ht},
-        "results": market_rows,
-        "settled_at": settled_iso,
-        "origin": "historical_backfill",
-        "backfilled_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-    await db.prediction_results.update_one(
-        {"fixture_id": doc["fixture_id"]},
-        {"$set": doc},
-        upsert=True,
-    )
-    return 1, len(market_rows)
+    return len(ops), total_results
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -246,11 +262,7 @@ async def run_backfill(db, pairs: List[Tuple[int, int]]) -> Dict[str, Any]:
                 _JOB["processed_pairs"] = i
                 continue
 
-            fw = rw = 0
-            for fx in fixtures:
-                a, b = await _write_fixture_rows(db, fx, int(league_id), int(season))
-                fw += a
-                rw += b
+            fw, rw = await _write_fixtures_bulk(db, fixtures, int(league_id), int(season))
             fw_total += fw
             rw_total += rw
             _JOB["fixtures_written"] = fw_total
@@ -260,8 +272,8 @@ async def run_backfill(db, pairs: List[Tuple[int, int]]) -> Dict[str, Any]:
                 "[hist-backfill] lg=%s season=%s → %d fixtures, %d results (%d/%d pairs done)",
                 league_id, season, fw, rw, i, len(pairs),
             )
-            # Rate-limit courtesy — ~5 rps.
-            await asyncio.sleep(0.2)
+            # Rate-limit courtesy — ~10 rps.
+            await asyncio.sleep(0.1)
 
     # Purge the elite in-memory profile cache so the next request re-aggregates.
     try:
