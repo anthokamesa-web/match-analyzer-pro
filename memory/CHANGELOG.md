@@ -1,5 +1,77 @@
 # NDAKUBET — Changelog
 
+## Iter 78 — Feb 2026 — Dossier final score + Hit Tracker
+
+### User request
+> Show the score on the dossier when the game is already over.
+> And show me the hit tracker.
+
+### Changes shipped
+
+**Frontend (`MatchDetailsPage.js`):**
+- **Score card** — Replaced the static "VS" separator between the two
+  team logos with a live score display for finished / in-play fixtures:
+  - Big tabular-nums `2 – 0` scoreline, HT sub-line (`HT 1–0`),
+    coloured status pill (`Full-time` emerald / `Live` amber /
+    `Half-time` amber / `AET` / `PEN` / `AWD`).
+  - Falls back to `VS` for `NS` (not started) and postponed matches.
+  - Data-testid: `md-final-score`, `md-score-status`.
+- **Hit Tracker card** — Added a full 4-tile summary card
+  (`Hits / Misses / Void / Pending|Live`) right after the meta ribbon
+  for finished and live matches.  Shows an overall hit-rate percentage
+  in the top-right (`% = hits ÷ (hits + misses)`), colour-graded
+  (≥70% emerald, ≥50% amber, else rose).  Live version pulses.
+  Data-testid: `md-hit-tracker-card`, `hit-tracker-tile-hit/miss/void/live`,
+  `md-hit-tracker-rate`.
+
+**Backend (`prediction_outcomes.py`) — TWO real bugs fixed:**
+
+1. **Wrong goal key.** `annotate_outcomes` fell back to
+   `match["home_goals"]` / `match["away_goals"]` — but API-Sports docs
+   store the goals under `goals_home` / `goals_away` (reversed prefix).
+   Result: every finished-match chip was `pending`.  Fixed by adding
+   both spellings to the fallback chain.
+
+2. **Grader could never match real market types.**  The legacy
+   `_judge` helper matched market names like `"dnb"` and `"btts"`, but
+   the real stored `market_type` strings are
+   `"Draw No Bet (DNB)"`, `"Both Teams to Score (BTTS)"`,
+   `"1X2 Match Result"`, `"HT O/U 0.5"`, `"HT BTTS"`, etc.  None
+   matched → every chip returned `None` → `void`.  Fixed by delegating
+   to `accuracy_tracker._evaluate_prediction`, the exact same grader
+   powering the Accuracy page, so the dossier tracker and the public
+   track record now agree pick-for-pick.
+
+### Preview verification
+Real fixture: **Grasshoppers 2-0 FC St. Gallen (HT 1-0)**.
+
+| Market | Prediction | Tracker |
+|--------|------------|---------|
+| Draw No Bet (DNB) | Home Win (Draw Refunded) | ✅ hit |
+| Over/Under 2.5 | Over 2.5 Goals | ❌ miss |
+| Both Teams to Score (BTTS) | No - Both Teams Won't Score | ✅ hit |
+| Double Chance | Home Win or Draw | ✅ hit |
+| HT O/U 0.5 | Under 0.5 | ❌ miss |
+| HT BTTS | No | ✅ hit |
+
+Summary: `{hit: 4, miss: 2, void: 0, pending: 0, live: 0, total: 6}` →
+**67% hit rate** — dossier now shows the 2-0 scoreline and the hit
+tracker card side by side.
+
+### Regression tests
+`tests/test_iter78_dossier_hit_tracker.py` — 9 tests covering the
+Grasshoppers scenario end-to-end plus per-market grading (DNB, O/U,
+BTTS, DC, HT O/U, HT BTTS) and pre-match / live pass-through.
+Full suite: **65/65 green**.
+
+### Deploy note
+Iter 72–78 all live on preview.  Prod inherits everything after your
+next Save & Deploy.  Existing finished matches on prod will show
+correct hit-tracker chips as soon as the code lands — no data
+migration needed.
+
+
+
 ## Iter 77 — Feb 2026 — Auto per-league veto for BTTS Yes + HT BTTS Yes
 
 ### User request

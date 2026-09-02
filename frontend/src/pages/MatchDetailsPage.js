@@ -178,7 +178,52 @@ const MatchDetailsPage = () => {
                 <FollowTeamButton teamId={match.home_team.id} teamName={match.home_team.name} size="lg" />
               </h2>
             </div>
-            <div className="font-display text-3xl font-bold text-muted-foreground">VS</div>
+            {/* Iter 78 — Show the actual score for finished / live matches.
+                Falls back to "VS" for pre-match fixtures.  Status codes come
+                straight from API-Sports: FT/AET/PEN/AWD = finished;
+                1H/2H/HT/ET = live; NS/PST/CANC = not started/postponed. */}
+            {(() => {
+              const st = String(match.status || "").toUpperCase();
+              const finished = ["FT", "AET", "PEN", "AWD"].includes(st);
+              const live = ["1H", "2H", "HT", "ET"].includes(st);
+              const hasGoals = typeof match.goals_home === "number" && typeof match.goals_away === "number";
+              if ((finished || live) && hasGoals) {
+                const statusLabel = finished
+                  ? (st === "AET" ? "AET" : st === "PEN" ? "PEN" : st === "AWD" ? "AWD" : "Full-time")
+                  : (st === "HT" ? "Half-time" : "Live");
+                return (
+                  <div className="text-center" data-testid="md-final-score">
+                    <div className="font-display text-4xl sm:text-5xl font-black tracking-tight tabular-nums leading-none">
+                      {match.goals_home}
+                      <span className="mx-2 text-muted-foreground">–</span>
+                      {match.goals_away}
+                    </div>
+                    {typeof match.ht_home === "number" && typeof match.ht_away === "number" && (
+                      <div className="mt-1 text-[11px] text-muted-foreground tracking-wide">
+                        HT&nbsp;{match.ht_home}–{match.ht_away}
+                      </div>
+                    )}
+                    <div
+                      className={`mt-2 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-[0.12em] ${
+                        live
+                          ? "bg-amber-500/15 text-amber-500 border border-amber-500/40"
+                          : "bg-emerald-500/15 text-emerald-400 border border-emerald-500/40"
+                      }`}
+                      data-testid="md-score-status"
+                    >
+                      {live && (
+                        <span className="relative flex w-1.5 h-1.5">
+                          <span className="absolute inline-flex w-full h-full rounded-full bg-amber-400 opacity-75 animate-ping" />
+                          <span className="relative inline-flex w-1.5 h-1.5 rounded-full bg-amber-400" />
+                        </span>
+                      )}
+                      {statusLabel}
+                    </div>
+                  </div>
+                );
+              }
+              return <div className="font-display text-3xl font-bold text-muted-foreground">VS</div>;
+            })()}
             <div className="text-center min-w-[180px]">
               <img src={match.away_team.logo} alt={match.away_team.name}
                    className="w-24 h-24 object-contain mx-auto mb-3" />
@@ -279,6 +324,82 @@ const MatchDetailsPage = () => {
             )}
           </div>
         )}
+
+        {/* Iter 78 — Full Hit Tracker card.  Shows a per-market summary of
+            how our pre-match picks performed once the fixture is finished
+            (or a live-tracking version while the game is in progress). */}
+        {predictions.tracker_summary && predictions.tracker_summary.total > 0 && predictions.tracker_status !== "pending" && (() => {
+          const s = predictions.tracker_summary;
+          const isFinished = predictions.tracker_status === "finished";
+          const settled = (s.hit || 0) + (s.miss || 0);
+          const hitRate = settled > 0 ? Math.round((s.hit / settled) * 1000) / 10 : null;
+          const rateColour =
+            hitRate == null ? "text-muted-foreground" :
+            hitRate >= 70 ? "text-emerald-400" :
+            hitRate >= 50 ? "text-amber-400" :
+            "text-rose-400";
+          return (
+            <section
+              className="nd-card p-6 mb-8"
+              data-testid="md-hit-tracker-card"
+            >
+              <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+                <div>
+                  <h3 className="font-display text-lg font-bold flex items-center gap-2">
+                    {isFinished ? "Hit Tracker" : "Hit Tracker · Live"}
+                    {!isFinished && (
+                      <span className="relative flex w-2 h-2">
+                        <span className="absolute inline-flex w-full h-full rounded-full bg-amber-400 opacity-75 animate-ping" />
+                        <span className="relative inline-flex w-2 h-2 rounded-full bg-amber-400" />
+                      </span>
+                    )}
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    {isFinished
+                      ? `How our ${s.total} pre-match markets performed`
+                      : `Watching ${s.total} pre-match markets as the game unfolds`}
+                  </p>
+                </div>
+                {isFinished && hitRate != null && (
+                  <div className="text-right" data-testid="md-hit-tracker-rate">
+                    <div className={`font-display text-3xl font-black tabular-nums ${rateColour}`}>
+                      {hitRate}%
+                    </div>
+                    <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground mt-0.5">
+                      Hit rate ({s.hit}/{settled})
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3 text-center" data-testid="hit-tracker-tile-hit">
+                  <div className="font-display text-2xl font-black text-emerald-400 tabular-nums">{s.hit || 0}</div>
+                  <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground mt-1">Hits</div>
+                </div>
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3 text-center" data-testid="hit-tracker-tile-miss">
+                  <div className="font-display text-2xl font-black text-rose-400 tabular-nums">{s.miss || 0}</div>
+                  <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground mt-1">Misses</div>
+                </div>
+                <div className="rounded-lg border border-border bg-card/60 p-3 text-center" data-testid="hit-tracker-tile-void">
+                  <div className="font-display text-2xl font-black text-muted-foreground tabular-nums">{s.void || 0}</div>
+                  <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground mt-1">Void</div>
+                </div>
+                <div className={`rounded-lg border p-3 text-center ${
+                  isFinished
+                    ? "border-border bg-card/60"
+                    : "border-amber-500/30 bg-amber-500/5"
+                }`} data-testid="hit-tracker-tile-live">
+                  <div className={`font-display text-2xl font-black tabular-nums ${
+                    isFinished ? "text-muted-foreground" : "text-amber-400"
+                  }`}>{isFinished ? (s.pending || 0) : (s.live || 0)}</div>
+                  <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground mt-1">
+                    {isFinished ? "Pending" : "Live"}
+                  </div>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Iter 81 — Live In-Play Panel (momentum, pressure, next-goal, more-goals) */}
         {livePayload?.is_live && livePayload.in_play && (

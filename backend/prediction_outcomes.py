@@ -116,9 +116,16 @@ def annotate_outcomes(
     hg = score.get("home")
     ag = score.get("away")
     if hg is None or ag is None:
-        # Some payloads expose the goals at the top level
-        hg = match.get("home_goals")
-        ag = match.get("away_goals")
+        # Iter 78 — Match docs sourced from API-Sports store goals under
+        # `goals_home` / `goals_away` (note the `goals_` prefix).  The
+        # old fallback used `home_goals` / `away_goals` which never exist
+        # on those docs, so every finished match ended up with `hg=None`
+        # and every chip stayed pending.  Try both spellings.
+        hg = match.get("goals_home")
+        ag = match.get("goals_away")
+        if hg is None or ag is None:
+            hg = match.get("home_goals")
+            ag = match.get("away_goals")
 
     chips = pred.get("top_predictions") or pred.get("markets") or pred.get("predictions") or []
     summary = {"hit": 0, "miss": 0, "void": 0, "pending": 0, "live": 0, "total": 0}
@@ -128,7 +135,27 @@ def annotate_outcomes(
         market = chip.get("market_type") or chip.get("market") or ""
         pick = chip.get("prediction") or chip.get("pick") or ""
         if is_finished and hg is not None and ag is not None:
-            judged = _judge(market, pick, hg, ag)
+            # Iter 78 — Use the same grader as accuracy_tracker so the
+            # tracker chips on the dossier agree with the Accuracy page.
+            # The legacy `_judge` here matched none of the real market
+            # names ("Draw No Bet (DNB)", "1X2 Match Result", "HT BTTS",
+            # etc.) so finished-match chips were nearly all voided.
+            try:
+                from accuracy_tracker import _evaluate_prediction
+                ht_h = match.get("ht_home")
+                ht_a = match.get("ht_away")
+                if ht_h is None:
+                    ht_h = (match.get("score") or {}).get("ht_home")
+                if ht_a is None:
+                    ht_a = (match.get("score") or {}).get("ht_away")
+                judged = _evaluate_prediction(
+                    {"market_type": market, "prediction": pick},
+                    int(hg), int(ag),
+                    int(ht_h) if isinstance(ht_h, (int, float)) else None,
+                    int(ht_a) if isinstance(ht_a, (int, float)) else None,
+                )
+            except Exception:
+                judged = _judge(market, pick, hg, ag)
             if judged is True:
                 tracker = "hit"
                 summary["hit"] += 1
