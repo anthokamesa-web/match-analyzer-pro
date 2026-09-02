@@ -1383,6 +1383,12 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
               <div className="text-[11px] text-muted-foreground">
                 Historical market intelligence × current-match evidence · graceful tier degradation · goal is 20 safest opportunities, not 20 highest confidences.
               </div>
+              {payload?.corpus_total > 0 && (
+                <div className="text-[10px] text-muted-foreground/70 mt-0.5">
+                  Trained on <span className="font-semibold text-amber-200/70">{payload.corpus_total.toLocaleString()} all-time historical picks</span>
+                  {" "}across <span className="font-semibold text-amber-200/70">{payload.profile_count?.toLocaleString()}</span> league × market × prediction profiles.
+                </div>
+              )}
             </div>
           </div>
           <div className="flex flex-col items-end gap-2">
@@ -1467,10 +1473,10 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
                   {p.kickoff_iso && <span className="text-muted-foreground ml-auto">{fmtKickoff(p.kickoff_iso)}</span>}
                 </div>
 
-                {/* Row 3 — historical corpus */}
+                {/* Row 3 — historical corpus (all-time) */}
                 <div className="flex items-center gap-3 text-[11px] flex-wrap pt-1 border-t border-white/[0.06]">
                   <span className="text-amber-200/90">
-                    Historical <span className="font-bold">{p.historical_accuracy}%</span>
+                    All-time <span className="font-bold">{p.historical_accuracy}%</span>
                     <span className="text-muted-foreground/70"> · n={p.sample_size}</span>
                   </span>
                   {p.recent_20_accuracy != null && (

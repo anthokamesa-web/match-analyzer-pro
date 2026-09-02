@@ -137,12 +137,17 @@ def build_quantum_accuracy_router(db) -> APIRouter:
     # ------------------------------------------------------------------
     @router.get("/quantum/accuracy/by_league")
     async def quantum_by_league(
-        days: int = Query(30, ge=1, le=365),
+        days: int = Query(30, ge=0, le=3650),
         min_samples: int = 5,
         limit: int = 500,
         include_hidden: bool = False,
     ):
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        # Iter 67 — days=0 → all-time window (no cutoff).
+        if days == 0:
+            match_stage = {"$match": {"results": {"$exists": True, "$ne": []}}}
+        else:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            match_stage = {"$match": {"settled_at": {"$gte": cutoff}}}
         # Iter 145bk — Hidden-leagues blacklist (shared with classic).
         hidden_cfg = await db.system_config.find_one(
             {"_id": "hidden_leagues"}, {"_id": 0},
@@ -152,7 +157,7 @@ def build_quantum_accuracy_router(db) -> APIRouter:
             for h in (hidden_cfg.get("entries") or [])
         }
         pipeline = [
-            {"$match": {"settled_at": {"$gte": cutoff}}},
+            match_stage,
             {"$unwind": "$results"},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},

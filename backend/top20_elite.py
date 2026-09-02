@@ -195,6 +195,7 @@ async def compute_market_profiles(db, ttl_seconds: int = _PROFILE_TTL_SECONDS) -
     _PROFILE_CACHE["stamp"] = now
     _PROFILE_CACHE["data"] = dict(profiles)
     _PROFILE_CACHE["baselines"] = baselines
+    _PROFILE_CACHE["corpus_total"] = sum(p["n"] for p in profiles.values())
     logger.info(
         "[top20-elite v2] profiles built: %d combos over %d results, %d market baselines",
         len(profiles), sum(p["n"] for p in profiles.values()), len(baselines),
@@ -603,6 +604,8 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         "cap": TARGET_PICKS,
         "criteria_version": "iter64-v2",
         "profile_count": len(profiles),
+        "corpus_total": _PROFILE_CACHE.get("corpus_total", 0),
+        "history_window": "all-time",
         "market_baselines": _baselines(),
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,

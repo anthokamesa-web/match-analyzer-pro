@@ -494,7 +494,7 @@ const AccuracyPage = () => {
                 </button>
               )}
               <div className="flex items-center gap-1" data-testid="league-window-tabs">
-                {[7, 30, 90, 180].map((d) => (
+                {[7, 30, 90, 180, 0].map((d) => (
                   <button
                     key={d}
                     type="button"
@@ -504,9 +504,9 @@ const AccuracyPage = () => {
                         ? "bg-foreground text-background border-foreground"
                         : "border-border text-muted-foreground hover:text-foreground"
                     }`}
-                    data-testid={`league-window-${d}d`}
+                    data-testid={`league-window-${d === 0 ? "all" : `${d}d`}`}
                   >
-                    {d}d
+                    {d === 0 ? "All" : `${d}d`}
                   </button>
                 ))}
               </div>
@@ -632,7 +632,7 @@ const AccuracyPage = () => {
             </div>
           ) : byLeague ? (
             <p className="text-muted-foreground text-sm text-center py-6">
-              No leagues with ≥{byLeagueMinSamples} settled markets in the last {byLeagueDays} days yet.
+              No leagues with ≥{byLeagueMinSamples} settled markets {byLeagueDays === 0 ? "on record" : `in the last ${byLeagueDays} days`} yet.
             </p>
           ) : (
             <p className="text-muted-foreground text-sm text-center py-6">Loading league accuracy…</p>
