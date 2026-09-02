@@ -1,5 +1,33 @@
 # NDAKUBET — Changelog
 
+## Feb 2026 — Prod Historical Backfill (2023, 2024, 2025) — COMPLETED
+
+### User request
+> Check prod backfill status → re-fire and monitor until complete.
+
+### Execution
+- POST `/api/admin/historical/backfill` on `https://ndakubet.com`
+  with `{"all_leagues":true,"seasons":[2023,2024,2025]}`.
+- 2,280 (league × season) pairs; 760 unique leagues × 3 seasons.
+- Started: 2026-09-02 14:22:46 UTC → Finished: 14:50:50 UTC (~28 min).
+- Zero errors.
+
+### Results (prod)
+- `fixtures_written`: **415,511**
+- `results_written`: **9,308,146**
+- `corpus_total` (all-time picks visible to Elite selector) grew
+  from **3,334,263 → 9,524,852** (+6.2M / +186%).
+- `profile_count`: **14,988 → 24,384**.
+- Post-completion, `flush-cache` was called so pods rebuild the
+  Mongo-persisted profile bundle from the fresh dataset on next request.
+
+### Impact
+- Prod Elite/x5 rankings now consume the same all-time corpus depth
+  as preview; the Iter 71 persistent Mongo cache is repopulated with
+  the enlarged snapshot.
+
+
+
 ## Iter 71 — Feb 2026 — Persistent profile cache (Mongo-backed, cross-pod)
 
 ### User request
