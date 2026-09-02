@@ -436,4 +436,27 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
             "rows": rows,
         }
 
+    # ── Iter 77 — Per-league veto for BTTS Yes + HT BTTS Yes ───────
+    @router.get("/yes_side_veto")
+    async def yes_side_veto():
+        """Return the current auto-computed (market, league) pairs whose
+        Yes-side live hit rate is below the veto threshold.  New picks
+        for these pairs are dropped by `generate_professional_prediction`.
+
+        Thresholds (Iter 77):
+          * HT BTTS Yes    → veto when historical hit rate <30% and n>=15
+          * BTTS Yes       → veto when historical hit rate <40% and n>=20
+        """
+        from market_league_veto import get_veto_detail
+        return await get_veto_detail(db)
+
+    @router.post("/yes_side_veto/refresh")
+    async def yes_side_veto_refresh():
+        """Force-recompute the veto list from live picks.  Useful after
+        a big surge of new outcomes settles (e.g. after a busy weekend)."""
+        from market_league_veto import _refresh_cache
+        await _refresh_cache(db)
+        from market_league_veto import get_veto_detail
+        return await get_veto_detail(db)
+
     return router

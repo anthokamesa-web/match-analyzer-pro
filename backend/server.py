@@ -1364,13 +1364,32 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
                 f"Poisson P(BTTS = No) = {p_btts_no*100:.1f}%  "
                 f"(low xG on at least one side — H {home_xg:.2f}, A {away_xg:.2f})."
             )
-        markets.append(PredictionMarket(
-            market_type="Both Teams to Score (BTTS)",
-            prediction=btts_pred,
-            confidence=btts_conf,
-            risk_level=risk_from_confidence(btts_conf),
-            rationale=btts_rationale,
-        ))
+        # Iter 77 — Veto Yes-side picks in leagues whose historical
+        # live hit rate for BTTS Yes < 40% (post-mortem: Malawi Super
+        # League, Argentine lower divisions, small women's leagues etc.).
+        # Only the Yes side is dropped — No-side picks stay because
+        # the "low-scoring league" pattern makes them safer, not worse.
+        veto_yes = False
+        if btts_pred.lower().startswith("yes"):
+            try:
+                from market_league_veto import is_yes_side_vetoed as _yes_vetoed
+                _lg_name = (
+                    getattr(getattr(match, "league", None), "name", None)
+                    if match else None
+                )
+                veto_yes = await _yes_vetoed(
+                    db, "Both Teams to Score (BTTS)", _lg_name
+                )
+            except Exception as _ve:
+                logger.debug(f"BTTS veto lookup skipped: {_ve}")
+        if not veto_yes:
+            markets.append(PredictionMarket(
+                market_type="Both Teams to Score (BTTS)",
+                prediction=btts_pred,
+                confidence=btts_conf,
+                risk_level=risk_from_confidence(btts_conf),
+                rationale=btts_rationale,
+            ))
 
     # === DOUBLE CHANCE ===
     markets.append(PredictionMarket(
@@ -1483,16 +1502,32 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
             risk_level=_ht_risk(ou05_conf),
             rationale=f"P(≥1 HT goal) = {p_over05_ht:.1%}",
         ))
-        markets.append(PredictionMarket(
-            market_type="HT BTTS",
-            prediction=btts_ht_pick,
-            confidence=btts_ht_conf,
-            risk_level=_ht_risk(btts_ht_conf),
-            rationale=(
-                f"P(both score by HT) = {(1-_math.exp(-lam_h_ht)):.1%}×"
-                f"{(1-_math.exp(-lam_a_ht)):.1%} = {p_btts_ht:.1%}"
-            ),
-        ))
+        # Iter 77 — Veto HT BTTS Yes picks in leagues where the live
+        # hit rate is under 30% (Argentine lower divisions, Japan J2/J3,
+        # small nations, etc.).  HT BTTS Yes globally hits just 22%
+        # so the underperforming leagues are the biggest drag.
+        veto_ht_btts_yes = False
+        if str(btts_ht_pick).lower().startswith("yes"):
+            try:
+                from market_league_veto import is_yes_side_vetoed as _yes_vetoed
+                _lg_name = (
+                    getattr(getattr(match, "league", None), "name", None)
+                    if match else None
+                )
+                veto_ht_btts_yes = await _yes_vetoed(db, "HT BTTS", _lg_name)
+            except Exception as _ve:
+                logger.debug(f"HT BTTS veto lookup skipped: {_ve}")
+        if not veto_ht_btts_yes:
+            markets.append(PredictionMarket(
+                market_type="HT BTTS",
+                prediction=btts_ht_pick,
+                confidence=btts_ht_conf,
+                risk_level=_ht_risk(btts_ht_conf),
+                rationale=(
+                    f"P(both score by HT) = {(1-_math.exp(-lam_h_ht)):.1%}×"
+                    f"{(1-_math.exp(-lam_a_ht)):.1%} = {p_btts_ht:.1%}"
+                ),
+            ))
     except Exception as e:
         logger.debug(f"HT markets in professional pred skipped: {e}")
 

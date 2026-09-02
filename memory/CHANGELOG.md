@@ -1,5 +1,86 @@
 # NDAKUBET — Changelog
 
+## Iter 77 — Feb 2026 — Auto per-league veto for BTTS Yes + HT BTTS Yes
+
+### User request
+> There are leagues killing HT BTTS yes and BTTS yes — identify them.
+
+### Findings from the loss data (105k live picks)
+Per-league hit rates for the Yes side of BTTS + HT BTTS revealed
+concentrated pockets of losses.  The 30 worst leagues account for the
+majority of the "HT BTTS Yes 22% / BTTS Yes 52.8%" drag.
+
+**HT BTTS Yes — worst leagues (n ≥ 15):**
+- Primera B Metropolitana (ARG) — **3.8%** (1/26)
+- J2/J3 League (JPN) — **5.6%** (1/18)
+- Primera C (ARG) — **5.7%** (5/88)
+- NWSL Women (USA) — **6.2%** (1/16)
+- Primera Nacional (ARG) — **7.4%** (2/27)
+- Second League Group 3 (RUS) — 8.3% (2/24)
+- Ligi kuu Bara (TAN) — 8.3% (2/24)
+- Ettan - Södra (SWE) — 9.1% (2/22)
+- Segunda División (SPA) — 8.7% (2/23)
+- + 28 more…
+
+**BTTS Yes — worst leagues (n ≥ 20):**
+- Torneo Federal A (ARG) — **24.1%** (20/83)
+- Primera C (ARG) — **27.9%** (24/86)
+- Azadegan League (IRN) — 30.9% (17/55)
+- Torneo Promocional Amateur (ARG) — 36.1% (13/36)
+- Serie B (BRA) — 36.6% (15/41)
+- Primera Nacional (ARG) — 36.8% (32/87)
+- League Cup (SCO) — 37.1% (13/35)
+- + 2 more…
+
+Pattern: low-scoring / defensive Argentine lower tiers, Scandinavian
+2nd tier, Asian 2nd flights, women's leagues, small nations.  Global
+Poisson xG priors don't fit local defensive tactics.
+
+### Fixes shipped
+
+**New module: `market_league_veto.py`**
+- Aggregates live picks (excludes `origin: "historical_backfill"`).
+- Two market-specific thresholds:
+  - `HT BTTS Yes` → veto when live hit rate `<30%` and `n ≥ 15`.
+  - `BTTS Yes`     → veto when live hit rate `<40%` and `n ≥ 20`.
+- Persists to `db.market_league_vetoes` so all pods share one list.
+- In-process cache with 1-hour TTL for hot path.
+- Public helper: `is_yes_side_vetoed(db, market_type, league_name)`.
+
+**`server.py` hooks:**
+- BTTS emitter (Iter 248 Poisson block) — if the pick is Yes-side AND
+  the (league, "Both Teams to Score (BTTS)") pair is vetoed, the market
+  is not appended.  The No-side stays intact (low-scoring leagues make
+  No safer, not worse).
+- HT BTTS emitter — same check for `("HT BTTS", league)` pairs.
+
+**New admin endpoints:**
+- `GET  /api/accuracy/yes_side_veto` — current veto snapshot + thresholds.
+- `POST /api/accuracy/yes_side_veto/refresh` — force recompute.
+
+### Regression tests
+`tests/test_iter77_yes_side_veto.py` — 6 tests:
+- HT BTTS Yes veto fires under 30% with n≥15 (Primera C, J2/J3).
+- BTTS Yes veto fires under 40% with n≥20 (Torneo Federal A, Malawi).
+- Sample floor honored (n<15 not vetoed even at 0%).
+- Case-insensitive + whitespace-safe league name matching.
+- Non-registered markets (1X2, DC, etc.) never vetoed.
+- Admin snapshot format matches API contract.
+Full suite: **56/56 green**.
+
+### Preview verification
+`POST /api/accuracy/yes_side_veto/refresh` on preview identified
+**46 (market, league) veto pairs** — 37 HT BTTS + 9 BTTS —
+covering every leaked-signal league from the loss analysis.
+
+### Deploy note
+Iter 72–77 all live on preview.  Prod picks up the veto after your
+next Save & Deploy.  On prod, run
+`POST /api/accuracy/yes_side_veto/refresh` once so the veto list
+seeds from prod's own live data (different pod, different corpus).
+
+
+
 ## Iter 76 — Feb 2026 — BTTS + HT BTTS split into Yes / No on the Accuracy page
 
 ### User request
