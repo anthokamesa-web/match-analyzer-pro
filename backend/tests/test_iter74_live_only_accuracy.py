@@ -167,7 +167,7 @@ def test_track_record_excludes_historical_backfill(monkeypatch):
     assert tr["won"] == 19
     assert tr["lost"] == 11
     by = tr["by_market"]
-    assert by["HT BTTS"] == {"settled": 20, "won": 14, "win_rate": 70.0}
+    assert by["HT BTTS No"] == {"settled": 20, "won": 14, "win_rate": 70.0}
     assert by["1X2 Match Result"] == {"settled": 10, "won": 5, "win_rate": 50.0}
     # Should NOT contain the backfill-only markets (e.g., Both Teams to Score).
     assert "Both Teams to Score (BTTS)" not in by

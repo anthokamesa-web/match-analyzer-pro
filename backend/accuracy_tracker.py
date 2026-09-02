@@ -21,6 +21,38 @@ logger = logging.getLogger(__name__)
 API_BASE_URL = "https://v3.football.api-sports.io"
 
 
+# Iter 76 — Direction-aware market labels for the Accuracy dashboard.
+# BTTS and HT BTTS are binary markets whose Yes and No sides can have
+# very different hit rates (see Iter 75 post-mortem: BTTS Yes hit 56.4%
+# while the legacy flipped No bucket hit 43.1%).  Grouping them under a
+# single "Both Teams to Score (BTTS)" line hides that gap.  This helper
+# emits four separate keys for the dashboard while leaving the raw
+# `market_type` unchanged everywhere else.
+_DIRECTION_AWARE_MARKETS = {
+    "Both Teams to Score (BTTS)": ("BTTS Yes", "BTTS No"),
+    "HT BTTS":                     ("HT BTTS Yes", "HT BTTS No"),
+}
+
+
+def _display_market_key(market_type: str, prediction: Optional[str]) -> str:
+    """Return the market key used by the Accuracy dashboard.
+
+    For BTTS + HT BTTS, split by prediction direction (Yes / No) so
+    each side gets its own accuracy row.  All other market types pass
+    through unchanged.
+    """
+    split = _DIRECTION_AWARE_MARKETS.get(market_type)
+    if not split:
+        return market_type
+    yes_label, no_label = split
+    p = (prediction or "").strip().lower()
+    if p.startswith("yes"):
+        return yes_label
+    if p.startswith("no"):
+        return no_label
+    return market_type  # unknown direction — keep the generic key
+
+
 def _fetch_fixture_result(api_key: str, fixture_id: int) -> Optional[Dict]:
     if not api_key:
         return None
@@ -1023,9 +1055,12 @@ async def rebuild_accuracy_summary(db) -> Dict:
             outcome = r.get("outcome")
             if outcome is None:
                 continue
-            mt = r.get("market_type") or "Unknown"
-            if mt in disabled:
+            raw_mt = r.get("market_type") or "Unknown"
+            if raw_mt in disabled:
                 continue
+            # Iter 76 — split BTTS + HT BTTS by direction so the
+            # dashboard shows Yes and No as independent rows.
+            mt = _display_market_key(raw_mt, r.get("prediction"))
             risk = r.get("risk_level") or "Medium"
 
             by_market.setdefault(mt, {"total": 0, "correct": 0})
@@ -1127,9 +1162,12 @@ async def get_track_record(db, days: int = 30) -> Dict:
             if outcome is None:
                 void += 1
                 continue
-            mt = r.get("market_type") or "Unknown"
-            if mt in disabled:
+            raw_mt = r.get("market_type") or "Unknown"
+            if raw_mt in disabled:
                 continue
+            # Iter 76 — split BTTS + HT BTTS by direction so the
+            # dashboard shows Yes and No as independent rows.
+            mt = _display_market_key(raw_mt, r.get("prediction"))
             by_market.setdefault(mt, {"settled": 0, "won": 0})
             by_market[mt]["settled"] += 1
             timeline[date_key]["settled"] += 1

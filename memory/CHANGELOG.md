@@ -1,5 +1,67 @@
 # NDAKUBET — Changelog
 
+## Iter 76 — Feb 2026 — BTTS + HT BTTS split into Yes / No on the Accuracy page
+
+### User request
+> In accuracy by market, separate BTTS Yes and No, and HT BTTS Yes and No.
+
+### Change
+Added `_display_market_key(market_type, prediction)` in `accuracy_tracker.py`
+that maps:
+- `Both Teams to Score (BTTS)` → `BTTS Yes` or `BTTS No` depending on
+  the stored prediction string.
+- `HT BTTS` → `HT BTTS Yes` or `HT BTTS No`.
+All other markets pass through unchanged (calibration keys, profile
+aggregation, and internal lookups are untouched — this is a display
+concern only).
+
+Applied inside `rebuild_accuracy_summary` and `get_track_record` so both
+`/api/accuracy/stats` and `/api/accuracy/track_record` show the split.
+
+### Preview results after rebuild (105k live picks)
+
+| Market row (new) | Wins / Total | Rate |
+|------------------|-------------:|-----:|
+| **HT BTTS No** | 10,535 / 13,413 | **78.5%** 🎯 |
+| Double Chance | 11,547 / 16,369 | 70.5% 🎯 |
+| HT O/U 0.5 | 10,329 / 15,723 | 65.7% 🎯 |
+| DNB | 7,829 / 12,644 | 61.9% 🎯 |
+| Over/Under 2.5 | 3,309 / 6,030 | 54.9% |
+| **BTTS Yes** | 3,471 / 6,571 | **52.8%** |
+| 1X2 Match Result | 3,172 / 6,661 | 47.6% |
+| Cards | 391 / 838 | 46.7% |
+| **BTTS No** | 4,421 / 9,835 | **45.0%** (Iter-75 legacy flipped picks) |
+| Asian Handicap | 1,490 / 3,335 | 44.7% |
+| HT Result | 1,286 / 2,938 | 43.8% |
+| Correct Score | 2,348 / 8,583 | 27.4% |
+| **HT BTTS Yes** | 520 / 2,343 | **22.2%** ⚠️ NEW FINDING |
+| Corners | 8 / 68 | 11.8% (n too small) |
+
+### New finding surfaced by the split
+- **HT BTTS Yes at 22.2%** was completely hidden inside the previous
+  "HT BTTS 70.2%" aggregate.  Only 2,343 picks in 90 days (vs 13,413
+  for the No side) but the hit rate is catastrophic — the model is
+  fabricating "both teams to score in first half" signals in matches
+  where the base rate is only ~20%.  Deserves its own post-mortem
+  (candidate for the same drop-instead-of-flip treatment as Iter 75).
+- **HT BTTS No at 78.5%** — best market on the platform.  Confirms the
+  Poisson `htbtts_probs` output is very well-calibrated for the No side.
+
+### Regression tests
+`tests/test_iter76_btts_split.py` — 8 tests:
+- Direction classification (Yes / No / unknown / pass-through).
+- Summary aggregation splits BTTS Yes vs BTTS No correctly.
+- Track record splits HT BTTS Yes vs HT BTTS No correctly.
+- Non-split markets (Double Chance, 1X2, O/U, Correct Score) unchanged.
+Full suite: **50/50 green**.
+
+### Deploy note
+Iter 72–76 all live on preview.  Prod inherits everything after your
+next Save & Deploy + a `POST /api/admin/accuracy/rebuild` so the
+cached summary reflects the split.
+
+
+
 ## Iter 75 — Feb 2026 — BTTS underperformance root cause + fix
 
 ### User report
