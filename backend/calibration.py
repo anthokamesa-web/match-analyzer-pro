@@ -510,7 +510,16 @@ async def rebuild_calibration_table(db) -> Dict:
     # team_agg[team_norm][market | _ANY_] -> {samples, hits, raw_sum, name}
     team_agg: Dict[str, Dict[str, Dict]] = {}
 
-    async for doc in db.prediction_results.find({"results": {"$exists": True}}, {"_id": 0}):
+    # Iter 75 — Exclude historical-backfill baseline rows.  Same reasoning
+    # as Iter 74 accuracy fix: backfill rows explode both sides of every
+    # market per fixture, so they collapse the calibration table's
+    # bucket-0 to the natural market base rate and drag the isotonic
+    # interpolation for adjacent buckets.  Calibration must learn from
+    # LIVE algorithm picks only — those carry a real `confidence` value.
+    async for doc in db.prediction_results.find(
+        {"results": {"$exists": True}, "origin": {"$ne": "historical_backfill"}},
+        {"_id": 0},
+    ):
         settled_iso = doc.get("settled_at") or doc.get("generated_at") or ""
         rw = _recency_weight(settled_iso)
         for r in doc.get("results", []) or []:

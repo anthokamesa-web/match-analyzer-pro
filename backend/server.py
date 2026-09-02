@@ -1627,13 +1627,18 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
     # so the user sees an honest, actionable pick instead of a sub-50%
     # bet-against-the-model.  Only applied to clean binary markets;
     # 1X2 / Asian Handicap / Correct Score are left untouched.
+    #
+    # Iter 75 — BTTS REMOVED from the flip set.  Post-mortem of 8k picks:
+    # "No - Both Teams Won't Score" (flipped) hit only 43.1% while
+    # "Yes - Both Teams to Score" (raw) hit 56.4%.  Higher flipped
+    # confidence made things WORSE (70-79% flip bucket hit just 39.8%).
+    # The Poisson `btts_probs` mathematically returns the larger side —
+    # when calibration deflates it below 50% the raw signal was already
+    # near 50/50, so inverting amplifies noise rather than correcting it.
+    # BTTS markets that end below 50% are now DROPPED (see filter loop
+    # after this block) instead of flipped.
     BINARY_FLIPS = {
         "Over/Under 2.5": (("Over 2.5", "Under 2.5"),),
-        "Both Teams to Score (BTTS)": (
-            ("Yes - Both Teams to Score", "No - Both Teams Won't Score"),
-            ("Yes", "No"),
-        ),
-        "HT BTTS": (("Yes", "No"),),
         "HT O/U 0.5": (("Over 0.5", "Under 0.5"),),
     }
     for m in markets:
@@ -1657,6 +1662,16 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
             f"other way — historical hit rate disagrees with the raw signal. "
             f"Showing the complementary pick at the calibrated confidence."
         )
+
+    # Iter 75 — Drop BTTS (Full-time + Halftime) picks whose calibrated
+    # confidence is below 50%.  Historical grade rate for these was 43%
+    # via the removed flip path; dropping is honest and avoids polluting
+    # snapshots with coin-flip picks.
+    _BTTS_DROP_MARKETS = {"Both Teams to Score (BTTS)", "HT BTTS"}
+    markets = [
+        m for m in markets
+        if not (m.market_type in _BTTS_DROP_MARKETS and m.confidence < 50.0)
+    ]
 
     prediction = Prediction(
         match_id=match.id,

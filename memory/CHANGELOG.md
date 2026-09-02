@@ -1,5 +1,96 @@
 # NDAKUBET — Changelog
 
+## Iter 75 — Feb 2026 — BTTS underperformance root cause + fix
+
+### User report
+> BTTS at 48.1% (7890/16401) is unacceptable — should be one of the easiest
+> markets given the data we have.
+
+### Root cause
+BTTS had **two competing prediction paths** in the codebase and the second
+one was inverting real signals into losses:
+
+**Path A — Iter 248 Poisson (correct):**
+```python
+p_btts_yes, p_btts_no = btts_probs(home_xg, away_xg)
+if p_btts_yes >= p_btts_no:
+    btts_pred = "Yes - Both Teams to Score"     # 55-57% hit rate ✓
+else:
+    btts_pred = "No - At Least One Team Fails"  # 55% hit rate ✓
+```
+
+**Path B — BINARY_FLIPS (broken):** After calibration deflates a raw
+Poisson "Yes" confidence below 50%, this block INVERTED the pick and
+labelled it `"No - Both Teams Won't Score"` with the complementary
+confidence:
+```python
+BINARY_FLIPS["Both Teams to Score (BTTS)"] = ...
+```
+
+### Post-mortem numbers (16,401 live BTTS picks)
+
+| Prediction label | Wins/Total | Rate |
+|------------------|-----------:|-----:|
+| Yes - Both Teams to Score (Poisson) | 1,895/3,358 | **56.4%** ✓ |
+| No - At Least One Team Fails (Poisson) | 650/1,187 | **54.8%** ✓ |
+| Yes (legacy compiler) | 1,576/3,213 | 49.1% |
+| No  (legacy compiler) | 234/438 | 53.4% |
+| **No - Both Teams Won't Score (FLIPPED)** | **3,536/8,206** | **43.1% ❌** |
+
+The flip bucket accounts for **50% of all BTTS picks** and gets worse
+as confidence rises:
+- conf 40-49 → 47.0%
+- conf 50-59 → 44.2%
+- conf 60-69 → 44.2%
+- conf 70-79 → **39.8%** ← higher confidence, LOWER hit rate = broken signal
+
+Sub-mystery: the calibration table itself was being trained on the Iter 71
+historical backfill rows (`confidence: 0`), which flooded bucket-0 with
+market base-rate outcomes and dragged the isotonic curve.
+
+### Fixes shipped
+
+1. **`server.py`** — Removed `"Both Teams to Score (BTTS)"` and
+   `"HT BTTS"` from `BINARY_FLIPS`.  Instead added a post-block
+   drop filter: BTTS / HT BTTS markets with calibrated confidence
+   `< 50%` are removed from the prediction list entirely.
+   Rationale: Poisson `btts_probs` already picks the larger side,
+   so sub-50% calibrated confidence means the raw signal was near
+   50/50 — inverting amplifies noise, dropping is honest.
+
+2. **`calibration.py`** — `rebuild_calibration_table` now excludes
+   `origin: "historical_backfill"` docs.  The backfill rows have
+   `confidence: 0`, so leaving them in stacked bucket-0 with 415k
+   noise samples that dragged the isotonic curve for the adjacent
+   populated buckets.  Calibration must learn from LIVE picks only.
+
+### Regression tests
+`tests/test_iter75_btts_no_flip.py` — 7 tests:
+- Static-analysis locks: BINARY_FLIPS no longer contains BTTS; the drop
+  filter is present in server.py; calibration filters `historical_backfill`.
+- Runtime behaviour: BTTS < 50% dropped (not flipped); BTTS ≥ 50%
+  survives untouched; O/U 2.5 still flips (unchanged rule); non-BTTS
+  markets untouched by the drop filter.
+Full suite: **42/42 green**.
+
+### Expected impact after deploy
+- The ~50% of BTTS picks that come from BINARY_FLIPS disappear from
+  the prediction stream.  Remaining BTTS picks (all from the Poisson
+  path at ≥ 50% calibrated confidence) hit ~55-57% historically.
+- Aggregate BTTS win rate should climb from 48.1% into the mid-50s
+  once the flipped legacy rows age out of the rolling window.
+- After the next `rebuild_calibration_table` run on prod, the
+  isotonic curves will no longer be biased by the 415k backfill
+  bucket-0 rows — every market's calibration becomes tighter.
+
+### Deploy note
+Iter 75 lives on preview.  Prod picks up the fix after the next
+Save & Deploy.  On prod, also run
+`POST /api/admin/calibration/rebuild` to rebuild the isotonic table
+against live data only.
+
+
+
 ## Iter 74 — Feb 2026 — Accuracy page: real algo rate vs market baseline
 
 ### User report
