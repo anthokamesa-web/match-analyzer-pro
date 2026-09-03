@@ -1,5 +1,90 @@
 # NDAKUBET — Changelog
 
+## Iter 79 — Feb 2026 — Weekly TOP 20 MASTER PICKS
+
+### User request
+> Build a weekly TOP 20 MASTER PICKS menu under Schedule.
+> The objective is NOT to select the 20 biggest matches.
+> The objective is to identify the 20 most predictable football matches
+> of the week from the approved major European leagues, based on deep
+> historical evidence, team strength, form, H2H, tactical profile,
+> statistical consistency, squad availability, and market reliability.
+> Same look & features (hit tracker …) as Top 20 Elite (new).
+
+### Changes shipped
+
+**Backend — `top20_master.py`** (new module):
+- **Approved-leagues gate** — La Liga, Premier League, Ligue 1,
+  Primeira Liga, Bundesliga (Germany + Austria), Serie A, Jupiler
+  Pro League, Eredivisie, Scottish Premiership, Swiss Super League,
+  Turkish Süper Lig.  Ambiguous names ("Super League", "Bundesliga")
+  are country-gated so Malawi/Kenya/Chinese variants never leak in.
+- **Weekly window** — pulls fixtures from the current Monday → Sunday
+  (or an explicit `week_start` param) instead of a single day.
+- **Master candidate scorer** (purpose-built for the tight approved
+  corpus, kept separate from Elite floors which are tuned for a
+  broad multi-league sweep):
+  - min confidence 78, no High risk.
+  - Profile must exist with `n ≥ 30` (or `n ≥ 40` for HT markets).
+  - Reject when `accuracy < 55%` (or `< 65%` for HT markets).
+  - Reject when `recent_20 < accuracy − 10pp` (no cold streaks).
+  - Asymmetric downside markets (HT O/U 0.5 Over, BTTS Yes, O/U 2.5
+    Over) require `+5pp` edge over the market baseline.
+- **Predictability score** (0–100, weighted):
+  30% confidence · 30% historical acc · 25% recent form · 10% sample
+  depth · 5% risk band.  Tiers: `A+ ≥ 90`, `A ≥ 85`, `B ≥ 80`
+  (Tier B is the reject floor — nothing below 80 is admitted).
+- **Diversifier** — 1 pick per fixture, max 6 per league, HT market
+  cap = 30% of target (Iter 72 rule inherited).
+- **Refuses to fill to 20** — if only 14 approved-league markets pass
+  the gates, returns 14.  Per the user's core principle: *"Never
+  select a match just to reach 20."*
+
+**Backend — `schedule_routes.py`:**
+- New `GET /api/schedule/top20-master?week_start=YYYY-MM-DD`.
+
+**Frontend — `ScheduleSubViews.js`:**
+- New `Top20MasterList` component — identical look & features to
+  `Top20EliteList` (fetch → snapshot → merge outcomes, live pick
+  tracker, HitMissBar, tier badges, outcome pills, dossier drilldown).
+- Each pick card has a **"Why this pick?"** tooltip on hover
+  (per requirement §20) showing market + predictability score +
+  key evidence bullets + rationale + main risk.
+- League-distribution chip row so users see diversification at a
+  glance.
+- Rolling 30-day performance panel typed `top20master`.
+
+**Frontend — `SchedulePage.js`:**
+- New tab `Top 20 Master · Week` in the Schedule sub-tab strip.
+
+### Preview verification (week of 2026-08-31)
+95 approved-league NS fixtures → 619 candidate markets → 47 cleared
+the Master gates → **14 picks** across 8 leagues:
+
+    4 × Tier A+  ·  3 × Tier A  ·  7 × Tier B
+    Premier League 3 · Jupiler Pro 3 · Primeira Liga 3
+    Ligue 1 1 · La Liga 1 · Süper Lig 1 · Serie A 1 · Premiership 1
+
+Every pick backed by n=645-1153 profile samples + recent_20 ≥ 70%.
+Correctly returned 14 (not 20) — refused to force weak fillers.
+
+### Regression tests
+`tests/test_iter79_top20_master.py` — 12 tests:
+- League gating (Super League/Switzerland ✓, Super League/Malawi ✗).
+- Week bounds (Monday-anchored 7-day window).
+- Candidate scorer: admits strong DC, rejects thin sample / low conf /
+  high risk / weak acc / cold recent form / thin HT sample / weak HT acc.
+- Diversifier: `MAX_PER_LEAGUE=6` cap, cross-league spread, HT 30% share cap.
+
+Full suite: **77/77 green** (Iter 63 + 72 + 73 + 74 + 75 + 76 + 77 + 78 + 79).
+
+### Deploy note
+Iter 72–79 all live on preview.  Prod inherits everything after your
+next Save & Deploy — no data migration needed, the new tab lights up
+automatically.
+
+
+
 ## Iter 78 — Feb 2026 — Dossier final score + Hit Tracker
 
 ### User request

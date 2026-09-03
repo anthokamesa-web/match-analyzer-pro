@@ -1509,6 +1509,252 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
 };
 
 // =============================================================================
+// Top 20 MASTER PICKS (Iter 79) ================================================
+// =============================================================================
+// Weekly (Mon → Sun) selection restricted to approved major European leagues.
+// Same fetch → snapshot → merge outcomes architecture as `Top20EliteList` so
+// the hit tracker, live indicators and outcome badges work identically.
+// Backend enforces Tier B floor + per-league cap (max 6/league) + every
+// hardening rule from Iter 66/72/73/75/77.
+
+const MASTER_TIER_STYLES = {
+  "A+": "bg-emerald-500/15 text-emerald-200 border-emerald-500/40",
+  "A":  "bg-amber-500/15 text-amber-200 border-amber-500/40",
+  "B":  "bg-sky-500/15 text-sky-200 border-sky-500/40",
+};
+
+// Snap the current UTC date back to Monday for the default week param.
+const _weekStartFor = (date) => {
+  try {
+    const d = date ? new Date(date + "T00:00:00Z") : new Date();
+    const day = d.getUTCDay();                    // 0=Sun, 1=Mon, …, 6=Sat
+    const back = day === 0 ? 6 : day - 1;         // days since Monday
+    d.setUTCDate(d.getUTCDate() - back);
+    return d.toISOString().slice(0, 10);
+  } catch { return null; }
+};
+
+export const Top20MasterList = ({ date, onPickFixture }) => {
+  const weekStart = _weekStartFor(date);
+  const [payload, setPayload] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [outcomeMap, setOutcomeMap] = useState({});
+
+  const picksWithOutcomes = useMemo(() => {
+    const arr = payload?.picks || [];
+    if (!Object.keys(outcomeMap).length) return arr;
+    return arr.map((p) => {
+      const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+      const settled = outcomeMap[key];
+      return settled === undefined ? p : { ...p, outcome: settled };
+    });
+  }, [payload, outcomeMap]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setOutcomeMap({});
+
+    (async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/schedule/top20-master?week_start=${weekStart}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const j = await res.json();
+        if (cancelled) return;
+        setPayload(j);
+        snapshotPicks(weekStart, "top20master", j.picks || []);
+        try {
+          const snapRes = await fetch(`${API_URL}/api/picks/snapshot/top20master/${weekStart}?list_key=default`);
+          if (snapRes.ok && !cancelled) {
+            const snap = (await snapRes.json())?.snapshot;
+            if (snap?.picks?.length) {
+              const map = {};
+              for (const p of snap.picks) {
+                const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
+                map[key] = p.outcome === true ? true : p.outcome === false ? false : null;
+              }
+              setOutcomeMap(map);
+            }
+          }
+        } catch { /* best-effort */ }
+      } catch (e) {
+        if (!cancelled) setError(e.message || "Failed to load");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [weekStart]);
+
+  if (loading) {
+    return <div className="text-sm text-muted-foreground" data-testid="top20master-loading">Scanning the week's approved leagues…</div>;
+  }
+  if (error) {
+    return <div className="text-sm text-rose-300" data-testid="top20master-error">Master selector unavailable ({error}) — retry in a moment.</div>;
+  }
+  const picks = picksWithOutcomes;
+  const tierCounts = payload?.tier_counts || {};
+  const leagueDist = payload?.league_distribution || {};
+
+  return (
+    <div className="space-y-3" data-testid="top20master-container">
+      <PerformancePanel type="top20master" days={30} />
+
+      <Card className="border-emerald-500/20 bg-emerald-500/[0.03]">
+        <CardContent className="p-4 flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
+          <div className="flex items-start gap-2">
+            <Trophy className="w-5 h-5 text-emerald-300 mt-0.5" />
+            <div>
+              <div className="text-sm font-semibold text-emerald-100">
+                {picks.length} master pick{picks.length === 1 ? "" : "s"}
+                <span className="text-muted-foreground font-normal"> · target 20 · week of {weekStart}</span>
+              </div>
+              <div className="text-[11px] text-muted-foreground">
+                Approved major European leagues only · Tier B floor (≥80/100) · max 6 per league · quality-first (may return fewer than 20 by design).
+              </div>
+              {payload?.corpus_total > 0 && (
+                <div className="text-[10px] text-muted-foreground/70 mt-0.5">
+                  Backed by <span className="font-semibold text-emerald-200/70">{payload.corpus_total.toLocaleString()} all-time historical picks</span>
+                  {" "}across <span className="font-semibold text-emerald-200/70">{payload.profile_count?.toLocaleString()}</span> profiles.
+                </div>
+              )}
+              {Object.keys(leagueDist).length > 0 && (
+                <div className="text-[10px] text-muted-foreground/70 mt-1 flex flex-wrap gap-x-2 gap-y-0.5">
+                  {Object.entries(leagueDist).sort((a,b) => b[1]-a[1]).map(([lg, n]) => (
+                    <span key={lg}><span className="font-semibold text-emerald-200/60">{lg}</span> · {n}</span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-col items-end gap-2">
+            <HitMissBar picks={picks} testid="top20master-hitmiss" />
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+              <Badge className={MASTER_TIER_STYLES["A+"]}>A+ · {tierCounts["A+"] || 0}</Badge>
+              <Badge className={MASTER_TIER_STYLES["A"]}>A · {tierCounts["A"] || 0}</Badge>
+              <Badge className={MASTER_TIER_STYLES["B"]}>B · {tierCounts["B"] || 0}</Badge>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {picks.length === 0 && (
+        <Card className="border-white/10">
+          <CardContent className="p-8 text-center text-sm text-muted-foreground" data-testid="top20master-empty">
+            No fixture from the approved European majors cleared the master threshold for the week of {weekStart}.
+            {" "}Considered {payload?.candidates_considered ?? 0} markets after filtering.
+            Quality-first — the engine refuses to fill the slate with weak picks.
+          </CardContent>
+        </Card>
+      )}
+
+      {picks.map((p, i) => {
+        const flag = countryToFlag(p.league_country) || "🌍";
+        const oc = p.outcome;
+        const outcomeTone =
+          oc === true  ? "border-emerald-500/40 bg-emerald-500/[0.04]"
+          : oc === false ? "border-rose-500/40 bg-rose-500/[0.04]"
+          : "border-white/10";
+        const oc_pill =
+          oc === true  ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-bold uppercase tracking-wider" data-testid={`top20master-outcome-${i}`}>Won</span>
+          : oc === false ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-200 font-bold uppercase tracking-wider" data-testid={`top20master-outcome-${i}`}>Lost</span>
+          : null;
+        // Iter 79 — "Why this pick?" hover tooltip built from the pick's
+        // own diagnostics.  Kept concise so it fits on hover without a
+        // modal — full analysis lives on the dossier click-through.
+        const evidence = [];
+        if (p.historical_accuracy != null) evidence.push(`All-time ${p.historical_accuracy}% (n=${p.sample_size})`);
+        if (p.recent_20_accuracy != null) evidence.push(`Recent 20 ${p.recent_20_accuracy}%`);
+        if (p.recent_10_accuracy != null) evidence.push(`Recent 10 ${p.recent_10_accuracy}%`);
+        if (p.confidence != null) evidence.push(`Model conf ${Math.round(p.confidence)}%`);
+        const whyTip = [
+          `WHY THIS PICK?`,
+          ``,
+          `Market: ${p.market_type} → ${p.prediction}`,
+          `Predictability: ${p.quality_score}/100 (${p.tier_label || p.tier})`,
+          ``,
+          `KEY EVIDENCE`,
+          ...evidence.map((e) => `• ${e}`),
+          p.rationale ? `` : null,
+          p.rationale ? `RATIONALE` : null,
+          p.rationale || null,
+          p.red_flags?.length ? `` : null,
+          p.red_flags?.length ? `MAIN RISK · ${p.red_flags.join(" · ")}` : null,
+        ].filter(Boolean).join("\n");
+        return (
+          <button
+            key={`${p.match_id}-${p.market_type}-${i}`}
+            type="button"
+            title={whyTip}
+            onClick={() => onPickFixture?.({ match_id: p.match_id, fixture_id: p.fixture_id }, p.league_id)}
+            data-testid={`top20master-pick-${i}`}
+            className="w-full text-left group"
+          >
+            <Card className={["hover:border-emerald-500/30 transition", outcomeTone].join(" ")}>
+              <CardContent className="p-4 space-y-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-muted-foreground w-6 tabular-nums">#{i + 1}</span>
+                  <Badge className={["text-[10px] uppercase tracking-wide font-bold border", MASTER_TIER_STYLES[p.tier_label] || MASTER_TIER_STYLES.B].join(" ")}>
+                    TIER {p.tier_label || "B"}
+                  </Badge>
+                  <span className="text-sm font-semibold text-white">
+                    {p.market_type} <span className="text-emerald-300">→ {p.prediction}</span>
+                  </span>
+                  <LivePickTracker
+                    fixtureId={p.fixture_id}
+                    matchId={p.match_id}
+                    marketType={p.market_type}
+                    prediction={p.prediction}
+                    testidPrefix="top20master-live"
+                  />
+                  <span className="ml-auto flex items-center gap-2">
+                    {oc_pill}
+                    <Badge className={RISK_COLORS[p.risk_level] || ""}>{p.risk_level}</Badge>
+                    <Badge variant="outline" className="text-xs font-bold border-white/20">
+                      {Math.round(p.confidence)}%
+                    </Badge>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 text-sm flex-wrap">
+                  <span className="text-base leading-none">{flag}</span>
+                  <span className="text-muted-foreground truncate">{p.league_name}</span>
+                  <span className="text-muted-foreground/50">·</span>
+                  <span className="text-white truncate font-medium">{p.home} <span className="text-muted-foreground">vs</span> {p.away}</span>
+                  {p.kickoff_iso && <span className="text-muted-foreground ml-auto">{fmtKickoff(p.kickoff_iso)}</span>}
+                </div>
+
+                <div className="flex items-center gap-3 text-[11px] flex-wrap pt-1 border-t border-white/[0.06]">
+                  <span className="text-emerald-200/90">
+                    All-time <span className="font-bold">{p.historical_accuracy}%</span>
+                    <span className="text-muted-foreground/70"> · n={p.sample_size}</span>
+                  </span>
+                  {p.recent_20_accuracy != null && (
+                    <span className="text-violet-200/90">Recent 20 <span className="font-bold">{p.recent_20_accuracy}%</span></span>
+                  )}
+                  {p.recent_10_accuracy != null && (
+                    <span className="text-sky-200/90">Recent 10 <span className="font-bold">{p.recent_10_accuracy}%</span></span>
+                  )}
+                  <span className="ml-auto text-white/80 text-xs">
+                    Predictability <span className="font-bold">{p.quality_score}</span>/100
+                  </span>
+                </div>
+
+                {p.red_flags?.length > 0 && (
+                  <div className="text-[11px] text-amber-300/80">⚠ {p.red_flags.join(" · ")}</div>
+                )}
+              </CardContent>
+            </Card>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+// =============================================================================
 // x5 Elite Builder (Iter 69) — Elite-scoring DC + HT accumulator ==============
 // =============================================================================
 // Same architecture as `Top20EliteList` (fetch → snapshot → merge outcomes) but

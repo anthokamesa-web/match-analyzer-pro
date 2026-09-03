@@ -1394,6 +1394,23 @@ def build_schedule_router(
         from top20_elite import select_top20_elite
         return await select_top20_elite(db, payload_dict)
 
+    # Iter 79 — Weekly TOP 20 MASTER PICKS.  Approved-leagues gate +
+    # week window (Mon → Sun) + tier-A/B floor + per-league cap.
+    # Same Elite scoring engine underneath so every hardening rule
+    # (Iter 66/72/73/75/77) applies uniformly.
+    @router.get("/schedule/top20-master")
+    async def schedule_top20_master(
+        week_start: str = Query(None, description="YYYY-MM-DD (Monday, UTC). Defaults to current week."),
+    ):
+        try:
+            from top20_master import select_top20_master
+            return await select_top20_master(db, week_start)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("[/api/schedule/top20-master] %s failed: %s", week_start, exc)
+            raise HTTPException(status_code=503, detail="Master selection unavailable — retry in a moment.")
+
     # Iter 69 — x5 Elite selector.  Same Elite scoring engine restricted
     # to Double Chance + HT BTTS + HT O/U 0.5, targeting a cumulative
     # implied-odds product ≥ 5.0x.
