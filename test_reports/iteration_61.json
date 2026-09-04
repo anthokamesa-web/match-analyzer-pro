@@ -1,0 +1,19 @@
+{
+  "summary": "Validated /api/predictions/{match_id} dossier for Iğdır FK vs Manisa F.K. (match_id=22a492dd-aeed-408b-933e-a17573129a32). All 6 pytest checks passed: match metadata (FT 4-2 HT 3-1, Turkish 1. Lig), 7 expected markets present with confidence 0-100 and risk_level, Iter 78 tracker fix confirmed (each market has tracker in hit/miss/void, no 'pending'), tracker_summary={hit:5, miss:2, void:0, pending:0, total:7}, tracker_status='finished', Iter 80 H2H analysis preserved. Backend-only testing per request.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": ["/app/backend/tests/test_igdir_manisa_dossier.py", "/app/test_reports/pytest/iter61_igdir.xml"],
+  "action_items": [],
+  "critical_code_review_comments": [],
+  "updated_files": ["/app/backend/tests/test_igdir_manisa_dossier.py"],
+  "success_rate": {"backend": "100%", "frontend": "N/A"},
+  "seed_data_creation": "None - match was synced from prod by main agent prior to test",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iter 78 tracker grader + Iter 80 H2H caps confirmed working for FT match dossier. 5/7 hits (1X2, DNB, BTTS, DC, HT O/U 0.5) vs 2 misses (Over/Under 2.5, HT BTTS). All markets carry tracker field correctly reflecting goals_home=4 goals_away=2 ht_home=3 ht_away=1. Reusable test at /app/backend/tests/test_igdir_manisa_dossier.py.",
+  "observed_results": {
+    "markets": ["1X2 Match Result", "Draw No Bet (DNB)", "Over/Under 2.5", "Both Teams to Score (BTTS)", "Double Chance", "HT O/U 0.5", "HT BTTS"],
+    "tracker_summary": {"hit": 5, "miss": 2, "void": 0, "pending": 0, "total": 7},
+    "tracker_status": "finished"
+  }
+}
