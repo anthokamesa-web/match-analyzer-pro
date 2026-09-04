@@ -113,7 +113,7 @@ def test_adjustments_home_dominant_shifts_1x2():
     adj = compute_h2h_adjustments(f, p_1x2=(0.40, 0.30, 0.30))
     assert adj["p_home_delta"] > 0
     assert adj["p_away_delta"] < 0
-    assert abs(adj["p_home_delta"] * 100) <= 5.0  # bounded to ±5pp cap
+    assert abs(adj["p_home_delta"] * 100) <= 10.0  # bounded to ±10pp cap (Iter 80)
     # Apply and verify probs still sum to 1.
     new_p = apply_h2h_to_probs((0.40, 0.30, 0.30), adj)
     assert abs(sum(new_p) - 1.0) < 1e-6
@@ -132,8 +132,8 @@ def test_adjustments_high_goals_shifts_over_and_xg():
     assert adj["over_25_delta"] > 0
     assert adj["home_xg_delta"] > 0
     assert adj["away_xg_delta"] > 0
-    assert abs(adj["home_xg_delta"]) <= 0.25
-    assert abs(adj["away_xg_delta"]) <= 0.25
+    assert abs(adj["home_xg_delta"]) <= 0.40   # Iter 80 elevated cap
+    assert abs(adj["away_xg_delta"]) <= 0.40   # Iter 80 elevated cap
 
 
 def test_adjustments_small_sample_low_confidence():

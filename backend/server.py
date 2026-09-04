@@ -4718,14 +4718,25 @@ async def get_predictions(match_id: str):
         try:
             match_obj = Match(**match)
             prediction = await generate_prediction_with_external_sources(match_obj)
+            # Iter 80 — `generate_prediction_with_external_sources` returns
+            # None (Iter 134j) when real form/H2H data is unavailable —
+            # never fabricates.  Surface a clean 503 instead of crashing
+            # on `.model_dump()`.
+            if prediction is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Prediction unavailable — form and H2H data are still loading for this fixture. Try again shortly."
+                )
             pred_dict = prediction.model_dump()
-            
+
             # Remove any ObjectId fields before insertion
             if "_id" in pred_dict:
                 del pred_dict["_id"]
-            
+
             await db.predictions.insert_one(pred_dict)
             pred = pred_dict
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Prediction generation failed: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to generate prediction: {str(e)}")

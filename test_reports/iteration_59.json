@@ -1,0 +1,38 @@
+{
+  "summary": "Iter 80 H2H elevation validated. All caps raised as specified (10pp/0.40g/10pp/8pp) and honoured; extreme H2H inputs now shift markets past the OLD Iter-55 bounds but never past the NEW bounds. No Iter-55 factor was removed — every adjustment key still present. Conflict damper (50%) still fires when form disagrees. Fixture 1569909 dossier returns 200 with all 6 required markets. Fixture 1570370 returns 500 due to a pre-existing bug (unrelated to Iter 80): generate_prediction_with_external_sources returns None when form data is missing and the endpoint calls .model_dump() on None. All 14 legacy Iter-55 tests + 9 new Iter-80 unit tests + 1 endpoint test pass (20/21 overall, 1 failure is pre-existing server bug).",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "GET /api/predictions/{fixture_id}",
+        "issue": "Returns HTTP 500 with 'NoneType' object has no attribute 'model_dump' when generate_prediction_with_external_sources returns None (e.g. fixture 1570370 Rayo Vallecano vs Racing Santander — Racing lacks real form data so the 'no real form' hard-gate at server.py:895 skips prediction and returns None). server.py:4721 then crashes. Should be a 422/404 with an informative body, not a 500 exposing internal error.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_iter80_h2h_elevation.py",
+    "/app/backend/tests/test_iter55_h2h_engine.py",
+    "/app/test_reports/pytest/iter80_results.xml"
+  ],
+  "action_items": [
+    "server.py:4720-4731 — add `if prediction is None: raise HTTPException(422, 'No real form data available for this fixture')` before calling .model_dump(). Same defensive check should be applied to the other 4 .model_dump() call sites (server.py lines 4829, 5326, 5367, 5551, 6032) that also assume the engine returned a value.",
+    "Optional: the 'no real form' skip path should probably return a lightweight dossier (match info + explicit 'insufficient data' banner) instead of None, so users see WHY they can't get a prediction rather than a generic 500."
+  ],
+  "critical_code_review_comments": [
+    "h2h_engine.py — Iter 80 changes are minimal and surgical: cap constants (lines 76-80) and two coefficient bumps (0.15→0.30 at lines 589, 603, 608). No key removed, no logic path deleted. Preservation guarantee is real.",
+    "h2h_engine.py — the confidence multiplier is applied AFTER _clamp on the per-market shifts (e.g. `_clamp(...) * conf` at lines 603, 608-610, 614-615). That means the clamp bound is the pre-confidence bound, so the effective cap can never be exceeded (confidence ≤ 1.0). Correct.",
+    "h2h_engine.py:567 — p_home_shift_pp IS clamped to ±10pp before confidence multiply → the endpoint p_home_delta cannot exceed 0.10. Verified in tests.",
+    "server.py:4720-4731 — the None-check gap on `prediction` is a repeat pattern across 5 endpoints; a single helper `_pred_or_400(prediction, match)` would eliminate the risk of future 500s from this class of bug.",
+    "server.py:895 hard-gate ('no real form') silently returning None to callers is an anti-pattern; prefer a sentinel/exception so downstream can render a proper user-facing state."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "95%", "frontend": "N/A (backend-only)"},
+  "test_credentials": "admin: nzomatankama@yahoo.com / Precious1$ (from /app/memory/test_credentials.md) — not needed; /api/predictions is public.",
+  "seed_data_creation": "None. Used synthetic in-memory meetings for the engine unit tests; real DB fixtures 1569909/1570370 for the endpoint tests.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iter 80 (H2H elevation) is fully validated at the engine layer — 20/20 engine assertions pass. The one failing test (endpoint for 1570370) is a pre-existing null-deref bug, NOT caused by Iter 80. If main agent adds the None-check at server.py:4720, re-run: `python -m pytest /app/backend/tests/test_iter80_h2h_elevation.py -v` — after the fix the endpoint should return 422 with a body describing missing form data, and the test should be updated to accept 422 as valid. Fixture 1569909 (Sporting Gijon vs Girona, Sept 5) returns a fully formed dossier — use it as the canonical happy-path example for the user's dossier request.",
+  "rca of the issue": "RCA — /api/predictions/1570370 → 500: (1) Racing Santander has no recent real form documents in db.matches (Segunda side; only friendly on Aug 7, 2026 for that club pair). (2) generate_prediction_with_external_sources at server.py:894-896 hits the hard-gate `no real form` and RETURNS None (see prediction_aggregator log 'No external predictions found'). (3) The endpoint at server.py:4720-4721 doesn't null-check and calls prediction.model_dump() → AttributeError. (4) The generic except at line 4729 wraps it into a 500 with the raw error message leaking. FIX: add `if prediction is None: raise HTTPException(422, 'Prediction unavailable: no real form data for this fixture')` before line 4721. REPRO: `curl {BASE_URL}/api/predictions/1570370` → 500 with body '{\"detail\":\"Failed to generate prediction: NoneType object has no attribute model_dump\"}`. UNRELATED to Iter 80 — the H2H cap raise never touches the 'no real form' branch."
+}

@@ -66,11 +66,18 @@ logger = logging.getLogger(__name__)
 MAX_HISTORY_DEFAULT = 25          # pull up to 25 to make "last 20" available even after filters
 DEFAULT_MIN_MEETINGS = 3          # below this we consider H2H "no evidence"
 FULL_TRUST_MEETINGS = 12          # ≥ this many → adjustments applied at full magnitude
-P1X2_MAX_SHIFT_PP = 5.0           # ±5pp absolute cap per 1X2 side
-XG_MAX_SHIFT = 0.25               # ±0.25 goals absolute cap per side
-BTTS_MAX_SHIFT = 0.06             # ±6pp
-OU_MAX_SHIFT = 0.06               # ±6pp
-HT_MAX_SHIFT = 0.05               # ±5pp for HT-family markets
+# Iter 80 — H2H elevated to a first-class predictive factor.  Prior caps
+# (5pp / 0.25g / 6pp) capped H2H's contribution well below current form.
+# Per user directive, H2H now sits alongside form as a major signal
+# while every other existing factor (xG, tactical, squad, referee,
+# odds, calibration, market-league veto, etc.) stays untouched.  The
+# 50% conflict-damping in `detect_h2h_conflict` still fires when form
+# strongly disagrees so H2H never overrides a red-hot form signal.
+P1X2_MAX_SHIFT_PP = 10.0          # was 5 — H2H can now shift 1X2 by ±10pp
+XG_MAX_SHIFT = 0.40               # was 0.25 — H2H can now shift xG by ±0.40g
+BTTS_MAX_SHIFT = 0.10             # was 0.06 — ±10pp
+OU_MAX_SHIFT = 0.10               # was 0.06 — ±10pp
+HT_MAX_SHIFT = 0.08               # was 0.05 — ±8pp for HT-family markets
 RECENT_WINDOW = 5                 # "recent" H2H window for trend detection
 
 
@@ -545,18 +552,22 @@ def compute_h2h_adjustments(
     venue_n = int(features.get("h2h_venue_home_matches") or 0)
 
     # Base pp shift toward the historically-dominant side.
-    base_shift = (dominance / 100.0) * P1X2_MAX_SHIFT_PP  # −5..+5 pp
-    # Add trend nudge (up to ±2pp) so a shifting matchup is respected.
-    trend_shift = _clamp(trend * 0.4, -2.0, 2.0)
+    # Iter 80 — H2H is now a first-class factor; base shift can reach
+    # ±10pp when dominance is extreme.  Trend and venue shifts scale
+    # with the elevated cap so a strongly-drifting matchup and a
+    # dominant home-venue record both matter more than before.
+    base_shift = (dominance / 100.0) * P1X2_MAX_SHIFT_PP  # −10..+10 pp
+    # Add trend nudge (up to ±4pp) so a shifting matchup is respected.
+    trend_shift = _clamp(trend * 0.8, -4.0, 4.0)
     # Venue-specific bonus: if upcoming home team has strong home-vs-B
-    # record with ≥ 3 venue-home meetings, add up to +3pp home.
+    # record with ≥ 3 venue-home meetings, add up to +5pp home.
     venue_shift = 0.0
     if venue_n >= 3:
-        venue_shift = _clamp((venue_home_wr - 0.5) * 8.0, -3.0, 3.0)
+        venue_shift = _clamp((venue_home_wr - 0.5) * 14.0, -5.0, 5.0)
     p_home_shift_pp = _clamp(base_shift + trend_shift + venue_shift, -P1X2_MAX_SHIFT_PP, P1X2_MAX_SHIFT_PP)
     # Draw allowance: when the H2H shows high draw rate, add a small draw boost.
     draw_rate = float(features.get("h2h_draw_rate") or 0.3)
-    draw_bump = _clamp((draw_rate - 0.28) * 6.0, -1.5, 1.5)  # ±1.5pp
+    draw_bump = _clamp((draw_rate - 0.28) * 12.0, -3.0, 3.0)  # ±3pp
     p_draw_shift_pp = draw_bump
     p_away_shift_pp = -(p_home_shift_pp + p_draw_shift_pp)
 
@@ -571,9 +582,11 @@ def compute_h2h_adjustments(
     )
 
     # ── xG shift — anchor to (h2h_avg_total_goals − 2.6) with proportional split.
+    # Iter 80 — Coefficient raised from 0.15 → 0.30 so a matchup with a
+    # 3.5-goal average actually reaches the elevated ±0.40 cap.
     avg_goals = float(features.get("h2h_avg_total_goals") or 2.6)
     goal_delta = avg_goals - 2.6                     # −2.6..+2.6
-    total_xg_shift = _clamp(goal_delta * 0.15, -XG_MAX_SHIFT * 2, XG_MAX_SHIFT * 2)
+    total_xg_shift = _clamp(goal_delta * 0.30, -XG_MAX_SHIFT * 2, XG_MAX_SHIFT * 2)
     # Split by goal-diff direction so a home-heavy scorer bias lands on home.
     gd = float(features.get("h2h_goal_diff_per_match") or 0.0)  # positive = home outscores
     home_share = 0.5 + _clamp(gd * 0.10, -0.30, 0.30)
@@ -582,20 +595,24 @@ def compute_h2h_adjustments(
     audit.append(f"h2h_xg: avg_goals={avg_goals:.2f} gd={gd:+.2f} → ΔxG_h={home_xg_delta:+.2f} ΔxG_a={away_xg_delta:+.2f}")
 
     # ── BTTS shift toward historical rate.
+    # Iter 80 — Coefficient 0.15 → 0.30 so a 70%-BTTS matchup reaches the
+    # elevated ±10pp cap.  Existing prediction-engine BTTS logic (Poisson
+    # `btts_probs`, Iter-75 drop rule, Iter-77 per-league veto) remains
+    # active — this only reshapes how strongly H2H nudges the probability.
     btts_rate = float(features.get("h2h_btts_rate") or 0.5)
-    btts_delta = _clamp((btts_rate - 0.5) * 0.15, -BTTS_MAX_SHIFT, BTTS_MAX_SHIFT) * conf
+    btts_delta = _clamp((btts_rate - 0.5) * 0.30, -BTTS_MAX_SHIFT, BTTS_MAX_SHIFT) * conf
     # ── O/U shifts
     o25_rate = float(features.get("h2h_over_25_rate") or 0.5)
     o15_rate = float(features.get("h2h_over_15_rate") or 0.7)
     o35_rate = float(features.get("h2h_over_35_rate") or 0.3)
-    over_25_delta = _clamp((o25_rate - 0.5) * 0.15, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
-    over_15_delta = _clamp((o15_rate - 0.7) * 0.10, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
-    over_35_delta = _clamp((o35_rate - 0.3) * 0.10, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
+    over_25_delta = _clamp((o25_rate - 0.5) * 0.30, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
+    over_15_delta = _clamp((o15_rate - 0.7) * 0.20, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
+    over_35_delta = _clamp((o35_rate - 0.3) * 0.20, -OU_MAX_SHIFT, OU_MAX_SHIFT) * conf
     # ── HT shifts
     ht_o05_rate = float(features.get("h2h_ht_over_05_rate") or 0.7)
     ht_btts_rate = float(features.get("h2h_ht_btts_rate") or 0.25)
-    ht_over_05_delta = _clamp((ht_o05_rate - 0.7) * 0.10, -HT_MAX_SHIFT, HT_MAX_SHIFT) * conf
-    ht_btts_delta = _clamp((ht_btts_rate - 0.25) * 0.15, -HT_MAX_SHIFT, HT_MAX_SHIFT) * conf
+    ht_over_05_delta = _clamp((ht_o05_rate - 0.7) * 0.20, -HT_MAX_SHIFT, HT_MAX_SHIFT) * conf
+    ht_btts_delta = _clamp((ht_btts_rate - 0.25) * 0.30, -HT_MAX_SHIFT, HT_MAX_SHIFT) * conf
 
     audit.append(
         f"h2h_markets: BTTS={btts_rate:.2f}(Δ{btts_delta*100:+.2f}pp) "

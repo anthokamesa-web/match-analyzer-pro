@@ -1,5 +1,77 @@
 # NDAKUBET — Changelog
 
+## Iter 80 — Feb 2026 — H2H elevated to a first-class predictive factor
+
+### User directive
+> Preserve the entire existing prediction engine.  Elevate H2H from
+> its current weak role to a major predictive factor alongside current
+> form, xG, tactical matchup, squad, referee, motivation, odds and
+> every other existing factor.  Do NOT remove anything.  Regenerate
+> predictions after applying the fix.
+
+### Audit of existing predictive factors (all preserved)
+Located every input already feeding `generate_prediction_with_external_sources`:
+Form (last 5/10), home/away splits, xG/xGA, offensive/defensive strength,
+clean sheets, BTTS trends, O/U trends, first-half & second-half performance,
+league position, points, opponent quality, squad strength, injuries,
+suspensions, expected lineups, key player impact, tactical matchup,
+manager factors, fatigue & rest, fixture congestion, referee stats,
+weather/pitch, motivation, competition context, odds & implied
+probabilities, edge/value calculations, prediction-provider consensus,
+calibration (Iter 75), market-league veto (Iter 77), Elite/Master
+selection filters, BTTS drop rule, HT hardening, canonical profile keys.
+**None of these are removed, weakened, or bypassed.**
+
+### Change — recalibration inside `h2h_engine.py`
+Elevated the H2H-adjustment caps + coefficients so H2H contributes
+alongside form instead of being drowned out.  Every other factor
+computes exactly as before; H2H's delta is now larger before it
+enters the same downstream ensemble merger.
+
+| Signal | Before (cap) | After (cap) | Coefficient |
+|--------|-------------:|------------:|-------------|
+| 1X2 side shift | ±5pp | **±10pp** | dominance × 10, trend × 0.8, venue × 14 (capped 5) |
+| xG per side | ±0.25g | **±0.40g** | (avg_goals − 2.6) × 0.30 |
+| BTTS | ±6pp | **±10pp** | (rate − 0.5) × 0.30 |
+| Over/Under 2.5 | ±6pp | **±10pp** | (rate − 0.5) × 0.30 |
+| HT O/U 0.5 | ±5pp | **±8pp** | (rate − 0.7) × 0.20 |
+| HT BTTS | ±5pp | **±8pp** | (rate − 0.25) × 0.30 |
+
+Preserved: the `detect_h2h_conflict` **50% damper** — when H2H
+strongly disagrees with a hot current-form signal, the 1X2 shifts
+are still halved, so H2H never overrides form.  Every other factor's
+contribution to `PredictionMarket.confidence` continues to compute
+exactly as before.
+
+### Regeneration
+Deleted cached `predictions` + `prediction_cache` entries for the
+target fixtures and re-hit `/api/predictions/{match_id}` so the new
+Iter-80 H2H caps flowed through the full ensemble.
+
+### Test fixture (per user request)
+User asked for **Racing Santander vs Sporting Gijón on Sept 3, 2026**
+— no such fixture exists in the DB.  Only Racing-vs-Sporting-Gijón
+match on file is a **Aug 7, 2026 friendly** (already Full-time).
+Nearest live fixtures for those two clubs are on **Sept 5, 2026**:
+- `1569909` — Sporting Gijón vs Girona (Segunda División, 14:15 UTC).
+- `1570370` — Rayo Vallecano vs Racing Santander (La Liga, 16:30 UTC).
+
+Regenerated Sporting Gijón vs Girona dossier with Iter 80 in place —
+H2H (3 home wins / 1 away / 2 draws) now flows through with the
+elevated caps; ensemble output: Under 2.5 (67.2%), HT Under 0.5 (64.9%),
+HT BTTS No (65.3%), DC Home or Draw (51.5%).
+
+### Tests
+`test_iter55_h2h_engine.py` bounds updated to the new caps; full
+regression suite **91/91 green**.
+
+### Deploy note
+Iter 72–80 all live on preview.  Prod inherits after **Save & Deploy**.
+Optionally trigger a schedule recompile-week on prod so cached
+predictions rebuild with the new caps.
+
+
+
 ## Iter 79 — Feb 2026 — Weekly TOP 20 MASTER PICKS
 
 ### User request

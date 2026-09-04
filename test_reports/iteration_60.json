@@ -1,0 +1,15 @@
+{
+  "summary": "Retest of Iter 80 None-guard fix in GET /api/predictions/{match_id}. Both target fixtures behave as expected: 1570370 returns 503 with clean detail message (previously 500 with model_dump AttributeError); 1569909 still returns 200 with all 6 markets — no regression.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [],
+  "action_items": [],
+  "critical_code_review_comments": [],
+  "updated_files": [],
+  "success_rate": {"backend": "100%", "frontend": "N/A (skipped per request)"},
+  "seed_data_creation": "",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iter 80 None-guard verified. GET /api/predictions/1570370 → HTTP 503 with detail='Prediction unavailable — form and H2H data are still loading for this fixture. Try again shortly.' GET /api/predictions/1569909 → HTTP 200 with predictions.markets containing 6 entries (all with market_type/prediction/confidence). No 500s observed.",
+  "rca of the issue": "Prior 500 was caused by generate_prediction_with_external_sources returning None then server.py calling .model_dump() on it. Fix adds None check raising HTTPException(503) with a friendly detail and re-raises HTTPException so the outer except doesn't rewrap as 500. Confirmed working via live endpoint call."
+}
