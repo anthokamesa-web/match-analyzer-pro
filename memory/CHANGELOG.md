@@ -1,5 +1,48 @@
 # NDAKUBET — Changelog
 
+## Iter 82 — Feb 2026 — H2H data-quality alias fix (VERIFIED)
+
+### User bug report
+> On Stuttgart vs Köln the dossier clearly showed "Last 10 meetings:
+> 6W-2D-2W" but the Data-Quality panel reported H2H = 0% and listed
+> h2h in the deficient components.  "H2H is not being taken in
+> consideration — investigate this issue".
+
+### Root cause
+`compute_data_quality()` in `algo_hardening.py` inspected only
+`h2h["features"]["h2h_total_matches"]` (the Iter-55 shape emitted by
+`compute_h2h_features`).  The live `/api/predictions/{id}/analysis`
+dossier is built by `analyze_h2h_deep` (server.py), which surfaces
+the count as `meetings_played` at the **top** level of the h2h dict,
+so the reader saw 0 and the deficient list flagged h2h even when 10
+meetings existed.
+
+### Fix (algo_hardening.py, lines 443–457)
+`compute_data_quality` now accepts any of these alias keys as the
+H2H sample count:
+  * `h2h.features.h2h_total_matches`   (Iter-55 canonical)
+  * `h2h.h2h_features.h2h_total_matches` (older Iter-55 alias)
+  * `h2h.meetings_played`              (analyze_h2h_deep — legacy)
+  * `h2h.total_matches`                (older summary shape)
+  * `h2h.matches_played`               (calculate_h2h_stats default)
+
+### Verification
+* **Unit tests** — `/app/backend/tests/test_iter82_h2h_data_quality.py`
+  9/9 PASS, including a Stuttgart-vs-Köln end-to-end reproduction.
+* **Adjacent suites** — Iter 55/57/58/80 H2H+hardening suites: no
+  regressions (pre-existing unrelated failures in iter58/iter110/
+  hydrator/betsapi/betway tests are unchanged).
+* **Testing agent** — iteration_63.json confirms unit-test level
+  fix. E2E via `/api/predictions/{id}/analysis` was not possible
+  because that endpoint does not currently expose the `data_quality`
+  object in its response body (only used internally + by dossier).
+
+### Files touched
+* `/app/backend/algo_hardening.py`
+* `/app/backend/tests/test_iter82_h2h_data_quality.py` (new — 9 tests)
+
+
+
 ## Iter 80 — Feb 2026 — H2H elevated to a first-class predictive factor
 
 ### User directive

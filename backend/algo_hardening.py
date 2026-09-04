@@ -432,9 +432,25 @@ def compute_data_quality(payload: Dict[str, Any]) -> Dict[str, Any]:
     comp: Dict[str, float] = {}
 
     # H2H
+    # Iter 82 — Multiple engines populate the h2h payload with different
+    # key names.  `compute_h2h_features` (Iter 55) uses `h2h_total_matches`
+    # nested under `features`, while the older `analyze_h2h_deep` path
+    # (server.py:206) surfaces `meetings_played` at the top level.  The
+    # legacy dossier + real-time predictions endpoint uses the latter
+    # shape, so a match with 10 real H2H meetings was scoring H2H=0%
+    # because we only inspected the nested `features` key.  Accept any of
+    # the three known aliases so the score reflects the actual sample.
     h2h = (payload.get("h2h") or {})
     h2h_features = (h2h.get("features") if isinstance(h2h, dict) else None) or {}
-    h2h_n = int(h2h_features.get("h2h_total_matches") or (h2h.get("h2h_features") or {}).get("h2h_total_matches") or 0)
+    legacy_features = (h2h.get("h2h_features") if isinstance(h2h, dict) else None) or {}
+    h2h_n = int(
+        h2h_features.get("h2h_total_matches")
+        or legacy_features.get("h2h_total_matches")
+        or h2h.get("meetings_played")
+        or h2h.get("total_matches")
+        or h2h.get("matches_played")
+        or 0
+    )
     if h2h_n >= 8:  comp["h2h"] = 1.0
     elif h2h_n >= 3: comp["h2h"] = 0.7
     elif h2h_n >= 1: comp["h2h"] = 0.4
