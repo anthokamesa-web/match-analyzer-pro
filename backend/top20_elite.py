@@ -774,12 +774,16 @@ def _build_candidates(
 # 7. Diversification
 # ────────────────────────────────────────────────────────────────────────────
 def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, Any]]:
-    """Pick up to `target` candidates with 1-per-fixture; relax to 2 if short.
+    """Pick up to `target` candidates with STRICT 1-market-per-fixture.
 
     Iter 72 — Also enforces `HT_MAX_SHARE_OF_TARGET` so HT (variance-heavy)
-    markets never exceed 30% of the picks list.  Once the HT quota is
-    reached, remaining HT candidates are held back and only used as
-    filler if we can't reach `target` any other way.
+    markets never exceed 30% of the picks list.
+
+    Iter 81 — User rule: "For Top 20 Elite (NEW) you can not pick two
+    markets on the same game."  The old 2-per-fixture and HT-relaxed
+    fallback passes have been removed — the diversifier will now return
+    fewer than `target` picks rather than duplicate any fixture.  This
+    honours the quality-first principle every other list follows.
     """
     seen: Dict[Any, int] = defaultdict(int)
     picked: List[Dict[str, Any]] = []
@@ -789,57 +793,18 @@ def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, 
     def _is_ht(c: Dict[str, Any]) -> bool:
         return (c.get("market_type") or "") in HT_MARKETS
 
-    def _run(cap: int, enforce_ht_cap: bool) -> None:
-        nonlocal ht_count
-        for c in candidates:
-            if len(picked) >= target:
-                return
-            fid = c["match_id"]
-            if seen[fid] >= cap:
-                continue
-            if enforce_ht_cap and _is_ht(c) and ht_count >= ht_cap:
-                continue
-            picked.append(c)
-            seen[fid] += 1
-            if _is_ht(c):
-                ht_count += 1
-
-    # Reset before each cap-run to avoid double-adding.
-    _run(MAX_PER_FIXTURE_TIGHT, enforce_ht_cap=True)
-    if len(picked) < target:
-        # Fill remaining slots by allowing a 2nd pick from the strongest
-        # remaining fixtures — but only markets not already selected.
-        already_ids = {(p["match_id"], p["market_type"], p["prediction"]) for p in picked}
-        for c in candidates:
-            if len(picked) >= target:
-                break
-            fid = c["match_id"]
-            if seen[fid] >= MAX_PER_FIXTURE_RELAXED:
-                continue
-            key = (fid, c["market_type"], c["prediction"])
-            if key in already_ids:
-                continue
-            if _is_ht(c) and ht_count >= ht_cap:
-                continue
-            picked.append(c)
-            seen[fid] += 1
-            if _is_ht(c):
-                ht_count += 1
-    # Last resort — if we still have slots left, relax the HT cap.
-    # This should almost never fire when the pool is healthy.
-    if len(picked) < target:
-        already_keys = {(p["match_id"], p["market_type"], p["prediction"]) for p in picked}
-        for c in candidates:
-            if len(picked) >= target:
-                break
-            fid = c["match_id"]
-            if seen[fid] >= MAX_PER_FIXTURE_RELAXED:
-                continue
-            key = (fid, c["market_type"], c["prediction"])
-            if key in already_keys:
-                continue
-            picked.append(c)
-            seen[fid] += 1
+    for c in candidates:
+        if len(picked) >= target:
+            break
+        fid = c["match_id"]
+        if seen[fid] >= MAX_PER_FIXTURE_TIGHT:
+            continue
+        if _is_ht(c) and ht_count >= ht_cap:
+            continue
+        picked.append(c)
+        seen[fid] += 1
+        if _is_ht(c):
+            ht_count += 1
     return picked[:target]
 
 
