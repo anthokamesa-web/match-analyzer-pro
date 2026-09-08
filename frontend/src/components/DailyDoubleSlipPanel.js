@@ -284,7 +284,16 @@ export default function DailyDoubleSlipPanel() {
               {data.combined_odds?.toFixed(2)}× Combined
             </h2>
             <p className="text-xs sm:text-sm text-muted-foreground mt-1.5 leading-relaxed max-w-2xl">
-              {data.n_legs}-leg HT slip · avg {data.avg_confidence}% conviction · real bookmaker odds
+              {data.n_legs}-leg HT slip · avg {data.avg_confidence}% conviction
+              {data.elite_hardened ? (
+                <>
+                  {" "}· <span className="text-emerald-300 font-bold">Top-20 Elite hardened</span>
+                  {data.min_leg_elite_score != null && (
+                    <> · min Elite {Math.round(data.min_leg_elite_score)}</>
+                  )}
+                </>
+              ) : null}
+              {" "}· real bookmaker odds
             </p>
           </div>
         </div>
@@ -415,6 +424,43 @@ export default function DailyDoubleSlipPanel() {
                 </div>
               </div>
 
+              {/* Iter 83 — Top-20-Elite (NEW) context stripe: every
+                  leg now carries the same historical/recent-form
+                  signals users see on the Elite list. */}
+              {(leg.elite_score != null || leg.historical_accuracy != null) && (
+                <div
+                  className="mt-2 pt-2 border-t border-emerald-500/20 grid grid-cols-3 gap-1 text-[10px] font-semibold"
+                  data-testid={`daily-double-leg-elite-${leg.fixture_id}`}
+                >
+                  {leg.elite_score != null && (
+                    <div className="text-center">
+                      <div className="text-emerald-300 font-display font-extrabold tabular-nums text-sm leading-none">
+                        {Math.round(leg.elite_score)}
+                      </div>
+                      <div className="text-[9px] uppercase tracking-[0.1em] text-muted-foreground/70 mt-0.5">Elite</div>
+                    </div>
+                  )}
+                  {leg.historical_accuracy != null && (
+                    <div className="text-center">
+                      <div className="text-foreground font-display font-extrabold tabular-nums text-sm leading-none">
+                        {Math.round(leg.historical_accuracy)}%
+                      </div>
+                      <div className="text-[9px] uppercase tracking-[0.1em] text-muted-foreground/70 mt-0.5">Hist · n{leg.sample_size}</div>
+                    </div>
+                  )}
+                  {(leg.recent_20_accuracy ?? leg.recent_10_accuracy) != null && (
+                    <div className="text-center">
+                      <div className="text-foreground font-display font-extrabold tabular-nums text-sm leading-none">
+                        {Math.round(leg.recent_20_accuracy ?? leg.recent_10_accuracy)}%
+                      </div>
+                      <div className="text-[9px] uppercase tracking-[0.1em] text-muted-foreground/70 mt-0.5">
+                        Recent {leg.recent_20_accuracy != null ? "20" : "10"}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="mt-2.5 pt-2 border-t border-border/60 flex items-center justify-between text-[10px] uppercase tracking-[0.14em] font-bold text-emerald-400/80 group-hover:text-emerald-300 transition-colors">
                 <span className="text-muted-foreground/70 normal-case tracking-normal">
                   Odds via <span className="text-foreground/80 font-mono">{leg.bookmaker}</span>
@@ -443,7 +489,7 @@ export default function DailyDoubleSlipPanel() {
       </div>
 
       <p className="relative text-[10px] text-muted-foreground/70 italic mt-2 max-w-3xl">
-        Same predictions, same math, same calibration as the rest of the platform — just filtered for accumulator-friendly conviction.
+        Same predictions, same math, same calibration as the rest of the platform — every leg now cleared through the Top-20 Elite (NEW) hardening gate: HT sample ≥ 25, historical ≥ 82%, shrunk ≥ 80%, recent form ≥ 80%.
       </p>
 
       {/* Iter 145aj — WhatsApp Daily Drop hint */}

@@ -1,5 +1,74 @@
 # NDAKUBET — Changelog
 
+## Iter 83 — Feb 2026 — Daily Easy-Double now gated by Top-20 Elite (NEW)
+
+### User directive
+> Modify to betterment results so we can get 100% all the time.  Modify
+> the "Daily Easy-Double HT-ONLY 2.02× Combined" and use the logic
+> behind "Top 20 Elite (NEW)" and keep the spirit of "Daily Easy-Double
+> HT-ONLY 2.02× Combined".
+
+### Spirit preserved
+* HT-intelligence only (any FT market still filtered out at source).
+* HT BTTS "No" is the only qualifying market (Iter 145bp policy).
+* 2-to-4 legs, combined odds in [2.00, 3.00] band, targeting ~2.02×.
+* Same predictions feed the platform ranks on.
+
+### New — Top-20 Elite (NEW) gate in `_candidate_picks`
+Every candidate now runs through the exact same league × market ×
+prediction profile bundle the Elite selector uses, and must clear
+the same HT hard floors before it can be combined:
+  * `HT_MIN_SAMPLE_HARD_FLOOR`        n ≥ 25 samples
+  * `HT_MIN_HISTORICAL_ACC_FLOOR`     historical acc ≥ 82%
+  * `HT_MIN_SHRUNK_ACC_FLOOR`         shrunk (Bayesian) acc ≥ 80%
+  * `HT_MIN_RECENT_20_FLOOR` / `_R10` recent-20 or recent-10 ≥ 80%
+  * No recent-form signal → hard reject (never bet HT on faith).
+
+On top of the hard floors, every leg must clear the Elite Tier B
+composite score (≥ 70/100), computed exactly like the Elite list
+(30% historical, 15% sample, 15% recent, 20% confidence, 10% match
+support, 5% risk, 5% consistency — minus all Elite penalties for
+cooling trends, thin samples, asymmetric downside markets, etc.).
+
+### `_pick_combination` — Elite-first tie-breaking
+The combination search now prefers combos with the highest
+min-Elite score first, then highest avg-Elite, then falls back to
+confidence and band-distance.  Result: the safest available legs
+always end up on the slip.
+
+### Raw confidence floor bumped 65 → 80
+The Elite composite gate does the heavy lifting, but a hard 80%
+raw-confidence floor blocks legs that only scored well because of
+strong historical prior — belt + suspenders.
+
+### Slip payload additions (backend + frontend)
+Each leg now carries: `elite_score`, `elite_breakdown`,
+`elite_red_flags`, `historical_accuracy`, `shrunk_accuracy`,
+`sample_size`, `recent_20_accuracy`, `recent_10_accuracy`.
+Slip-level: `elite_hardened=true`, `elite_criteria_version`,
+`min_leg_elite_score`, `avg_leg_elite_score`.
+
+Frontend `DailyDoubleSlipPanel.js`:
+* Header sub-title shows `Top-20 Elite hardened · min Elite N`.
+* Each leg card gets a 3-stat stripe (Elite / Hist·n / Recent).
+* Footer disclaimer updated to describe the Elite gate.
+
+### Verification
+* `/app/backend/tests/test_iter83_daily_double_elite_gate.py` — 11 new tests, all PASS.
+* `/app/backend/tests/test_iter82_h2h_data_quality.py` — 9/9 still PASS.
+* Backend boots cleanly; live endpoint returns `no_slip` in preview
+  environment (only 1 HT BTTS No candidate above 80% today and it
+  didn't clear the Elite HT floors — exactly the intended stricter
+  behaviour).  Production has hundreds of daily HT candidates so
+  a slip will still compile when the hardening bar is met.
+
+### Files touched
+* `/app/backend/daily_double_compiler.py`
+* `/app/frontend/src/components/DailyDoubleSlipPanel.js`
+* `/app/backend/tests/test_iter83_daily_double_elite_gate.py` (new — 11 tests)
+
+
+
 ## Iter 82 — Feb 2026 — H2H data-quality alias fix (VERIFIED)
 
 ### User bug report

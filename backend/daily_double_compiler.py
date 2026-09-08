@@ -20,12 +20,43 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+# Iter 83 — Wire the Top-20-Elite (NEW) hardening + scoring into the
+# Daily Double so every HT-BTTS-No leg must clear Elite HT floors and
+# carry an Elite composite score.  Spirit of the Daily Double is
+# preserved (HT-only, HT BTTS No only, 2 legs, ~2.02x combined) — we
+# just refuse to combine anything that Elite would refuse to pick.
+from top20_elite import (
+    compute_market_profiles as _elite_compute_profiles,
+    _norm_pred as _elite_norm_pred,
+    _composite_score as _elite_composite,
+    _penalties as _elite_penalties,
+    HT_MARKETS as _ELITE_HT_MARKETS,
+    HT_MIN_SAMPLE_HARD_FLOOR as _ELITE_HT_MIN_N,
+    HT_MIN_HISTORICAL_ACC_FLOOR as _ELITE_HT_MIN_ACC,
+    HT_MIN_SHRUNK_ACC_FLOOR as _ELITE_HT_MIN_SHRUNK,
+    HT_MIN_RECENT_20_FLOOR as _ELITE_HT_MIN_R20,
+    HT_MIN_RECENT_10_FLOOR as _ELITE_HT_MIN_R10,
+    TIER_B_MIN as _ELITE_TIER_B_MIN,
+    MIN_HISTORICAL_ACC_HARD_FLOOR as _ELITE_MIN_ACC,
+    MIN_SHRUNK_ACC_HARD_FLOOR as _ELITE_MIN_SHRUNK,
+    MIN_RECENT_10_HARD_FLOOR as _ELITE_MIN_R10,
+)
+
 logger = logging.getLogger("daily_double_compiler")
 
 # Tuning knobs.
 TARGET_ODDS = 2.00
 TARGET_BAND = (2.00, 3.00)
-MIN_LEG_CONFIDENCE = 65.0   # Each leg must be reasonably safe on its own.
+# Iter 83 — Raised from 65 → 80 to match the Elite "C-acceptable"
+# minimum confidence.  The Elite composite score gate does the heavy
+# lifting, but keeping the raw confidence floor high stops legs that
+# only scored well because of unusual historical support.
+MIN_LEG_CONFIDENCE = 80.0
+# Iter 83 — Elite composite floor.  Anything below Tier B (70) would
+# be a "Tier C or D" leg in the Elite list, which we deliberately
+# refuse.  Combined with the HT hard floors this yields a strike-rate
+# ceiling that closely tracks the Elite hit-rate.
+MIN_ELITE_COMPOSITE = _ELITE_TIER_B_MIN   # = 70
 # Iter 145as — Lowered from 1.18 → 1.10.  HT BTTS No on lopsided
 # matches commonly prices at 1.12–1.18; the old floor was filtering
 # out genuinely safe legs purely on cosmetic odds.  1.10 = ~91%
@@ -129,6 +160,18 @@ async def _candidate_picks(
         f"predictions_today_{date_str}",
         f"predictions_tomorrow_{(datetime.fromisoformat(date_str)).strftime('%Y-%m-%d')}",
     ]
+
+    # Iter 83 — Load the Top-20-Elite historical profile bundle up
+    # front.  Every HT-BTTS-No candidate is then gated against the
+    # exact same league × market × prediction hardening the Elite
+    # list uses (HT_MIN_SAMPLE_HARD_FLOOR = 25, HT_MIN_HISTORICAL_ACC
+    # = 82%, HT_MIN_SHRUNK = 80%, recent-20/10 ≥ 80%).
+    try:
+        elite_profiles = await _elite_compute_profiles(db)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[double] elite profile bundle unavailable: %s", e)
+        elite_profiles = {}
+
     seen = set()
     out: List[Dict[str, Any]] = []
     for k in keys:
@@ -144,6 +187,8 @@ async def _candidate_picks(
             if min_kickoff_iso and kickoff and kickoff < min_kickoff_iso:
                 continue
             seen.add(fid)
+            league_dict = m.get("league") or {}
+            league_id = league_dict.get("id") or league_dict.get("league_id")
             for mk in p.get("top_predictions") or p.get("markets") or []:
                 conf = float(mk.get("confidence") or 0.0)
                 if conf < MIN_LEG_CONFIDENCE:
@@ -164,6 +209,51 @@ async def _candidate_picks(
                     continue
                 if key != "ht_btts_no":
                     continue
+
+                # Iter 83 — ELITE HARDENING GATE.  Refuse any leg
+                # that the Top-20-Elite selector would refuse.
+                # Same league × market × prediction key + same
+                # HT floors + Elite composite score requirement.
+                if league_id is None or not elite_profiles:
+                    continue
+                profile_key = (
+                    int(league_id),
+                    str(mt),
+                    _elite_norm_pred(pr, mt),
+                )
+                profile = elite_profiles.get(profile_key)
+                if not profile or profile.get("n", 0) < _ELITE_HT_MIN_N:
+                    continue
+                if profile.get("accuracy", 0.0) < _ELITE_HT_MIN_ACC:
+                    continue
+                if profile.get("shrunk_acc", 0.0) < _ELITE_HT_MIN_SHRUNK:
+                    continue
+                r20 = profile.get("recent_20_acc")
+                r10 = profile.get("recent_10_acc")
+                if r20 is not None:
+                    if r20 < _ELITE_HT_MIN_R20:
+                        continue
+                elif r10 is not None:
+                    if r10 < _ELITE_HT_MIN_R10:
+                        continue
+                else:
+                    # HT market with no recent-form signal — same
+                    # Elite rule: never bet HT on faith alone.
+                    continue
+
+                # Elite composite (0..100) — Tier B floor enforced.
+                market_dict = {
+                    "market_type": mt,
+                    "prediction": pr,
+                    "confidence": conf,
+                    "risk_level": mk.get("risk_level") or "",
+                }
+                composite, breakdown = _elite_composite(market_dict, profile)
+                penalty, red_flags = _elite_penalties(market_dict, profile)
+                composite = max(0.0, min(100.0, composite - penalty))
+                if composite < MIN_ELITE_COMPOSITE:
+                    continue
+
                 # Iter 145ai — capture the inline odds the prediction
                 # was generated with (real Betway/whoever from API-Sports
                 # at compile time).  We'll prefer this over a re-fetch.
@@ -181,14 +271,22 @@ async def _candidate_picks(
                     "_odds_key": key,
                     "_inline_odds": inline_odds,
                     "_inline_bookie": inline_bookie,
+                    # Iter 83 — surface Elite signals so the picker + UI
+                    # can showcase why the leg qualified.
+                    "elite_score": round(composite, 2),
+                    "elite_breakdown": breakdown,
+                    "elite_red_flags": red_flags,
+                    "historical_accuracy": round(profile.get("accuracy", 0.0) * 100, 1),
+                    "shrunk_accuracy": round(profile.get("shrunk_acc", 0.0) * 100, 1),
+                    "sample_size": profile.get("n", 0),
+                    "recent_20_accuracy": None if r20 is None else round(r20 * 100, 1),
+                    "recent_10_accuracy": None if r10 is None else round(r10 * 100, 1),
                 })
-    # Iter 145as → 145bp — With the new strict-market policy
-    # (HT BTTS No only), each fixture surfaces at most one qualifying
-    # candidate, so the per-fixture diversity reasoning no longer
-    # applies.  The "one leg per fixture per slip" constraint is still
-    # enforced at combination time (see `_pick_combination`) as a
-    # safety net.
-    return sorted(out, key=lambda x: -x["confidence"])[:CANDIDATE_POOL]
+    # Iter 145as → 145bp → 83 — Elite gate leaves at most one qualifying
+    # leg per fixture, so we now sort by Elite composite score
+    # (with raw confidence as a tie-breaker) instead of raw confidence
+    # alone.  Higher elite = closer to Top 20 Elite hit-rate.
+    return sorted(out, key=lambda x: (-x["elite_score"], -x["confidence"]))[:CANDIDATE_POOL]
 
 
 async def _enrich_with_odds(db, picks: List[Dict[str, Any]], api_key: str) -> List[Dict[str, Any]]:
@@ -283,8 +381,16 @@ def _pick_combination(
                 continue
             min_conf = min(l["confidence"] for l in combo)
             avg_conf = sum(l["confidence"] for l in combo) / n
+            # Iter 83 — Prefer combos whose weakest and average Elite
+            # composite scores are highest (safer legs first), then
+            # fall back on the pre-existing confidence + closeness
+            # tie-breakers.
+            min_elite = min(float(l.get("elite_score") or 0.0) for l in combo)
+            avg_elite = sum(float(l.get("elite_score") or 0.0) for l in combo) / n
             distance = abs(prod - TARGET_BAND[0])
             metric = (
+                -round(min_elite, 1),
+                -round(avg_elite, 1),
                 -round(min_conf, 1),
                 -round(avg_conf, 1),
                 n,
@@ -396,7 +502,23 @@ async def compile_daily_double(
             "odds": l["odds"],
             "bookmaker": l["bookmaker"],
             "outcome": "pending",
+            # Iter 83 — Elite Top-20 signals attached per leg so the
+            # UI can render the same context users see on the Elite
+            # list (historical acc, recent form, sample, composite).
+            "elite_score": l.get("elite_score"),
+            "elite_breakdown": l.get("elite_breakdown"),
+            "elite_red_flags": l.get("elite_red_flags") or [],
+            "historical_accuracy": l.get("historical_accuracy"),
+            "shrunk_accuracy": l.get("shrunk_accuracy"),
+            "sample_size": l.get("sample_size"),
+            "recent_20_accuracy": l.get("recent_20_accuracy"),
+            "recent_10_accuracy": l.get("recent_10_accuracy"),
         })
+
+    # Iter 83 — Slip-level Elite aggregates.
+    elite_scores = [float(l.get("elite_score") or 0.0) for l in best["legs"]]
+    slip_min_elite = round(min(elite_scores), 2) if elite_scores else 0.0
+    slip_avg_elite = round(sum(elite_scores) / len(elite_scores), 2) if elite_scores else 0.0
 
     return await _save({
         "date": date_str,
@@ -411,6 +533,11 @@ async def compile_daily_double(
         "min_leg_odds": best["min_leg_odds"],
         "max_leg_odds": best["max_leg_odds"],
         "candidates_considered": len(enriched),
+        # Iter 83 — Elite Top-20 hardening was applied to every leg.
+        "elite_hardened": True,
+        "elite_criteria_version": "iter83-top20-elite-gate",
+        "min_leg_elite_score": slip_min_elite,
+        "avg_leg_elite_score": slip_avg_elite,
         "legs": pretty_legs,
         "settled": False,
         "outcome": "pending",
