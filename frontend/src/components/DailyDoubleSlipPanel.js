@@ -212,27 +212,82 @@ export default function DailyDoubleSlipPanel() {
   }
 
   if (data.status === "no_slip" || !data.legs?.length) {
+    const elitePool = data.elite_pool_preview || [];
+    const poolSize = data.elite_pool_size ?? 0;
+    const withOdds = data.candidates_with_odds ?? 0;
     return (
       <section
-        className="relative rounded-3xl border border-emerald-500/30 bg-gradient-to-br from-emerald-500/5 via-background to-background p-6 mb-8 text-center"
+        className="relative rounded-3xl border border-emerald-500/30 bg-gradient-to-br from-emerald-500/5 via-background to-background p-6 mb-8"
         data-testid="daily-double-empty"
       >
-        <Coins className="w-10 h-10 mx-auto mb-3 text-emerald-400/60" />
-        <p className="font-display font-bold text-lg mb-1">Daily 2.00× Double · Building…</p>
-        <p className="text-xs text-muted-foreground max-w-md mx-auto mb-4">
-          Today's slip is awaiting real bookmaker odds for enough high-conviction
-          HT picks to lock in a ~2.00× combined return.  Rebuilds at 06:55 UTC.
-        </p>
-        {/* Iter 145ar — even in empty state, let the user try to mint one manually */}
-        <button
-          onClick={regenerate}
-          disabled={isRegen}
-          data-testid="daily-double-empty-regenerate"
-          className="inline-flex items-center gap-1.5 text-xs font-bold px-4 py-2 rounded-full border border-emerald-500 bg-emerald-500 text-emerald-950 hover:bg-emerald-400 transition-colors disabled:opacity-60 disabled:cursor-wait"
-        >
-          <Wand2 className={`w-3.5 h-3.5 ${isRegen ? "animate-spin" : ""}`} />
-          {isRegen ? "Generating…" : "Try generating one now"}
-        </button>
+        <div className="text-center mb-4">
+          <Coins className="w-10 h-10 mx-auto mb-3 text-emerald-400/60" />
+          <p className="font-display font-bold text-lg mb-1">Daily 2.00× Double · Elite Gate Active</p>
+          {data.reason && (
+            <p
+              className="text-xs text-muted-foreground max-w-xl mx-auto mb-3 leading-relaxed"
+              data-testid="daily-double-empty-reason"
+            >
+              {data.reason}
+            </p>
+          )}
+          {(poolSize > 0 || withOdds > 0) && (
+            <div className="inline-flex items-center gap-3 text-[10px] uppercase tracking-[0.14em] font-bold text-emerald-300/80 mb-3">
+              <span data-testid="daily-double-pool-size">
+                Elite pool: <span className="text-emerald-300">{poolSize}</span>
+              </span>
+              <span className="text-muted-foreground/40">·</span>
+              <span data-testid="daily-double-with-odds">
+                With odds: <span className="text-emerald-300">{withOdds}</span>
+              </span>
+              {data.best_achievable_combined != null && (
+                <>
+                  <span className="text-muted-foreground/40">·</span>
+                  <span>Best combo: <span className="text-emerald-300">{data.best_achievable_combined}×</span></span>
+                </>
+              )}
+            </div>
+          )}
+          <button
+            onClick={regenerate}
+            disabled={isRegen}
+            data-testid="daily-double-empty-regenerate"
+            className="inline-flex items-center gap-1.5 text-xs font-bold px-4 py-2 rounded-full border border-emerald-500 bg-emerald-500 text-emerald-950 hover:bg-emerald-400 transition-colors disabled:opacity-60 disabled:cursor-wait"
+          >
+            <Wand2 className={`w-3.5 h-3.5 ${isRegen ? "animate-spin" : ""}`} />
+            {isRegen ? "Generating…" : "Try generating one now"}
+          </button>
+        </div>
+        {elitePool.length > 0 && (
+          <div className="mt-4 pt-4 border-t border-emerald-500/15" data-testid="daily-double-elite-preview">
+            <div className="text-[10px] uppercase tracking-[0.18em] font-extrabold text-emerald-300/70 mb-2 text-center">
+              Elite Picks Being Considered
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {elitePool.map((p, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-lg border border-border/60 bg-card/50 px-2.5 py-2"
+                  data-testid={`daily-double-elite-preview-item-${idx}`}
+                >
+                  <div className="text-[9px] uppercase tracking-[0.14em] font-bold text-muted-foreground/70 truncate">
+                    {p.league?.name}
+                  </div>
+                  <div className="font-display font-bold text-xs truncate mt-0.5">
+                    {p.home_team?.name} <span className="text-muted-foreground/50">vs</span> {p.away_team?.name}
+                  </div>
+                  <div className="flex items-center justify-between mt-1.5 text-[10px]">
+                    <span className="text-foreground/80 font-semibold">{p.market} · {p.prediction}</span>
+                    <span className="text-emerald-300 font-extrabold tabular-nums">{p.elite_score != null ? Math.round(p.elite_score) : "–"}</span>
+                  </div>
+                  <div className="text-[9px] text-muted-foreground/70 mt-0.5 tabular-nums">
+                    Hist {p.historical_accuracy != null ? Math.round(p.historical_accuracy) : "–"}% · n{p.sample_size ?? "–"} · Recent {p.recent_20_accuracy != null ? Math.round(p.recent_20_accuracy) : (p.recent_10_accuracy != null ? Math.round(p.recent_10_accuracy) : "–")}%
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
     );
   }

@@ -1,5 +1,69 @@
 # NDAKUBET — Changelog
 
+## Iter 83b/83c — Feb 2026 — Daily Double diagnostic transparency + wider HT market whitelist
+
+### User report
+> This is what am getting as error message when clicked on try
+> generating one now: "Only 0 HT candidates have real odds in band"
+
+### Root cause
+After Iter 83's Elite hardening, only 2 candidates cleared the gate
+today (Palmeiras Libertadores QF, Viktoriya Ukraine Cup) — both HT
+BTTS No.  Blockers:
+1. Palmeiras odds cached at 1.08 for HT BTTS No — market saying
+   this is **safer** than our 1.10 MIN_LEG_ODDS floor was allowing.
+2. Viktoriya had no cached odds and the live API-Sports fetch
+   timed out — 1 leg left, cannot form a 2-leg double.
+3. The single strict-market policy (HT BTTS No only) made the
+   candidate pool very thin.
+
+### Fix — Iter 83b (compiler)
+* `MIN_LEG_ODDS` lowered 1.10 → **1.05** so market-priced ultra-safe
+  legs (95%+ implied) are accepted.  Elite hardening supplies the
+  underlying safety; market corroboration should not be penalised.
+* HT market whitelist expanded from `{ht_btts_no}` to
+  `{ht_btts_no, ht_btts_yes, ht_under_15, ht_home, ht_draw, ht_away}`.
+  `ht_over_05` remains explicitly banned (asymmetric downside — one
+  minute-1 goal kills the bet).
+
+### Fix — Iter 83c (diagnostics)
+* `compile_daily_double` now emits diagnostic-rich `no_slip` payloads:
+  * `elite_pool_size`  = how many picks cleared Elite hardening
+  * `candidates_with_odds` = how many have real bookmaker odds
+  * `best_achievable_combined` = max combined odds available
+  * `elite_pool_preview` = top-6 Elite candidates (home/away/league/
+    market/prediction + Elite score + historical acc + sample +
+    recent form) so users see the pipeline is working
+  * `reason` = specific human-readable explanation of the bottleneck
+* Frontend `DailyDoubleSlipPanel` empty-state now renders the
+  elite pool preview as a 3-column grid, the pool-size / with-odds
+  counters, and the specific reason string.
+
+### Tests
+* `test_iter83_daily_double_elite_gate.py` grew from 11 → **15 tests**
+  (added: HT O/U 1.5 Under accepted, HT Result Home accepted, HT
+  BTTS Yes accepted, MIN_LEG_ODDS ≤ 1.05).  All PASS.
+* Iter 82 suite still 9/9 PASS.  Total: **24/24**.
+
+### Verified end-to-end
+Live `POST /api/daily-double/regenerate` in preview now returns a
+detailed payload:
+```
+"reason": "2 HT picks cleared the Top-20 Elite hardening gate,
+ but only 1 of them have real bookmaker odds inside the [1.05,
+ 1.80] leg band. Waiting on odds for the rest of the elite pool.",
+"elite_pool_size": 2,
+"candidates_with_odds": 1,
+"elite_pool_preview": [ …Palmeiras Elite 87 …Viktoriya Elite 80 ]
+```
+
+### Files touched
+* `/app/backend/daily_double_compiler.py`
+* `/app/frontend/src/components/DailyDoubleSlipPanel.js`
+* `/app/backend/tests/test_iter83_daily_double_elite_gate.py`
+
+
+
 ## Iter 83 — Feb 2026 — Daily Easy-Double now gated by Top-20 Elite (NEW)
 
 ### User directive

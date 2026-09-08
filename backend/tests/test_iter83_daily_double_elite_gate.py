@@ -273,3 +273,63 @@ async def test_no_league_id_leg_is_rejected(monkeypatch):
     _install_profiles(monkeypatch, {})
     picks = await ddc._candidate_picks(db, "2099-01-01")
     assert picks == []
+
+
+# ────────────────────────────────────────────────────────────────
+# Iter 83b — HT market whitelist expansion tests
+# ────────────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_ht_o_u_15_under_now_accepted(monkeypatch):
+    """Iter 83b broadened the accepted HT markets — HT Under 1.5 now
+    qualifies when it clears the Elite hardening gate."""
+    db = _FakeDB([{
+        "cache_key": "predictions_today_2099-01-01",
+        "predictions": [_leg(mt="HT O/U 1.5", pr="Under 1.5", fid=1, lid=100)],
+    }])
+    _install_profiles(monkeypatch, {
+        (100, "HT O/U 1.5", "under 1.5"): _elite_profile(),
+    })
+    picks = await ddc._candidate_picks(db, "2099-01-01")
+    assert len(picks) == 1
+    assert picks[0]["market"] == "HT O/U 1.5"
+    assert picks[0]["prediction"] == "Under 1.5"
+
+
+@pytest.mark.asyncio
+async def test_ht_result_home_now_accepted(monkeypatch):
+    """HT Result Home is elite-hardened HT — accepted post Iter 83b."""
+    db = _FakeDB([{
+        "cache_key": "predictions_today_2099-01-01",
+        "predictions": [_leg(mt="HT Result", pr="Home Win", fid=1, lid=100)],
+    }])
+    _install_profiles(monkeypatch, {
+        # top20_elite._norm_pred("Home Win", "HT Result") → "home win"
+        (100, "HT Result", "home win"): _elite_profile(),
+    })
+    picks = await ddc._candidate_picks(db, "2099-01-01")
+    assert len(picks) == 1
+
+
+@pytest.mark.asyncio
+async def test_ht_btts_yes_now_accepted_when_elite_hardened(monkeypatch):
+    """HT BTTS Yes is riskier than No but with elite hardening it's a
+    legitimate leg on high-scoring leagues."""
+    db = _FakeDB([{
+        "cache_key": "predictions_today_2099-01-01",
+        "predictions": [_leg(mt="HT BTTS", pr="Yes", fid=1, lid=100)],
+    }])
+    _install_profiles(monkeypatch, {
+        (100, "HT BTTS", "yes"): _elite_profile(),
+    })
+    picks = await ddc._candidate_picks(db, "2099-01-01")
+    assert len(picks) == 1
+
+
+@pytest.mark.asyncio
+async def test_min_leg_odds_lowered_to_105(monkeypatch):
+    """Iter 83b lowered MIN_LEG_ODDS from 1.10 → 1.05.  Confirm the
+    constant is now 1.05 so ultra-safe elite legs (odds ≈ 1.05–1.09)
+    can qualify."""
+    assert ddc.MIN_LEG_ODDS <= 1.05 + 1e-9, (
+        f"MIN_LEG_ODDS should be ≤ 1.05 after Iter 83b; got {ddc.MIN_LEG_ODDS}"
+    )

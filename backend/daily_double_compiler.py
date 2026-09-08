@@ -57,16 +57,37 @@ MIN_LEG_CONFIDENCE = 80.0
 # refuse.  Combined with the HT hard floors this yields a strike-rate
 # ceiling that closely tracks the Elite hit-rate.
 MIN_ELITE_COMPOSITE = _ELITE_TIER_B_MIN   # = 70
-# Iter 145as — Lowered from 1.18 → 1.10.  HT BTTS No on lopsided
-# matches commonly prices at 1.12–1.18; the old floor was filtering
-# out genuinely safe legs purely on cosmetic odds.  1.10 = ~91%
-# implied probability — still firmly in "high-conviction" territory.
-MIN_LEG_ODDS = 1.10
+# Iter 83b — Lowered from 1.10 → 1.05.  Now that every leg has been
+# scored through the Top-20-Elite (NEW) gate, an ultra-safe leg
+# priced at 1.05–1.09 by the market is a corroboration of the Elite
+# score — not a reason to drop it.  1.05 = 95.2% implied probability.
+MIN_LEG_ODDS = 1.05
 MAX_LEG_ODDS = 1.80
 MIN_LEGS = 2
 MAX_LEGS = 4
 CANDIDATE_POOL = 60
 MAX_COMBOS = 200_000
+
+# Iter 83b — HT market whitelist.  Iter 145bp restricted the Daily
+# Double to HT BTTS No only because there was no per-league safety
+# net beyond raw confidence.  With the Elite hardening gate now
+# vetting every leg (n≥25 sample, historical ≥ 82%, shrunk ≥ 80%,
+# recent-form ≥ 80%, composite ≥ Tier B), we can safely broaden the
+# accepted HT market set.  Ensures the slip actually has enough
+# candidates to build a 2.00×+ combined double.
+#
+# HT O/U 0.5 Over stays outright banned — asymmetric downside (a
+# single goal in the first minute kills the bet even in a 4-goal
+# game).  Elite hardening cannot rescue that risk profile.
+_ACCEPTED_HT_ODDS_KEYS = frozenset({
+    "ht_btts_no",     # historically the safest HT market
+    "ht_btts_yes",    # elite-hardened HT BTTS Yes on high-scoring leagues
+    "ht_under_15",    # HT Under 1.5 goals — elite-safe on defensive leagues
+    "ht_home",        # HT Home lead when heavy favourite hosts
+    "ht_draw",        # HT Draw on cautious matchups
+    "ht_away",        # HT Away lead when heavy favourite visits
+})
+_BANNED_HT_ODDS_KEYS = frozenset({"ht_over_05"})
 
 
 # Map our internal market labels → the keys returned by odds_fetcher.
@@ -201,13 +222,11 @@ async def _candidate_picks(
                 # Iter 145ar — HT-ONLY gate.  Drop any FT-market key.
                 if not key.startswith("ht_"):
                     continue
-                # Iter 145bp — STRICT market policy for Daily Double:
-                # only high-confidence HT BTTS: No qualifies as a leg.
-                # HT O/U 0.5: Over 0.5 is explicitly disallowed (too
-                # high a public-shape miss-rate on small leagues).
-                if key == "ht_over_05":
+                # Iter 83b — HT market whitelist / blacklist.  Elite
+                # gate (below) supplies the per-league safety.
+                if key in _BANNED_HT_ODDS_KEYS:
                     continue
-                if key != "ht_btts_no":
+                if key not in _ACCEPTED_HT_ODDS_KEYS:
                     continue
 
                 # Iter 83 — ELITE HARDENING GATE.  Refuse any leg
@@ -462,29 +481,97 @@ async def compile_daily_double(
         exclude_fixture_ids=exclude_fixture_ids,
         min_kickoff_iso=min_kickoff_iso,
     )
+    # Iter 83c — Preview the Elite-hardened pool so the UI can show
+    # users that the safety pipeline IS running even when a slip
+    # can't be formed (missing odds / band-distance).  Only the top
+    # 6 leaked out so we don't dump the whole 60-slot pool.
+    elite_preview = [{
+        "home_team": p.get("home_team"),
+        "away_team": p.get("away_team"),
+        "league": p.get("league"),
+        "kickoff": p.get("kickoff"),
+        "market": p.get("market"),
+        "prediction": p.get("prediction"),
+        "confidence": round(float(p.get("confidence") or 0), 1),
+        "elite_score": p.get("elite_score"),
+        "historical_accuracy": p.get("historical_accuracy"),
+        "sample_size": p.get("sample_size"),
+        "recent_20_accuracy": p.get("recent_20_accuracy"),
+        "recent_10_accuracy": p.get("recent_10_accuracy"),
+    } for p in picks[:6]]
+
     enriched = await _enrich_with_odds(db, picks, api_key)
     if len(enriched) < MIN_LEGS:
+        # Iter 83c — Explain the funnel so users understand WHY no
+        # slip was generated.  Elite gate is doing its job; the
+        # bottleneck is odds availability, not confidence.
+        if len(picks) == 0:
+            reason = (
+                "No HT prediction cleared the Top-20 Elite hardening gate today "
+                "(HT sample ≥ 25, historical ≥ 82%, shrunk ≥ 80%, recent form ≥ 80%). "
+                "The engine refuses to publish anything that wouldn't make the Elite list."
+            )
+        elif len(picks) == 1:
+            reason = (
+                f"Only 1 HT pick cleared the Top-20 Elite hardening gate today "
+                f"(Elite score {picks[0].get('elite_score')}). "
+                f"A double needs at least {MIN_LEGS} elite legs — waiting for more "
+                f"fixtures to qualify."
+            )
+        else:
+            reason = (
+                f"{len(picks)} HT picks cleared the Top-20 Elite hardening gate, "
+                f"but only {len(enriched)} of them have real bookmaker odds inside "
+                f"the [{MIN_LEG_ODDS:.2f}, {MAX_LEG_ODDS:.2f}] leg band. "
+                f"Waiting on odds for the rest of the elite pool."
+            )
         return await _save({
             "date": date_str,
             "compiled_at": datetime.now(timezone.utc).isoformat(),
             "status": "no_slip",
-            "reason": f"Only {len(enriched)} HT candidates have real odds in band",
+            "reason": reason,
             "legs": [],
+            "elite_hardened": True,
+            "elite_criteria_version": "iter83-top20-elite-gate",
+            "elite_pool_size": len(picks),
             "candidates_with_odds": len(enriched),
+            "elite_pool_preview": elite_preview,
         })
 
     best = _pick_combination(enriched, diversify=diversify)
     if not best:
+        # Iter 83c — Same principle: diagnose the exact bottleneck.
+        prods = []
+        try:
+            import itertools as _it
+            for n in range(MIN_LEGS, min(MAX_LEGS, len(enriched)) + 1):
+                for combo in _it.combinations(enriched, n):
+                    prod = 1.0
+                    for l in combo:
+                        prod *= l.get("odds") or 1.0
+                    prods.append(prod)
+        except Exception:  # noqa: BLE001
+            prods = []
+        best_prod = max(prods) if prods else None
+        reason = (
+            f"{len(enriched)} elite-hardened HT legs have real odds, but no "
+            f"{MIN_LEGS}-{MAX_LEGS} leg combination lands in the "
+            f"[{TARGET_BAND[0]:.2f}, {TARGET_BAND[1]:.2f}] band"
+        )
+        if best_prod is not None:
+            reason += f" — best achievable combined odds is {best_prod:.2f}×"
         return await _save({
             "date": date_str,
             "compiled_at": datetime.now(timezone.utc).isoformat(),
             "status": "no_slip",
-            "reason": (
-                f"No {MIN_LEGS}-{MAX_LEGS} leg HT combination lands in the "
-                f"[{TARGET_BAND[0]}, {TARGET_BAND[1]}] band"
-            ),
+            "reason": reason,
             "legs": [],
+            "elite_hardened": True,
+            "elite_criteria_version": "iter83-top20-elite-gate",
+            "elite_pool_size": len(picks),
             "candidates_with_odds": len(enriched),
+            "elite_pool_preview": elite_preview,
+            "best_achievable_combined": round(best_prod, 2) if best_prod else None,
         })
 
     # Strip internal keys before persisting.
