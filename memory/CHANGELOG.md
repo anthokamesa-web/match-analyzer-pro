@@ -1,5 +1,61 @@
 # NDAKUBET — Changelog
 
+## Iter 84 — Feb 2026 — Quantum "Accuracy by Market" fully direction-split
+
+### User directive
+> For quantum algorithm Accuracy by market separate HT BTTS yes from
+> no, and HT O 0.5 from HT U 0.5, and Both Teams to Score (BTTS) yes
+> from no, and Goal Before 15' yes from no, Over 1.5 from Under 1.5,
+> and Over 2.5 from Under 2.5, and Over 3.5 from Under 3.5.
+
+### Change
+Extended the direction-aware market map (`accuracy_tracker.py`) from
+2 markets (BTTS, HT BTTS) to 8 markets:
+
+  * Both Teams to Score (BTTS)  → BTTS Yes / BTTS No
+  * HT BTTS                     → HT BTTS Yes / HT BTTS No
+  * Goal Before 15'             → Goal Before 15' Yes / No
+  * HT O/U 0.5                  → HT Over 0.5 / HT Under 0.5
+  * HT O/U 1.5                  → HT Over 1.5 / HT Under 1.5
+  * Over/Under 1.5              → Over 1.5 / Under 1.5
+  * Over/Under 2.5              → Over 2.5 / Under 2.5
+  * Over/Under 3.5              → Over 3.5 / Under 3.5
+
+`_display_market_key` now also recognises "over"/"under" prefixes
+alongside the existing "yes"/"no".  Case-insensitive; unknown
+predictions still fall back to the generic market_type key.
+
+Every quantum accuracy route was wired to fold via this helper:
+  * `GET /api/quantum/accuracy/stats` — top-line + by_market
+  * `GET /api/quantum/accuracy/track_record` — rolling N-day
+  * `GET /api/quantum/accuracy/by_league` — per-league × per-market
+  (calibration route left alone — buckets already break out by side)
+
+### Real numbers now visible in the dashboard
+```
+Over 1.5 / Under 1.5        78.9% (n=11033)  vs 40.0% (n=160)   +39pp
+HT Over 0.5 / HT Under 0.5  73.8% (n=10304)  vs 43.0% (n=256)   +30pp
+Over 3.5 / Under 3.5        49.0% (n=2843)   vs 64.6% (n=8350)  −16pp
+Over 2.5 / Under 2.5        61.9% (n=7698)   vs 48.1% (n=3495)  +14pp
+BTTS Yes / BTTS No          56.1% (n=9989)   vs 54.4% (n=1204)  +2pp
+```
+Before Iter 84 these gaps were hidden inside single rolled-up rows.
+
+### Verification
+* `test_iter84_quantum_market_split.py` — **20 new tests**, all PASS.
+* Iter 82 + 83 suites unchanged: **42/42 total** across all iterations.
+* Live: `GET /api/quantum/accuracy/stats?days=365` returns 21 by_market
+  rows (was 14 pre-Iter-84) with every requested side split.
+
+### Files touched
+* `/app/backend/accuracy_tracker.py` — extended `_DIRECTION_AWARE_MARKETS`
+   + over/under detection in `_display_market_key`.
+* `/app/backend/quantum_accuracy_routes.py` — `/stats`, `/track_record`,
+   `/by_league` all fold via `_display_market_key`.
+* `/app/backend/tests/test_iter84_quantum_market_split.py` (new — 20 tests).
+
+
+
 ## Iter 83b/83c — Feb 2026 — Daily Double diagnostic transparency + wider HT market whitelist
 
 ### User report

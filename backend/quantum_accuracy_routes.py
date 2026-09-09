@@ -27,8 +27,14 @@ def build_quantum_accuracy_router(db) -> APIRouter:
 
         Iter 209d — admin-disabled markets are excluded from totals/
         by_market and surfaced in the `disabled_markets` field.
+
+        Iter 84 — `by_market` is now direction-aware for every binary
+        market the user requested (BTTS Yes/No, HT BTTS Yes/No, HT
+        O/U 0.5 Over/Under, Over/Under 1.5/2.5/3.5, Goal Before 15'
+        Yes/No).  See `accuracy_tracker._display_market_key`.
         """
         from market_settings import get_disabled_markets
+        from accuracy_tracker import _display_market_key
         disabled = await get_disabled_markets(db, "quantum")
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         match_stage = {
@@ -42,9 +48,17 @@ def build_quantum_accuracy_router(db) -> APIRouter:
                 "results.market_type": {"$nin": list(disabled)},
             }},
             {"$facet": {
-                "by_market": [
+                "by_market_side": [
+                    # Iter 84 — group by (market_type, prediction) so
+                    # `_display_market_key` can fold each side into its
+                    # own row.  Prediction is already normalised
+                    # upstream so the string prefix ("yes"/"no"/
+                    # "over"/"under") is a stable side signal.
                     {"$group": {
-                        "_id": "$results.market_type",
+                        "_id": {
+                            "market_type": "$results.market_type",
+                            "prediction": "$results.prediction",
+                        },
                         "total": {"$sum": 1},
                         "correct": {"$sum": {"$cond": ["$results.outcome", 1, 0]}},
                     }},
@@ -66,7 +80,33 @@ def build_quantum_accuracy_router(db) -> APIRouter:
             }},
         ]
         rows = await db.quantum_prediction_results.aggregate(agg).to_list(None)
-        facet = rows[0] if rows else {"by_market": [], "by_risk_level": [], "totals": []}
+        facet = rows[0] if rows else {"by_market_side": [], "by_risk_level": [], "totals": []}
+
+        # Fold (market_type, prediction) rows down into their display
+        # keys.  Every non-binary market maps to its raw `market_type`
+        # so nothing collapses that wasn't binary already.
+        market_agg: dict = {}
+        for r in facet.get("by_market_side") or []:
+            _id = r.get("_id") or {}
+            mt = _id.get("market_type") or "Unknown"
+            pr = _id.get("prediction")
+            key = _display_market_key(mt, pr)
+            slot = market_agg.setdefault(key, {"total": 0, "correct": 0})
+            slot["total"] += r.get("total") or 0
+            slot["correct"] += r.get("correct") or 0
+
+        def _to_pct_dict_from_agg(agg_map):
+            out = {}
+            for k, v in agg_map.items():
+                tot = v["total"]
+                cor = v["correct"]
+                pct = round(cor * 100 / tot, 1) if tot else 0.0
+                out[k] = {
+                    "total": tot, "correct": cor,
+                    "accuracy": pct,
+                    "accuracy_pct": pct,  # alias used by some panels
+                }
+            return out
 
         def _to_pct_dict(arr):
             out = {}
@@ -88,7 +128,7 @@ def build_quantum_accuracy_router(db) -> APIRouter:
             "total_predictions": totals["total"],
             "correct_predictions": totals["correct"],
             "accuracy_rate": round(totals["correct"] * 100 / totals["total"], 1) if totals["total"] else 0.0,
-            "by_market": _to_pct_dict(facet["by_market"]),
+            "by_market": _to_pct_dict_from_agg(market_agg),
             "by_risk_level": _to_pct_dict(facet["by_risk_level"]),
             "disabled_markets": sorted(disabled),
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -99,27 +139,36 @@ def build_quantum_accuracy_router(db) -> APIRouter:
     # ------------------------------------------------------------------
     @router.get("/quantum/accuracy/track_record")
     async def quantum_track_record(days: int = Query(30, ge=1, le=365)):
+        """Iter 84 — direction-aware `by_market`, same rule as
+        `/quantum/accuracy/stats`."""
+        from accuracy_tracker import _display_market_key
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        # Per-market breakdown
+        # Per (market_type, prediction) breakdown; folded to display keys below.
         agg = [
             {"$match": {"settled_at": {"$gte": cutoff}}},
             {"$unwind": "$results"},
             {"$match": {"results.outcome": {"$in": [True, False]}}},
             {"$group": {
-                "_id": "$results.market_type",
+                "_id": {
+                    "market_type": "$results.market_type",
+                    "prediction": "$results.prediction",
+                },
                 "settled": {"$sum": 1},
                 "wins": {"$sum": {"$cond": ["$results.outcome", 1, 0]}},
             }},
         ]
         rows = await db.quantum_prediction_results.aggregate(agg).to_list(None)
-        by_market = {
-            (r["_id"] or "Unknown"): {
-                "settled": r["settled"],
-                "wins": r["wins"],
-                "win_rate": round(r["wins"] * 100 / r["settled"], 1) if r["settled"] else 0.0,
-            }
-            for r in rows
-        }
+        by_market: dict = {}
+        for r in rows:
+            _id = r.get("_id") or {}
+            mt = _id.get("market_type") or "Unknown"
+            pr = _id.get("prediction")
+            key = _display_market_key(mt, pr)
+            slot = by_market.setdefault(key, {"settled": 0, "wins": 0})
+            slot["settled"] += r.get("settled") or 0
+            slot["wins"] += r.get("wins") or 0
+        for k, v in by_market.items():
+            v["win_rate"] = round(v["wins"] * 100 / v["settled"], 1) if v["settled"] else 0.0
         total_settled = sum(v["settled"] for v in by_market.values())
         total_wins = sum(v["wins"] for v in by_market.values())
         return {
@@ -168,6 +217,11 @@ def build_quantum_accuracy_router(db) -> APIRouter:
                     "league": "$results.league_name",
                     "country": {"$ifNull": ["$results.country", ""]},
                     "market": "$results.market_type",
+                    # Iter 84 — include prediction so per-league
+                    # by_market can also be direction-split (Yes/No,
+                    # Over/Under).  Folded via `_display_market_key`
+                    # in the reducer below.
+                    "prediction": "$results.prediction",
                 },
                 "total": {"$sum": 1},
                 "correct": {"$sum": {"$cond": ["$results.outcome", 1, 0]}},
@@ -175,11 +229,12 @@ def build_quantum_accuracy_router(db) -> APIRouter:
             }},
         ]
         rows = await db.quantum_prediction_results.aggregate(pipeline).to_list(None)
+        from accuracy_tracker import _display_market_key
         by_league: dict = {}
         for r in rows:
             league = r["_id"]["league"]
             country = r["_id"].get("country") or ""
-            market = r["_id"]["market"]
+            market = _display_market_key(r["_id"]["market"], r["_id"].get("prediction"))
             key = (league, country)
             entry = by_league.setdefault(key, {
                 "league_name": league, "country": country,
@@ -187,10 +242,10 @@ def build_quantum_accuracy_router(db) -> APIRouter:
             })
             entry["total"] += r["total"]
             entry["correct"] += r["correct"]
-            entry["by_market"][market] = {
-                "total": r["total"], "correct": r["correct"],
-                "accuracy_pct": round(r["correct"] * 100 / r["total"], 1) if r["total"] else 0.0,
-            }
+            slot = entry["by_market"].setdefault(market, {"total": 0, "correct": 0})
+            slot["total"] += r["total"]
+            slot["correct"] += r["correct"]
+            slot["accuracy_pct"] = round(slot["correct"] * 100 / slot["total"], 1) if slot["total"] else 0.0
             ls = r.get("last_settled_at")
             if ls and (entry["last_settled_at"] is None or ls > entry["last_settled_at"]):
                 entry["last_settled_at"] = ls

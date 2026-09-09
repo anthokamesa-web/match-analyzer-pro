@@ -28,28 +28,46 @@ API_BASE_URL = "https://v3.football.api-sports.io"
 # single "Both Teams to Score (BTTS)" line hides that gap.  This helper
 # emits four separate keys for the dashboard while leaving the raw
 # `market_type` unchanged everywhere else.
+#
+# Iter 84 — Extended to every binary-side market the user requested for
+# the Quantum dashboard: HT O/U 0.5, Over/Under 1.5, Over/Under 2.5,
+# Over/Under 3.5, and Goal Before 15'.  Same rule: real hit rates for
+# the Over side and the Under side of the same market differ enough
+# that collapsing them into one row hides the truth.
 _DIRECTION_AWARE_MARKETS = {
+    # (yes/over label, no/under label)
     "Both Teams to Score (BTTS)": ("BTTS Yes", "BTTS No"),
     "HT BTTS":                     ("HT BTTS Yes", "HT BTTS No"),
+    "Goal Before 15'":             ("Goal Before 15' Yes", "Goal Before 15' No"),
+    "HT O/U 0.5":                  ("HT Over 0.5", "HT Under 0.5"),
+    "HT O/U 1.5":                  ("HT Over 1.5", "HT Under 1.5"),
+    "Over/Under 1.5":              ("Over 1.5", "Under 1.5"),
+    "Over/Under 2.5":              ("Over 2.5", "Under 2.5"),
+    "Over/Under 3.5":              ("Over 3.5", "Under 3.5"),
 }
 
 
 def _display_market_key(market_type: str, prediction: Optional[str]) -> str:
     """Return the market key used by the Accuracy dashboard.
 
-    For BTTS + HT BTTS, split by prediction direction (Yes / No) so
-    each side gets its own accuracy row.  All other market types pass
-    through unchanged.
+    For every binary-side market in `_DIRECTION_AWARE_MARKETS`, split
+    by prediction direction (Yes/No or Over/Under) so each side gets
+    its own accuracy row.  All other market types pass through
+    unchanged.
     """
     split = _DIRECTION_AWARE_MARKETS.get(market_type)
     if not split:
         return market_type
-    yes_label, no_label = split
+    pos_label, neg_label = split
     p = (prediction or "").strip().lower()
     if p.startswith("yes"):
-        return yes_label
+        return pos_label
     if p.startswith("no"):
-        return no_label
+        return neg_label
+    if p.startswith("over"):
+        return pos_label
+    if p.startswith("under"):
+        return neg_label
     return market_type  # unknown direction — keep the generic key
 
 
