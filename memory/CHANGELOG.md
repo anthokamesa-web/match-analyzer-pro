@@ -1,5 +1,85 @@
 # NDAKUBET — Changelog
 
+## Iter 85 — Feb 2026 — Quantum promoted to primary engine (full swap)
+
+### User directive
+> Now use quantum as the main algorithm (cause based on stats it's
+> superior) instead of using Classic as main.  Now switch use quantum
+> as the main engine for all and now comparing results with quantum.
+> Because currently Classic is main and comparing side by side with
+> quantum.  Now switch roles.  Add these markets to dossiers and
+> predictions (because we are using mainly quantum): Goal Before 15'
+> No, Over 1.5, Asian Handicap, HT Under 1.5, HT Over 0.5, Under 3.5.
+
+### 1) Routing flip — `quantum_engine/engine_config.py`
+`DEFAULT_CONFIG.headline_routing` rewritten:
+* `default` → `quantum` (was `classic`)
+* Every existing entry → `quantum`
+* 6 new market keys added → all `quantum`
+    * `Over/Under 1.5`
+    * `Over/Under 3.5`
+    * `Asian Handicap`
+    * `HT O/U 0.5`
+    * `HT O/U 1.5`
+    * `Goal Before 15'`
+* Total headline_routing entries: 17
+
+The persisted `db.system_config` doc was migrated to match so the
+switch takes effect immediately (not only for fresh envs).
+
+### 2) `quantum_overlay.py` — new merge module
+Downstream compilers (Top-20 Elite/Master, Easy Wins, Schedule,
+HomePage, Match dossier, Daily Double) all read `db.prediction_cache`.
+Rather than duplicate the pipeline, the overlay merges quantum picks
+onto every classic-cache document per `headline_routing`:
+* `merge_quantum_into_predictions()` — pure-Python; handles the
+  `1X2` ↔ `1X2 Match Result` alias so we never duplicate rows.
+* `load_quantum_index()` — one Mongo aggregate pulls the latest
+  quantum pred per fixture.
+* `apply_quantum_overlay()` — convenience wrapper reading routing
+  config + quantum index + running the merge.
+
+### 3) Cache-write wiring — `server.py` (predictions_today_* path)
+The compile pipeline now runs the overlay *before* persisting to
+`prediction_cache`.  Every downstream consumer now reads the
+merged (Quantum-primary) view.
+
+### 4) In-place backfill of existing cache
+Overlaid all 4 existing prediction_cache docs (44 fixtures across
+today+tomorrow) so users see the switch on the very next request.
+
+### Effect (real sample from live preview cache)
+Fixture 1635856 went from 7 → 15 markets. Each of the 6 markets the
+user asked for is now published in the dossier:
+```
+Over/Under 1.5     → Over 1.5 Goals   conf 80.2  eng=quantum   [ADDED]
+Over/Under 3.5     → Over 3.5 Goals   conf 70.5  eng=quantum   [ADDED]
+Asian Handicap     → Home +1.5        conf 53.7  eng=quantum   [ADDED]
+HT O/U 0.5         → Over 0.5 HT      conf 72.7  eng=quantum   [REPLACED]
+HT O/U 1.5         → Under 1.5 HT     conf 37.0  eng=quantum   [ADDED]
+Goal Before 15'    → No               conf 63.2  eng=quantum   [ADDED]
+```
+Classic-only markets (e.g. "Cards Over 3.5 Cards") survive
+untouched with `_engine: "classic"`, so QA can still see drift and
+the compare-engines view keeps working.
+
+### Verification
+* `test_iter85_quantum_overlay.py` — **12 new tests** covering
+  replacement, addition, alias merging, `best` routing, missing
+  fixture_id, empty inputs, classic-only survival, order stability,
+  meta injection.  All PASS.
+* Total across iter 82–85: **54/54 tests PASS**.
+* End-to-end verified against `db.prediction_cache` — overlay stats
+  reported: 6 replacements + 8 additions per fixture on the sample.
+
+### Files touched
+* `/app/backend/quantum_engine/engine_config.py`
+* `/app/backend/quantum_overlay.py` (new)
+* `/app/backend/server.py`
+* `/app/backend/tests/test_iter85_quantum_overlay.py` (new, 12 tests)
+
+
+
 ## Iter 84 — Feb 2026 — Quantum "Accuracy by Market" fully direction-split
 
 ### User directive

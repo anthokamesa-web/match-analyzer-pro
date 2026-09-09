@@ -4172,6 +4172,19 @@ async def get_top_predictions(
     # `compiled_at` so the reader path knows the compile is finished.
     # Without these the reader saw `compiling=True` and returned []
     # even though `predictions` was populated.
+    #
+    # Iter 85 — Quantum overlay.  Before caching, merge the parallel
+    # Quantum engine's picks into the results according to the
+    # site-wide `headline_routing` config.  Downstream compilers
+    # (Top20 Elite/Master, Easy Wins, Schedule, HomePage) read this
+    # cache, so this single overlay flips the whole platform to
+    # Quantum-as-primary without duplicating pipeline work.
+    try:
+        from quantum_overlay import apply_quantum_overlay
+        results, _ovr_stats = await apply_quantum_overlay(db, results)
+    except Exception as e:
+        logger.warning(f"quantum overlay failed for {day}: {e}")
+
     cache_doc = {
         "cache_key": cache_key,
         "predictions": results,

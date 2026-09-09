@@ -16,26 +16,36 @@ _CACHE_LOCK = asyncio.Lock()
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "engines": {
-        "classic": True,    # legacy NDAKUBET engine
-        "quantum": True,    # new Quantum Ensemble engine
+        "classic": True,    # legacy NDAKUBET engine — still runs in parallel for comparison
+        "quantum": True,    # Iter 85 — Quantum is now the primary engine
     },
+    # Iter 85 — Quantum promoted to primary.  Classic keeps running in
+    # parallel for the side-by-side comparison view, but every headline
+    # prediction the user sees now comes from Quantum by default.
     # Which engine drives the HEADLINE prediction (the one shown on
     # MatchDetailsPage / homepage carousels) per market.  Acceptable
     # values: "classic", "quantum", or "best" (highest-confidence wins).
     "headline_routing": {
-        "default":          "classic",   # site-wide default (user choice 'a')
-        # Per-market overrides go here (user choice 'c').  Examples
-        # below are seeds; admin can change via the UI.
-        "Over/Under 2.5":   "classic",
-        "BTTS":             "classic",
-        "1X2":              "classic",
-        "Double Chance":    "classic",
-        "Asian Handicap":   "quantum",  # quantum's MC engine has the edge
-        "Correct Score":    "quantum",
-        "HT Result":        "classic",
-        "HT BTTS":          "classic",
-        "HT O/U 0.5":       "classic",
-        "HT O/U 1.5":       "classic",
+        "default":                       "quantum",
+        # Full-match markets ------------------------------------------
+        "1X2":                           "quantum",
+        "Double Chance":                 "quantum",
+        "Draw No Bet (DNB)":             "quantum",
+        "Both Teams to Score (BTTS)":    "quantum",
+        "BTTS":                          "quantum",   # legacy alias
+        "Over/Under 1.5":                "quantum",   # Iter 85 — user request
+        "Over/Under 2.5":                "quantum",
+        "Over/Under 3.5":                "quantum",   # Iter 85 — user request
+        "Asian Handicap":                "quantum",   # Iter 85 — user request
+        "Correct Score":                 "quantum",
+        # Halftime markets --------------------------------------------
+        "HT Result":                     "quantum",
+        "HT BTTS":                       "quantum",
+        "HT O/U 0.5":                    "quantum",   # Iter 85 — user request
+        "HT O/U 1.5":                    "quantum",   # Iter 85 — user request
+        # Specials ----------------------------------------------------
+        "Goal Before 15'":               "quantum",   # Iter 85 — user request
+        "Goal Before 30'":               "quantum",
     },
     # Parallel-run sampling rate.  1.0 = quantum runs on every match,
     # 0.5 = on half.  Lower if you need to economise API calls during
