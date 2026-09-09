@@ -36,28 +36,28 @@ def test_goal_before_15_yes_no_split():
 
 
 def test_ht_over_under_05_split():
-    assert _display_market_key("HT O/U 0.5", "Over 0.5 HT") == "HT Over 0.5"
-    assert _display_market_key("HT O/U 0.5", "Under 0.5 HT") == "HT Under 0.5"
+    assert _display_market_key("HT O/U 0.5", "Over 0.5 HT") == "HT Over 0.5 Goals"
+    assert _display_market_key("HT O/U 0.5", "Under 0.5 HT") == "HT Under 0.5 Goals"
 
 
 def test_ht_over_under_15_split():
-    assert _display_market_key("HT O/U 1.5", "Over 1.5 HT") == "HT Over 1.5"
-    assert _display_market_key("HT O/U 1.5", "Under 1.5 HT") == "HT Under 1.5"
+    assert _display_market_key("HT O/U 1.5", "Over 1.5 HT") == "HT Over 1.5 Goals"
+    assert _display_market_key("HT O/U 1.5", "Under 1.5 HT") == "HT Under 1.5 Goals"
 
 
 def test_ft_over_under_15_split():
-    assert _display_market_key("Over/Under 1.5", "Over 1.5 Goals") == "Over 1.5"
-    assert _display_market_key("Over/Under 1.5", "Under 1.5 Goals") == "Under 1.5"
+    assert _display_market_key("Over/Under 1.5", "Over 1.5 Goals") == "Over 1.5 Goals"
+    assert _display_market_key("Over/Under 1.5", "Under 1.5 Goals") == "Under 1.5 Goals"
 
 
 def test_ft_over_under_25_split():
-    assert _display_market_key("Over/Under 2.5", "Over 2.5 Goals") == "Over 2.5"
-    assert _display_market_key("Over/Under 2.5", "Under 2.5 Goals") == "Under 2.5"
+    assert _display_market_key("Over/Under 2.5", "Over 2.5 Goals") == "Over 2.5 Goals"
+    assert _display_market_key("Over/Under 2.5", "Under 2.5 Goals") == "Under 2.5 Goals"
 
 
 def test_ft_over_under_35_split():
-    assert _display_market_key("Over/Under 3.5", "Over 3.5 Goals") == "Over 3.5"
-    assert _display_market_key("Over/Under 3.5", "Under 3.5 Goals") == "Under 3.5"
+    assert _display_market_key("Over/Under 3.5", "Over 3.5 Goals") == "Over 3.5 Goals"
+    assert _display_market_key("Over/Under 3.5", "Under 3.5 Goals") == "Under 3.5 Goals"
 
 
 # ────────────────────────────────────────────────────────────────
@@ -104,7 +104,7 @@ def test_case_insensitive_prediction_matching():
     """Prediction strings are case-insensitive when detecting side."""
     assert _display_market_key("BTTS", "yes") == "BTTS"          # BTTS alias not mapped — falls through
     assert _display_market_key("Both Teams to Score (BTTS)", "YES") == "BTTS Yes"
-    assert _display_market_key("Over/Under 2.5", "OVER 2.5 Goals") == "Over 2.5"
+    assert _display_market_key("Over/Under 2.5", "OVER 2.5 Goals") == "Over 2.5 Goals"
 
 
 def test_unknown_market_type_pass_through():

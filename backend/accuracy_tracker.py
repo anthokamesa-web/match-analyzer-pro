@@ -39,11 +39,14 @@ _DIRECTION_AWARE_MARKETS = {
     "Both Teams to Score (BTTS)": ("BTTS Yes", "BTTS No"),
     "HT BTTS":                     ("HT BTTS Yes", "HT BTTS No"),
     "Goal Before 15'":             ("Goal Before 15' Yes", "Goal Before 15' No"),
-    "HT O/U 0.5":                  ("HT Over 0.5", "HT Under 0.5"),
-    "HT O/U 1.5":                  ("HT Over 1.5", "HT Under 1.5"),
-    "Over/Under 1.5":              ("Over 1.5", "Under 1.5"),
-    "Over/Under 2.5":              ("Over 2.5", "Under 2.5"),
-    "Over/Under 3.5":              ("Over 3.5", "Under 3.5"),
+    "HT O/U 0.5":                  ("HT Over 0.5 Goals", "HT Under 0.5 Goals"),
+    "HT O/U 1.5":                  ("HT Over 1.5 Goals", "HT Under 1.5 Goals"),
+    # Iter 85b — labels made explicit ("Goals") so they can't be
+    # confused with the Cards / Corners Over-Under rows on the
+    # accuracy dashboard.
+    "Over/Under 1.5":              ("Over 1.5 Goals", "Under 1.5 Goals"),
+    "Over/Under 2.5":              ("Over 2.5 Goals", "Under 2.5 Goals"),
+    "Over/Under 3.5":              ("Over 3.5 Goals", "Under 3.5 Goals"),
 }
 
 

@@ -1,5 +1,40 @@
 # NDAKUBET — Changelog
 
+## Iter 85b — Feb 2026 — Accuracy dashboard: goals-vs-cards disambiguation
+
+### User note
+> The Over/Under 1.5, Over/Under 3.5 is goals not cards.
+
+### Change
+Iter 84's split labels (`Over 1.5`, `Over 3.5`, `HT Over 0.5`, …) were
+correct market-wise but could be read as Cards on the accuracy
+dashboard.  Renamed every goals-Over/Under label to include the word
+"Goals" explicitly:
+
+  * Over 1.5  → **Over 1.5 Goals** / Under 1.5 → Under 1.5 Goals
+  * Over 2.5  → **Over 2.5 Goals** / Under 2.5 → Under 2.5 Goals
+  * Over 3.5  → **Over 3.5 Goals** / Under 3.5 → Under 3.5 Goals
+  * HT Over 0.5 → **HT Over 0.5 Goals** / HT Under 0.5 → HT Under 0.5 Goals
+  * HT Over 1.5 → **HT Over 1.5 Goals** / HT Under 1.5 → HT Under 1.5 Goals
+
+The Cards market_type (`"Cards"`) and its `Over X.5 (μ Y)` prediction
+strings are already distinct and untouched — no possibility of
+collision now.
+
+### Verification
+* All 54 tests still PASS (Iter 84 test labels updated to match the
+  new strings).
+* Live `GET /api/quantum/accuracy/stats` — 10 goals-explicit rows
+  visible: `Over 1.5 Goals 78.8% (n=11,043)`, `Under 3.5 Goals 64.6%
+  (n=8,360)`, `HT Over 0.5 Goals 73.8% (n=10,314)`, etc.  Cards +
+  Corners rows unchanged.
+
+### Files touched
+* `/app/backend/accuracy_tracker.py`
+* `/app/backend/tests/test_iter84_quantum_market_split.py`
+
+
+
 ## Iter 85 — Feb 2026 — Quantum promoted to primary engine (full swap)
 
 ### User directive
