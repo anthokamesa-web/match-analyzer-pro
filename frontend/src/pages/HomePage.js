@@ -777,6 +777,25 @@ const HomePage = () => {
                           <div className="flex items-center justify-between mb-1.5 gap-2">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="eyebrow truncate">{pred.market_type}</span>
+                              {/* Iter 85c — Engine badge (Q = quantum, C = classic). */}
+                              {pred._engine === "quantum" && (
+                                <span
+                                  className="inline-flex items-center px-1 py-px rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[9px] font-black tracking-wider"
+                                  title="Powered by the Quantum ensemble engine (primary)"
+                                  data-testid={`home-market-engine-quantum-${fid}-${idx}`}
+                                >
+                                  Q
+                                </span>
+                              )}
+                              {pred._engine === "classic" && (
+                                <span
+                                  className="inline-flex items-center px-1 py-px rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[9px] font-black tracking-wider"
+                                  title="Classic engine (Quantum doesn't publish this market)"
+                                  data-testid={`home-market-engine-classic-${fid}-${idx}`}
+                                >
+                                  C
+                                </span>
+                              )}
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -837,12 +856,48 @@ const HomePage = () => {
                           <div className="mt-2 confidence-track">
                             <div className="confidence-fill" style={{ width: `${pred.confidence}%` }} />
                           </div>
-                          {/* Iter 145bh — Quantum side-by-side comparison */}
-                          <QuantumCompareBadge
-                            q={quantumLookup.get(item.match.fixture_id || item.match.id, pred.market_type)}
-                            compact
-                            testid={`home-market-quantum-${item.match.fixture_id || item.match.id}-${idx}`}
-                          />
+                          {/* Iter 85c — Compare-view flip.  Quantum is
+                              primary (Iter 85); show the OTHER engine's
+                              opinion for transparency.  Uses inline
+                              classic_alt / quantum_alt when available
+                              (no extra network hop), falls back to the
+                              legacy Quantum compare card for classic
+                              markets without inline data. */}
+                          {pred._engine === "quantum" && pred.classic_alt && (
+                            <div
+                              className="mt-2 pt-2 border-t border-amber-500/20 flex items-center justify-between gap-2 text-[10px]"
+                              data-testid={`home-market-classic-alt-${fid}-${idx}`}
+                            >
+                              <span className="inline-flex items-center gap-1 text-amber-300 font-black tracking-widest text-[9px]">
+                                CLASSIC
+                              </span>
+                              <span className="text-foreground/80 truncate flex-1">{pred.classic_alt.prediction}</span>
+                              <span className="font-tabular text-foreground/80">
+                                {pred.classic_alt.confidence != null ? `${Math.round(pred.classic_alt.confidence)}%` : "—"}
+                              </span>
+                            </div>
+                          )}
+                          {pred._engine === "classic" && pred.quantum_alt && (
+                            <div
+                              className="mt-2 pt-2 border-t border-cyan-500/20 flex items-center justify-between gap-2 text-[10px]"
+                              data-testid={`home-market-quantum-alt-${fid}-${idx}`}
+                            >
+                              <span className="inline-flex items-center gap-1 text-cyan-300 font-black tracking-widest text-[9px]">
+                                QUANTUM
+                              </span>
+                              <span className="text-foreground/80 truncate flex-1">{pred.quantum_alt.prediction}</span>
+                              <span className="font-tabular text-foreground/80">
+                                {pred.quantum_alt.confidence != null ? `${Math.round(pred.quantum_alt.confidence)}%` : "—"}
+                              </span>
+                            </div>
+                          )}
+                          {pred._engine === "classic" && !pred.quantum_alt && (
+                            <QuantumCompareBadge
+                              q={quantumLookup.get(item.match.fixture_id || item.match.id, pred.market_type)}
+                              compact
+                              testid={`home-market-quantum-${item.match.fixture_id || item.match.id}-${idx}`}
+                            />
+                          )}
                         </div>
                         );
                       })}

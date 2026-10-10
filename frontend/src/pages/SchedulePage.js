@@ -737,8 +737,29 @@ const FixtureRow = ({ fixture, onClick }) => {
                 className={`rounded border p-2 ${outcomeTone}`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold">
+                  <span className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold flex items-center gap-1.5">
                     {m.market_type}
+                    {/* Iter 85c — Engine badge.  Quantum is the primary
+                        engine (Iter 85); Classic-only markets keep
+                        their Classic tag. */}
+                    {m.engine === "quantum" && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1 py-px rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[9px] font-black tracking-wider"
+                        title="Powered by the Quantum ensemble engine (primary)"
+                        data-testid={`schedule-market-engine-quantum-${fixture.match_id}-${i}`}
+                      >
+                        Q
+                      </span>
+                    )}
+                    {m.engine === "classic" && (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1 py-px rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[9px] font-black tracking-wider"
+                        title="Powered by the Classic engine (Quantum doesn't publish this market)"
+                        data-testid={`schedule-market-engine-classic-${fixture.match_id}-${i}`}
+                      >
+                        C
+                      </span>
+                    )}
                   </span>
                   <div className="flex items-center gap-1">
                     {oc === true && (
@@ -783,12 +804,51 @@ const FixtureRow = ({ fixture, onClick }) => {
                 {m.rationale && (
                   <div className="text-[11px] text-muted-foreground mt-1 line-clamp-2">{m.rationale}</div>
                 )}
-                {/* Iter 145bh — Quantum side-by-side */}
-                <QuantumCompareBadge
-                  q={quantumLookup.get(fixture.fixture_id, m.market_type)}
-                  compact
-                  testid={`schedule-market-quantum-${fixture.fixture_id}-${i}`}
-                />
+                {/* Iter 85c — Compare-view flip.  Quantum is the
+                    primary engine (Iter 85), so the side-by-side row
+                    now shows the *other* engine's opinion for
+                    transparency.  Uses inline classic_alt / quantum_alt
+                    payloads served by /api/schedule/day — no extra
+                    network hop needed. */}
+                {m.engine === "quantum" && m.classic_alt && (
+                  <div
+                    className="mt-2 pt-2 border-t border-amber-500/20 flex items-center justify-between gap-2 text-[10px]"
+                    data-testid={`schedule-market-classic-alt-${fixture.match_id}-${i}`}
+                  >
+                    <span className="inline-flex items-center gap-1 text-amber-300 font-black tracking-widest text-[9px]">
+                      CLASSIC
+                    </span>
+                    <span className="text-foreground/80 truncate flex-1">{m.classic_alt.prediction}</span>
+                    <span className="font-tabular text-foreground/80">
+                      {m.classic_alt.confidence != null ? `${Math.round(m.classic_alt.confidence)}%` : "—"}
+                    </span>
+                  </div>
+                )}
+                {m.engine === "classic" && m.quantum_alt && (
+                  <div
+                    className="mt-2 pt-2 border-t border-cyan-500/20 flex items-center justify-between gap-2 text-[10px]"
+                    data-testid={`schedule-market-quantum-alt-${fixture.match_id}-${i}`}
+                  >
+                    <span className="inline-flex items-center gap-1 text-cyan-300 font-black tracking-widest text-[9px]">
+                      QUANTUM
+                    </span>
+                    <span className="text-foreground/80 truncate flex-1">{m.quantum_alt.prediction}</span>
+                    <span className="font-tabular text-foreground/80">
+                      {m.quantum_alt.confidence != null ? `${Math.round(m.quantum_alt.confidence)}%` : "—"}
+                    </span>
+                  </div>
+                )}
+                {/* Iter 145bh legacy — still surface the full Quantum
+                    compare card (with HIT/MISS chip + calibration
+                    detail) for classic-driven markets that don't
+                    have an inline `quantum_alt` (e.g. Cards).  */}
+                {m.engine === "classic" && !m.quantum_alt && (
+                  <QuantumCompareBadge
+                    q={quantumLookup.get(fixture.fixture_id, m.market_type)}
+                    compact
+                    testid={`schedule-market-quantum-${fixture.fixture_id}-${i}`}
+                  />
+                )}
               </div>
             );
           })}

@@ -70,6 +70,15 @@ class MarketDTO(BaseModel):
     # non-zero, so users see how the platform self-corrects.
     raw_confidence: Optional[float] = None
     calibration_pp: Optional[float] = None
+    # Iter 85c — Quantum overlay engine badge + compare payload.
+    # `engine` = "quantum" | "classic" (which engine drove this row).
+    # `classic_alt` = classic's opinion when quantum won the routing.
+    # `quantum_alt` = quantum's opinion when classic won the routing.
+    # Emitted as camelCase to satisfy the Pydantic-model contract with
+    # the React UI which reads the same names client-side.
+    engine: Optional[str] = None
+    classic_alt: Optional[Dict[str, Any]] = None
+    quantum_alt: Optional[Dict[str, Any]] = None
 
 
 class FixtureLiveDTO(BaseModel):
@@ -252,6 +261,10 @@ def _market_dto(m: Dict[str, Any]) -> MarketDTO:
         edge=m.get("edge"),
         raw_confidence=float(raw_c) if raw_c is not None else None,
         calibration_pp=float(cal_pp) if cal_pp is not None else None,
+        # Iter 85c — surface engine badge + compare payload.
+        engine=m.get("_engine") or m.get("engine"),
+        classic_alt=m.get("classic_alt"),
+        quantum_alt=m.get("quantum_alt"),
     )
 
 
@@ -721,6 +734,18 @@ async def get_day_schedule(db, date_iso: str, engine: str = "standard") -> Sched
             markets = p.get("markets") or p.get("top_predictions") or []
             if markets:
                 preds_by_fid[fid] = markets
+
+    # Iter 85c — Quantum-primary overlay.  The Schedule payload reads
+    # from `db.predictions` (raw classic output) instead of the
+    # merged `db.prediction_cache`, so it was showing Classic picks
+    # as headlines even after the Iter 85 routing flip.  Overlay
+    # here so every fixture card on the schedule matches the same
+    # Quantum-primary rules as the dossier/homepage.
+    try:
+        from quantum_overlay import overlay_quantum_on_markets_map
+        preds_by_fid = await overlay_quantum_on_markets_map(db, preds_by_fid)
+    except Exception as exc:
+        logger.warning("[schedule/day] quantum overlay skipped: %s", exc)
 
     # 2b. Iter 145g — bulk-fetch settled outcomes for those same
     # fixtures so each market can be tagged with its actual hit/miss.

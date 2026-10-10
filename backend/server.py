@@ -4708,6 +4708,19 @@ async def get_predictions(match_id: str):
                 m = p.get("match", {}) or {}
                 if str(m.get("id")) == match_id or str(m.get("fixture_id")) == match_id:
                     markets = p.get("top_predictions", []) or p.get("markets", [])
+                    # Iter 85d — overlay the quantum-primary routing on
+                    # the compiled-cache return path too so this fallback
+                    # matches /live/match and the primary path below.
+                    try:
+                        fid_cp = m.get("fixture_id")
+                        if markets and fid_cp is not None:
+                            from quantum_overlay import overlay_quantum_on_markets_map
+                            overlaid = await overlay_quantum_on_markets_map(
+                                db, {int(fid_cp): markets}
+                            )
+                            markets = overlaid.get(int(fid_cp)) or markets
+                    except Exception as _ov_e:
+                        logger.debug(f"[predictions/{{id}}] cp overlay skipped: {_ov_e}")
                     return {
                         "match": m,
                         "predictions": {
@@ -4809,6 +4822,25 @@ async def get_predictions(match_id: str):
         apply_derby_boost(pred, h_name, a_name)
     except Exception as e:
         logger.debug(f"derby boost skipped: {e}")
+
+    # Iter 85d — Quantum-primary overlay on the Match Details endpoint.
+    # Same overlay as /schedule/day (Iter 85c) and /live/match (Iter 85d
+    # above) so the Match Details dossier matches every other surface
+    # on the platform.
+    try:
+        fid_for_overlay = match.get("fixture_id") or pred.get("fixture_id")
+        pred_markets = pred.get("markets") or pred.get("top_predictions") or []
+        if pred_markets and fid_for_overlay is not None:
+            from quantum_overlay import overlay_quantum_on_markets_map
+            overlaid = await overlay_quantum_on_markets_map(
+                db, {int(fid_for_overlay): pred_markets}
+            )
+            merged = overlaid.get(int(fid_for_overlay))
+            if merged:
+                pred["markets"] = merged
+                pred["top_predictions"] = merged
+    except Exception as _ov_e:
+        logger.debug(f"[predictions/{{id}}] quantum overlay skipped: {_ov_e}")
 
     return {
         "match": match,
@@ -6257,6 +6289,27 @@ async def live_match(fixture_id: int):
                 in_play["season_blend_active"] = bool(season_stats)
         except Exception as e:
             logger.debug(f"live in-play prediction skipped for fid={fixture_id}: {e}")
+
+    # Iter 85d — Quantum-primary overlay on the live/dossier endpoint.
+    # The same overlay already runs on `/schedule/day` (Iter 85c) and
+    # on the cache-write path (Iter 85), but the live-match endpoint
+    # pulls straight from `db.predictions` or `db.compiled_predictions`
+    # and would otherwise still emit Classic as the headline.  We
+    # overlay the markets dict in-place so every dossier card now
+    # routes through `headline_routing` just like every other surface.
+    try:
+        pred_markets = (pred or {}).get("markets") or (pred or {}).get("top_predictions") or []
+        if pred_markets and fixture_id is not None:
+            from quantum_overlay import overlay_quantum_on_markets_map
+            overlaid = await overlay_quantum_on_markets_map(
+                db, {int(fixture_id): pred_markets}
+            )
+            merged = overlaid.get(int(fixture_id))
+            if merged:
+                pred["markets"] = merged
+                pred["top_predictions"] = merged     # keep legacy key in sync
+    except Exception as _ov_e:
+        logger.debug(f"[live/match] quantum overlay skipped fid={fixture_id}: {_ov_e}")
 
     return {
         "match": match,

@@ -271,3 +271,51 @@ async def apply_quantum_overlay(db, predictions: List[Dict[str, Any]]) -> Tuple[
         stats["markets_replaced"], stats["markets_added"],
     )
     return merged, stats
+
+
+async def overlay_quantum_on_markets_map(
+    db, preds_by_fid: Dict[int, List[Dict[str, Any]]]
+) -> Dict[int, List[Dict[str, Any]]]:
+    """Iter 85c — Flat variant of the overlay for endpoints that
+    already have a `{fixture_id: [markets, …]}` map (e.g.
+    /api/schedule/day which reads `db.predictions` directly instead
+    of going through `db.prediction_cache`).
+
+    Returns a new map with the same shape.  Each market list gets
+    the same treatment as `merge_quantum_into_predictions`:
+      * Every market is stamped with `_engine`.
+      * Markets where routing says "quantum" are replaced by quantum's
+        pick (with `classic_alt` for the compare view).
+      * Quantum-only markets are appended.
+      * Classic-only markets survive.
+    """
+    if not preds_by_fid:
+        return preds_by_fid
+    try:
+        from quantum_engine.engine_config import get_engine_config
+        cfg = await get_engine_config(db)
+        routing = cfg.get("headline_routing") or {}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[quantum_overlay] engine_config unavailable: %s", e)
+        routing = {"default": "classic"}
+
+    fids = [int(f) for f in preds_by_fid.keys() if f is not None]
+    try:
+        q_idx = await load_quantum_index(db, fids)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[quantum_overlay] quantum index load failed: %s", e)
+        q_idx = {}
+
+    # Wrap each list into a prediction-shaped dict, run the merger,
+    # unpack.  Keeps the merge logic in ONE place.
+    fake_preds = [{"fixture_id": fid, "top_predictions": markets or []}
+                  for fid, markets in preds_by_fid.items()]
+    merged, _stats = merge_quantum_into_predictions(fake_preds, q_idx, routing)
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    for p in merged:
+        try:
+            fid = int(p.get("fixture_id"))
+        except (TypeError, ValueError):
+            continue
+        out[fid] = p.get("top_predictions") or []
+    return out

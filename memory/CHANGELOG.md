@@ -1,5 +1,110 @@
 # NDAKUBET — Changelog
 
+## Iter 85d — Feb 2026 — Quantum overlay now applies to every dossier surface
+
+### Context
+After Iter 85c flipped Schedule to Quantum-primary, two dossier
+endpoints were still bypassing the overlay:
+  * `GET /api/live/match/{fid}`      — live match + in-play
+  * `GET /api/predictions/{match_id}` — MatchDetailsPage prediction grid
+
+Both read directly from `db.predictions` / `db.compiled_predictions`
+and never touched `prediction_cache`, so the Match Details grid
+continued to badge Classic as the headline.
+
+### Fix
+* `server.live_match` — overlays the `pred["markets"]` list in place
+  via `overlay_quantum_on_markets_map` immediately before returning.
+* `server.get_predictions` — same overlay applied on BOTH return paths
+  (the compiled-cache fallback at line ~4706 and the primary path at
+  line ~4813).
+* `MatchDetailsPage.js` frontend grid:
+    * Small **Q / C badge** next to each market_type (matches
+      SchedulePage/HomePage).
+    * Inline Classic/Quantum compare row below the rationale showing
+      the OTHER engine's opinion for transparency.
+
+### Verification
+* Live `GET /api/predictions/1538394` (Nacional Potosí vs Real Oruro)
+  returns **16 markets** (was 7), with **14 driven by Quantum** and
+  2 by Classic (Correct Score + Cards — markets Quantum doesn't
+  publish).  All 6 user-requested markets surface: Asian Handicap
+  (Elite 87%), HT O/U 0.5, Over/Under 1.5, Over/Under 3.5, HT O/U
+  1.5, Goal Before 15'.  `classic_alt` populated where Classic had
+  an opinion.
+* All 57 tests across iter 82–85 still PASS.
+* Frontend compiles clean.
+
+### Files touched
+* `/app/backend/server.py` — overlay wired into `live_match` + both
+  return paths of `get_predictions`.
+* `/app/frontend/src/pages/MatchDetailsPage.js` — Q/C badge + inline
+  compare row on each prediction card.
+
+
+
+## Iter 85c — Feb 2026 — Quantum-primary swap now visible on Schedule + HomePage
+
+### User report
+> How come quantum is still not the main, it is showing as the second.
+> and even when I click on the dossier, I still see classic results
+> instead of quantum now. Quantum is now the main.
+
+### Root cause
+Iter 85 flipped `headline_routing` and overlaid `db.prediction_cache`,
+which the `/api/predictions/top15` (HomePage) endpoint reads.  But
+`/api/schedule/day` (Schedule page + expanded league dossiers) reads
+from `db.predictions` DIRECTLY — a different collection that never
+saw the overlay.  Result: Schedule cards kept showing Classic picks
+as the "headline" with Quantum relegated to a small compare row.
+
+### Fix
+1. **New wrapper** `overlay_quantum_on_markets_map(db, preds_by_fid)`
+   in `quantum_overlay.py` — flat-map variant of the overlay for
+   endpoints that already have a `{fixture_id: [markets]}` dict.
+2. **Wired into `schedule_routes.get_day_schedule`** right after the
+   bulk-fetch of predictions.  Every fixture on every league card is
+   now sourced from Quantum by routing (99.6% of markets in live
+   preview — 4,452/4,471).
+3. **MarketDTO extended** with three fields the UI needs:
+     * `engine` (`"quantum"` | `"classic"`) — badge source
+     * `classic_alt`  — inline classic opinion when quantum won
+     * `quantum_alt`  — inline quantum opinion when classic won
+   Serialized as part of `/api/schedule/day` so the UI badges + the
+   compare row don't need extra network hops.
+4. **Frontend swap** (`SchedulePage.js` + `HomePage.js`):
+     * Small "Q" / "C" pill next to each `market_type` label so
+       users see which engine drove each pick at a glance.
+     * The former "QUANTUM" compare row is now the "CLASSIC" compare
+       row whenever Quantum drove the headline — showing the OTHER
+       engine's opinion for transparency (mirrors the routing flip).
+     * Legacy `QuantumCompareBadge` still renders for classic-only
+       markets (e.g. Cards) that don't have an inline alt payload,
+       so no compare information is lost.
+
+### Verification
+* Live `GET /api/schedule/day?date=<today>` — **4,452 / 4,471**
+  markets (99.6%) served with `engine: "quantum"`, each carrying
+  `classic_alt` for the compare row.  The remaining 19 are Cards /
+  Corners / etc that Quantum doesn't publish (correctly kept
+  Classic).
+* `test_iter85c_schedule_overlay.py` — 3 new tests covering the
+  wrapper roundtrip, empty-fixture safety, and coroutine signature.
+* Iter 82–85 suites unchanged: **57/57 total tests PASS**.
+* Frontend compiles clean with no lint warnings.
+
+### Files touched
+* `/app/backend/quantum_overlay.py` — added `overlay_quantum_on_markets_map`.
+* `/app/backend/schedule_routes.py` — MarketDTO extended, overlay
+  wired into `get_day_schedule`.
+* `/app/frontend/src/pages/SchedulePage.js` — Q/C badge + inline
+  compare row.
+* `/app/frontend/src/pages/HomePage.js` — same treatment on the
+  homepage predictions rail.
+* `/app/backend/tests/test_iter85c_schedule_overlay.py` (new, 3 tests).
+
+
+
 ## Iter 85b — Feb 2026 — Accuracy dashboard: goals-vs-cards disambiguation
 
 ### User note

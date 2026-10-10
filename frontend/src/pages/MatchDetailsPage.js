@@ -472,6 +472,25 @@ const MatchDetailsPage = () => {
               <div className="flex items-center justify-between mb-4">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="eyebrow truncate">{pred.market_type}</span>
+                  {/* Iter 85d — Engine badge (Q = quantum primary, C = classic). */}
+                  {pred._engine === "quantum" && (
+                    <span
+                      className="inline-flex items-center px-1 py-px rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[9px] font-black tracking-wider"
+                      title="Powered by the Quantum ensemble engine (primary)"
+                      data-testid={`md-market-engine-quantum-${index}`}
+                    >
+                      Q
+                    </span>
+                  )}
+                  {pred._engine === "classic" && (
+                    <span
+                      className="inline-flex items-center px-1 py-px rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[9px] font-black tracking-wider"
+                      title="Classic engine (Quantum doesn't publish this market)"
+                      data-testid={`md-market-engine-classic-${index}`}
+                    >
+                      C
+                    </span>
+                  )}
                   <button
                     onClick={() => setWhyPanelMarket(pred.market_type)}
                     aria-label={`Why ${pred.confidence}% confidence`}
@@ -502,6 +521,37 @@ const MatchDetailsPage = () => {
                 <div className="confidence-fill" style={{ width: `${pred.confidence}%` }} />
               </div>
               <p className="text-xs text-muted-foreground leading-relaxed">{pred.rationale}</p>
+              {/* Iter 85d — Inline compare row showing the OTHER engine's
+                  pick, so users can see Quantum vs Classic drift at a
+                  glance (mirrors SchedulePage/HomePage). */}
+              {pred._engine === "quantum" && pred.classic_alt && (
+                <div
+                  className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2 text-[11px]"
+                  data-testid={`md-market-classic-alt-${index}`}
+                >
+                  <span className="inline-flex items-center gap-1 text-amber-300 font-black tracking-widest text-[9px]">
+                    CLASSIC
+                  </span>
+                  <span className="text-foreground/80 truncate flex-1">{pred.classic_alt.prediction}</span>
+                  <span className="font-tabular text-foreground/80">
+                    {pred.classic_alt.confidence != null ? `${Math.round(pred.classic_alt.confidence)}%` : "—"}
+                  </span>
+                </div>
+              )}
+              {pred._engine === "classic" && pred.quantum_alt && (
+                <div
+                  className="mt-3 pt-3 border-t border-cyan-500/20 flex items-center justify-between gap-2 text-[11px]"
+                  data-testid={`md-market-quantum-alt-${index}`}
+                >
+                  <span className="inline-flex items-center gap-1 text-cyan-300 font-black tracking-widest text-[9px]">
+                    QUANTUM
+                  </span>
+                  <span className="text-foreground/80 truncate flex-1">{pred.quantum_alt.prediction}</span>
+                  <span className="font-tabular text-foreground/80">
+                    {pred.quantum_alt.confidence != null ? `${Math.round(pred.quantum_alt.confidence)}%` : "—"}
+                  </span>
+                </div>
+              )}
               {pred.derby_note && (
                 <div className="mt-3 px-3 py-2 rounded-lg border border-amber-500/40 bg-amber-500/5 text-amber-500 text-[11px] leading-relaxed flex items-start gap-1.5" data-testid={`md-derby-note-${index}`}>
                   <Flame className="w-3 h-3 shrink-0 mt-0.5" />
