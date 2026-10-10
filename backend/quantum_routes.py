@@ -337,6 +337,60 @@ def build_quantum_router(db, get_current_admin) -> APIRouter:
         result = await auto_tune_sample_rate(db, updated_by=current_user.get("email"))
         return result
 
+    # ---- ITER 86 — AUTO-ROUTE OPTIMISER ------------------------------
+    # Reads Classic-vs-Quantum hit-rate + ROI per market and flips
+    # `headline_routing` where the loser trails by ≥3pp hit-rate AND
+    # ≥2pp ROI, with a 14-day cooldown per market so the dial can't
+    # thrash on edge noise.  Three endpoints:
+    #   • GET  /admin/engines/auto-route/preview — dry-run; what would flip
+    #   • POST /admin/engines/auto-route/run     — real run; writes config
+    #   • GET  /admin/engines/auto-route/status  — latest run audit log
+
+    @router.get("/admin/engines/auto-route/preview")
+    async def auto_route_preview(
+        days: int = Query(30, ge=7, le=180),
+        min_samples: int = Query(50, ge=10, le=1000),
+        min_hit_delta_pp: float = Query(3.0, ge=0.0, le=25.0),
+        min_roi_delta_pp: float = Query(2.0, ge=0.0, le=25.0),
+        current_user=Depends(get_current_admin),
+    ):
+        """Dry-run the auto-router — returns every decision + the
+        would-flip list without touching engine_config."""
+        from quantum_engine.auto_routing import optimise_headline_routing
+        return await optimise_headline_routing(
+            db, days=days, min_samples=min_samples,
+            min_hit_delta_pp=min_hit_delta_pp,
+            min_roi_delta_pp=min_roi_delta_pp,
+            dry_run=True,
+            actor=current_user.get("email") or "admin:preview",
+        )
+
+    @router.post("/admin/engines/auto-route/run")
+    async def auto_route_run(
+        days: int = Query(30, ge=7, le=180),
+        min_samples: int = Query(50, ge=10, le=1000),
+        min_hit_delta_pp: float = Query(3.0, ge=0.0, le=25.0),
+        min_roi_delta_pp: float = Query(2.0, ge=0.0, le=25.0),
+        current_user=Depends(get_current_admin),
+    ):
+        """Apply the auto-router — persists flips to engine_config
+        and logs each change."""
+        from quantum_engine.auto_routing import optimise_headline_routing
+        return await optimise_headline_routing(
+            db, days=days, min_samples=min_samples,
+            min_hit_delta_pp=min_hit_delta_pp,
+            min_roi_delta_pp=min_roi_delta_pp,
+            dry_run=False,
+            actor=current_user.get("email") or "admin",
+        )
+
+    @router.get("/admin/engines/auto-route/status")
+    async def auto_route_status(current_user=Depends(get_current_admin)):
+        """Latest auto-router run — decision table + applied flips."""
+        from quantum_engine.auto_routing import latest_status
+        last = await latest_status(db)
+        return {"last_run": last}
+
     # ---- HIDE / UNHIDE LEAGUES IN ACCURACY VIEWS ----
     @router.get("/admin/accuracy/league/hidden")
     async def list_hidden_leagues(current_user=Depends(get_current_admin)):

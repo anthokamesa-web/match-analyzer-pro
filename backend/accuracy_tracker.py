@@ -482,13 +482,28 @@ async def update_results_for_finished_matches(
     cutoff_old = now - timedelta(hours=lookback_hours)
     cutoff_recent = now - timedelta(minutes=90)
 
+    # Iter 86b — `hist-<fid>` ids come from the historical-seasons backfill
+    # (see historical_seasons_backfill.py).  They're already graded in
+    # that pipeline and MUST NOT be re-settled via the live API — the
+    # old `int(fid)` call blew up with `invalid literal for int() with
+    # base 10: 'hist-1208021'` and crashed the whole run.  Coerce
+    # safely instead and skip anything that isn't a plain numeric id.
+    def _coerce_fid(x) -> Optional[int]:
+        if x is None:
+            return None
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return None
+
     fixture_ids: list = []
 
     if target_fixture_ids:
         # Targeted mode: trust the caller's filtering.
         for fid in target_fixture_ids:
-            if fid is not None:
-                fixture_ids.append(int(fid))
+            coerced = _coerce_fid(fid)
+            if coerced is not None:
+                fixture_ids.append(coerced)
     elif full_backlog:
         # Iter 209e — idempotent backlog scan.  Find every fixture in
         # `db.matches` with a terminal status that we have a prediction
@@ -506,9 +521,8 @@ async def update_results_for_finished_matches(
         async for r in db.prediction_results.find(
             {}, {"_id": 0, "fixture_id": 1, "results": 1}
         ):
-            rid = r.get("fixture_id")
+            rid = _coerce_fid(r.get("fixture_id"))
             if rid is not None:
-                rid = int(rid)
                 settled_set.add(rid)
                 settled_count[rid] = len(r.get("results") or [])
         pred_set: set = set()
@@ -516,9 +530,8 @@ async def update_results_for_finished_matches(
         async for p in db.predictions.find(
             {}, {"_id": 0, "fixture_id": 1, "markets": 1}
         ):
-            pid = p.get("fixture_id")
+            pid = _coerce_fid(p.get("fixture_id"))
             if pid is not None:
-                pid = int(pid)
                 pred_set.add(pid)
                 pred_market_count[pid] = len(p.get("markets") or [])
         # Iter 209f — also walk daily_archive for fixtures whose archived
@@ -528,10 +541,9 @@ async def update_results_for_finished_matches(
             {}, {"_id": 0, "predictions.fixture_id": 1, "predictions.markets": 1}
         ):
             for p in arch.get("predictions") or []:
-                fid_a = p.get("fixture_id")
+                fid_a = _coerce_fid(p.get("fixture_id"))
                 if fid_a is None:
                     continue
-                fid_a = int(fid_a)
                 cnt = len(p.get("markets") or [])
                 if cnt > archive_market_count.get(fid_a, 0):
                     archive_market_count[fid_a] = cnt
@@ -554,9 +566,9 @@ async def update_results_for_finished_matches(
                  "status": {"$in": ["FT", "AET", "PEN", "AWD"]}},
                 {"_id": 0, "fixture_id": 1},
             ):
-                fid = m.get("fixture_id")
+                fid = _coerce_fid(m.get("fixture_id"))
                 if fid is not None and fid not in seen:
-                    fixture_ids.append(int(fid))
+                    fixture_ids.append(fid)
                     seen.add(fid)
         fixture_ids = fixture_ids[:500]
     else:
@@ -565,7 +577,7 @@ async def update_results_for_finished_matches(
         async for m in db.matches.find(
             {}, {"_id": 0, "fixture_id": 1, "date": 1, "status": 1}
         ).limit(4000):
-            fid = m.get("fixture_id")
+            fid = _coerce_fid(m.get("fixture_id"))
             if fid is None or fid in seen:
                 continue
             d = m.get("date")
@@ -582,8 +594,8 @@ async def update_results_for_finished_matches(
         # whose raw `matches` row may have drifted are still graded.
         async for arc in db.daily_archive.find({}, {"_id": 0, "predictions.fixture_id": 1}):
             for p in arc.get("predictions", []) or []:
-                fid = p.get("fixture_id")
-                if fid and fid not in seen:
+                fid = _coerce_fid(p.get("fixture_id"))
+                if fid is not None and fid not in seen:
                     fixture_ids.append(fid)
                     seen.add(fid)
         # Iter 145bc — apply the cap AFTER stripping already-settled
@@ -593,10 +605,10 @@ async def update_results_for_finished_matches(
             async for r in db.prediction_results.find(
                 {"fixture_id": {"$in": fixture_ids}}, {"_id": 0, "fixture_id": 1}
             ):
-                rid = r.get("fixture_id")
+                rid = _coerce_fid(r.get("fixture_id"))
                 if rid is not None:
-                    settled_set.add(int(rid))
-            fixture_ids = [fid for fid in fixture_ids if int(fid) not in settled_set]
+                    settled_set.add(rid)
+            fixture_ids = [fid for fid in fixture_ids if _coerce_fid(fid) not in settled_set]
         # Safety cap (only after de-duping settled).
         fixture_ids = fixture_ids[:500]
 

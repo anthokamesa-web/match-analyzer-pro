@@ -7,6 +7,7 @@ Jobs publish their state into a shared dict so the API can expose it.
 import asyncio
 import logging
 import os
+import random
 from datetime import datetime, timezone, timedelta
 from typing import Awaitable, Callable, Dict, Any
 
@@ -14,6 +15,13 @@ logger = logging.getLogger(__name__)
 
 # In-process status registry — read by /api/cron/status
 JOB_STATE: Dict[str, Dict[str, Any]] = {}
+
+# Iter 86b — Startup-burst throttle.  When supervisor restarts the
+# backend after any cron window, every job's catchup-check fires at
+# once and they all pile onto Mongo + API-Sports concurrently.  Cap
+# the concurrent catchup fire-off to 2 jobs so the burst flattens
+# into a tolerable sequence without changing the end-of-day schedule.
+_STARTUP_CATCHUP_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def _seconds_until(hour: int, minute: int = 0) -> float:
@@ -47,6 +55,18 @@ async def _daily_loop(
     after the 06:00 trigger).  Run the job immediately, then go back to
     the regular schedule.  This protects against the in-memory asyncio
     cron being lost across restarts.
+
+    Iter 86b hardening:
+      * **Running-guard**: if the previous run is still in progress when
+        the scheduled time arrives, we SKIP the next tick instead of
+        kicking off a second concurrent run.  Prevents stacking when a
+        heavy job (settle backlog, calibration rebuild) overruns.
+      * **Catchup throttle**: all startup catch-ups funnel through
+        `_STARTUP_CATCHUP_SEMAPHORE` (concurrency = 2) so a batch of
+        overdue jobs doesn't flood Mongo + API-Sports at once.
+      * **Per-tick jitter**: 0–30s random jitter spreads out jobs that
+        share the same `HH:MM` so they don't hit the DB at the exact
+        same instant.
     """
     JOB_STATE[name] = {
         "name": name,
@@ -56,6 +76,7 @@ async def _daily_loop(
         "last_result": None,
         "last_error": None,
         "running": False,
+        "skipped_count": 0,
     }
 
     if catchup_check is not None:
@@ -63,24 +84,27 @@ async def _daily_loop(
             now = datetime.now(timezone.utc)
             target_today = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if now >= target_today and await catchup_check():
-                JOB_STATE[name]["running"] = True
-                logger.info(f"[cron] {name} CATCH-UP: today's run was missed, running now…")
-                try:
-                    result = await job()
-                    JOB_STATE[name].update({
-                        "last_run_at": datetime.now(timezone.utc).isoformat(),
-                        "last_result": result if isinstance(result, dict) else {"ok": True, "catchup": True},
-                        "last_error": None,
-                        "running": False,
-                    })
-                    logger.info(f"[cron] {name} catch-up finished")
-                except Exception as e:
-                    JOB_STATE[name].update({
-                        "last_run_at": datetime.now(timezone.utc).isoformat(),
-                        "last_error": f"catchup: {e}",
-                        "running": False,
-                    })
-                    logger.error(f"[cron] {name} catch-up crashed: {e}")
+                # Serialise catch-ups across all jobs — this prevents a
+                # thundering-herd on startup when many jobs are overdue.
+                async with _STARTUP_CATCHUP_SEMAPHORE:
+                    JOB_STATE[name]["running"] = True
+                    logger.info(f"[cron] {name} CATCH-UP: today's run was missed, running now…")
+                    try:
+                        result = await job()
+                        JOB_STATE[name].update({
+                            "last_run_at": datetime.now(timezone.utc).isoformat(),
+                            "last_result": result if isinstance(result, dict) else {"ok": True, "catchup": True},
+                            "last_error": None,
+                            "running": False,
+                        })
+                        logger.info(f"[cron] {name} catch-up finished")
+                    except Exception as e:
+                        JOB_STATE[name].update({
+                            "last_run_at": datetime.now(timezone.utc).isoformat(),
+                            "last_error": f"catchup: {e}",
+                            "running": False,
+                        })
+                        logger.error(f"[cron] {name} catch-up crashed: {e}")
         except Exception as e:
             logger.warning(f"[cron] {name} catch-up gate failed: {e}")
 
@@ -90,6 +114,21 @@ async def _daily_loop(
             JOB_STATE[name]["next_run_at"] = _next_run_iso(hour, minute)
             logger.info(f"[cron] {name} sleeping {wait_s/3600:.2f}h until {hour:02d}:{minute:02d} UTC")
             await asyncio.sleep(wait_s)
+            # Iter 86b — per-job jitter (0–30s) so two jobs that share
+            # the same scheduled minute don't hit Mongo + API-Sports in
+            # the same microsecond burst.
+            await asyncio.sleep(random.uniform(0, 30))
+            # Iter 86b — Running-guard.  If the previous tick is still
+            # chewing (e.g. backfill job overran into the next day),
+            # we SKIP rather than stack.  Prevents concurrent writers
+            # on `prediction_results` + API quota exhaustion.
+            if JOB_STATE[name].get("running"):
+                JOB_STATE[name]["skipped_count"] = JOB_STATE[name].get("skipped_count", 0) + 1
+                logger.warning(
+                    f"[cron] {name} previous run still in progress — "
+                    f"SKIPPING this tick (skipped={JOB_STATE[name]['skipped_count']})"
+                )
+                continue
             JOB_STATE[name]["running"] = True
             logger.info(f"[cron] {name} starting…")
             result = await job()
@@ -122,6 +161,10 @@ async def _interval_loop(name: str, interval_s: int, job: Callable[[], Awaitable
     Used for jobs that need *near-real-time* behaviour — e.g. the
     settle loop: finished matches should grade within minutes, not
     sit at "pending" until midnight.
+
+    Iter 86b — Running-guard: if a slow run exceeds `interval_s`, the
+    next tick is SKIPPED rather than stacked, so a long settle backlog
+    can't fan out into N concurrent settlers hitting the same rows.
     """
     schedule_label = f"every {interval_s // 60}m" if interval_s % 60 == 0 else f"every {interval_s}s"
     JOB_STATE[name] = {
@@ -132,10 +175,18 @@ async def _interval_loop(name: str, interval_s: int, job: Callable[[], Awaitable
         "last_result": None,
         "last_error": None,
         "running": False,
+        "skipped_count": 0,
     }
     while True:
         try:
             await asyncio.sleep(interval_s)
+            if JOB_STATE[name].get("running"):
+                JOB_STATE[name]["skipped_count"] = JOB_STATE[name].get("skipped_count", 0) + 1
+                logger.warning(
+                    f"[cron] {name} previous run still in progress — "
+                    f"SKIPPING this tick (skipped={JOB_STATE[name]['skipped_count']})"
+                )
+                continue
             JOB_STATE[name]["running"] = True
             logger.info(f"[cron] {name} starting ({schedule_label})…")
             result = await job()
@@ -569,13 +620,43 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         "stats-density-hydrator@every-30m", 30 * 60, stats_density_job,
     )))
 
+    async def auto_route_job():
+        """Iter 86 — Nightly auto-route optimiser.  Reads 30-day
+        Classic-vs-Quantum hit-rate + ROI per market and flips
+        `headline_routing` where the loser trails by ≥3pp hit-rate
+        AND ≥2pp ROI, with a 14-day per-market cooldown.  Idempotent;
+        safe to run daily."""
+        from quantum_engine.auto_routing import optimise_headline_routing
+        result = await optimise_headline_routing(
+            db,
+            days=30,
+            min_samples=50,
+            min_hit_delta_pp=3.0,
+            min_roi_delta_pp=2.0,
+            cooldown_days=14,
+            dry_run=False,
+            actor="cron:auto-route@02:15 UTC",
+        )
+        return {
+            "markets_evaluated": result.get("markets_evaluated"),
+            "flips_applied": result.get("flips_applied"),
+        }
+
     tasks.append(asyncio.create_task(_daily_loop("settle@23:00 UTC", 23, 0, settle_job)))
     tasks.append(asyncio.create_task(_daily_loop("calibration-rebuild@23:30 UTC", 23, 30, calibration_rebuild_job)))
     tasks.append(asyncio.create_task(_daily_loop("fixtures-sync@00:30 UTC", 0, 30, sync_job, catchup_check=_missing_fixtures_today)))
     tasks.append(asyncio.create_task(_daily_loop("history-backfill@00:45 UTC", 0, 45, backfill_job)))
     tasks.append(asyncio.create_task(_daily_loop("model-sanity@01:00 UTC", 1, 0, sanity_job)))
+    # Iter 86 — Auto-route optimiser at 02:15 UTC (after settle +
+    # calibration + fixtures-sync have all landed so the hit-rate
+    # table is fresh for the day).
+    # Iter 86b — auto-route moved from 02:15 → 02:05 to uncollide
+    # from ah-gt-recalibrate@02:15.  Still runs AFTER calibration
+    # rebuild (23:30) so the hit-rate table is fresh.
+    tasks.append(asyncio.create_task(_daily_loop("auto-route@02:05 UTC", 2, 5, auto_route_job)))
     tasks.append(asyncio.create_task(_daily_loop("daily-slip@06:00 UTC", 6, 0, daily_slip_job, catchup_check=_missing_morning_slip)))
-    tasks.append(asyncio.create_task(_daily_loop("smart-slip@06:00 UTC", 6, 0, smart_slip_job, catchup_check=_missing_smart_slip)))
+    # Iter 86b — Was 06:00 (collision with daily-slip).  Moved to 06:05.
+    tasks.append(asyncio.create_task(_daily_loop("smart-slip@06:05 UTC", 6, 5, smart_slip_job, catchup_check=_missing_smart_slip)))
     tasks.append(asyncio.create_task(_daily_loop("shock-games@06:10 UTC", 6, 10, shock_games_job, catchup_check=_missing_shock_games)))
     tasks.append(asyncio.create_task(_daily_loop("evening-slip@16:00 UTC", 16, 0, evening_slip_job, catchup_check=_missing_evening_slip)))
 
@@ -948,7 +1029,7 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         from whatsapp_broadcast import broadcast_daily_double
         return await broadcast_daily_double(db)
     tasks.append(asyncio.create_task(_daily_loop(
-        "whatsapp-daily-double-broadcast@07:05 UTC", 7, 5, whatsapp_daily_double_broadcast_job,
+        "whatsapp-daily-double-broadcast@07:10 UTC", 7, 10, whatsapp_daily_double_broadcast_job,
     )))
 
     # Iter 145z — Daily 24-hour data cache refresh (02:30 UTC, before
@@ -989,7 +1070,7 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
             logger.warning("[ht-precompile-week] failed: %s", e)
             return {"skipped": True, "reason": str(e)[:200]}
     tasks.append(asyncio.create_task(_daily_loop(
-        "halftime-betslip-precompile-week@23:30 UTC", 23, 30,
+        "halftime-betslip-precompile-week@23:40 UTC", 23, 40,
         halftime_betslip_pre_compile_week_job,
     )))
 
@@ -1003,7 +1084,7 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
             logger.warning("[dc-precompile-week] failed: %s", e)
             return {"skipped": True, "reason": str(e)[:200]}
     tasks.append(asyncio.create_task(_daily_loop(
-        "double-chance-precompile-week@23:35 UTC", 23, 35,
+        "double-chance-precompile-week@23:45 UTC", 23, 45,
         double_chance_pre_compile_week_job,
     )))
 

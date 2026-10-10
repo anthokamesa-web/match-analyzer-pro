@@ -1,5 +1,85 @@
 # NDAKUBET — Changelog
 
+## Iter 86 + 86b — Feb 2026 — Auto Route Optimiser + Cron hardening
+
+### Iter 86 — Auto Route Optimiser
+New module `quantum_engine/auto_routing.py` + three admin endpoints:
+  * `GET  /api/admin/engines/auto-route/preview` — dry-run (no writes)
+  * `POST /api/admin/engines/auto-route/run`     — real run
+  * `GET  /api/admin/engines/auto-route/status`  — last-run audit log
+
+Flips `headline_routing` where one engine beats the other by ≥3pp
+hit-rate **and** ≥2pp ROI over a 30-day window with ≥50 samples per
+engine.  14-day per-market cooldown prevents thrashing.  Locked
+markets (Cards, Corners, Correct Score) are never auto-touched.
+Every run writes a full decision table to
+`db.engine_routing_auto_log`.
+
+Scheduled daily at **02:05 UTC** (uncollided with ah-gt-recalibrate
+at 02:15, runs *after* calibration-rebuild at 23:30 so the hit-rate
+table is fresh).
+
+### Iter 86b — Cron hardening
+
+**Fix 1: Settle crash on `hist-<fid>` ids.**  The historical-seasons
+backfill (`historical_seasons_backfill.py`) writes rows with
+`fixture_id="hist-1208021"` for its own namespace.  The settle
+pool-builder used plain `int(fid)` on every id → crashed the whole
+run with `invalid literal for int() with base 10`.  Replaced with a
+`_coerce_fid()` helper that returns `None` for non-numeric ids;
+every `int(fid)` in the pool-builder was swapped to this helper.
+Hist-namespace rows are silently skipped (they're already graded
+upstream).
+
+**Fix 2: Running-guard on both loop types.**  Both `_daily_loop` and
+`_interval_loop` now check `JOB_STATE[name]["running"]` at the top
+of every tick.  If the previous run is still chewing when the next
+tick fires, we SKIP (and bump `skipped_count`) rather than kick off
+a second concurrent run.  Protects:
+  * `settle@every-15m` when a backlog takes >15m to work through.
+  * `calibration-rebuild@23:30` when the per-league table grows.
+  * `history-backfill@00:45` when the daily backfill overruns.
+  * Any heavy job that might deadlock on itself if restacked.
+
+**Fix 3: Startup catch-up throttle.**  All catchup fire-offs funnel
+through `_STARTUP_CATCHUP_SEMAPHORE = asyncio.Semaphore(2)` so a
+supervisor restart in the 06:00–07:30 UTC window doesn't fan 8+
+overdue jobs onto Mongo + API-Sports simultaneously.  Instead they
+run in a tolerable sequence, two at a time.
+
+**Fix 4: Per-tick jitter.**  Each `_daily_loop` wake-up now sleeps
+an additional `random.uniform(0, 30)` seconds AFTER its scheduled
+minute, so two jobs sharing the same minute (e.g. a legacy `06:00`
+pair) don't fire in the exact same microsecond.
+
+**Fix 5: Explicit staggers to resolve existing collisions.**
+  * `smart-slip`                     06:00 → 06:05  (uncollide from daily-slip)
+  * `auto-route`                     02:15 → 02:05  (uncollide from ah-gt-recalibrate)
+  * `whatsapp-daily-double-broadcast`07:05 → 07:10  (uncollide from gold-daily-picks-compile)
+  * `halftime-betslip-precompile-week` 23:30 → 23:40  (uncollide from calibration-rebuild)
+  * `double-chance-precompile-week`  23:35 → 23:45  (space from precompile-week)
+
+### Verification
+* Backend boots clean, every job registered on its new slot.
+* Live smoke of settle pool-builder with mixed targets
+  `["hist-1208021", "hist-abc", 1538394, "1631507", None]` processes
+  0 errors (hist-ids silently dropped).
+* `test_iter86b_cron_hardening.py` — 5 new tests covering settle
+  coercion, running-guard presence, catchup-semaphore cap, no-
+  collision schedule, and the specific staggers.  All PASS.
+* Total: **62/62 tests pass** across iter 82–86b.
+
+### Files touched
+* `/app/backend/accuracy_tracker.py` — `_coerce_fid` helper, every
+  `int(fid)` in the pool-builder swapped to it.
+* `/app/backend/cron_jobs.py` — running-guard, catchup semaphore,
+  jitter, 5 staggers.
+* `/app/backend/quantum_engine/auto_routing.py` (new — 230 lines).
+* `/app/backend/quantum_routes.py` — 3 admin endpoints.
+* `/app/backend/tests/test_iter86b_cron_hardening.py` (new — 5 tests).
+
+
+
 ## Iter 85d — Feb 2026 — Quantum overlay now applies to every dossier surface
 
 ### Context
