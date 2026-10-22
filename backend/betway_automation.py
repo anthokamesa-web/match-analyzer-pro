@@ -2595,12 +2595,37 @@ async def _run(
                     # Build normalised full names + distinctive tokens
                     # per SIDE (home vs away) — we require BOTH sides to
                     # have a positive score in the same card.
+                    #
+                    # Iter 90d — Betway often lists teams under their
+                    # English name while our schedule has the native
+                    # name (e.g. "Red Star Belgrade" vs "FK Crvena
+                    # Zvezda").  Pass EVERY alias from team_aliases as
+                    # an alternate full-name string so the JS card
+                    # finder scores correctly on either form.
                     def _side_payload(t: str):
                         nt = _normalize_team(t or "")
                         if not nt:
                             return None
                         tokens = [tok for tok in nt.split() if len(tok) >= 5]
-                        return {"full": nt, "tokens": tokens}
+                        alts: List[str] = [nt]
+                        try:
+                            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+                            canon = canonical_team(t) or ""
+                            if canon and canon not in alts:
+                                alts.append(canon)
+                            for alias in SEED_ALIASES.get(canon, []):
+                                an = _basic_norm(alias)
+                                if an and an not in alts:
+                                    alts.append(an)
+                            # Also add distinctive long tokens from
+                            # each alt so partial matches work.
+                            for a in list(alts):
+                                for tok in a.split():
+                                    if len(tok) >= 5 and tok not in tokens:
+                                        tokens.append(tok)
+                        except Exception:
+                            pass
+                        return {"full": nt, "alts": alts, "tokens": tokens}
 
                     sides_payload = [
                         p for p in (_side_payload(team_a), _side_payload(team_b))
@@ -2624,7 +2649,10 @@ async def _run(
                                         .toLowerCase()
                                         .replace(/[^a-z0-9]+/g, ' ');
                                     const sideScore = (side, txt) => {
-                                        if (txt.includes(side.full)) return 3;
+                                        const alts = side.alts || [side.full];
+                                        for (const a of alts) {
+                                            if (a && txt.includes(a)) return 3;
+                                        }
                                         for (const t of side.tokens) {
                                             if (t && txt.includes(t)) return 1;
                                         }
@@ -2678,7 +2706,10 @@ async def _run(
                                         .toLowerCase()
                                         .replace(/[^a-z0-9]+/g, ' ');
                                     const sideScore = (side, txt) => {
-                                        if (txt.includes(side.full)) return 3;
+                                        const alts = side.alts || [side.full];
+                                        for (const a of alts) {
+                                            if (a && txt.includes(a)) return 3;
+                                        }
                                         for (const t of side.tokens) {
                                             if (t && txt.includes(t)) return 1;
                                         }

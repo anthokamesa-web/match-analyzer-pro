@@ -416,6 +416,45 @@ SEED_ALIASES: Dict[str, List[str]] = {
     "st louis city": ["st louis", "st louis city sc"],
     "san diego fc": ["san diego"],
     "austin fc": ["austin"],
+
+    # ── Serbia / Eastern Europe (UEL / UECL regulars) ──────────────
+    # Iter 90d — Betway uses the English names (Red Star Belgrade,
+    # Partizan Belgrade) while API-Sports / our schedule emit the
+    # native names (FK Crvena Zvezda, FK Partizan). Match card finder
+    # kept failing on these fixtures ("not listed on Betway").
+    "red star belgrade": [
+        "crvena zvezda", "fk crvena zvezda",
+        "fk crvena zvezda beograd", "red star",
+    ],
+    "partizan belgrade": [
+        "partizan", "fk partizan", "fk partizan beograd",
+    ],
+    "legia warsaw": ["legia", "legia warszawa"],
+    "lech poznan": ["lech", "kkp lech poznan"],
+    "jagiellonia bialystok": ["jagiellonia"],
+    "rakow czestochowa": ["rakow"],
+    "dynamo kyiv": ["dinamo kiev", "dynamo kiev", "fc dynamo kyiv", "fc dynamo kiev"],
+    "shakhtar donetsk": ["shakhtar", "fc shakhtar donetsk"],
+    "dinamo zagreb": ["gnk dinamo zagreb", "dinamo"],
+    "hajduk split": ["hnk hajduk split", "hajduk"],
+    "slavia prague": ["slavia praha", "sk slavia prague", "sk slavia praha"],
+    "sparta prague": ["sparta praha", "ac sparta praha"],
+    "ferencvaros": ["ferencvarosi tc", "fradi"],
+    "red bull salzburg": ["salzburg", "fc salzburg", "rb salzburg"],
+    "sturm graz": ["sk sturm graz"],
+    "rapid vienna": ["rapid wien", "sk rapid wien"],
+    "basaksehir": ["istanbul basaksehir"],
+    "midtjylland": ["fc midtjylland"],
+    "nordsjaelland": ["fc nordsjaelland"],
+    "copenhagen": ["fc copenhagen", "fck"],
+    "paok": ["paok thessaloniki", "paok fc"],
+    "aek athens": ["aek fc", "aek"],
+    "panathinaikos": ["panathinaikos fc"],
+    "olympiakos": ["olympiakos piraeus", "olympiacos"],
+    "kairat almaty": ["kairat", "fc kairat almaty", "fc kairat"],
+    "cska sofia": ["pfc cska sofia"],
+    "ludogorets": ["ludogorets razgrad", "pfc ludogorets"],
+    "crvena zvezda u18": ["red star u18", "red star belgrade u18"],
 }
 
 # ──────────────────────────────────────────────────────────────────────

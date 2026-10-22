@@ -368,7 +368,7 @@ def build_autopilot_router(db) -> APIRouter:
 
     @router.get("/candidates")
     async def preview_candidates(
-        limit: int = Query(10, ge=1, le=50),
+        limit: int = Query(50, ge=1, le=500),
         user=Depends(get_current_user),
     ):
         cfg = await _load_config(db, user["id"])

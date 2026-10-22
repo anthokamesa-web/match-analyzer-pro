@@ -44,7 +44,7 @@ export default function AutopilotPage() {
       const [cfg, st, cands, bts, pnl] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
         axios.get(`${API}/autopilot/status`, { headers: auth }),
-        axios.get(`${API}/autopilot/candidates?limit=15`, { headers: auth }),
+        axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth }),
         axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth }),
         axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
       ]);
@@ -224,7 +224,7 @@ export default function AutopilotPage() {
         <Card className="bg-slate-900 border-slate-800">
           <CardHeader>
             <CardTitle className="text-white text-lg">
-              Next picks preview <span className="text-slate-400 text-sm">({candidates.length} candidates visible)</span>
+              Next picks preview <span className="text-slate-400 text-sm">({candidates.length} shown, click "Save" after changing filters)</span>
             </CardTitle>
           </CardHeader>
           <CardContent className="p-0">
