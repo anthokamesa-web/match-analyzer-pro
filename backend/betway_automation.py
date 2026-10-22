@@ -3248,6 +3248,19 @@ async def _run(
                 # Score & Total Goals" when the user asked for plain BTTS.
                 await _scrub_overlays(page)
                 await _dismiss_promo_dialogs(page)
+                # Scroll the page down to force lazy-loaded market accordions
+                # (Total Goals, BTTS, Correct Score, Half Time, Handicaps,
+                # etc.) to hydrate into the DOM before we try to find them.
+                # Betway's event page virtualizes everything below the first
+                # ~2 markets; without this scroll, header lookups miss.
+                try:
+                    for _ in range(6):
+                        await page.evaluate("window.scrollBy(0, 1200)")
+                        await asyncio.sleep(0.25)
+                    await page.evaluate("window.scrollTo(0, 0)")
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    pass
                 market_labels = _betway_market_labels(market)
                 expanded_section_locator = None
                 # Pass 1 — strict ^label$ exact header match.

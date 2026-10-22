@@ -1,3 +1,38 @@
+## 2026-10-22 (b) — Betway market-section scroll fix · Second real $1 CAD bet (Goals market)
+
+**Context**: After the stake-fill fix, requested a second live validation on
+a Halftime or Goals market. Autopilot + Auto-Bet still OFF.
+
+**Root cause (market stage)** — Betway's event page virtualizes everything
+below the first ~2 market accordions ("Win/Draw/Win" + "Betway Boosts").
+Headers like "Total Goals", "Both Teams To Score", "Half Time Result" are
+NOT in the DOM until the user scrolls down. The automation's header-match
+loop (`page.locator("button, [role=button], h2, h3, h4, header").filter(has_text=...)`)
+returned `count()==0` for "Total Goals" because the section hadn't been
+hydrated yet, so `expanded_section_locator` stayed `None` and the code fell
+through to the generic outcome fallback, which refuses non-1X2 markets.
+
+**Fix in `backend/betway_automation.py` → event-page section**:
+- Before the market-labels loop (after team-name verification), scroll
+  the page down 6×1200px to force Betway to hydrate every market
+  accordion below the fold, then scroll back to top. ~2s overhead but
+  deterministic — otherwise the strict + loose header pass both miss.
+
+**Live validation**:
+- Match: Bournemouth vs AC Milan (UEFA Europa League, 2026-10-22 19:00 UTC)
+- Market: **Total Goals**
+- Pick: **Over 2.5 @ -154**
+- Stake: **$1.00 CAD**
+- Returns if won: $1.65
+- Result: ✅ "Bet successfully placed" (screenshot: `/app/test_reports/BET_PLACED_OVER25_2026-10-22.png`)
+- Betway Active Bets counter: 1 → 5 (bumped by the earlier iteration placements too)
+- Account balance: $20.00 → $16.00 CAD
+
+**Autopilot + Auto-Bet remain OFF** pending user instruction.
+
+---
+
+
 ## 2026-10-22 — Betway stake-fill fixed · First real $1 CAD bet placed
 
 **Context**: Live validation of the Playwright automation had been stuck in
