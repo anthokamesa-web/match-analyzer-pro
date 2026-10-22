@@ -24,6 +24,26 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 88 (Feb 2026) — Autonomous Betting · Phase F (single-bet live execution)
+
+- **New backend module**: `backend/auto_bet_engine.py` — pure risk + state
+  machine (DRAFT → VALIDATED → QUEUED → PLACING → PLACED → SETTLED;
+  REJECTED/FAILED side paths). Guardrails: stake cap, daily loss stop,
+  min/max odds, max open positions, Quantum/event-match confidence floors,
+  canonical market whitelist, duplicate guard.
+- **New routes**: `/api/auto-bet/*` (config · preview · single · positions ·
+  ledger · settle), JWT-protected, reuse existing `run_betway_parlay` via
+  single-leg N=1 path, with a residential-proxy configured in env.
+- **Dry-run safety**: first N bets (default 3) auto-use Betway `booking_code`
+  action — slip is built, screenshot captured, no money placed. Flips to
+  live after N real placements.
+- **Frontend**: `/auto-bet` page under the user avatar menu — master switch
+  (ARMED/SAFE), editable guardrails, ledger KPIs, per-bet timeline w/
+  manual Won/Lost/Void settlement.
+- **Tests**: `backend/tests/test_iter88_auto_bet_engine.py` (24 passing);
+  taxonomy regression still 66/66 — total 90 green.
+
+
 ## Iter 64 (Feb 2026) — Top 20 Elite: dynamic scoring, always exactly 20
 
 - **Contract change**: the selector now ALWAYS returns 20 picks when 20+

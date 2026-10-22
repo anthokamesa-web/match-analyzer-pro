@@ -1,3 +1,37 @@
+## Iter 88 (Feb 2026) — Autonomous Betting System · Phase F (single-bet live)
+
+- **`backend/auto_bet_engine.py`** (NEW) — pure risk engine + state machine.
+  `AutoBetState` enum (DRAFT→VALIDATED→QUEUED→PLACING→PLACED→SETTLED, plus
+  REJECTED / FAILED), `evaluate_risk_gates()` enforces all server-side
+  guardrails: master kill-switch, stake cap, daily loss stop, min/max odds,
+  max open positions, min Quantum confidence, min canonical event-match
+  confidence, allowed canonical markets, duplicate guard. First N bets
+  auto-flip to `dry_run=True` (uses Betway `booking_code` action — no money
+  moves).
+- **`backend/routes/auto_bet_routes.py`** (NEW) — JWT-protected API:
+  `GET/POST /api/auto-bet/config`, `POST /config/enable`, `POST /single/preview`,
+  `POST /single`, `GET /positions`, `GET /positions/{bet_id}`, `GET /ledger`,
+  `POST /positions/{bet_id}/settle`. Background worker reuses the existing
+  `run_betway_parlay(selections=[one])` path with 180s timeout.
+- **`backend/canonical_market_taxonomy.py`** — tiny additive change: added
+  `"over_under_goals" → FT_OU_GOALS` alias so UI labels like "Over/Under 2.5
+  Goals" resolve after numeric-token stripping (all 66 existing tests green).
+- **`frontend/src/pages/AutoBetPage.js`** (NEW) — route at `/auto-bet`,
+  linked from the user avatar menu. Shows ledger KPIs, editable guardrails
+  with master switch (ARMED / SAFE), and per-bet timeline + DRY-RUN /
+  verdict badges + manual Mark Won/Lost/Void controls.
+- **Tests** — `backend/tests/test_iter88_auto_bet_engine.py` (24 tests):
+  state-machine legality, every risk gate, dry-run window, canonical
+  envelope, dedup key, ledger maths (hit rate, ROI, rolling 24h loss).
+- **End-to-end smoke** — bet queued, worker handed off to Betway automation
+  through the existing residential proxy. Duplicate guard trip verified in
+  live Mongo (2 of 3 bets correctly rejected).
+- **Safety defaults** (configurable per-user; stored in `auto_bet_config`):
+  max_stake_per_bet=50, daily_loss_stop=200, min_odds=1.40, max_odds=5.00,
+  max_open_positions=10, min_quantum_confidence=85, dry_run_first_n=3,
+  allowed_markets=[FT_1X2, FT_OU_GOALS, FT_BTTS, FT_DNB, FT_DOUBLE_CHANCE].
+
+
 # NDAKUBET — Changelog
 
 ## Iter 87 — Feb 2026 — Canonical Event Resolver + Canonical Market Taxonomy

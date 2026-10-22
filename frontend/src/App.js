@@ -22,6 +22,7 @@ import CoachPage from "./pages/CoachPage";
 import HistoryPage from "./pages/HistoryPage";
 import AuthPage from "./pages/AuthPage";
 import AccountPage from "./pages/AccountPage";
+import AutoBetPage from "./pages/AutoBetPage";
 import EarningsPage from "./pages/EarningsPage";
 import AdminHealthPage from "./pages/AdminHealthPage";
 import AdminUsersPage from "./pages/AdminUsersPage";
@@ -140,6 +141,7 @@ function App() {
                   <Route path="/history" element={<RequireAuth><HistoryPage /></RequireAuth>} />
                   <Route path="/auth" element={<AuthPage />} />
                   <Route path="/account" element={<RequireAuth><AccountPage /></RequireAuth>} />
+                  <Route path="/auto-bet" element={<RequireAuth><AutoBetPage /></RequireAuth>} />
                   <Route path="/account/betslips" element={<RequireAuth><DailyBetslipsPage /></RequireAuth>} />
                   <Route path="/account/earnings" element={<RequireAuth><EarningsPage /></RequireAuth>} />
                   <Route path="/admin/health" element={<RequireAuth><AdminHealthPage /></RequireAuth>} />

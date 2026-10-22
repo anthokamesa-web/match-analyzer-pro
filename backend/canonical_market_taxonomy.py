@@ -262,6 +262,7 @@ _PROVIDER_LABEL_MAP: Dict[str, str] = {
     "dnb":                      "FT_DNB",
     # Totals FT
     "over_under":               "FT_OU_GOALS",
+    "over_under_goals":         "FT_OU_GOALS",
     "goals_over_under":         "FT_OU_GOALS",
     "total_goals":              "FT_OU_GOALS",
     "match_total_goals":        "FT_OU_GOALS",

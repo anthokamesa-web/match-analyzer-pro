@@ -4922,6 +4922,7 @@ api_router.include_router(build_accuracy_router(db, API_FOOTBALL_KEY))
 # --- Auth + Betway routes ---
 from routes.auth_routes import build_auth_router
 from routes.betway_routes import build_betway_router
+from routes.auto_bet_routes import build_auto_bet_router
 from routes.strategy_routes import build_strategy_router
 from routes.streams_routes import build_streams_router
 from routes.admin_routes import build_admin_router
@@ -4931,6 +4932,7 @@ from routes.daily_slip_routes import build_daily_slip_router, build_daily_slip_a
 from auth import build_auth_deps
 api_router.include_router(build_auth_router(db))
 api_router.include_router(build_betway_router(db))
+api_router.include_router(build_auto_bet_router(db))
 api_router.include_router(build_strategy_router(db))
 api_router.include_router(build_streams_router(db))
 api_router.include_router(build_admin_router(db))
