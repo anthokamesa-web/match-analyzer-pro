@@ -1372,23 +1372,32 @@ def _parse_odds_text(raw: str) -> Optional[float]:
 async def _read_slip_odds(page) -> Dict[str, Any]:
     """Scrape the Betway bet slip for each selection's odds + combined.
 
+    Two strategies in order:
+      1. Direct per-outcome odds nodes (data-testid="outcome-price-value"
+         / CSS class "OutcomePrice" / "OddsValue" / "Price").
+      2. Derived — read "Total Returns" dollar amount and the stake and
+         compute `decimal = returns / stake`.  This is what Betway CA
+         actually shows most prominently on the Quick-Bet rail
+         ("Total Returns $1.40" next to a "$1.00" wager → decimal 1.40).
+
     Returns:
       {
-        "legs": [{"text": "O 2.5", "odds_raw": "-154", "odds_decimal": 1.65}, ...],
-        "combined_decimal": 1.65,       # product of legs (parlay) or single
-        "slip_html_hint": "...",         # first 120 chars for debug on failure
+        "legs": [{"text": ..., "odds_raw": ..., "odds_decimal": ...}, ...],
+        "combined_decimal": <float|None>,       # product of legs or derived
+        "method": "per_outcome" | "returns_div_stake" | None,
+        "slip_html_hint": <str|None>,
       }
-
-    If the slip is empty or no odds can be parsed, returns legs=[] and
-    combined_decimal=None.
     """
-    out: Dict[str, Any] = {"legs": [], "combined_decimal": None, "slip_html_hint": None}
+    out: Dict[str, Any] = {
+        "legs": [],
+        "combined_decimal": None,
+        "method": None,
+        "slip_html_hint": None,
+    }
+    # ── Strategy 1: per-outcome odds nodes ─────────────────────────
     try:
         legs = await page.evaluate(
             """() => {
-                // Scope to the betslip rail if possible so we don't pick up
-                // odds buttons sitting on the main event page behind the
-                // slip.
                 const scope = (
                     document.querySelector('[data-testid*="betslip" i]')
                     || document.querySelector('[class*="BetSlip" i]')
@@ -1403,7 +1412,6 @@ async def _read_slip_odds(page) -> Dict[str, Any]:
                     '[data-testid*="price" i]',
                     '[class*="OutcomePrice" i]',
                     '[class*="OddsValue" i]',
-                    '[class*="Price" i]',
                 ];
                 const seen = new Set();
                 const out = [];
@@ -1415,8 +1423,6 @@ async def _read_slip_odds(page) -> Dict[str, Any]:
                         if (!/^[+\\-]?\\d+(?:\\.\\d+)?$/.test(txt)) continue;
                         if (seen.has(txt + '|' + sel)) continue;
                         seen.add(txt + '|' + sel);
-                        // Climb to the nearest row/outcome container to grab
-                        // a readable context label.
                         let ctx = null;
                         let node = n.parentElement;
                         for (let i = 0; i < 6 && node; i++) {
@@ -1437,28 +1443,90 @@ async def _read_slip_odds(page) -> Dict[str, Any]:
             }"""
         )
     except Exception as e:
-        logger.warning(f"_read_slip_odds evaluate failed: {e}")
-        return out
-    if not legs or not isinstance(legs, dict):
-        return out
-    out["slip_html_hint"] = legs.get("hint")
-    parsed_legs: List[Dict[str, Any]] = []
-    for leg in (legs.get("legs") or []):
-        raw = leg.get("odds_raw")
-        dec = _parse_odds_text(raw)
-        if dec is None:
-            continue
-        parsed_legs.append({
-            "text": leg.get("text"),
-            "odds_raw": raw,
-            "odds_decimal": dec,
-        })
-    out["legs"] = parsed_legs
-    if parsed_legs:
-        combined = 1.0
-        for leg in parsed_legs:
-            combined *= float(leg["odds_decimal"])
-        out["combined_decimal"] = round(combined, 4)
+        logger.warning(f"_read_slip_odds strategy1 failed: {e}")
+        legs = {"legs": [], "hint": None}
+    if isinstance(legs, dict):
+        out["slip_html_hint"] = legs.get("hint")
+        parsed: List[Dict[str, Any]] = []
+        for leg in (legs.get("legs") or []):
+            raw = leg.get("odds_raw")
+            dec = _parse_odds_text(raw)
+            if dec is None:
+                continue
+            parsed.append({
+                "text": leg.get("text"),
+                "odds_raw": raw,
+                "odds_decimal": dec,
+            })
+        if parsed:
+            combined = 1.0
+            for leg in parsed:
+                combined *= float(leg["odds_decimal"])
+            out["legs"] = parsed
+            out["combined_decimal"] = round(combined, 4)
+            out["method"] = "per_outcome"
+            return out
+
+    # ── Strategy 2: derive from Total Returns / stake ──────────────
+    # Betway CA's Quick-Bet rail shows:
+    #   Wager (x1)  $1.00     Place Bet   Total Returns $1.40
+    # which maps directly to decimal odds (returns / stake).  We do
+    # NOT scope to a betslip wrapper because Betway's slip root is
+    # unpredictable — instead we go straight to the stable
+    # [data-testid='place-bets-button'] and [data-testid='wager-field']
+    # testids, which live on the slip regardless of where it mounts.
+    try:
+        derived = await page.evaluate(
+            """() => {
+                let returns = null, stake = null;
+                // Place Bet pill — contains "Total Returns $X.YY"
+                const retNode = document.querySelector(
+                    "[data-testid='place-bets-button']"
+                );
+                if (retNode) {
+                    const t = (retNode.innerText || '');
+                    const m = t.match(/\\$([\\d,]+\\.\\d{2})/g);
+                    if (m && m.length) {
+                        const vals = m.map(x => parseFloat(x.replace(/[$,]/g, '')));
+                        returns = Math.max.apply(null, vals);
+                    }
+                }
+                // Wager textbox.
+                const wager = document.querySelector("[data-testid='wager-field']");
+                if (wager) {
+                    // Betway renders "Wager (x1)\\n$\\n1.00".  Grab the
+                    // decimal-with-two-fraction-digits number only.
+                    const t = (wager.innerText || '');
+                    const m = t.match(/\\$\\s*([0-9]+(?:\\.[0-9]{1,2}))/)
+                        || t.match(/([0-9]+\\.[0-9]{2})\\s*$/);
+                    if (m) {
+                        const v = parseFloat(m[1]);
+                        if (!isNaN(v)) stake = v;
+                    }
+                }
+                return { stake, returns };
+            }"""
+        )
+    except Exception as e:
+        logger.warning(f"_read_slip_odds strategy2 failed: {e}")
+        derived = None
+    logger.info(f"[slip-odds] derived returns/stake = {derived!r}")
+    if derived and derived.get("stake") and derived.get("returns"):
+        try:
+            stake = float(derived["stake"])
+            returns = float(derived["returns"])
+            if stake > 0 and returns >= stake:
+                dec = round(returns / stake, 4)
+                out["legs"] = [{
+                    "text": "Total Returns / Stake",
+                    "odds_raw": f"{returns:.2f}/{stake:.2f}",
+                    "odds_decimal": dec,
+                }]
+                out["combined_decimal"] = dec
+                out["method"] = "returns_div_stake"
+                return out
+        except Exception:
+            pass
     return out
 
 
@@ -1565,17 +1633,18 @@ BETWAY_MARKET_LABELS: Dict[str, List[str]] = {
     "BTTS":               ["Both Teams to Score", "Both Teams To Score", "Match Winner & Both Teams To Score", "BTTS"],
     "Both Teams to Score": ["Both Teams to Score", "Match Winner & Both Teams To Score", "BTTS"],
     # Halftime
-    # Iter 237 — No full-time fallbacks for HT markets.  The autopilot
-    # now requires a strict 1st Half section/tab match before any HT
-    # bet is placed (per product spec).  Falling back to the FT
-    # "Both Teams To Score" or "Total Goals" accordion silently
-    # mis-settled bets on previous iterations.
-    "Halftime Result":    ["Half Time Result", "Halftime Result", "1st Half Result", "1st Half Win/Draw/Win"],
-    "HT Result":          ["Half Time Result", "Halftime Result", "1st Half Result", "1st Half Win/Draw/Win"],
-    "HT Over/Under":      ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under"],
-    "HT O/U 0.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 0.5", "1st Half Over/Under 0.5", "1st Half Total Goals"],
-    "HT O/U 1.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 1.5", "1st Half Over/Under 1.5", "1st Half Total Goals"],
-    "HT BTTS":            ["Half Time Both Teams to Score", "1st Half BTTS", "1st Half Both Teams to Score", "Half Time BTTS"],
+    # Iter 238 — Betway CA has NO separate 1st Half BTTS or 1st Half
+    # Total Goals ACCORDION.  HT markets live as a "1st Half" sub-tab
+    # inside the corresponding FULL-TIME section.  So the top-level
+    # header we match is the FT one — but the `is_ht_market` flow then
+    # REQUIRES the sub-tab to be clicked AND confirmed active before
+    # any pick is clicked.  No sub-tab = `ht_subtab_not_found` skip.
+    "Halftime Result":    ["Half Time Result", "Halftime Result", "1st Half - Win/Draw/Win", "1st Half Win/Draw/Win"],
+    "HT Result":          ["Half Time Result", "Halftime Result", "1st Half - Win/Draw/Win", "1st Half Win/Draw/Win"],
+    "HT Over/Under":      ["Total Goals"],
+    "HT O/U 0.5":         ["Total Goals"],
+    "HT O/U 1.5":         ["Total Goals"],
+    "HT BTTS":            ["Both Teams To Score"],
     # Correct Score
     "Correct Score":      ["Correct Score"],
     # Asian Handicap
@@ -2607,6 +2676,7 @@ async def _run(
     min_odds: Optional[float] = None,
     max_odds: Optional[float] = None,
     probe_only: bool = False,
+    expected_event_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -2981,6 +3051,11 @@ async def _run(
                     cached_href = get_match_href(team_a, team_b, league_name)
                 except Exception:
                     cached_href = None
+                # Iter 238 — caller-supplied `expected_event_url` beats
+                # the alias cache so the harness can direct-nav straight
+                # to the probed event.
+                if expected_event_url:
+                    cached_href = expected_event_url
 
                 if cached_href:
                     event_url = cached_href
@@ -3440,6 +3515,18 @@ async def _run(
                         )
                         if loose_ok:
                             matched = True
+                    # Iter 238 — Also accept when the caller supplied an
+                    # explicit `expected_event_url` AND we landed on it.
+                    # Harness use case: the probe step already verified
+                    # the fixture is correct; placement should trust the
+                    # URL and skip the fuzzy body-text match.
+                    if (not matched) and expected_event_url:
+                        if expected_event_url.rstrip('/') == (page.url or '').rstrip('/'):
+                            matched = True
+                            logger.info(
+                                "Betway: expected_event_url matches live URL — "
+                                "trusting fixture despite team-name drift."
+                            )
                     if not matched:
                         reason = (
                             f"Betway doesn't currently list {team_a} vs {team_b} on this "
@@ -3478,10 +3565,11 @@ async def _run(
                     last_skip_reason = reason
                     continue
 
-                # Iter 237 — Probe-only mode: scroll the event page to force
-                # every market accordion to hydrate, enumerate the headers,
-                # and return without placing.  Callers use this to decide
-                # whether a fixture natively exposes HT markets.
+                # Iter 237/238 — Probe-only mode: scroll the event page to
+                # force every market accordion to hydrate, enumerate the
+                # headers and the per-section tabs (so callers can tell
+                # whether a native 1st Half sub-tab exists inside each
+                # section), and return without placing.
                 if probe_only:
                     try:
                         for _ in range(8):
@@ -3491,25 +3579,70 @@ async def _run(
                         await asyncio.sleep(0.4)
                     except Exception:
                         pass
+                    # Extract Betway's displayed team names so callers
+                    # can retry a strict placement with the Betway-side
+                    # labels (fixing our-DB-vs-Betway suffix drift like
+                    # "Estudiantes L.P." vs "Estudiantes de La Plata").
                     try:
-                        headers_list = await page.evaluate("""() => {
+                        teams = await page.evaluate("""() => {
+                            const sels = [
+                                '[data-testid="eventname-team-A"]',
+                                '[data-testid="eventname-team-B"]',
+                                '[data-testid="team-name-home"]',
+                                '[data-testid="team-name-away"]',
+                                '[data-testid*="team-name" i]',
+                                'h1 [class*="Team" i]',
+                            ];
+                            const found = [];
+                            for (const sel of sels) {
+                                document.querySelectorAll(sel).forEach(n => {
+                                    const t = (n.innerText || n.textContent || '').trim();
+                                    if (t && !found.includes(t)) found.push(t);
+                                });
+                                if (found.length >= 2) break;
+                            }
+                            return found.slice(0, 2);
+                        }""")
+                    except Exception:
+                        teams = []
+                    try:
+                        sections = await page.evaluate("""() => {
                             const out = [];
                             document.querySelectorAll(
                                 'section[data-testid="market-table-section"]'
                             ).forEach(s => {
                                 const title = s.querySelector('[data-testid="table-header-title"]')
                                     || s.querySelector('h2,h3,header');
-                                if (!title) return;
-                                const t = (title.innerText || title.textContent || '').trim();
-                                if (t) out.push(t);
+                                const header = title
+                                    ? (title.innerText || title.textContent || '').trim()
+                                    : '';
+                                if (!header) return;
+                                // Enumerate possible tab-like elements inside
+                                // this section (buttons / role=tab / spans).
+                                const tabs = [];
+                                s.querySelectorAll(
+                                    "button, [role='tab'], div, span"
+                                ).forEach(t => {
+                                    const txt = (t.innerText || t.textContent || '').trim();
+                                    if (!txt || txt.length > 24) return;
+                                    tabs.push(txt);
+                                });
+                                out.push({
+                                    header,
+                                    has_first_half_tab: tabs.includes('1st Half'),
+                                    has_full_time_tab:  tabs.includes('Full Time'),
+                                });
                             });
                             return out;
                         }""")
                     except Exception as _e:
-                        headers_list = []
+                        sections = []
+                    headers_list = [s["header"] for s in (sections or [])]
                     result["probe"] = {
                         "event_url": page.url,
-                        "section_headers": headers_list or [],
+                        "section_headers": headers_list,
+                        "sections": sections or [],
+                        "betway_teams": teams or [],
                     }
                     result["success"] = True
                     result["stage"] = "probe_complete"
@@ -3540,12 +3673,18 @@ async def _run(
                 except Exception:
                     pass
                 market_labels = _betway_market_labels(market)
-                # Iter 237 — Classify HT markets strictly.  The product
-                # spec requires HT bets to only place when either (a) an
-                # exact 1st Half / Half Time section is found as an
-                # expanded accordion, OR (b) a 1st Half sub-tab click is
-                # confirmed inside a parent section.  No loose header
-                # match, no full-page outcome fallback.
+                # Iter 238 — Classify HT markets.  Betway CA puts HT
+                # BTTS / HT Total Goals as a `1st Half` sub-tab INSIDE
+                # the full-time section (header exactly "Both Teams To
+                # Score" or "Total Goals").  So for HT markets we:
+                #   1. Match the FT header EXACTLY.
+                #   2. Expand it.
+                #   3. Click the sub-tab whose text is EXACTLY "1st Half"
+                #      inside THAT section.
+                #   4. Confirm the tab is active (aria-selected='true'
+                #      or an "active"/"selected"/"underline" class).
+                #   5. If any step fails → skip with reason
+                #      `ht_subtab_not_found`.  No fallback.
                 _m_low = (market or "").lower()
                 is_ht_market = (
                     "halftime" in _m_low
@@ -3557,17 +3696,13 @@ async def _run(
                     or _m_low.startswith("1h")
                 )
                 expanded_section_locator = None
-                ht_section_matched_via = None  # "header" | "subtab" | None
-                # For HT markets we skip the loose pass entirely.  For
-                # everything else we keep the historical strict-then-loose
-                # cascade.
+                ht_section_matched_via = None  # "subtab" when active
+                # Strict-only passes for HT markets.  No loose match.
                 _header_passes = (True,) if is_ht_market else (True, False)
                 for _strict in _header_passes:
                     if expanded_section_locator is not None:
                         break
                     for ml_label in market_labels:
-                        # Build a Playwright regex that matches the label
-                        # exactly (strict) or loosely (contains).
                         escaped = re.escape(ml_label)
                         pat = re.compile(f"^{escaped}$" if _strict else escaped, re.I)
                         _hdr_sel = "button, [role='button'], h2, h3, h4, header"
@@ -3588,11 +3723,6 @@ async def _run(
                                         await asyncio.sleep(0.7)
                                     except Exception:
                                         pass
-                                # Capture the exact section locator so the
-                                # outcome click below stays scoped to this
-                                # accordion only. Use the SAME pattern as
-                                # the header match so the loose-pass can
-                                # still bind a section.
                                 try:
                                     expanded_section_locator = page.locator(
                                         "section, [data-testid='market-table-section']"
@@ -3601,67 +3731,6 @@ async def _run(
                                     ).first
                                 except Exception:
                                     expanded_section_locator = None
-                                # Iter 237 — Determine whether this
-                                # header is actually an HT section.  We
-                                # accept it directly if the label starts
-                                # with "1st Half", "Half Time", "First
-                                # Half" or "Halftime".
-                                if is_ht_market:
-                                    _lbl_low = ml_label.lower()
-                                    header_is_ht = (
-                                        _lbl_low.startswith("1st half")
-                                        or _lbl_low.startswith("first half")
-                                        or _lbl_low.startswith("half time")
-                                        or _lbl_low.startswith("halftime")
-                                    )
-                                    if header_is_ht:
-                                        ht_section_matched_via = "header"
-                                # Iter 225 — Inside the expanded BTTS / Total
-                                # Goals accordion, Betway exposes a
-                                # "Full Time / 1st Half" sub-tab toggle.
-                                wants_halftime = bool(
-                                    expanded_section_locator and is_ht_market
-                                )
-                                if wants_halftime and ht_section_matched_via is None:
-                                    for tab_label in (
-                                        "1st Half", "1st", "First Half",
-                                        "Half Time", "HT", "1H",
-                                    ):
-                                        try:
-                                            tab = expanded_section_locator.locator(
-                                                "button, [role='tab'], div"
-                                            ).filter(
-                                                has_text=re.compile(f"^{re.escape(tab_label)}$", re.I)
-                                            ).first
-                                            if await tab.count() > 0:
-                                                try:
-                                                    await tab.scroll_into_view_if_needed(timeout=1000)
-                                                except Exception:
-                                                    pass
-                                                try:
-                                                    await tab.click(timeout=2000)
-                                                    await asyncio.sleep(0.5)
-                                                    # Confirm the tab was
-                                                    # actually selected
-                                                    # (aria-selected=true
-                                                    # or active class) so
-                                                    # we don't accept a
-                                                    # click that was
-                                                    # intercepted.
-                                                    try:
-                                                        _sel_attr = await tab.get_attribute("aria-selected")
-                                                    except Exception:
-                                                        _sel_attr = None
-                                                    if _sel_attr != "false":
-                                                        ht_section_matched_via = "subtab"
-                                                    logger.info(
-                                                        f"Betway: switched to '{tab_label}' sub-tab inside '{ml_label}' accordion (confirmed={_sel_attr})"
-                                                    )
-                                                    break
-                                                except Exception:
-                                                    continue
-                                        except Exception:
-                                            continue
                                 logger.info(
                                     f"Betway: expanded market section '{ml_label}' "
                                     f"({'strict' if _strict else 'loose'} match)"
@@ -3670,25 +3739,131 @@ async def _run(
                         except Exception:
                             continue
 
-                # Iter 237 — HT guard. If this is an HT market and we
-                # did not match an HT section (via header or confirmed
-                # sub-tab click), skip immediately with a dedicated
-                # reason so the auto-bet engine can learn to avoid this
-                # fixture.  NO full-page / FT fallback allowed.
-                if is_ht_market and ht_section_matched_via is None:
+                # Iter 238 — HT sub-tab requirement.
+                if is_ht_market and expanded_section_locator is not None:
+                    # The target tab text is EXACTLY "1st Half".  Betway's
+                    # tab bar renders this as:
+                    #   <li role="tab" aria-selected="..." data-testid="1st half">
+                    #     <span data-testid="1st half-link">1st Half</span>
+                    #   </li>
+                    # Click the inner anchor-span (which has the click
+                    # handler), then verify the parent LI's aria-selected
+                    # flipped to "true".
+                    _target_tab = "1st Half"
+                    # Prefer the stable data-testid when present.
+                    tab_by_testid = expanded_section_locator.locator(
+                        "[data-testid='1st half']"
+                    ).first
+                    tab_link = expanded_section_locator.locator(
+                        "[data-testid='1st half-link']"
+                    ).first
+                    tab_locator = expanded_section_locator.locator(
+                        "button, [role='tab'], a, li, span"
+                    ).filter(
+                        has_text=re.compile(f"^{re.escape(_target_tab)}$", re.I)
+                    ).first
+                    # Pick whichever one is actually in the DOM.
+                    primary = None
+                    for _loc in (tab_link, tab_by_testid, tab_locator):
+                        try:
+                            if await _loc.count() > 0:
+                                primary = _loc
+                                break
+                        except Exception:
+                            continue
+                    if primary is not None:
+                        try:
+                            await primary.scroll_into_view_if_needed(timeout=1200)
+                        except Exception:
+                            pass
+                        activated = False
+                        for _attempt in range(3):
+                            try:
+                                await primary.click(timeout=2500, force=True)
+                            except Exception as _ce:
+                                logger.warning(
+                                    f"Betway: sub-tab click error on attempt "
+                                    f"{_attempt + 1}: {_ce}"
+                                )
+                            await asyncio.sleep(0.9)
+                            try:
+                                check = await expanded_section_locator.evaluate(
+                                    """(root) => {
+                                        // Prefer the explicit testid.
+                                        const direct = root.querySelector(
+                                            "[data-testid='1st half']"
+                                        );
+                                        const candidates = [];
+                                        if (direct) candidates.push(direct);
+                                        root.querySelectorAll(
+                                            "[role='tab'], button, li, div, a, span"
+                                        ).forEach(n => {
+                                            const t = (n.innerText || n.textContent || '').trim();
+                                            if (t === '1st Half') candidates.push(n);
+                                        });
+                                        for (const n of candidates) {
+                                            const aria = n.getAttribute('aria-selected');
+                                            const cls  = (n.className || '').toLowerCase();
+                                            const dstate = (n.getAttribute('data-state') || '').toLowerCase();
+                                            const active = aria === 'true'
+                                                || dstate === 'active'
+                                                || /\\b(active|selected|current)\\b/.test(cls);
+                                            if (active) {
+                                                return { found: true, active: true, aria, cls: cls.slice(0,120), dstate };
+                                            }
+                                            // Also inspect the LI parent — the
+                                            // span's click handler may delegate
+                                            // the aria-selected flip up to the
+                                            // containing <li role="tab">.
+                                            const parent = n.closest("[role='tab'], li");
+                                            if (parent) {
+                                                const pa = parent.getAttribute('aria-selected');
+                                                const pc = (parent.className || '').toLowerCase();
+                                                if (pa === 'true' || /\\b(active|selected|current)\\b/.test(pc)) {
+                                                    return { found: true, active: true, aria: pa, cls: pc.slice(0,120), via: 'parent' };
+                                                }
+                                            }
+                                        }
+                                        return { found: candidates.length > 0, active: false };
+                                    }"""
+                                )
+                            except Exception:
+                                check = None
+                            if check and check.get("active"):
+                                activated = True
+                                ht_section_matched_via = "subtab"
+                                logger.info(
+                                    f"Betway: '{_target_tab}' sub-tab ACTIVE "
+                                    f"inside '{ml_label}' section "
+                                    f"(aria={check.get('aria')}, cls={check.get('cls')!r})"
+                                )
+                                break
+                            logger.warning(
+                                f"Betway: '{_target_tab}' sub-tab clicked but not "
+                                f"confirmed active on attempt {_attempt + 1} "
+                                f"(check={check!r})"
+                            )
+                        if not activated:
+                            logger.warning(
+                                f"Betway: '{_target_tab}' sub-tab click did not go "
+                                f"active on any attempt — refusing HT placement."
+                            )
+
+                if is_ht_market and ht_section_matched_via != "subtab":
                     reason = (
-                        f"ht_section_not_found: no 1st Half section or tab "
-                        f"available for '{market}' on Betway event page "
-                        f"for {team_a} vs {team_b}"
+                        f"ht_subtab_not_found: '1st Half' sub-tab is not present "
+                        f"or did not become active inside Betway's '"
+                        f"{market_labels[0] if market_labels else '?'}"
+                        f"' section for {team_a} vs {team_b}. Refusing to place "
+                        f"the HT bet on the Full Time tab."
                     )
                     skipped.append({
                         "home_team": team_a, "away_team": team_b,
                         "market_label": market, "pick": pick,
                         "reason": reason,
-                        "ht_section_not_found": True,
+                        "ht_subtab_not_found": True,
                     })
                     last_skip_reason = reason
-                    # Navigate back to the calendar before the next leg
                     try:
                         await page.goto(
                             f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
@@ -4297,6 +4472,7 @@ async def run_betway_parlay(
     min_odds: Optional[float] = None,
     max_odds: Optional[float] = None,
     probe_only: bool = False,
+    expected_event_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     return await _run(
         username=username,
@@ -4310,6 +4486,7 @@ async def run_betway_parlay(
         min_odds=min_odds,
         max_odds=max_odds,
         probe_only=probe_only,
+        expected_event_url=expected_event_url,
     )
 
 

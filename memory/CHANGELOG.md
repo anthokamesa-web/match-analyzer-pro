@@ -1,3 +1,83 @@
+## 2026-10-22 (e) — Iter 238 · HT = FT section + "1st Half" sub-tab click (real $1 placed)
+
+**Context**: Per user clarification, Betway CA has NO separate 1st Half
+accordion.  HT markets live as a `1st Half` sub-tab inside the full-time
+section.  Iter 237's "match an HT-named header" approach was wrong.
+
+### Fix in `backend/betway_automation.py`
+- `BETWAY_MARKET_LABELS` for HT entries:
+  - `HT BTTS` → **["Both Teams To Score"]** (FT header, exact)
+  - `HT O/U 0.5` → **["Total Goals"]**
+  - `HT O/U 1.5` → **["Total Goals"]**
+  - `HT Over/Under` → **["Total Goals"]**
+  - `HT Result` kept similar (HT-labeled headers that still exist).
+- `_run()` HT flow:
+  1. Strict match the FT header (exact `^label$`).
+  2. Expand it.
+  3. Inside **that section only**, find the `1st Half` sub-tab.
+     Preferred locator chain: `[data-testid='1st half-link']` →
+     `[data-testid='1st half']` → text-filter fallback.
+  4. Click (force=true, 3 retries), verify active via
+     `aria-selected='true'` OR `data-state='active'` OR a class
+     containing `active|selected|current`.  Also check the parent
+     `<li role="tab">` because Betway puts aria on the LI even when
+     we clicked the inner span.
+  5. On success → proceed to pick click (`Yes/No` for BTTS, `O 0.5`
+     for Over 0.5).  On failure → skip the leg with
+     `reason="ht_subtab_not_found"` and `ht_subtab_not_found: true`
+     flag.  **Never** place on the Full Time tab.
+- Slip-odds reader (`_read_slip_odds`) added a second strategy:
+  derive the combined decimal from `Place Bet` button's "Total
+  Returns" dollar amount and the `wager-field` stake (returns /
+  stake).  Also fixed stake-text parsing — Betway renders
+  `"Wager (x1)\n$\n1.00"` so the earlier bare-digit regex produced
+  "11.00"; now the regex captures the dollar amount only.
+- `_run()` + `run_betway_parlay()` accept a new
+  `expected_event_url` kwarg.  When set, placement direct-navs
+  there and bypasses the strict team-name body-text match (used by
+  the harness after it has already probed the fixture).
+
+### Harness (`backend/tests/live_iter237_ht_bets.py`)
+- Probe now looks for the FT header + verifies the section contains
+  a `1st Half` tab (`has_first_half_tab: true` returned per section
+  from the new probe branch in `_run()`).
+- Captures Betway's displayed team names and the event URL so the
+  placement call uses them verbatim (via `betway_teams` + `event_url`).
+- `HT O/U 0.5` placement pick is now `"Over 0.5"` so Betway's
+  `O 0.5` outcome button is targeted (not the default 2.5 line).
+
+### Live run (2026-10-22 22:06 UTC) — $1 CAD, autopilot OFF
+- **Fixture**: Flamengo vs Estudiantes L.P. (CONMEBOL Libertadores,
+  kickoff 2026-10-23T00:30:00+00:00)
+- **HT_OU_GOALS**
+  - section matched: **Total Goals**
+  - active tab: **1st Half** (`aria-selected='true'`,
+    cls=`navbaritem__item-sc-77bc5716-1 htdkoe`)
+  - slip odds: **1.40 decimal** (-250 American, returns/stake=1.40)
+  - stage: **placed**, success: **true**
+  - message: "Bet placed on Betway."
+  - screenshot: `/app/test_reports/ITER238_HT_OU_PLACED_PROOF.png`
+    (confirms "Bet successfully placed", Over 0.5, 1st Half - Total
+    Goals, Wager $1.00, Returns $1.40, Active Bets (1))
+- **HT_BTTS**: no_candidate — none of the 8 probed fixtures exposed a
+  `Both Teams To Score` section with a native `1st Half` tab.  Skipped
+  (no fallback, as instructed).
+
+Autopilot + Auto-Bet both `enabled=false` post-run.
+
+### Files
+- `backend/betway_automation.py` — HT subtab flow, odds derivation,
+  expected_event_url trust path.
+- `backend/tests/live_iter237_ht_bets.py` — probe + place using
+  Betway-side team names and event URL.
+- `backend/tests/probe_1h_tab.py` — kept as RCA artifact.
+- `/app/test_reports/ITER238_HT_OU_PLACED_PROOF.png`
+- `/app/test_reports/iter237_live_report_1792706790.json`
+- `/app/test_reports/iter238_live7.log` (full trace)
+
+---
+
+
 ## 2026-10-22 (d) — Iter 237 · HT live-harness rewritten (DB-driven, no hardcoded fixtures)
 
 **Context**: Previous HT live tests were invalid — they used

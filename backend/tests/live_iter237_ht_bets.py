@@ -96,15 +96,13 @@ _TIER1_FIXTURES = {
 _TIER1_LOOKUP = {(c.lower(), l.lower()) for c, l in _TIER1_FIXTURES}
 
 
-# HT section patterns on Betway CA event pages.
-_HT_BTTS_PAT = re.compile(
-    r"^(1st Half|First Half|Half[- ]?Time|Halftime)\s+(Both Teams|BTTS)",
-    re.I,
-)
-_HT_OU_PAT = re.compile(
-    r"^(1st Half|First Half|Half[- ]?Time|Halftime)\s+(Total\s+Goals|Goals|Over/?Under)",
-    re.I,
-)
+# Betway CA has no separate 1st Half section — HT markets live as a
+# "1st Half" sub-tab inside the FULL-TIME section.  So we probe for the
+# FT section header exactly, and additionally confirm that a tab with
+# text EXACTLY "1st Half" is present inside that section.
+_HT_BTTS_FT_HEADER = "Both Teams To Score"
+_HT_OU_FT_HEADER   = "Total Goals"
+_HT_SUBTAB_LABEL   = "1st Half"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -183,11 +181,21 @@ async def probe_fixture(cand: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": f"probe_crash:{e}", "headers": []}
     probe = res.get("probe") or {}
     headers = probe.get("section_headers") or []
-    ht_btts_header = next((h for h in headers if _HT_BTTS_PAT.match(h)), None)
-    ht_ou_header = next((h for h in headers if _HT_OU_PAT.match(h)), None)
+    sections = probe.get("sections") or []
+    # Match EXACTLY the FT section header, AND require the "1st Half"
+    # sub-tab to be present inside it (per Betway CA's layout).
+    def _match_section(target_header: str) -> Optional[str]:
+        for s in sections:
+            if (s.get("header") or "").strip() == target_header and s.get("has_first_half_tab"):
+                return s["header"]
+        return None
+    ht_btts_header = _match_section(_HT_BTTS_FT_HEADER)
+    ht_ou_header   = _match_section(_HT_OU_FT_HEADER)
     return {
         "event_url": probe.get("event_url"),
         "headers": headers,
+        "sections": sections,
+        "betway_teams": probe.get("betway_teams") or [],
         "ht_btts_header": ht_btts_header,
         "ht_ou_header": ht_ou_header,
         "stage": res.get("stage"),
@@ -199,14 +207,24 @@ async def probe_fixture(cand: Dict[str, Any]) -> Dict[str, Any]:
 # Placement
 # ─────────────────────────────────────────────────────────────
 async def place_one(cand: Dict[str, Any], market_label: str, pick: str,
-                    matched_header: str) -> Dict[str, Any]:
+                    matched_header: str,
+                    betway_teams: Optional[List[str]] = None,
+                    event_url: Optional[str] = None) -> Dict[str, Any]:
     username = os.environ["BETWAY_USERNAME"]
     password = os.environ["BETWAY_PASSWORD"]
     betway_url = os.environ.get("BETWAY_LOGIN_URL") or "https://betway.com/g/en-ca/"
+    # Prefer the Betway-side team names captured during probe so our
+    # strict placement path doesn't trip on suffix drift between our
+    # DB label ("Estudiantes L.P.") and Betway's own display name
+    # ("Estudiantes de La Plata").
+    home = cand["home_team"]
+    away = cand["away_team"]
+    if betway_teams and len(betway_teams) == 2:
+        home, away = betway_teams[0], betway_teams[1]
     sel = {
         "match_id": str(cand["fixture_id"]),
-        "home_team": cand["home_team"],
-        "away_team": cand["away_team"],
+        "home_team": home,
+        "away_team": away,
         "league": cand["league"],
         "country": cand["country"],
         "market_label": market_label,
@@ -214,10 +232,11 @@ async def place_one(cand: Dict[str, Any], market_label: str, pick: str,
         "is_live": False,
     }
     print(f"\n>>> Placing  market={market_label}  pick={pick}")
-    print(f"    fixture : {cand['home_team']} vs {cand['away_team']}")
+    print(f"    fixture : {home} vs {away}  (DB: {cand['home_team']} vs {cand['away_team']})")
     print(f"    league  : {cand['league']} ({cand['country']})")
     print(f"    kickoff : {cand['kickoff_utc'].isoformat()}")
     print(f"    section : {matched_header}")
+    print(f"    event   : {event_url}")
     t0 = time.time()
     result = await run_betway_parlay(
         username=username,
@@ -230,6 +249,7 @@ async def place_one(cand: Dict[str, Any], market_label: str, pick: str,
         action="place",
         min_odds=1.05,
         max_odds=15.0,
+        expected_event_url=event_url,
     )
     dur = time.time() - t0
     shot = result.pop("screenshot_b64", "") or ""
@@ -285,8 +305,8 @@ async def main():
         print("No eligible tier-1 fixtures. STOP (no fallback as instructed).")
         return
 
-    best_btts: Optional[Tuple[Dict[str, Any], str]] = None
-    best_ou:   Optional[Tuple[Dict[str, Any], str]] = None
+    best_btts: Optional[Tuple[Dict[str, Any], str, List[str], str]] = None
+    best_ou:   Optional[Tuple[Dict[str, Any], str, List[str], str]] = None
     probes_log: List[Dict[str, Any]] = []
     MAX_PROBES = min(8, len(candidates))
 
@@ -311,9 +331,9 @@ async def main():
         print(f"  HT_BTTS hdr  : {probe.get('ht_btts_header')!r}")
         print(f"  HT_OU   hdr  : {probe.get('ht_ou_header')!r}")
         if probe.get("ht_btts_header") and best_btts is None:
-            best_btts = (cand, probe["ht_btts_header"])
+            best_btts = (cand, probe["ht_btts_header"], probe.get("betway_teams") or [], probe.get("event_url") or "")
         if probe.get("ht_ou_header") and best_ou is None:
-            best_ou = (cand, probe["ht_ou_header"])
+            best_ou = (cand, probe["ht_ou_header"], probe.get("betway_teams") or [], probe.get("event_url") or "")
         if best_btts and best_ou:
             print("[probe] both markets found — stopping probe round early")
             break
@@ -332,7 +352,8 @@ async def main():
     report: Dict[str, Any] = {"status": "placed", "probes": probes_log,
                                "results": []}
     if best_btts:
-        res = await place_one(best_btts[0], "HT BTTS", "Yes", best_btts[1])
+        res = await place_one(best_btts[0], "HT BTTS", "Yes", best_btts[1],
+                              betway_teams=best_btts[2], event_url=best_btts[3])
         report["results"].append(res)
         await asyncio.sleep(5)
     else:
@@ -340,7 +361,8 @@ async def main():
               "(no fallback).")
         report["results"].append({"market": "HT BTTS", "status": "no_candidate"})
     if best_ou:
-        res = await place_one(best_ou[0], "HT O/U 0.5", "Over", best_ou[1])
+        res = await place_one(best_ou[0], "HT O/U 0.5", "Over 0.5", best_ou[1],
+                              betway_teams=best_ou[2], event_url=best_ou[3])
         report["results"].append(res)
     else:
         print("\n[info] No candidate exposed HT_OU_GOALS — skipping that "
