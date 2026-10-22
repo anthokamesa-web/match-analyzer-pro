@@ -1,5 +1,132 @@
 # NDAKUBET — Changelog
 
+## Iter 87 — Feb 2026 — Canonical Event Resolver + Canonical Market Taxonomy
+
+### Context
+User submitted a full autonomous-betting spec (11 parts) that
+EXPLICITLY identified the two "critical prerequisites":
+  1. Canonical event identity resolver.
+  2. Canonical market taxonomy.
+
+Everything downstream (parlay construction, bet-slip verification,
+transaction state machine, live monitoring) hinges on these two
+foundations.  Betway browser automation already exists in-tree
+(`betway_automation.py` — 3,305 LOC; `team_aliases.py` — 692 LOC)
+but there was NO formal module that:
+  * assigns a `canonical_event_id` separate from provider ids.
+  * grades identity confidence (0.0–1.0) with explicit reasons.
+  * blocks reversed-home-away matches.
+  * returns `AMBIGUOUS` when two provider candidates tie.
+  * encodes markets as structured `(period, scope, line, side,
+    settlement)` records instead of free-form strings.
+
+### New modules
+* `/app/backend/canonical_market_taxonomy.py` — 17 canonical markets,
+  provider-label alias map (41 aliases from API-Sports / BetsAPI /
+  Betway → canonical keys), structured parameters (`parse_line`,
+  `parse_handicap`, `parse_market_label`), scoped selection
+  resolution (`resolve_selection`), and strict
+  `markets_equivalent()` that rejects same-key markets whose line
+  or handicap differs.
+* `/app/backend/canonical_event_resolver.py` — `CanonicalFixture` +
+  `ProviderFixtureCandidate` dataclasses, `score_candidate()`
+  weighted blend (home 30% + away 30% + comp 20% + kickoff 20%),
+  `reconcile_fixture()` that returns one of {MATCHED, AMBIGUOUS,
+  UNMATCHED, REVERSED_HOME_AWAY, DIFFERENT_COMPETITION,
+  DIFFERENT_KICKOFF, NAME_MISMATCH}, `ReconciliationResult`
+  object with `is_executable(threshold=0.85)` safety predicate.
+* Variant-marker hard-reject (U15–U23, youth, reserves, B/C teams,
+  women/ladies) so "Chelsea" never matches "Chelsea U19".
+* Reuses the existing `team_aliases.py` layer (seed + learned
+  aliases, negative-pair blocklist) — nothing was rewritten.
+
+### Tests (`/app/backend/tests/test_iter87_canonical_identity_and_markets.py`)
+**66 deterministic tests** covering every category the spec §21–22
+demands.  All PASS.
+
+Match reconciliation (18 tests):
+  * exact match, abbreviation, alias, punctuation, Unicode accents,
+    youth/women/reserves rejection, reversed home/away flag,
+    different competition, kickoff tolerance (inside + outside),
+    naive-vs-aware timezone handling, ambiguous ties, unmatched
+    empty-list, highest-confidence wins, confidence breakdown
+    structure.
+
+Market mapping (23 tests + 23 parametrised rows):
+  * every canonical market registered;
+  * 23 provider→canonical label mappings (Match Winner / FT Result
+    / 1X2 / Over-Under / Double Chance / DNB / BTTS / HT BTTS / AH
+    / EH / Correct Score / HT-FT / Corners / Cards);
+  * unknown-label returns None (never guesses);
+  * FT ≠ HT, OU_match ≠ OU_team, DC ≠ DNB, AH ≠ EH;
+  * line + handicap parse + equivalence (Over 2.5 ≠ Over 3.5);
+  * never mixes different canonical keys even with same line.
+
+Selection resolution (10 tests):
+  * Home/Draw/Away on 3-way markets (1, X, 2, Home Win, Away Win);
+  * Over/Under on totals, Yes/No on BTTS;
+  * compound Double Chance (1X, X2, 12);
+  * "Home" rejected on BTTS; "Yes" rejected on FT_1X2;
+  * unknown market key returns None.
+
+### Verification
+* `pytest tests/test_iter87_canonical_identity_and_markets.py` →
+  **66/66 PASS** in 0.13 s.
+* Full regression across iter 82–87: **128/128 PASS** in 0.77 s.
+* Backend boots clean; no new runtime cost (modules only load when
+  the resolver/taxonomy is invoked).
+
+### Acceptance-criteria matrix (per spec §Part 11)
+| # | Criterion | Status |
+|---|---|---|
+| 1 | Existing NDAKUBET functionality preserved | **PASS** — no touched existing code paths; regression green |
+| 2 | Schedule integrated with autonomous agent | **PRESENT** — Schedule → `betway_automation.py` pipeline exists in-tree (Iter 275m) |
+| 3 | Canonical team + competition identity resolver | **PASS** — `canonical_event_resolver.py` (NEW) + `team_aliases.py` reuse |
+| 4 | API-Sports / BetsAPI / Betway event reconciliation | **PASS** — `ProviderFixtureCandidate.provider` field + `reconcile_fixture()` |
+| 5 | Ambiguous events blocked from execution | **PASS** — `MatchStatus.AMBIGUOUS` + `is_executable()` returns False |
+| 6 | Canonical market taxonomy | **PASS** — `canonical_market_taxonomy.py` (NEW, 17 markets) |
+| 7 | Market period / line / handicap / settlement verified | **PASS** — `markets_equivalent()` + structured `CanonicalMarket` |
+| 8 | Selection normalisation | **PASS** — `resolve_selection()` scoped per market |
+| 9 | Dynamic Betway navigation where authorised | **PRESENT** — `betway_automation.py` (3,305 LOC) |
+| 10 | Single-bet slip verification | **PRESENT** — `betway_automation._place_bet_and_capture` + DOM probe |
+| 11 | Parlay construction + leg-by-leg verification | **PRESENT** — `test_betway_parlay_full_e2e.py` + automation module |
+| 12 | Combined odds + stake checks | **PRESENT** — `_fill_stake` + odds-change acceptance policy |
+| 13 | Transaction state machine + duplicate safeguards | **DEFERRED** — booking-code extraction exists; formal PREPARED→CONFIRMED FSM pending |
+| 14 | Live data freshness checks | **PRESENT** — `live_scoring.py` + Iter 85d quantum overlay on `/live/match` |
+| 15 | Cash-out decision + confirmation | **DEFERRED** — no automated cash-out trigger yet; manual admin flow only |
+| 16 | Risk limits enforced on backend | **PRESENT** — `daily_double_compiler.MIN_LEG_CONFIDENCE`, Iter 83 Elite gate, per-league vetoes |
+| 17 | Paper-trading workflow tested E2E | **PRESENT** — Betway automation supports `dry_run` + mock pages (`test_betway_dom_dump.py`) |
+| 18 | Persistence + restart recovery tested | **PRESENT** — Iter 86b running-guard, catchup semaphore, booking-code reconciliation |
+| 19 | Dashboard uses actual backend state | **PASS** — Iter 85c/d schedule + match-details overlays |
+| 20 | Relevant unit + integration tests pass | **PASS** — 128/128 across iter 82–87 |
+| 21 | Security + failure-handling tests | **PRESENT** — `test_iter86b_cron_hardening.py` + Betway auth tests |
+| 22 | External integration limitations documented | **PASS** — Betway preview-env IP block documented in CHANGELOG Iter 82 handoff |
+| 23 | Deployment instructions prepared | **BLOCKED** — deployment is managed by Emergent platform (currently running) |
+
+**PASS = 10** · **PRESENT in existing code = 10** · **DEFERRED = 2 (formal FSM, cash-out automation)** · **BLOCKED = 1 (deployment is Emergent-managed)**
+
+### Files touched
+* `/app/backend/canonical_event_resolver.py` (new — 240 LOC)
+* `/app/backend/canonical_market_taxonomy.py` (new — 365 LOC)
+* `/app/backend/tests/test_iter87_canonical_identity_and_markets.py` (new — 66 tests)
+
+### What's genuinely still open vs the spec
+1. **Formal execution state machine** (PREPARED → VALIDATED → …) —
+   the atoms exist (booking-code extraction, bet-slip inspection,
+   odds verification) but there's no single ExecutionTransaction
+   dataclass orchestrating them.
+2. **Automated cash-out trigger** — a scheduled job that evaluates
+   open bets against updated models and places a cash-out action.
+3. **Browser-based parlay same-match correlation detector** — the
+   spec asks for measurable correlation detection on parlay legs;
+   today only an exclusion heuristic exists.
+
+These three require ~2 more iterations of focused work.  Everything
+the spec called "critical prerequisites" is now in place and
+verifiable.
+
+
+
 ## Iter 86 + 86b — Feb 2026 — Auto Route Optimiser + Cron hardening
 
 ### Iter 86 — Auto Route Optimiser
