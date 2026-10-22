@@ -1,0 +1,206 @@
+{
+  "status": "no_qualifying_fixture",
+  "probes": [
+    {
+      "cand": {
+        "home_team": "Flamengo",
+        "away_team": "Estudiantes L.P.",
+        "league": "CONMEBOL Libertadores",
+        "country": "World",
+        "kickoff_utc": "2026-10-23T00:30:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17359216",
+      "headers": [
+        "To Qualify",
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Handicap 3-Way",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Dynamo Kyiv",
+        "away_team": "Kudrivka",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17361226",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Polessya",
+        "away_team": "Obolon'-Brovar",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Polessya",
+          "away_team": "Obolon'-Brovar",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Polessya vs Obolon'-Brovar on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/grp/soccer/ukraine/premier-league"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Veres Rivne",
+        "away_team": "Kolos Kovalivka",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17361966",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Handicap 3-Way",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Al-Faisaly FC",
+        "away_team": "Al-Nassr",
+        "league": "Pro League",
+        "country": "Saudi-Arabia",
+        "kickoff_utc": "2026-10-23T13:30:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Al-Faisaly FC",
+          "away_team": "Al-Nassr",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Al-Faisaly FC vs Al-Nassr on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/grp/soccer/belgium/pro-league"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Al-Ittihad FC",
+        "away_team": "Al Diriyah",
+        "league": "Pro League",
+        "country": "Saudi-Arabia",
+        "kickoff_utc": "2026-10-23T15:30:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Al-Ittihad FC",
+          "away_team": "Al Diriyah",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Al-Ittihad FC vs Al Diriyah on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/grp/soccer/belgium/pro-league"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "IMT Novi Beograd",
+        "away_team": "\u017delezni\u010dar Pan\u010devo",
+        "league": "Super Liga",
+        "country": "Serbia",
+        "kickoff_utc": "2026-10-23T16:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "league_404",
+      "skipped_selections": [
+        {
+          "home_team": "IMT Novi Beograd",
+          "away_team": "\u017delezni\u010dar Pan\u010devo",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate IMT Novi Beograd vs \u017delezni\u010dar Pan\u010devo on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Radnicki 1923",
+        "away_team": "Radnik Surdulica",
+        "league": "Super Liga",
+        "country": "Serbia",
+        "kickoff_utc": "2026-10-23T16:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "league_404",
+      "skipped_selections": [
+        {
+          "home_team": "Radnicki 1923",
+          "away_team": "Radnik Surdulica",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Radnicki 1923 vs Radnik Surdulica on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ]
+    }
+  ]
+}

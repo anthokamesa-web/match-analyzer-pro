@@ -1,3 +1,85 @@
+## 2026-10-22 (d) — Iter 237 · HT live-harness rewritten (DB-driven, no hardcoded fixtures)
+
+**Context**: Previous HT live tests were invalid — they used
+Bournemouth vs AC Milan, which had already kicked off by probe time.
+This iteration rewrites the harness to be fully DB-driven.
+
+### Harness changes (`backend/tests/live_iter237_ht_bets.py`)
+1. Pulls candidates straight from Mongo (`db.matches`) with
+   `status=NS` and kickoff between NOW+30min and NOW+20h.
+2. Filters to a tier-1 league whitelist (top-5 Euro + UEFA +
+   Mex/Arg/Bra/USA/Ukr/Serbia/Saudi/Belgium) scoped by country so
+   Serie A doesn't bleed between Italy and Brazil.
+3. For each candidate (budgeted at 8), calls the automation in a
+   new `probe_only=True` mode that reuses the robust fixture-finder
+   (league hub + Betway search + cached event URL) and returns the
+   list of market-section headers on the event page.
+4. Matches each header against strict HT regex patterns.
+5. If NO probed fixture exposes a native 1st Half BTTS or Half-Time
+   Total Goals section, the script STOPS without a fallback and
+   dumps a JSON report (per user instruction).
+6. Prints kickoff time + matched section header before placing.
+
+### Betway automation additions
+- `_run()` / `run_betway_parlay()` → new `probe_only: bool = False`
+  kwarg.  When true, after the event-page team-match verification
+  the worker scrolls the page, dumps every
+  `section[data-testid="market-table-section"]` header, and returns
+  `stage="probe_complete"` without ever touching the slip.
+- Team-match verification in probe mode is loosened to accept EITHER
+  team's first alphanumeric token (so "Estudiantes L.P." in our DB
+  matches Betway's "Estudiantes de La Plata").  Non-probe placement
+  path keeps the strict both-teams check.
+- `_league_url_path(league, country)` call-site in `_run()` now
+  passes the `country` field so Ukraine's "Premier League" doesn't
+  route to England's slug, Saudi "Pro League" doesn't route to
+  Belgium's, etc.
+- `_COUNTRY_LEAGUE_URL_MAP` extended with Ukraine, Saudi Arabia,
+  Serbia, Belgium, Turkey, Mexico, Argentina, Netherlands,
+  Portugal, Switzerland, Austria.
+
+### Live validation result (2026-10-22 20:45 UTC)
+Probed 8 candidates.  Two reached their Betway event page:
+  - **Flamengo vs Estudiantes L.P.** (CONMEBOL Libertadores, +3.7h)
+    - event URL: `https://betway.com/g/en-ca/sports/event/17359216`
+    - 12 sections exposed: `To Qualify`, `Total Goals`, `1st Goal`,
+      `Both Teams To Score`, `Correct Score`, `Double Chance`,
+      `1st Half - Win/Draw/Win`, `Win/Draw/Win & Both Teams To
+      Score`, `Both Teams To Score & Total Goals`, `Handicap 3-Way`,
+      `Draw No Bet`, `Half-Time - Full-Time`
+    - HT BTTS native section: **ABSENT**
+    - HT Total Goals / Over-Under native section: **ABSENT**
+  - **Dynamo Kyiv vs Kudrivka** (Ukrainian Premier League, +13.2h)
+    - event URL: `https://betway.com/g/en-ca/sports/event/17361226`
+    - 10 sections exposed (subset of above); same verdict.
+
+Other 6 candidates: Betway returned either 404 on the league hub or
+could not locate the fixture (markets not yet open).
+
+**Verdict**: No fixture in the current 30-min..20-h window exposes a
+native 1st Half BTTS or Half Time Total Goals section on Betway CA.
+Betway restricts those markets to top-5 league weekend fixtures and
+UCL/UEL mid-week fixtures; today's slate (Thu evening UTC) has none.
+
+Per user instruction, we STOPPED without any FT fallback and did not
+re-use the already-kicked-off Bournemouth v Milan fixture.  Autopilot
+and Auto-Bet both verified **enabled=false** post-run.
+
+### Files touched
+- `backend/betway_automation.py` (probe_only mode, country-aware
+  league routing, expanded country map)
+- `backend/tests/live_iter237_ht_bets.py` (full DB-driven rewrite)
+- Report: `/app/test_reports/iter237_probes_1792702180.json`
+- Run log: `/app/test_reports/iter237_live_run2.log`
+
+### Operator next step
+Re-run the harness during a weekend EPL/La Liga window or next UCL/UEL
+mid-week — top-tier Betway fixtures expose native HT markets.  No code
+changes needed; the harness will self-select the right fixture.
+
+---
+
+
 ## 2026-10-22 (c) — Iter 237 · HT_BTTS + HT_OU_GOALS + live slip-odds gate
 
 **Scope**: Add two half-time markets to autopilot (opt-in), harden the

@@ -1,26 +1,39 @@
 """Iter 237 live validation — one $1 CAD bet per new HT market.
 
-Autopilot stays OFF.  This script places ONE real bet via the
-Playwright worker (`run_betway_parlay`) and reports:
-  * stage reached
-  * market section matched (header | subtab | None)
-  * slip odds parsed from the Betway rail (decimal + raw)
-  * screenshot path
-If placement fails or odds reject, no retry — the script stops and
-dumps the full trace for the operator to inspect.
+Flow:
+  1. Query MongoDB `matches` for status=NS fixtures whose kickoff is
+     30 min to 20 h from now.  Priority order: top-5 European leagues +
+     UEFA club competitions + MLS + big-league Championships.
+  2. For each candidate (budgeted), call `run_betway_parlay(probe_only=True)`
+     — this reuses the automation's robust fixture-finder (league hub +
+     Betway search + direct event URL cache) and returns the list of
+     market-section headers on the event page.
+  3. Classify each header against our HT_BTTS / HT_OU_GOALS regex
+     patterns.  Print kickoff + headers for every candidate probed.
+  4. The first candidate whose event page exposes a native 1st Half
+     BTTS section wins HT_BTTS; same for HT Over/Under.
+  5. If NO candidate qualifies for either market, STOP and tell the
+     user.  No full-time fallback.
+  6. Place one $1 CAD bet per qualifying market via run_betway_parlay
+     with min_odds/max_odds set wide so the gate runs but doesn't
+     reject.  Report kickoff, matched section header, slip odds,
+     screenshot.
 
-Run:
-  BET_MARKET=HT_BTTS      python3 tests/live_iter237_ht_bets.py
-  BET_MARKET=HT_OU_GOALS  python3 tests/live_iter237_ht_bets.py
+Autopilot MUST be OFF before running (the script aborts if not).
 """
+from __future__ import annotations
+
 import asyncio
 import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -32,43 +45,179 @@ logging.basicConfig(
     stream=sys.stdout, force=True,
 )
 logging.getLogger("playwright").setLevel(logging.WARNING)
+logger = logging.getLogger("iter237_live")
 
+from motor.motor_asyncio import AsyncIOMotorClient  # noqa: E402
 from betway_automation import run_betway_parlay  # noqa: E402
 
 OUT_DIR = Path("/app/test_reports")
 OUT_DIR.mkdir(exist_ok=True)
 
 
-# Keep ONE eligible match here; operator can edit before running.
-# Picked a mid-tier UEL fixture: both clubs are definitely on Betway,
-# kickoff in ~1h.
-BASE_SELECTION = {
-    "match_id": "1636235",
-    "home_team": "Bournemouth",
-    "away_team": "AC Milan",
-    "league": "UEFA Europa League",
-    "country": "World",
-    "is_live": False,
+# TIER 1: leagues Betway CA reliably covers with HT markets.  Keyed
+# by (country, league_name).  Country is tolerated flexibly — the
+# critical signal is league name uniqueness.  "Serie A" / "Premier
+# League" clash across countries, so we scope them to the right one.
+_TIER1_FIXTURES = {
+    ("england", "premier league"),
+    ("england", "championship"),
+    ("spain", "la liga"),
+    ("italy", "serie a"),
+    ("germany", "bundesliga"),
+    ("france", "ligue 1"),
+    ("portugal", "primeira liga"),
+    ("netherlands", "eredivisie"),
+    ("belgium", "jupiler pro league"),
+    ("belgium", "pro league"),
+    ("scotland", "premiership"),
+    ("turkey", "super lig"),
+    ("turkey", "süper lig"),
+    ("switzerland", "super league"),
+    ("austria", "bundesliga"),
+    ("usa", "major league soccer"),
+    ("usa", "mls"),
+    ("mexico", "liga mx"),
+    ("argentina", "liga profesional argentina"),
+    ("argentina", "primera división"),
+    ("brazil", "serie a"),
+    ("ukraine", "premier league"),
+    ("serbia", "super liga"),
+    ("saudi-arabia", "pro league"),
+    ("saudi arabia", "pro league"),
+    ("world", "uefa champions league"),
+    ("world", "uefa europa league"),
+    ("world", "uefa europa conference league"),
+    ("world", "uefa conference league"),
+    ("world", "copa libertadores"),
+    ("world", "copa sudamericana"),
+    ("world", "conmebol libertadores"),
 }
-
-MARKETS = {
-    "HT_BTTS":     {"market_label": "HT BTTS",   "pick": "Yes"},
-    "HT_OU_GOALS": {"market_label": "HT O/U 0.5", "pick": "Over"},
-}
+# Fast lookup form
+_TIER1_LOOKUP = {(c.lower(), l.lower()) for c, l in _TIER1_FIXTURES}
 
 
-async def place_one(market_key: str) -> dict:
-    cfg = MARKETS[market_key]
-    sel = dict(BASE_SELECTION)
-    sel.update(cfg)
+# HT section patterns on Betway CA event pages.
+_HT_BTTS_PAT = re.compile(
+    r"^(1st Half|First Half|Half[- ]?Time|Halftime)\s+(Both Teams|BTTS)",
+    re.I,
+)
+_HT_OU_PAT = re.compile(
+    r"^(1st Half|First Half|Half[- ]?Time|Halftime)\s+(Total\s+Goals|Goals|Over/?Under)",
+    re.I,
+)
 
+
+# ─────────────────────────────────────────────────────────────
+# DB candidates
+# ─────────────────────────────────────────────────────────────
+async def pick_candidates(db) -> List[Dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    win_start = now + timedelta(minutes=30)
+    win_end = now + timedelta(hours=20)
+    cursor = db.matches.find({
+        "status": "NS",
+        "date": {"$gte": now.isoformat(), "$lte": win_end.isoformat()},
+    })
+    out: List[Dict[str, Any]] = []
+    async for m in cursor:
+        try:
+            kt = datetime.fromisoformat(m["date"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if kt < win_start or kt > win_end:
+            continue
+        ln = ((m.get("league") or {}).get("name") or "").strip()
+        cn = ((m.get("league") or {}).get("country") or "").strip()
+        ll, cl = ln.lower(), cn.lower()
+        if (cl, ll) not in _TIER1_LOOKUP:
+            continue
+        out.append({
+            "fixture_id": m.get("fixture_id"),
+            "home_team": (m.get("home_team") or {}).get("name"),
+            "away_team": (m.get("away_team") or {}).get("name"),
+            "league": ln,
+            "country": cn,
+            "kickoff_utc": kt,
+        })
+    out.sort(key=lambda c: c["kickoff_utc"])  # sooner first
+    return out
+
+
+# ─────────────────────────────────────────────────────────────
+# Probe wrapper — delegates to the automation's robust finder
+# ─────────────────────────────────────────────────────────────
+async def probe_fixture(cand: Dict[str, Any]) -> Dict[str, Any]:
+    """Return {event_url, headers, has_ht_btts, has_ht_ou, ht_btts_header,
+    ht_ou_header} for a candidate, or an error dict."""
     username = os.environ["BETWAY_USERNAME"]
     password = os.environ["BETWAY_PASSWORD"]
     betway_url = os.environ.get("BETWAY_LOGIN_URL") or "https://betway.com/g/en-ca/"
+    sel = {
+        "match_id": str(cand["fixture_id"]),
+        "home_team": cand["home_team"],
+        "away_team": cand["away_team"],
+        "league": cand["league"],
+        "country": cand["country"],
+        "market_label": "1X2",  # unused in probe_only, must be a known key
+        "pick": "Home",
+        "is_live": False,
+    }
+    try:
+        res = await asyncio.wait_for(
+            run_betway_parlay(
+                username=username,
+                password=password,
+                stake=1.0,
+                selections=[sel],
+                headless=True,
+                slowmo_ms=50,
+                betway_url=betway_url,
+                action="place",      # ignored by probe_only
+                probe_only=True,
+            ),
+            timeout=90,
+        )
+    except asyncio.TimeoutError:
+        return {"error": "probe_timeout", "headers": []}
+    except Exception as e:
+        return {"error": f"probe_crash:{e}", "headers": []}
+    probe = res.get("probe") or {}
+    headers = probe.get("section_headers") or []
+    ht_btts_header = next((h for h in headers if _HT_BTTS_PAT.match(h)), None)
+    ht_ou_header = next((h for h in headers if _HT_OU_PAT.match(h)), None)
+    return {
+        "event_url": probe.get("event_url"),
+        "headers": headers,
+        "ht_btts_header": ht_btts_header,
+        "ht_ou_header": ht_ou_header,
+        "stage": res.get("stage"),
+        "skipped_selections": res.get("skipped_selections"),
+    }
 
-    print(f"\n=== LIVE {market_key} ===")
-    print(f"selection = {json.dumps(sel, indent=2)}")
 
+# ─────────────────────────────────────────────────────────────
+# Placement
+# ─────────────────────────────────────────────────────────────
+async def place_one(cand: Dict[str, Any], market_label: str, pick: str,
+                    matched_header: str) -> Dict[str, Any]:
+    username = os.environ["BETWAY_USERNAME"]
+    password = os.environ["BETWAY_PASSWORD"]
+    betway_url = os.environ.get("BETWAY_LOGIN_URL") or "https://betway.com/g/en-ca/"
+    sel = {
+        "match_id": str(cand["fixture_id"]),
+        "home_team": cand["home_team"],
+        "away_team": cand["away_team"],
+        "league": cand["league"],
+        "country": cand["country"],
+        "market_label": market_label,
+        "pick": pick,
+        "is_live": False,
+    }
+    print(f"\n>>> Placing  market={market_label}  pick={pick}")
+    print(f"    fixture : {cand['home_team']} vs {cand['away_team']}")
+    print(f"    league  : {cand['league']} ({cand['country']})")
+    print(f"    kickoff : {cand['kickoff_utc'].isoformat()}")
+    print(f"    section : {matched_header}")
     t0 = time.time()
     result = await run_betway_parlay(
         username=username,
@@ -79,65 +228,128 @@ async def place_one(market_key: str) -> dict:
         slowmo_ms=50,
         betway_url=betway_url,
         action="place",
-        # Wide band so the odds check runs but does not reject;
-        # keeping the gate alive proves the slip-odds reader was
-        # exercised live.
         min_odds=1.05,
-        max_odds=10.0,
+        max_odds=15.0,
     )
     dur = time.time() - t0
-
     shot = result.pop("screenshot_b64", "") or ""
     shot_path = None
     if shot:
-        shot_path = OUT_DIR / f"iter237_{market_key.lower()}_{int(time.time())}.png"
+        safe = market_label.replace(" ", "_").replace("/", "")
+        shot_path = OUT_DIR / f"iter237_{safe}_{int(time.time())}.png"
         shot_path.write_bytes(base64.b64decode(shot))
-
     slip = result.get("slip_odds") or {}
-    skipped = result.get("skipped_selections") or []
-    ht_reason = next(
-        (s.get("reason") for s in skipped if s.get("ht_section_not_found")),
-        None,
-    )
-
-    print(f"[{market_key}] duration={dur:.1f}s")
-    print(f"[{market_key}] stage        = {result.get('stage')}")
-    print(f"[{market_key}] success      = {result.get('success')}")
-    print(f"[{market_key}] ht_skip      = {ht_reason}")
-    print(f"[{market_key}] slip combined= {slip.get('combined_decimal')}")
-    print(f"[{market_key}] slip legs    = {json.dumps(slip.get('legs'), indent=2)}")
-    print(f"[{market_key}] message      = {result.get('message')}")
-    print(f"[{market_key}] screenshot   = {shot_path}")
-
+    print(f"<<< done in {dur:.1f}s")
+    print(f"    stage        = {result.get('stage')}")
+    print(f"    success      = {result.get('success')}")
+    print(f"    slip combined= {slip.get('combined_decimal')}")
+    print(f"    slip legs    = {json.dumps(slip.get('legs'))}")
+    print(f"    message      = {result.get('message')}")
+    print(f"    screenshot   = {shot_path}")
     return {
-        "market": market_key,
+        "fixture": f"{cand['home_team']} vs {cand['away_team']}",
+        "league": cand["league"],
+        "kickoff_utc": cand["kickoff_utc"].isoformat(),
+        "market_label": market_label,
+        "pick": pick,
+        "section_matched": matched_header,
         "stage": result.get("stage"),
         "success": result.get("success"),
         "slip_odds": slip,
-        "ht_skip_reason": ht_reason,
-        "screenshot": str(shot_path) if shot_path else None,
         "message": result.get("message"),
+        "screenshot": str(shot_path) if shot_path else None,
     }
 
 
+# ─────────────────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────────────────
 async def main():
-    only = os.environ.get("BET_MARKET")
-    report = []
-    for m in MARKETS:
-        if only and m != only:
-            continue
-        try:
-            res = await place_one(m)
-        except Exception as e:
-            res = {"market": m, "stage": "crash", "error": str(e)}
-            print(f"[{m}] CRASH: {e}")
-        report.append(res)
-        # Space the runs to avoid Betway rate-limiting.
-        await asyncio.sleep(5)
+    client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+    db = client[os.environ["DB_NAME"]]
 
-    out_path = OUT_DIR / f"iter237_live_report_{int(time.time())}.json"
-    out_path.write_text(json.dumps(report, indent=2, default=str))
-    print(f"\nREPORT => {out_path}")
+    ap_cfg = await db.autopilot_config.find_one({}) or {}
+    ab_cfg = await db.auto_bet_config.find_one({}) or {}
+    if ap_cfg.get("enabled") or ab_cfg.get("enabled"):
+        print(f"ABORT: autopilot.enabled={ap_cfg.get('enabled')}, "
+              f"auto_bet.enabled={ab_cfg.get('enabled')}.  Disable both.")
+        return
+
+    candidates = await pick_candidates(db)
+    print(f"[candidates] {len(candidates)} tier-1 fixtures in 30min..20h window")
+    for i, c in enumerate(candidates[:30]):
+        hrs = (c["kickoff_utc"] - datetime.now(timezone.utc)).total_seconds() / 3600
+        print(f"  [{i:>2}] +{hrs:4.1f}h | {c['country']:<12} | {c['league']:<32} | "
+              f"{c['home_team']} vs {c['away_team']}")
+    if not candidates:
+        print("No eligible tier-1 fixtures. STOP (no fallback as instructed).")
+        return
+
+    best_btts: Optional[Tuple[Dict[str, Any], str]] = None
+    best_ou:   Optional[Tuple[Dict[str, Any], str]] = None
+    probes_log: List[Dict[str, Any]] = []
+    MAX_PROBES = min(8, len(candidates))
+
+    for i in range(MAX_PROBES):
+        cand = candidates[i]
+        hrs = (cand["kickoff_utc"] - datetime.now(timezone.utc)).total_seconds() / 3600
+        print(f"\n[probe {i+1}/{MAX_PROBES}] +{hrs:.1f}h | {cand['league']} | "
+              f"{cand['home_team']} vs {cand['away_team']}")
+        probe = await probe_fixture(cand)
+        probes_log.append({
+            "cand": {
+                "home_team": cand["home_team"], "away_team": cand["away_team"],
+                "league": cand["league"], "country": cand["country"],
+                "kickoff_utc": cand["kickoff_utc"].isoformat(),
+            },
+            **probe,
+        })
+        print(f"  kickoff      : {cand['kickoff_utc'].isoformat()}")
+        print(f"  event_url    : {probe.get('event_url')}")
+        print(f"  stage        : {probe.get('stage')}")
+        print(f"  #headers     : {len(probe.get('headers') or [])}")
+        print(f"  HT_BTTS hdr  : {probe.get('ht_btts_header')!r}")
+        print(f"  HT_OU   hdr  : {probe.get('ht_ou_header')!r}")
+        if probe.get("ht_btts_header") and best_btts is None:
+            best_btts = (cand, probe["ht_btts_header"])
+        if probe.get("ht_ou_header") and best_ou is None:
+            best_ou = (cand, probe["ht_ou_header"])
+        if best_btts and best_ou:
+            print("[probe] both markets found — stopping probe round early")
+            break
+
+    if not best_btts and not best_ou:
+        print("\n═══ RESULT ═══")
+        print("No tier-1 fixture in the 30min..20h window exposes a native "
+              "1st Half BTTS or Half Time Total Goals section on Betway CA. "
+              "STOPPING without a fallback as instructed.")
+        out = OUT_DIR / f"iter237_probes_{int(time.time())}.json"
+        out.write_text(json.dumps({"status": "no_qualifying_fixture",
+                                    "probes": probes_log}, indent=2))
+        print(f"[report] {out}")
+        return
+
+    report: Dict[str, Any] = {"status": "placed", "probes": probes_log,
+                               "results": []}
+    if best_btts:
+        res = await place_one(best_btts[0], "HT BTTS", "Yes", best_btts[1])
+        report["results"].append(res)
+        await asyncio.sleep(5)
+    else:
+        print("\n[info] No candidate exposed HT_BTTS — skipping that market "
+              "(no fallback).")
+        report["results"].append({"market": "HT BTTS", "status": "no_candidate"})
+    if best_ou:
+        res = await place_one(best_ou[0], "HT O/U 0.5", "Over", best_ou[1])
+        report["results"].append(res)
+    else:
+        print("\n[info] No candidate exposed HT_OU_GOALS — skipping that "
+              "market (no fallback).")
+        report["results"].append({"market": "HT O/U 0.5", "status": "no_candidate"})
+
+    out = OUT_DIR / f"iter237_live_report_{int(time.time())}.json"
+    out.write_text(json.dumps(report, indent=2, default=str))
+    print(f"\n[report] {out}")
 
 
 if __name__ == "__main__":

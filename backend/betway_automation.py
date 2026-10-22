@@ -345,6 +345,41 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
     "scotland": {
         "premiership": "/sports/grp/soccer/scotland/premiership",
     },
+    "ukraine": {
+        "premier league": "/sports/grp/soccer/ukraine/premier-league",
+    },
+    "saudiarabia": {
+        "pro league": "/sports/grp/soccer/saudi-arabia/pro-league",
+    },
+    "serbia": {
+        "super liga": "/sports/grp/soccer/serbia/super-liga",
+    },
+    "belgium": {
+        "jupiler pro league": "/sports/grp/soccer/belgium/jupiler-pro-league",
+        "pro league":          "/sports/grp/soccer/belgium/jupiler-pro-league",
+    },
+    "turkey": {
+        "super lig": "/sports/grp/soccer/turkey/super-lig",
+    },
+    "mexico": {
+        "liga mx": "/sports/grp/soccer/mexico/liga-mx",
+    },
+    "argentina": {
+        "liga profesional argentina": "/sports/grp/soccer/argentina/primera-division",
+        "primera division":            "/sports/grp/soccer/argentina/primera-division",
+    },
+    "netherlands": {
+        "eredivisie": "/sports/grp/soccer/netherlands/eredivisie",
+    },
+    "portugal": {
+        "primeira liga": "/sports/grp/soccer/portugal/primeira-liga",
+    },
+    "switzerland": {
+        "super league": "/sports/grp/soccer/switzerland/super-league",
+    },
+    "austria": {
+        "bundesliga": "/sports/grp/soccer/austria/bundesliga",
+    },
 }
 
 
@@ -2571,6 +2606,7 @@ async def _run(
     action: str = "place",
     min_odds: Optional[float] = None,
     max_odds: Optional[float] = None,
+    probe_only: bool = False,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -2582,6 +2618,7 @@ async def _run(
         "dom_probe": None,
         "skipped_selections": [],
         "slip_odds": None,
+        "probe": None,
     }
 
     target_url = (betway_url or BETWAY_URL).rstrip("/")
@@ -2920,6 +2957,7 @@ async def _run(
             market = sel_item.get("market_label") or sel_item.get("market") or ""
             pick = sel_item.get("pick") or sel_item.get("selection") or ""
             league_name = sel_item.get("league") or sel_item.get("league_name") or ""
+            country = sel_item.get("country") or sel_item.get("league_country") or ""
 
             query = team_a or team_b or pick
             if not query:
@@ -2976,7 +3014,7 @@ async def _run(
 
                 # ── STEP 0b: Try the league-specific hub when we know the
                 # league but didn't have a cached href.
-                league_path = _league_url_path(league_name) if not cached_event_loaded else None
+                league_path = _league_url_path(league_name, country) if not cached_event_loaded else None
                 league_first_hit = False
                 if league_path:
                     league_full_url = f"{target_url.rstrip('/')}{league_path}"
@@ -3386,6 +3424,22 @@ async def _run(
                     matched = all(
                         _team_in_text(t, body_norm) for t in sides
                     )
+                    # Iter 237 — Looser match for probe_only: our DB and
+                    # Betway often disagree on club suffixes ("Estudiantes
+                    # L.P." vs "Estudiantes de La Plata").  In probe mode
+                    # we only need to enumerate section headers, so if
+                    # EITHER team's first token appears in the event
+                    # page body, we proceed.
+                    if not matched and probe_only:
+                        def _first_token(name: str) -> str:
+                            toks = re.findall(r"[a-z0-9]+", _normalize_team(name))
+                            return toks[0] if toks else ""
+                        loose_ok = any(
+                            _first_token(t) and _first_token(t) in body_norm
+                            for t in sides
+                        )
+                        if loose_ok:
+                            matched = True
                     if not matched:
                         reason = (
                             f"Betway doesn't currently list {team_a} vs {team_b} on this "
@@ -3423,6 +3477,43 @@ async def _run(
                     })
                     last_skip_reason = reason
                     continue
+
+                # Iter 237 — Probe-only mode: scroll the event page to force
+                # every market accordion to hydrate, enumerate the headers,
+                # and return without placing.  Callers use this to decide
+                # whether a fixture natively exposes HT markets.
+                if probe_only:
+                    try:
+                        for _ in range(8):
+                            await page.evaluate("window.scrollBy(0, 1200)")
+                            await asyncio.sleep(0.25)
+                        await page.evaluate("window.scrollTo(0, 0)")
+                        await asyncio.sleep(0.4)
+                    except Exception:
+                        pass
+                    try:
+                        headers_list = await page.evaluate("""() => {
+                            const out = [];
+                            document.querySelectorAll(
+                                'section[data-testid="market-table-section"]'
+                            ).forEach(s => {
+                                const title = s.querySelector('[data-testid="table-header-title"]')
+                                    || s.querySelector('h2,h3,header');
+                                if (!title) return;
+                                const t = (title.innerText || title.textContent || '').trim();
+                                if (t) out.push(t);
+                            });
+                            return out;
+                        }""")
+                    except Exception as _e:
+                        headers_list = []
+                    result["probe"] = {
+                        "event_url": page.url,
+                        "section_headers": headers_list or [],
+                    }
+                    result["success"] = True
+                    result["stage"] = "probe_complete"
+                    return result
 
                 # Expand the correct Betway market section first (Betway hides
                 # most markets behind collapsible headers like "Both Teams To
@@ -4205,6 +4296,7 @@ async def run_betway_parlay(
     action: str = "place",
     min_odds: Optional[float] = None,
     max_odds: Optional[float] = None,
+    probe_only: bool = False,
 ) -> Dict[str, Any]:
     return await _run(
         username=username,
@@ -4217,6 +4309,7 @@ async def run_betway_parlay(
         action=action,
         min_odds=min_odds,
         max_odds=max_odds,
+        probe_only=probe_only,
     )
 
 

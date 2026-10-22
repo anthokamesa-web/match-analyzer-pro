@@ -1,0 +1,149 @@
+{
+  "status": "no_qualifying_fixture",
+  "probes": [
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Mount Pleasant Academy",
+        "away_team": "Club Sando",
+        "league": "CONCACAF Caribbean Club Championship",
+        "kickoff_utc": "2026-10-22T23:00:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Adelaide City",
+        "away_team": "Wests APIA",
+        "league": "Australian Championship",
+        "kickoff_utc": "2026-10-23T08:30:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "South Melbourne",
+        "away_team": "Sydney United",
+        "league": "Australian Championship",
+        "kickoff_utc": "2026-10-23T08:30:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Brothers Union",
+        "away_team": "Abahani",
+        "league": "Premier League",
+        "kickoff_utc": "2026-10-23T08:45:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Fakirerpool",
+        "away_team": "Rahmatgonj MFS",
+        "league": "Premier League",
+        "kickoff_utc": "2026-10-23T08:45:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Chertanovo U20",
+        "away_team": "Akademiya Konoplev U20",
+        "league": "Youth Championship",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Almaz Antey U19",
+        "away_team": "Ural U20",
+        "league": "Youth Championship",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      }
+    },
+    {
+      "event_url": null,
+      "ht_btts": {
+        "matched": false,
+        "header": null
+      },
+      "ht_ou": {
+        "matched": false,
+        "header": null
+      },
+      "note": "no_card_on_hub",
+      "cand": {
+        "home_team": "Dynamo Kyiv",
+        "away_team": "Kudrivka",
+        "league": "Premier League",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      }
+    }
+  ]
+}
