@@ -37,6 +37,10 @@ PROVIDER_MARKET_MAP: Dict[str, str] = {
     "Both Teams to Score (BTTS)": "FT_BTTS",
     "BTTS": "FT_BTTS",
     "Double Chance": "FT_DOUBLE_CHANCE",
+    # Half-time markets (off by default in DEFAULT_ALLOWED_MARKETS, must be
+    # explicitly enabled by the user via POST /api/autopilot/config).
+    "HT BTTS": "HT_BTTS",
+    "HT O/U 0.5": "HT_OU_GOALS",
 }
 
 # Fallback odds estimates per (canonical_key, prediction keyword) when the
@@ -56,6 +60,12 @@ _DEFAULT_ODDS_TABLE: Dict[Tuple[str, str], float] = {
     ("FT_DOUBLE_CHANCE", "1x"): 1.28,
     ("FT_DOUBLE_CHANCE", "12"): 1.30,
     ("FT_DOUBLE_CHANCE", "x2"): 1.55,
+    # Half-time markets (conservative mid-market estimates for Kelly sizing;
+    # real odds are always re-read from the Betway slip before placement).
+    ("HT_BTTS", "yes"): 2.60,
+    ("HT_BTTS", "no"): 1.45,
+    ("HT_OU_GOALS", "over"): 1.70,
+    ("HT_OU_GOALS", "under"): 2.00,
 }
 
 # Provider "prediction" text → canonical side alias normaliser. Keep it
@@ -86,6 +96,12 @@ def normalize_pick(canonical_key: str, prediction: str) -> Optional[Tuple[str, s
             return ("X2", "x2")
         if "home or away" in p or p == "12":
             return ("12", "12")
+    if canonical_key == "HT_BTTS":
+        if "yes" in p:    return ("Yes", "yes")
+        if "no"  in p:    return ("No",  "no")
+    if canonical_key == "HT_OU_GOALS":
+        if "over"  in p:  return ("Over",  "over")
+        if "under" in p:  return ("Under", "under")
     return None
 
 
@@ -98,7 +114,20 @@ def estimate_odds(canonical_key: str, canonical_side: str) -> float:
 # ─────────────────────────────────────────────────────────────
 # Config dataclass
 # ─────────────────────────────────────────────────────────────
+# DEFAULT = flipped ON for a fresh user.  AVAILABLE = full menu the UI /
+# API exposes as toggleable choices.  Half-time markets are AVAILABLE
+# (so users can enable them) but NOT in DEFAULT (off by default per
+# product spec — they're new and users need to opt in).
 DEFAULT_ALLOWED_MARKETS = ["FT_1X2", "FT_OU_GOALS", "FT_BTTS", "FT_DNB", "FT_DOUBLE_CHANCE"]
+AVAILABLE_AUTOPILOT_MARKETS = [
+    "FT_1X2",
+    "FT_OU_GOALS",
+    "FT_BTTS",
+    "FT_DNB",
+    "FT_DOUBLE_CHANCE",
+    "HT_BTTS",
+    "HT_OU_GOALS",
+]
 
 @dataclass
 class AutopilotConfig:

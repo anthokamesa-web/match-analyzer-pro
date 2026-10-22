@@ -1,0 +1,11 @@
+[
+  {
+    "market": "HT_OU_GOALS",
+    "stage": "no_selections",
+    "success": false,
+    "slip_odds": {},
+    "ht_skip_reason": "ht_section_not_found: no 1st Half section or tab available for 'HT O/U 0.5' on Betway event page for Bournemouth vs AC Milan",
+    "screenshot": "/app/test_reports/iter237_ht_ou_goals_1792699960.png",
+    "message": "ht_section_not_found: no 1st Half section or tab available for 'HT O/U 0.5' on Betway event page for Bournemouth vs AC Milan"
+  }
+]

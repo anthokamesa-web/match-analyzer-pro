@@ -126,6 +126,21 @@ DEFAULT_ALLOWED_MARKETS: List[str] = [
     "FT_DOUBLE_CHANCE",
 ]
 
+# All canonical market keys the auto-bet engine is willing to accept in a
+# user's `allowed_markets` config.  Half-time markets (HT_BTTS, HT_OU_GOALS)
+# are available but intentionally kept OFF in DEFAULT_ALLOWED_MARKETS — the
+# user must explicitly enable them in Autopilot settings before any HT bet
+# will clear validation.
+AVAILABLE_MARKETS: List[str] = [
+    "FT_1X2",
+    "FT_OU_GOALS",
+    "FT_BTTS",
+    "FT_DNB",
+    "FT_DOUBLE_CHANCE",
+    "HT_BTTS",
+    "HT_OU_GOALS",
+]
+
 
 @dataclass
 class AutoBetConfig:

@@ -456,6 +456,13 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
 
         from betway_automation import run_betway_parlay
 
+        # Iter 237 — Pull min/max odds from the user's auto-bet config
+        # so the Playwright worker can reject the bet in-flight if the
+        # live Betway slip prices the market outside the user's
+        # tolerance band.  Loading the config here is cheap.
+        _cfg_doc = await db.auto_bet_config.find_one({"user_id": user_id}) or {}
+        _cfg = AutoBetConfig.from_dict(_cfg_doc)
+
         try:
             result = await asyncio.wait_for(
                 run_betway_parlay(
@@ -465,6 +472,8 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
                     selections=selections,
                     betway_url=account.get("betway_url"),
                     action=action,
+                    min_odds=_cfg.min_odds,
+                    max_odds=_cfg.max_odds,
                 ),
                 timeout=180,
             )
@@ -486,6 +495,10 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
         doc["screenshot_b64"] = result.get("screenshot_b64") or ""
         doc["stage"] = result.get("stage")
         doc["message"] = result.get("message", "")
+        # Iter 237 — persist the live Betway slip odds on the ticket so
+        # the ledger reflects what the user was actually priced at.
+        if result.get("slip_odds") is not None:
+            doc["slip_odds"] = result.get("slip_odds")
         if result.get("skipped_selections"):
             doc["skipped_selections"] = result["skipped_selections"]
             doc["skip_reason"] = result.get("skip_reason")

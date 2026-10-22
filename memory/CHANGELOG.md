@@ -1,3 +1,120 @@
+## 2026-10-22 (c) — Iter 237 · HT_BTTS + HT_OU_GOALS + live slip-odds gate
+
+**Scope**: Add two half-time markets to autopilot (opt-in), harden the
+Betway worker's HT selection logic, and read real slip odds before
+confirming any bet.  Autopilot stays OFF throughout.
+
+### 1. Autopilot / Auto-Bet market plumbing
+
+- `backend/autopilot_engine.py`:
+  - `PROVIDER_MARKET_MAP` now includes `"HT BTTS" → HT_BTTS` and
+    `"HT O/U 0.5" → HT_OU_GOALS`.
+  - `_DEFAULT_ODDS_TABLE` gains conservative mid-market estimates for
+    both (used only for Kelly sizing — the live slip odds override).
+  - `normalize_pick` resolves `Yes/No` → `HT_BTTS` and
+    `Over/Under` → `HT_OU_GOALS`.
+  - New export `AVAILABLE_AUTOPILOT_MARKETS` lists everything the UI
+    can expose; `DEFAULT_ALLOWED_MARKETS` deliberately **excludes**
+    the HT keys so new users don't accidentally enable them.
+- `backend/auto_bet_engine.py`:
+  - New export `AVAILABLE_MARKETS` mirrors the autopilot list; the
+    validator still gates on `canonical_key in config.allowed_markets`
+    so a user must explicitly opt into HT markets before any bet
+    survives risk gates.
+
+### 2. Betway HT-market strictness
+
+- `backend/betway_automation.py` — `BETWAY_MARKET_LABELS` for the HT
+  entries no longer contains `"Both Teams To Score"`, `"Total Goals"`
+  or any other FT fallback.  Only HT-prefixed labels remain.
+- In `_run()`:
+  - `is_ht_market` detection flags HT labels early.
+  - Loose header pass is skipped for HT markets (strict `^label$` only).
+  - A section only counts as "HT-matched" if either its header starts
+    with `1st Half`, `First Half`, `Half Time`, or `Halftime`
+    (`ht_section_matched_via="header"`) **or** a sub-tab click on
+    `1st Half`/`1st`/`First Half`/`Half Time`/`HT`/`1H` is confirmed
+    (`aria-selected != "false"`, `ht_section_matched_via="subtab"`).
+  - If neither match clears, the leg is skipped with
+    `reason="ht_section_not_found: ..."` and a boolean
+    `ht_section_not_found: true` flag on the skipped-selection dict.
+  - The page-wide positional outcome fallback is now disabled for HT
+    markets (`not is_ht_market` guard).
+  - The last-ditch unscoped `[data-testid='outcome']` click was already
+    refused for non-1X2 markets; this behaviour is preserved.
+
+### 3. Live slip-odds gate
+
+- `backend/betway_automation.py` — new helpers:
+  - `_american_to_decimal(american)` — moneyline → decimal.
+  - `_parse_odds_text(raw)` — accepts American (`-130`, `+115`) and
+    decimal (`1.77`), returns decimal or `None`.
+  - `_read_slip_odds(page)` — scrapes the slip rail for every
+    `outcome-price-value` / `OutcomePrice` / `OddsValue` node,
+    normalises each to decimal, and returns
+    `{"legs": [...], "combined_decimal": ..., "slip_html_hint": ...}`
+    (combined is the parlay product).
+- `_run()` and `run_betway_parlay()` now accept `min_odds` / `max_odds`.
+  Right after the stake fill and immediately before the Place Bet
+  click, the worker calls `_read_slip_odds()`, stores the result on
+  `result["slip_odds"]`, and rejects the bet with
+  `stage="odds_rejected"` if the combined decimal is unreadable or
+  outside the user's band.
+- `backend/routes/auto_bet_routes.py` — the worker pulls the user's
+  `AutoBetConfig.min_odds` + `max_odds` and threads them into
+  `run_betway_parlay(...)`.  The ticket's `slip_odds` field is now
+  persisted alongside `betway_bet_id`, `booking_code`, `screenshot_b64`.
+
+### 4. Tests
+
+`backend/tests/test_iter237_ht_markets_and_slip_odds.py` — 33 pure-logic
+pytest cases covering: provider → canonical map, normalize_pick, HT
+opt-in gating, American ↔ decimal odds, slip-odds parsing rejects
+garbage, HT market labels have NO FT fallback.  All pass.
+
+### 5. $1 live validation (one bet per new market)
+
+Autopilot + Auto-Bet **OFF** for both runs.
+
+- **HT_BTTS** · Bournemouth vs AC Milan · HT BTTS · Yes
+  - stage: `no_selections`
+  - section_matched: **none**
+  - reason: `ht_section_not_found` — fixture has no 1st Half BTTS
+    accordion / sub-tab on Betway CA for this event.
+  - slip_odds: not read (never reached slip).
+  - screenshot: `/app/test_reports/ITER237_HT_BTTS_SKIP_PROOF.png`
+  - Verdict: **correct per spec** — HT bet refused instead of silently
+    settling against FT BTTS.
+
+- **HT_OU_GOALS** · Bournemouth vs AC Milan · HT O/U 0.5 · Over
+  - stage: `no_selections`
+  - section_matched: **none**
+  - reason: `ht_section_not_found`.
+  - slip_odds: not read.
+  - screenshot: `/app/test_reports/ITER237_HT_OU_SKIP_PROOF.png`
+  - Verdict: **correct per spec**.
+
+To exercise successful placement + slip-odds reader + odds-band gate
+end-to-end, we need a fixture that natively exposes a 1st Half section
+or sub-tab (typical in early tournament stages on top-5 leagues).  The
+operator can rerun `BET_MARKET=HT_BTTS python3 tests/live_iter237_ht_bets.py`
+once a matching fixture is on today's slate.
+
+### Files
+- `backend/autopilot_engine.py`
+- `backend/auto_bet_engine.py`
+- `backend/betway_automation.py`
+- `backend/routes/auto_bet_routes.py`
+- `backend/tests/test_iter237_ht_markets_and_slip_odds.py` (new)
+- `backend/tests/live_iter237_ht_bets.py` (new; reusable harness)
+- `/app/test_reports/ITER237_HT_BTTS_SKIP_PROOF.png`
+- `/app/test_reports/ITER237_HT_OU_SKIP_PROOF.png`
+
+**Autopilot + Auto-Bet remain OFF**.
+
+---
+
+
 ## 2026-10-22 (b) — Betway market-section scroll fix · Second real $1 CAD bet (Goals market)
 
 **Context**: After the stake-fill fix, requested a second live validation on

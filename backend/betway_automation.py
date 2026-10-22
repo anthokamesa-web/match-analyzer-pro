@@ -1279,6 +1279,154 @@ async def _read_account_balance(page) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _american_to_decimal(american: float) -> float:
+    """Convert American moneyline odds to decimal odds.
+
+    Returns the decimal form.  Caller is responsible for validating the
+    input is a non-zero number.
+    """
+    a = float(american)
+    if a > 0:
+        return round(1.0 + (a / 100.0), 4)
+    return round(1.0 + (100.0 / abs(a)), 4)
+
+
+def _parse_odds_text(raw: str) -> Optional[float]:
+    """Extract a decimal odds value from an arbitrary odds token.
+
+    Betway Canada can render either American (-130, +115) or decimal
+    (1.77, 2.15) depending on the account's display preference and the
+    page/widget.  We normalise everything to decimal so the min/max
+    gate can run against a single scale.
+
+    Returns None if the token is not recognisably numeric.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    # Normalise unicode minus / en-dash / em-dash to ASCII minus.
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    s = s.replace(",", ".").replace(" ", "")
+    m = re.match(r"^([+\-]?)(\d+(?:\.\d+)?)$", s)
+    if not m:
+        return None
+    sign = m.group(1)
+    num_s = m.group(2)
+    try:
+        num = float(num_s)
+    except Exception:
+        return None
+    # American: has explicit + or - sign AND magnitude >= 100 AND no decimal
+    # Decimal: no sign, typically between 1.01 and 1000.0
+    if sign == "+" or (sign == "-" and num >= 100 and "." not in num_s):
+        signed = num if sign != "-" else -num
+        try:
+            return _american_to_decimal(signed)
+        except Exception:
+            return None
+    # Treat as decimal.  Betway never shows a leading "-" on decimal odds.
+    if sign == "-":
+        return None
+    if num < 1.001:
+        return None
+    return round(num, 4)
+
+
+async def _read_slip_odds(page) -> Dict[str, Any]:
+    """Scrape the Betway bet slip for each selection's odds + combined.
+
+    Returns:
+      {
+        "legs": [{"text": "O 2.5", "odds_raw": "-154", "odds_decimal": 1.65}, ...],
+        "combined_decimal": 1.65,       # product of legs (parlay) or single
+        "slip_html_hint": "...",         # first 120 chars for debug on failure
+      }
+
+    If the slip is empty or no odds can be parsed, returns legs=[] and
+    combined_decimal=None.
+    """
+    out: Dict[str, Any] = {"legs": [], "combined_decimal": None, "slip_html_hint": None}
+    try:
+        legs = await page.evaluate(
+            """() => {
+                // Scope to the betslip rail if possible so we don't pick up
+                // odds buttons sitting on the main event page behind the
+                // slip.
+                const scope = (
+                    document.querySelector('[data-testid*="betslip" i]')
+                    || document.querySelector('[class*="BetSlip" i]')
+                    || document.querySelector('[class*="Betslip" i]')
+                    || document.querySelector('aside')
+                    || document
+                );
+                const price_sels = [
+                    '[data-testid="outcome-price-value"]',
+                    '[data-testid="price-value"]',
+                    '[data-testid*="odds" i]',
+                    '[data-testid*="price" i]',
+                    '[class*="OutcomePrice" i]',
+                    '[class*="OddsValue" i]',
+                    '[class*="Price" i]',
+                ];
+                const seen = new Set();
+                const out = [];
+                for (const sel of price_sels) {
+                    const nodes = scope.querySelectorAll(sel);
+                    for (const n of nodes) {
+                        const txt = (n.innerText || n.textContent || '').trim();
+                        if (!txt || txt.length > 10) continue;
+                        if (!/^[+\\-]?\\d+(?:\\.\\d+)?$/.test(txt)) continue;
+                        if (seen.has(txt + '|' + sel)) continue;
+                        seen.add(txt + '|' + sel);
+                        // Climb to the nearest row/outcome container to grab
+                        // a readable context label.
+                        let ctx = null;
+                        let node = n.parentElement;
+                        for (let i = 0; i < 6 && node; i++) {
+                            const t = (node.innerText || '').trim();
+                            if (t && t.length > 2 && t.length < 160 && t !== txt) {
+                                ctx = t.split('\\n').slice(0, 3).join(' | ');
+                                break;
+                            }
+                            node = node.parentElement;
+                        }
+                        out.push({ text: ctx, odds_raw: txt });
+                        if (out.length >= 20) break;
+                    }
+                    if (out.length >= 20) break;
+                }
+                const hint = (scope.innerText || '').slice(0, 240);
+                return { legs: out, hint };
+            }"""
+        )
+    except Exception as e:
+        logger.warning(f"_read_slip_odds evaluate failed: {e}")
+        return out
+    if not legs or not isinstance(legs, dict):
+        return out
+    out["slip_html_hint"] = legs.get("hint")
+    parsed_legs: List[Dict[str, Any]] = []
+    for leg in (legs.get("legs") or []):
+        raw = leg.get("odds_raw")
+        dec = _parse_odds_text(raw)
+        if dec is None:
+            continue
+        parsed_legs.append({
+            "text": leg.get("text"),
+            "odds_raw": raw,
+            "odds_decimal": dec,
+        })
+    out["legs"] = parsed_legs
+    if parsed_legs:
+        combined = 1.0
+        for leg in parsed_legs:
+            combined *= float(leg["odds_decimal"])
+        out["combined_decimal"] = round(combined, 4)
+    return out
+
+
 async def _screenshot_b64(page) -> str:
     try:
         buf = await page.screenshot(full_page=False, type="jpeg", quality=60)
@@ -1382,17 +1530,17 @@ BETWAY_MARKET_LABELS: Dict[str, List[str]] = {
     "BTTS":               ["Both Teams to Score", "Both Teams To Score", "Match Winner & Both Teams To Score", "BTTS"],
     "Both Teams to Score": ["Both Teams to Score", "Match Winner & Both Teams To Score", "BTTS"],
     # Halftime
+    # Iter 237 — No full-time fallbacks for HT markets.  The autopilot
+    # now requires a strict 1st Half section/tab match before any HT
+    # bet is placed (per product spec).  Falling back to the FT
+    # "Both Teams To Score" or "Total Goals" accordion silently
+    # mis-settled bets on previous iterations.
     "Halftime Result":    ["Half Time Result", "Halftime Result", "1st Half Result", "1st Half Win/Draw/Win"],
     "HT Result":          ["Half Time Result", "Halftime Result", "1st Half Result", "1st Half Win/Draw/Win"],
-    "HT Over/Under":      ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Total Goals"],
-    "HT O/U 0.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 0.5", "Total Goals"],
-    "HT O/U 1.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 1.5", "Total Goals"],
-    # Iter 224 — Betway CA's event page does NOT expose a separate HT
-    # BTTS accordion on most non-WC fixtures.  When a user asks for HT
-    # BTTS we fall through to the full-time "Both Teams To Score"
-    # accordion (verified via user mobile screenshot on Tunisia vs
-    # Japan) so the bet still places.
-    "HT BTTS":            ["Half Time Both Teams to Score", "1st Half BTTS", "1st Half Both Teams to Score", "Both Teams To Score", "Both Teams to Score"],
+    "HT Over/Under":      ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under"],
+    "HT O/U 0.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 0.5", "1st Half Over/Under 0.5", "1st Half Total Goals"],
+    "HT O/U 1.5":         ["Half Time Total Goals", "1st Half Goals", "Half Time Over/Under", "Half Time Over/Under 1.5", "1st Half Over/Under 1.5", "1st Half Total Goals"],
+    "HT BTTS":            ["Half Time Both Teams to Score", "1st Half BTTS", "1st Half Both Teams to Score", "Half Time BTTS"],
     # Correct Score
     "Correct Score":      ["Correct Score"],
     # Asian Handicap
@@ -2421,6 +2569,8 @@ async def _run(
     slowmo_ms: int = DEFAULT_SLOWMO_MS,
     betway_url: Optional[str] = None,
     action: str = "place",
+    min_odds: Optional[float] = None,
+    max_odds: Optional[float] = None,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -2431,6 +2581,7 @@ async def _run(
         "screenshot_b64": "",
         "dom_probe": None,
         "skipped_selections": [],
+        "slip_odds": None,
     }
 
     target_url = (betway_url or BETWAY_URL).rstrip("/")
@@ -3298,12 +3449,28 @@ async def _run(
                 except Exception:
                     pass
                 market_labels = _betway_market_labels(market)
+                # Iter 237 — Classify HT markets strictly.  The product
+                # spec requires HT bets to only place when either (a) an
+                # exact 1st Half / Half Time section is found as an
+                # expanded accordion, OR (b) a 1st Half sub-tab click is
+                # confirmed inside a parent section.  No loose header
+                # match, no full-page outcome fallback.
+                _m_low = (market or "").lower()
+                is_ht_market = (
+                    "halftime" in _m_low
+                    or "half time" in _m_low
+                    or "1st half" in _m_low
+                    or _m_low.startswith("ht ")
+                    or _m_low.startswith("ht/")
+                    or _m_low == "ht"
+                    or _m_low.startswith("1h")
+                )
                 expanded_section_locator = None
-                # Pass 1 — strict ^label$ exact header match.
-                # Pass 2 — contains-label fallback so UI tweaks ("Total
-                #   Goals Over/Under 1.5") still bind to the right section
-                #   WITHOUT falling through to the generic 1X2 click.
-                _header_passes = (True, False)  # strict, then loose
+                ht_section_matched_via = None  # "header" | "subtab" | None
+                # For HT markets we skip the loose pass entirely.  For
+                # everything else we keep the historical strict-then-loose
+                # cascade.
+                _header_passes = (True,) if is_ht_market else (True, False)
                 for _strict in _header_passes:
                     if expanded_section_locator is not None:
                         break
@@ -3343,20 +3510,28 @@ async def _run(
                                     ).first
                                 except Exception:
                                     expanded_section_locator = None
+                                # Iter 237 — Determine whether this
+                                # header is actually an HT section.  We
+                                # accept it directly if the label starts
+                                # with "1st Half", "Half Time", "First
+                                # Half" or "Halftime".
+                                if is_ht_market:
+                                    _lbl_low = ml_label.lower()
+                                    header_is_ht = (
+                                        _lbl_low.startswith("1st half")
+                                        or _lbl_low.startswith("first half")
+                                        or _lbl_low.startswith("half time")
+                                        or _lbl_low.startswith("halftime")
+                                    )
+                                    if header_is_ht:
+                                        ht_section_matched_via = "header"
                                 # Iter 225 — Inside the expanded BTTS / Total
                                 # Goals accordion, Betway exposes a
                                 # "Full Time / 1st Half" sub-tab toggle.
                                 wants_halftime = bool(
-                                    expanded_section_locator
-                                    and (
-                                        "ht " in market.lower()
-                                        or market.lower().startswith("ht")
-                                        or "halftime" in market.lower()
-                                        or "half time" in market.lower()
-                                        or "1st half" in market.lower()
-                                    )
+                                    expanded_section_locator and is_ht_market
                                 )
-                                if wants_halftime:
+                                if wants_halftime and ht_section_matched_via is None:
                                     for tab_label in (
                                         "1st Half", "1st", "First Half",
                                         "Half Time", "HT", "1H",
@@ -3375,8 +3550,21 @@ async def _run(
                                                 try:
                                                     await tab.click(timeout=2000)
                                                     await asyncio.sleep(0.5)
+                                                    # Confirm the tab was
+                                                    # actually selected
+                                                    # (aria-selected=true
+                                                    # or active class) so
+                                                    # we don't accept a
+                                                    # click that was
+                                                    # intercepted.
+                                                    try:
+                                                        _sel_attr = await tab.get_attribute("aria-selected")
+                                                    except Exception:
+                                                        _sel_attr = None
+                                                    if _sel_attr != "false":
+                                                        ht_section_matched_via = "subtab"
                                                     logger.info(
-                                                        f"Betway: switched to '{tab_label}' sub-tab inside '{ml_label}' accordion"
+                                                        f"Betway: switched to '{tab_label}' sub-tab inside '{ml_label}' accordion (confirmed={_sel_attr})"
                                                     )
                                                     break
                                                 except Exception:
@@ -3390,6 +3578,36 @@ async def _run(
                                 break
                         except Exception:
                             continue
+
+                # Iter 237 — HT guard. If this is an HT market and we
+                # did not match an HT section (via header or confirmed
+                # sub-tab click), skip immediately with a dedicated
+                # reason so the auto-bet engine can learn to avoid this
+                # fixture.  NO full-page / FT fallback allowed.
+                if is_ht_market and ht_section_matched_via is None:
+                    reason = (
+                        f"ht_section_not_found: no 1st Half section or tab "
+                        f"available for '{market}' on Betway event page "
+                        f"for {team_a} vs {team_b}"
+                    )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": reason,
+                        "ht_section_not_found": True,
+                    })
+                    last_skip_reason = reason
+                    # Navigate back to the calendar before the next leg
+                    try:
+                        await page.goto(
+                            f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+                    continue
 
                 # Try each Betway-friendly variant of the pick text.
                 # Iter 224 — restrict the search to inside the freshly
@@ -3449,7 +3667,7 @@ async def _run(
                                     pass
                         except Exception:
                             pass
-                    if not clicked_pick and pos_idx is not None and market_labels:
+                    if not clicked_pick and pos_idx is not None and market_labels and not is_ht_market:
                         for ml_label in market_labels:
                             try:
                                 # Preferred: Betway's canonical wrapper +
@@ -3730,6 +3948,56 @@ async def _run(
         await _dismiss_keypad(page)
         await _scrub_overlays(page)
 
+        # Iter 237 — Read the REAL odds from the Betway slip before any
+        # Place Bet click.  Save them on the ticket so downstream
+        # ledgers/analytics have the actual price we were offered, and
+        # reject the bet if the live price is outside the caller's
+        # [min_odds, max_odds] band.  This runs after the stake has
+        # been filled (ensures Betway has repriced the slip) but
+        # before the irreversible Place Bet click.
+        try:
+            slip_odds = await _read_slip_odds(page)
+        except Exception as _e:
+            logger.warning(f"_read_slip_odds raised: {_e}")
+            slip_odds = {"legs": [], "combined_decimal": None}
+        result["slip_odds"] = slip_odds
+        combined = slip_odds.get("combined_decimal")
+        if (min_odds is not None or max_odds is not None):
+            if combined is None:
+                reason = (
+                    f"odds_rejected: could not read slip odds (min={min_odds}, "
+                    f"max={max_odds}); refusing to place blind."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            if min_odds is not None and combined < float(min_odds) - 1e-9:
+                reason = (
+                    f"odds_rejected: slip odds {combined:.3f} < min_odds "
+                    f"{float(min_odds):.3f}; refusing to place."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            if max_odds is not None and combined > float(max_odds) + 1e-9:
+                reason = (
+                    f"odds_rejected: slip odds {combined:.3f} > max_odds "
+                    f"{float(max_odds):.3f}; refusing to place."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            logger.info(
+                f"Slip odds {combined:.3f} within band "
+                f"[min={min_odds}, max={max_odds}] — proceeding to place."
+            )
+
         # NEW — Wait for the Place Bet button to actually be ENABLED before
         # clicking. If the stake didn't register with Betway's React state,
         # the button stays disabled no matter how many times we click it.
@@ -3935,6 +4203,8 @@ async def run_betway_parlay(
     slowmo_ms: Optional[int] = None,
     betway_url: Optional[str] = None,
     action: str = "place",
+    min_odds: Optional[float] = None,
+    max_odds: Optional[float] = None,
 ) -> Dict[str, Any]:
     return await _run(
         username=username,
@@ -3945,6 +4215,8 @@ async def run_betway_parlay(
         slowmo_ms=DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms,
         betway_url=betway_url,
         action=action,
+        min_odds=min_odds,
+        max_odds=max_odds,
     )
 
 
