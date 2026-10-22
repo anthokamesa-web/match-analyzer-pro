@@ -118,6 +118,9 @@ class AutopilotConfig:
     kickoff_max_hours_ahead: int = 20       # same-day only
     only_betway_eligible_leagues: bool = True
     exclude_high_risk: bool = True          # drop markets with risk_level=High
+    include_live_fixtures: bool = False     # Iter 90 — also scan in-play matches
+    live_min_minute: int = 1                # earliest minute of live match we'll bet on
+    live_max_minute: int = 75               # latest (don't bet too late in-play)
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutopilotConfig":
@@ -139,6 +142,9 @@ class AutopilotConfig:
             kickoff_max_hours_ahead=int(d.get("kickoff_max_hours_ahead", 20)),
             only_betway_eligible_leagues=bool(d.get("only_betway_eligible_leagues", True)),
             exclude_high_risk=bool(d.get("exclude_high_risk", True)),
+            include_live_fixtures=bool(d.get("include_live_fixtures", False)),
+            live_min_minute=int(d.get("live_min_minute", 1)),
+            live_max_minute=int(d.get("live_max_minute", 75)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -158,6 +164,9 @@ class AutopilotConfig:
             "kickoff_max_hours_ahead": self.kickoff_max_hours_ahead,
             "only_betway_eligible_leagues": self.only_betway_eligible_leagues,
             "exclude_high_risk": self.exclude_high_risk,
+            "include_live_fixtures": self.include_live_fixtures,
+            "live_min_minute": self.live_min_minute,
+            "live_max_minute": self.live_max_minute,
         }
 
 
@@ -219,6 +228,7 @@ class Candidate:
     stake: float                # Kelly-sized
     dedup_key: str
     score: float                # ranking score (higher is better)
+    is_live: bool = False       # Iter 90 — true if fixture is currently in-play
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -238,6 +248,7 @@ class Candidate:
             "stake": self.stake,
             "dedup_key": self.dedup_key,
             "score": self.score,
+            "is_live": self.is_live,
         }
 
 
@@ -256,13 +267,19 @@ def rank_candidates(
     schedule_payload: Dict[str, Any],
     config: AutopilotConfig,
     now: Optional[datetime] = None,
+    live_fixture_ids: Optional[set] = None,
 ) -> List[Candidate]:
     """Walk a /api/schedule/day response and emit a RANKED list of
     Candidates that pass the autopilot filters. Highest score first.
 
+    When `live_fixture_ids` is provided and `config.include_live_fixtures`
+    is True, matches already in-play are still eligible — their
+    kickoff-ahead gate is bypassed and the candidate is marked is_live.
+
     Pure — no I/O.
     """
     now = now or datetime.now(timezone.utc)
+    live_fixture_ids = live_fixture_ids or set()
     out: List[Candidate] = []
     leagues = (schedule_payload or {}).get("leagues") or []
     for lg in leagues:
@@ -270,16 +287,20 @@ def rank_candidates(
             continue
         league_name = lg.get("league_name") or lg.get("name") or ""
         for fx in lg.get("fixtures") or []:
-            if fx.get("status") not in (None, "", "NS", "TBD"):
-                continue  # only pre-match
+            fid = fx.get("fixture_id")
+            is_live = bool(fid and (fid in live_fixture_ids) and config.include_live_fixtures)
+            # Pre-match: status must be NS/TBD; Live: whatever status fine
+            if not is_live and fx.get("status") not in (None, "", "NS", "TBD"):
+                continue
             ko = fx.get("kickoff_iso") or ""
-            h = _hours_ahead(ko, now)
-            if h is None:
-                continue
-            if h < (config.kickoff_min_minutes_ahead / 60.0):
-                continue
-            if h > config.kickoff_max_hours_ahead:
-                continue
+            if not is_live:
+                h = _hours_ahead(ko, now)
+                if h is None:
+                    continue
+                if h < (config.kickoff_min_minutes_ahead / 60.0):
+                    continue
+                if h > config.kickoff_max_hours_ahead:
+                    continue
             home = (fx.get("home_team") or {}).get("name") or ""
             away = (fx.get("away_team") or {}).get("name") or ""
             match_id = fx.get("match_id") or ""
@@ -308,15 +329,14 @@ def rank_candidates(
                 )
                 if stake <= 0:
                     continue
-                # Ranking score: confidence * (1 + risk_bonus) + edge_bonus.
-                # Risk bonus favours Low over Medium; High already excluded.
                 risk_bonus = 0.05 if risk.lower() == "low" else 0.0
                 p = conf / 100.0
                 b = max(0.001, odds - 1.0)
-                edge_bonus = max(0.0, b * p - (1.0 - p)) * 10.0   # scale into same ballpark
-                score = conf * (1.0 + risk_bonus) + edge_bonus
+                edge_bonus = max(0.0, b * p - (1.0 - p)) * 10.0
+                live_bonus = 1.5 if is_live else 0.0   # small bump for in-play opportunities
+                score = conf * (1.0 + risk_bonus) + edge_bonus + live_bonus
                 dedup = f"{match_id}|{canonical_key}|{canonical_side}"
-                out.append(Candidate(
+                cand = Candidate(
                     match_id=match_id,
                     home_team=home,
                     away_team=away,
@@ -333,7 +353,9 @@ def rank_candidates(
                     stake=stake,
                     dedup_key=dedup,
                     score=round(score, 4),
-                ))
+                    is_live=is_live,
+                )
+                out.append(cand)
     out.sort(key=lambda c: -c.score)
     return out
 

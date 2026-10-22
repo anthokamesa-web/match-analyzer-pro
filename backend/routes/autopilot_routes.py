@@ -173,7 +173,23 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 
-    ranked = rank_candidates(payload, cfg)
+    # Iter 90 — merge in live-fixture IDs when the live scanner is on.
+    live_ids: set = set()
+    if cfg.include_live_fixtures:
+        try:
+            import os as _os
+            api_key = _os.environ.get("RAPIDAPI_KEY", "")
+            if api_key:
+                from now_playing import get_now_playing
+                live = await get_now_playing(db, api_key)
+                for m in (live or {}).get("matches", []):
+                    fid = m.get("fixture_id")
+                    if fid:
+                        live_ids.add(int(fid))
+        except Exception as live_err:
+            logger.warning(f"[autopilot] live fetch failed: {live_err}")
+
+    ranked = rank_candidates(payload, cfg, live_fixture_ids=live_ids)
     used = await _existing_dedup_keys(db, user_id, today)
     cand = select_next(ranked, used)
     if cand is None:
@@ -201,8 +217,8 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         quantum_confidence=cand.confidence,
         event_match_confidence=0.95,   # autopilot picks from Betway-eligible leagues
         kickoff_utc=_parse_iso(cand.kickoff_iso),
-        is_live=False,
-        note=f"autopilot (rank_score={cand.score:.1f})",
+        is_live=cand.is_live,
+        note=f"autopilot{' LIVE' if cand.is_live else ''} (rank_score={cand.score:.1f})",
     )
 
     open_pos = await db.auto_bet_tickets.count_documents({
@@ -382,5 +398,63 @@ def build_autopilot_router(db) -> APIRouter:
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
         return await run_tick(db, user["id"], trigger="manual")
+
+    @router.get("/pnl-hourly")
+    async def pnl_hourly(user=Depends(get_current_user)):
+        """Hourly aggregate of today's autopilot bets. 24 buckets 00..23 UTC.
+        Used by the Autopilot page sparkline + hourly breakdown table."""
+        today = _today_utc()
+        start_of_day = f"{today}T00:00:00+00:00"
+        end_of_day = f"{today}T23:59:59+00:00"
+        cursor = db.auto_bet_tickets.find(
+            {
+                "user_id": user["id"],
+                "source": "autopilot",
+                "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+            },
+            {"_id": 0, "created_at": 1, "state": 1, "stake": 1, "odds": 1, "settlement": 1},
+        )
+        buckets = [
+            {"hour": h, "placed": 0, "settled_won": 0, "settled_lost": 0,
+             "settled_void": 0, "staked": 0.0, "returned": 0.0,
+             "pnl": 0.0, "cum_pnl": 0.0}
+            for h in range(24)
+        ]
+        async for b in cursor:
+            ts = b.get("created_at") or ""
+            try:
+                hr = int(ts[11:13])
+            except Exception:
+                continue
+            if not (0 <= hr <= 23):
+                continue
+            bk = buckets[hr]
+            state = (b.get("state") or "").lower()
+            stake = float(b.get("stake") or 0)
+            if state == "placed":
+                bk["placed"] += 1
+            if state == "settled":
+                settlement = b.get("settlement") or {}
+                v = (settlement.get("verdict") or "").lower()
+                payout = float(settlement.get("payout") or 0)
+                bk["staked"] += stake
+                bk["returned"] += payout
+                if v == "won":
+                    bk["settled_won"] += 1
+                    bk["pnl"] += (payout - stake)
+                elif v == "lost":
+                    bk["settled_lost"] += 1
+                    bk["pnl"] -= stake
+                elif v == "void":
+                    bk["settled_void"] += 1
+        # cumulative
+        running = 0.0
+        for bk in buckets:
+            running += bk["pnl"]
+            bk["cum_pnl"] = round(running, 2)
+            bk["pnl"] = round(bk["pnl"], 2)
+            bk["staked"] = round(bk["staked"], 2)
+            bk["returned"] = round(bk["returned"], 2)
+        return {"date": today, "buckets": buckets}
 
     return router

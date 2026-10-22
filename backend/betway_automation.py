@@ -26,7 +26,8 @@ import os
 import sys
 import re
 import unicodedata
-from typing import Dict, Any, List, Optional
+import uuid
+from typing import Dict, Any, List, Optional, Tuple
 
 import betway_session
 
@@ -371,6 +372,31 @@ DEFAULT_SLOWMO_MS = int(os.environ.get("BETWAY_SLOWMO_MS", "50"))
 BETWAY_PROXY_SERVER = os.environ.get("BETWAY_PROXY_SERVER", "").strip()
 BETWAY_PROXY_USERNAME = os.environ.get("BETWAY_PROXY_USERNAME", "").strip()
 BETWAY_PROXY_PASSWORD = os.environ.get("BETWAY_PROXY_PASSWORD", "").strip()
+# Iter 90 — Sticky-session support. Residential proxy providers let you
+# lock a single egress IP by appending a session token to the username.
+# Set BETWAY_PROXY_STICKY_USERNAME_TEMPLATE to e.g. "{user}-session-{sid}"
+# or "{user}-sessid-{sid}". Each _launch() generates a fresh short-lived
+# session id so every navigation in that run reuses the same IP, which
+# stops Betway from invalidating the cookie mid-flow.
+BETWAY_PROXY_STICKY_USERNAME_TEMPLATE = os.environ.get(
+    "BETWAY_PROXY_STICKY_USERNAME_TEMPLATE", ""
+).strip()
+
+
+def _build_proxy_credentials() -> Tuple[str, str]:
+    """Return (username, password) for this run — injecting a sticky
+    session id when a template is configured."""
+    if not BETWAY_PROXY_STICKY_USERNAME_TEMPLATE or not BETWAY_PROXY_USERNAME:
+        return BETWAY_PROXY_USERNAME, BETWAY_PROXY_PASSWORD
+    try:
+        sid = uuid.uuid4().hex[:8]
+        stuck = BETWAY_PROXY_STICKY_USERNAME_TEMPLATE.format(
+            user=BETWAY_PROXY_USERNAME, sid=sid
+        )
+        return stuck, BETWAY_PROXY_PASSWORD
+    except Exception as e:
+        logger.warning(f"Betway: proxy sticky template failed ({e}); using raw username")
+        return BETWAY_PROXY_USERNAME, BETWAY_PROXY_PASSWORD
 
 # --- selectors (verified against live www.betway.co.za DOM; fallbacks for
 # other regional Betway sites + the legacy .com flow) ----------------------
@@ -1396,15 +1422,17 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
             ],
         )
         if BETWAY_PROXY_SERVER:
+            proxy_user, proxy_pass = _build_proxy_credentials()
             proxy_cfg: Dict[str, Any] = {"server": BETWAY_PROXY_SERVER}
-            if BETWAY_PROXY_USERNAME:
-                proxy_cfg["username"] = BETWAY_PROXY_USERNAME
-            if BETWAY_PROXY_PASSWORD:
-                proxy_cfg["password"] = BETWAY_PROXY_PASSWORD
+            if proxy_user:
+                proxy_cfg["username"] = proxy_user
+            if proxy_pass:
+                proxy_cfg["password"] = proxy_pass
             launch_kwargs["proxy"] = proxy_cfg
+            sticky = bool(BETWAY_PROXY_STICKY_USERNAME_TEMPLATE and BETWAY_PROXY_USERNAME)
             logger.info(
                 f"Betway: routing through proxy {BETWAY_PROXY_SERVER} "
-                f"(auth={'yes' if BETWAY_PROXY_USERNAME else 'no'})"
+                f"(auth={'yes' if proxy_user else 'no'}, sticky={'yes' if sticky else 'no'})"
             )
         try:
             browser_local = await pw_local.chromium.launch(

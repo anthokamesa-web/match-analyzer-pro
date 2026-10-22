@@ -31,6 +31,7 @@ export default function AutopilotPage() {
   const [status, setStatus] = useState(null);
   const [candidates, setCandidates] = useState([]);
   const [bets, setBets] = useState([]);
+  const [pnlBuckets, setPnlBuckets] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [ticking, setTicking] = useState(false);
@@ -40,17 +41,19 @@ export default function AutopilotPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [cfg, st, cands, bts] = await Promise.all([
+      const [cfg, st, cands, bts, pnl] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
         axios.get(`${API}/autopilot/status`, { headers: auth }),
         axios.get(`${API}/autopilot/candidates?limit=15`, { headers: auth }),
         axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth }),
+        axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
       ]);
       setConfig(cfg.data);
       setDraft(cfg.data);
       setStatus(st.data);
       setCandidates(cands.data.items || []);
       setBets(bts.data.items || []);
+      setPnlBuckets(pnl.data.buckets || []);
     } catch (e) {
       toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
     } finally {
@@ -202,8 +205,20 @@ export default function AutopilotPage() {
             <FormNum label="Daily loss stop ($)" value={draft?.daily_loss_stop} onChange={v => setDraft({ ...draft, daily_loss_stop: v })} testid="cfg-loss-stop" />
             <FormNum label="Max bets / day" value={draft?.max_bets_per_day} step={1} onChange={v => setDraft({ ...draft, max_bets_per_day: v })} testid="cfg-max-bets" />
             <FormNum label="Scan interval (min)" value={draft?.scan_interval_minutes} step={1} onChange={v => setDraft({ ...draft, scan_interval_minutes: v })} testid="cfg-scan-min" />
+            <div className="flex items-center gap-3 pt-6" data-testid="cfg-live-toggle">
+              <Switch
+                checked={!!draft?.include_live_fixtures}
+                onCheckedChange={v => setDraft({ ...draft, include_live_fixtures: !!v })}
+              />
+              <Label className="text-slate-300 text-sm cursor-pointer">
+                Scan live fixtures too <span className="text-slate-500">(in-play)</span>
+              </Label>
+            </div>
           </CardContent>
         </Card>
+
+        {/* Daily P&L sparkline + hourly table */}
+        <PnlChart buckets={pnlBuckets} />
 
         {/* Candidates preview */}
         <Card className="bg-slate-900 border-slate-800">
@@ -304,3 +319,81 @@ const FormNum = ({ label, value, onChange, step = 0.5, testid }) => (
     />
   </div>
 );
+
+
+// ──────────────────────────────────────────────────────────────
+// PnlChart — SVG sparkline of cumulative P&L across 24 UTC hours
+// plus a compact hourly breakdown table underneath.
+// ──────────────────────────────────────────────────────────────
+const PnlChart = ({ buckets }) => {
+  if (!buckets || buckets.length === 0) return null;
+  const W = 1000, H = 160, PAD = 24;
+  const vals = buckets.map(b => b.cum_pnl || 0);
+  const maxAbs = Math.max(1, ...vals.map(v => Math.abs(v)));
+  const yFor = v => H - PAD - ((v + maxAbs) / (2 * maxAbs)) * (H - 2 * PAD);
+  const xFor = i => PAD + (i / (buckets.length - 1)) * (W - 2 * PAD);
+  const pts = buckets.map((b, i) => `${xFor(i).toFixed(1)},${yFor(b.cum_pnl || 0).toFixed(1)}`).join(" ");
+  const zeroY = yFor(0);
+  const finalPnl = vals[vals.length - 1] || 0;
+  const totalPnl = buckets.reduce((a, b) => a + (b.pnl || 0), 0);
+  const totalStaked = buckets.reduce((a, b) => a + (b.staked || 0), 0);
+  return (
+    <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-pnl-chart">
+      <CardHeader className="flex-row items-center justify-between">
+        <CardTitle className="text-white text-lg">
+          Daily P&amp;L <span className="text-slate-400 text-sm">(cum. by UTC hour)</span>
+        </CardTitle>
+        <div className="flex items-center gap-5 text-sm">
+          <div className="text-slate-400">Realised <span className={totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"} data-testid="pnl-chart-total">${totalPnl.toFixed(2)}</span></div>
+          <div className="text-slate-400">Staked <span className="text-amber-300">${totalStaked.toFixed(2)}</span></div>
+          <div className="text-slate-400">Final cum. <span className={finalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>${finalPnl.toFixed(2)}</span></div>
+        </div>
+      </CardHeader>
+      <CardContent>
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-40">
+          {/* zero line */}
+          <line x1={PAD} x2={W - PAD} y1={zeroY} y2={zeroY} stroke="#334155" strokeDasharray="4 4" />
+          {/* area */}
+          <polyline
+            points={`${PAD},${zeroY} ${pts} ${(W - PAD)},${zeroY}`}
+            fill={finalPnl >= 0 ? "rgba(16,185,129,0.18)" : "rgba(239,68,68,0.18)"}
+            stroke="none"
+          />
+          {/* line */}
+          <polyline points={pts} fill="none" stroke={finalPnl >= 0 ? "#10b981" : "#ef4444"} strokeWidth="2.5" />
+          {/* hour ticks */}
+          {buckets.map((b, i) => (i % 3 === 0 ? (
+            <text key={i} x={xFor(i)} y={H - 4} fill="#64748b" fontSize="10" textAnchor="middle">
+              {String(b.hour).padStart(2, "0")}h
+            </text>
+          ) : null))}
+        </svg>
+        <table className="w-full text-xs mt-3">
+          <thead className="text-slate-400">
+            <tr className="border-b border-slate-800 text-left">
+              <th className="p-1.5">Hr (UTC)</th>
+              <th>Placed</th><th>W</th><th>L</th><th>Staked</th><th>Returned</th><th>P&L</th><th>Cum.</th>
+            </tr>
+          </thead>
+          <tbody>
+            {buckets.filter(b => b.placed || b.settled_won || b.settled_lost || b.settled_void || b.staked).map(b => (
+              <tr key={b.hour} className="border-b border-slate-800/40">
+                <td className="p-1.5 text-slate-400">{String(b.hour).padStart(2, "0")}:00</td>
+                <td className="text-slate-300">{b.placed}</td>
+                <td className="text-emerald-300">{b.settled_won}</td>
+                <td className="text-rose-300">{b.settled_lost}</td>
+                <td className="text-amber-300">${b.staked}</td>
+                <td className="text-slate-300">${b.returned}</td>
+                <td className={(b.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.pnl}</td>
+                <td className={(b.cum_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.cum_pnl}</td>
+              </tr>
+            ))}
+            {!buckets.some(b => b.placed || b.staked) && (
+              <tr><td colSpan={8} className="p-4 text-center text-slate-500">No activity yet today.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
+  );
+};

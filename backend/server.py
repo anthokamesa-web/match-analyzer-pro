@@ -4923,6 +4923,7 @@ api_router.include_router(build_accuracy_router(db, API_FOOTBALL_KEY))
 from routes.auth_routes import build_auth_router
 from routes.betway_routes import build_betway_router
 from routes.auto_bet_routes import build_auto_bet_router
+from routes.auto_parlay_routes import build_auto_parlay_router
 from routes.autopilot_routes import build_autopilot_router
 from autopilot_scheduler import start_scheduler as start_autopilot_scheduler
 from routes.strategy_routes import build_strategy_router
@@ -4935,6 +4936,7 @@ from auth import build_auth_deps
 api_router.include_router(build_auth_router(db))
 api_router.include_router(build_betway_router(db))
 api_router.include_router(build_auto_bet_router(db))
+api_router.include_router(build_auto_parlay_router(db))
 api_router.include_router(build_autopilot_router(db))
 api_router.include_router(build_strategy_router(db))
 api_router.include_router(build_streams_router(db))

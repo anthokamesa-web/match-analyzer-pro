@@ -24,6 +24,44 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 90 (Feb 2026) — Phase G Parlay + Sticky Proxy + Live Autopilot + P&L Chart
+
+Four shipped at once:
+
+### Phase G — Multi-leg Parlay Engine
+- `backend/parlay_engine.py` — pure `evaluate_parlay()` per-leg + whole-slip gates:
+  min/max legs, combined-odds band, min slip confidence (product of leg probs),
+  stake cap, daily-slip loss stop, duplicate-slip guard, same-fixture leg block.
+- `backend/routes/auto_parlay_routes.py` — JWT-protected
+  `GET/POST /auto-parlay/config`, `/auto-parlay/config/enable`,
+  `/auto-parlay/preview`, `/auto-parlay/single`, `/auto-parlay/positions*`,
+  `/auto-parlay/positions/{id}/settle`. Reuses `run_betway_parlay` worker.
+- Slip storage: new `auto_parlay_slips` collection, mirrors Phase F ticket schema.
+- Tests: `tests/test_iter90_parlay_engine.py` — 24 passing.
+
+### Sticky-Session Proxy (Iter 90)
+- `BETWAY_PROXY_STICKY_USERNAME_TEMPLATE` env var (e.g. `{user}-session-{sid}`
+  or `{user}-sessid-{sid}`). On each `_launch()` injects a fresh 8-char hex
+  session id so every navigation egresses from the SAME residential IP.
+  Fixes mid-flow cookie invalidation when the proxy rotates IPs.
+- Degrades gracefully to raw username when the env var is unset.
+- Launch log now prints `sticky=yes|no`.
+
+### Live-Match Autopilot
+- `AutopilotConfig` gained `include_live_fixtures`, `live_min_minute`,
+  `live_max_minute`. When ON, `run_tick` additionally fetches
+  `now_playing.get_now_playing()` and passes live fixture IDs to
+  `rank_candidates`. Candidates in that set get `is_live=True`, bypass the
+  kickoff-ahead gate, and receive a +1.5 ranking bump.
+- Frontend AutopilotPage adds a toggle "Scan live fixtures too (in-play)".
+
+### Daily P&L Chart
+- `GET /api/autopilot/pnl-hourly` returns 24 UTC-hour buckets with
+  `placed / settled_won/lost/void / staked / returned / pnl / cum_pnl`.
+- Frontend AutopilotPage renders a cumulative-P&L SVG sparkline (green or
+  rose area fill based on sign) + a compact hourly breakdown table. KPIs:
+  realised P&L, staked, final cum.
+
 ## Iter 89 (Feb 2026) — Daily Autopilot (scheduled, Kelly-sized multi-bet)
 
 Spawns a background scheduler loop that ticks every eligible user's config
