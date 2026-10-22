@@ -24,6 +24,53 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 90c (Feb 2026) — Betway URL correctness + dynamic league discovery
+
+Three bugs stopped the autopilot from reaching real Betway matches
+(user-visible as "None of your 1 pick(s) are listed on Betway" even
+when the match IS on Betway):
+
+### Bugs fixed
+1. **Double `/sports/` prefix** — some users had
+   `betway_accounts.betway_url = "https://betway.com/g/en-ca/sports"`
+   from an older signup form. League paths all start with
+   `/sports/grp/...` so concatenation produced
+   `/g/en-ca/sports/sports/grp/...` → 404. Normalise target_url by
+   stripping trailing `/sports` in `_run()`. Also migrated existing
+   accounts via one-shot Mongo update.
+2. **Wrong slug via loose substring match** — `_league_url_path(
+   "Copa do Brasil U20")` was returning `/copa-do-brasil` (senior cup)
+   because the substring check matched the shorter key first. Fixed:
+   substring matching now returns the LONGEST matching key, so U20 /
+   Women / Reserve variants win over senior keys.
+3. **Hard-coded senior-only slugs** — added the user-verified
+   Brazilian U20 / Women / Paulista / Paraibano / Regional Cup slugs
+   to `_COUNTRY_LEAGUE_URL_MAP["brazil"]`.
+
+### New plumbing
+- `DYNAMIC_LEAGUE_URL_MAP` in-memory in `betway_automation.py` — the
+  catalog crawler publishes discovered `{league_name: path}` entries
+  on every refresh, consulted by `_league_url_path` after the hard-
+  coded map. Enables newly-listed Betway leagues to work with no
+  code change.
+- `_discover_betway_leagues` now scrolls 30× and clicks every country
+  accordion to expand lazy-loaded leagues; publishes results into
+  `DYNAMIC_LEAGUE_URL_MAP`.
+- Autopilot scheduler now reaps stale `placing` bets (>5 min)
+  whose Playwright worker died, releasing the dedup slot for retry.
+- `/api/autopilot/blacklist`, `/blacklist/clear`, `/blacklist/backfill`
+  admin endpoints. Blacklist criterion tightened: only records
+  failures with `stage=league_404` or body="Could not find requested
+  resource". Transient `no_selections` no longer blacklists (was a
+  false-positive after proxy session drops).
+
+### Validation
+- `_league_url_path` unit checks: U20 → `/copa-do-brasil-u20`,
+  senior → `/copa-do-brasil`, Serie A disambiguated by country, etc.
+- Live Playwright run confirms Botafogo U20 vs Palmeiras U20 now
+  resolves to the correct URL and loads the real match page (no
+  more 404).
+
 ## Iter 90 (Feb 2026) — Phase G Parlay + Sticky Proxy + Live Autopilot + P&L Chart
 
 Four shipped at once:

@@ -286,6 +286,17 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
         "copa brasil":    "/sports/grp/soccer/brazil/copa-do-brasil",
         "brasileiro":     "/sports/grp/soccer/brazil/brasileiro-serie-a",
         "brasileirao":    "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        # Iter 90c — Brazilian youth / women / state cups actually
+        # listed on Betway Canada (user-verified Oct 2026). Slugs
+        # discovered via /sports/cat/soccer/all → Brazil expand.
+        "copa do brasil u20":   "/sports/grp/soccer/brazil/copa-do-brasil-u20",
+        "copa brasil u20":      "/sports/grp/soccer/brazil/copa-do-brasil-u20",
+        "copa do brasil women": "/sports/grp/soccer/brazil/copa-do-brasil-women",
+        "copa brasil women":    "/sports/grp/soccer/brazil/copa-do-brasil-women",
+        "paraibano 2":          "/sports/grp/soccer/brazil/paraibano-2",
+        "paulista u20":         "/sports/grp/soccer/brazil/paulista-u20",
+        "regional cup u20":     "/sports/grp/soccer/brazil/regional-cup-u20",
+        "u20 matches":          "/sports/grp/soccer/brazil/u20-matches",
     },
     "italy": {
         "serie a":  "/sports/grp/soccer/italy/serie-a",
@@ -319,6 +330,27 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
 }
 
 
+# Iter 90c — In-memory dynamic league URL map populated by the Betway
+# catalog crawler (`betway_availability._discover_betway_leagues`).
+# When `_league_url_path` can't find a hard-coded hit, it consults
+# this map so newly-discovered Betway leagues (e.g. "Copa do Brasil
+# U20", "Paulista U20") work immediately without hardcoding each one.
+# Keys are normalised league names (via `_normalize_team`).
+DYNAMIC_LEAGUE_URL_MAP: Dict[str, str] = {}
+
+
+def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
+    """Merge a batch of discovered {normalised_name: path} entries into
+    the dynamic lookup. New values overwrite stale ones (Betway slugs
+    can change). Called by the Betway catalog sync task."""
+    global DYNAMIC_LEAGUE_URL_MAP
+    if not mapping:
+        return
+    for k, v in mapping.items():
+        if k and v:
+            DYNAMIC_LEAGUE_URL_MAP[k] = v
+
+
 def _league_url_path(
     league_name: Optional[str],
     country: Optional[str] = None,
@@ -329,12 +361,31 @@ def _league_url_path(
     across countries ("Serie A" in Brazil vs Italy — otherwise we would
     send Brazilian fixtures to the Italian URL).  Returns None when the
     league isn't in our whitelist — the bot then falls back to the
-    calendar/all-matches path."""
+    calendar/all-matches path.
+
+    Iter 90c — substring matching now prefers the LONGEST matching key
+    so "Copa do Brasil U20" picks the `-u20` slug over the senior
+    `-copa-do-brasil` slug.
+    """
     if not league_name:
         return None
     norm = _normalize_team(league_name)
     if not norm:
         return None
+
+    def _best_substring_match(mp: Dict[str, str], query: str) -> Optional[str]:
+        """Return the path whose key is the LONGEST match (either
+        contains or is contained in) the query. Prevents 'copa do
+        brasil u20' from accidentally matching 'copa do brasil'."""
+        best_key = None
+        best_len = 0
+        for key, _ in mp.items():
+            if key in query or query in key:
+                if len(key) > best_len:
+                    best_key = key
+                    best_len = len(key)
+        return mp[best_key] if best_key else None
+
     # Country-scoped exact hit takes precedence.
     if country:
         country_norm = _normalize_team(country)
@@ -342,18 +393,31 @@ def _league_url_path(
         if country_map:
             if norm in country_map:
                 return country_map[norm]
-            # Substring within the country's own map ("Italian Serie A"
-            # → "serie a").
-            for key, path in country_map.items():
-                if key in norm or norm in key:
-                    return path
+            m = _best_substring_match(country_map, norm)
+            if m:
+                return m
     # Global exact hit
     if norm in _LEAGUE_URL_MAP:
         return _LEAGUE_URL_MAP[norm]
-    # Global substring hit
-    for key, path in _LEAGUE_URL_MAP.items():
-        if key in norm or norm in key:
-            return path
+    # Dynamic exact hit — catches freshly discovered leagues.
+    if norm in DYNAMIC_LEAGUE_URL_MAP:
+        return DYNAMIC_LEAGUE_URL_MAP[norm]
+    # Country-scoped substring (longest-match) when no country was given.
+    # Prefer country maps that contain BOTH words from the query (so a
+    # "u20" league doesn't match the senior one).
+    if not country:
+        for country_map in _COUNTRY_LEAGUE_URL_MAP.values():
+            m = _best_substring_match(country_map, norm)
+            if m:
+                return m
+    # Global substring (longest-match).
+    m = _best_substring_match(_LEAGUE_URL_MAP, norm)
+    if m:
+        return m
+    # Dynamic substring — last resort.
+    m = _best_substring_match(DYNAMIC_LEAGUE_URL_MAP, norm)
+    if m:
+        return m
     return None
 
 DEFAULT_HEADLESS = os.environ.get("BETWAY_HEADLESS", "true").lower() != "false"
@@ -1971,6 +2035,13 @@ async def _run(
     }
 
     target_url = (betway_url or BETWAY_URL).rstrip("/")
+    # Iter 90c — Normalise: all league/calendar paths now live under
+    # /sports/... (e.g. /sports/grp/soccer/...). If a user previously
+    # saved `betway_url=https://betway.com/g/en-ca/sports` we would
+    # produce double-/sports/ URLs → 404. Strip the trailing /sports
+    # here so `target_url` is always the TLD base.
+    if target_url.endswith("/sports"):
+        target_url = target_url[: -len("/sports")]
     pw = browser = page = None
     try:
         # Iter 230 — load any previously-captured authenticated state for
@@ -2363,22 +2434,47 @@ async def _run(
                         logger.info(
                             f"Betway: trying league hub directly: {league_full_url}"
                         )
-                        await page.goto(
+                        resp = await page.goto(
                             league_full_url,
                             wait_until="domcontentloaded",
                             timeout=25000,
                         )
                         await asyncio.sleep(1.8)
                         await _scrub_overlays(page)
-                        # League pages are usually short — one scroll pass
-                        # is enough to reveal every card.
-                        for _ in range(5):
-                            try:
-                                await page.evaluate("window.scrollBy(0, 1500)")
-                            except Exception:
-                                pass
-                            await asyncio.sleep(0.3)
-                        league_first_hit = True
+                        # Iter 90b — Betway Canada returns 404 for leagues
+                        # it doesn't carry (e.g. /brazil/copa-do-brasil).
+                        # If the response is 404 or the body shows the
+                        # "Not Found" marker, DO NOT mark the hub as
+                        # usable — fall through to the search / calendar
+                        # fallback below.
+                        status = resp.status if resp else 0
+                        body_404 = False
+                        try:
+                            txt = await page.evaluate(
+                                "document.body ? document.body.innerText.slice(0,300) : ''"
+                            )
+                            body_404 = ("Not Found" in txt and "Could not find" in txt)
+                        except Exception:
+                            body_404 = False
+                        if status in (404, 410) or body_404:
+                            logger.info(
+                                f"Betway: league hub 404 for {league_full_url} "
+                                f"(status={status}, body_404={body_404}) — falling back to search"
+                            )
+                            league_first_hit = False
+                            # Iter 90b — surface hard 404 to the caller
+                            # so the auto-learn blacklist records it.
+                            result["league_404_hit"] = True
+                        else:
+                            # League pages are usually short — one scroll pass
+                            # is enough to reveal every card.
+                            for _ in range(5):
+                                try:
+                                    await page.evaluate("window.scrollBy(0, 1500)")
+                                except Exception:
+                                    pass
+                                await asyncio.sleep(0.3)
+                            league_first_hit = True
                     except Exception as e:
                         logger.warning(f"league hub nav failed for {league_full_url}: {e}")
                         league_first_hit = False
@@ -3011,7 +3107,14 @@ async def _run(
             result["skipped_selections"] = skipped
 
         if added == 0:
-            result["stage"] = "no_selections"
+            # Iter 90b — if we hit a hard 404 on the league URL earlier,
+            # promote the stage so the auto-learn blacklist records this
+            # league as having no Betway coverage (rather than treating
+            # it as a transient card-finder miss).
+            if result.get("league_404_hit"):
+                result["stage"] = "league_404"
+            else:
+                result["stage"] = "no_selections"
             if skipped:
                 names = ", ".join(
                     f"{s.get('home_team')} vs {s.get('away_team')}"
@@ -3252,6 +3355,13 @@ async def run_betway_diagnostic(
     h = DEFAULT_HEADLESS if headless is None else headless
     s = DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms
     target_url = (betway_url or BETWAY_URL).rstrip("/")
+    # Iter 90c — Normalise: all league/calendar paths now live under
+    # /sports/... (e.g. /sports/grp/soccer/...). If a user previously
+    # saved `betway_url=https://betway.com/g/en-ca/sports` we would
+    # produce double-/sports/ URLs → 404. Strip the trailing /sports
+    # here so `target_url` is always the TLD base.
+    if target_url.endswith("/sports"):
+        target_url = target_url[: -len("/sports")]
 
     pw = browser = page = None
     try:

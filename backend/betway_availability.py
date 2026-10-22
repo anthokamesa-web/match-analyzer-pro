@@ -395,16 +395,56 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     ]
     for hub in hubs:
         try:
-            await page.goto(hub, wait_until="domcontentloaded", timeout=20000)
-            await asyncio.sleep(1.2)
+            await page.goto(hub, wait_until="domcontentloaded", timeout=25000)
+            await asyncio.sleep(1.5)
             await _scrub_overlays(page)
-            # Aggressively scroll — sidebar/list lazy-loads
-            for _ in range(8):
+            # Iter 90c — Aggressive lazy-load: Betway hides most leagues
+            # behind country accordions. Scroll 30x then click every
+            # country row so its leagues render.
+            for _ in range(30):
+                try:
+                    await page.evaluate("window.scrollBy(0, 1200)")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.2)
+            # Scroll back to top so expand actions have room
+            try:
+                await page.evaluate("window.scrollTo(0, 0)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+            # Expand every country row.  Country rows on Betway's "all" tab
+            # are leaf buttons/divs whose textContent is just a country
+            # name — short, no numbers.  We click every top-level
+            # expandable row we can find.
+            try:
+                await page.evaluate(
+                    """() => {
+                        var all = Array.from(document.querySelectorAll(
+                            'button, [role="button"], [aria-expanded]'
+                        ));
+                        var clicked = 0;
+                        for (var i = 0; i < all.length; i++) {
+                            var el = all[i];
+                            var t = (el.textContent || '').trim();
+                            if (t && t.length > 1 && t.length < 40 && !/\\d/.test(t)) {
+                                try { el.click(); clicked++; } catch (e) {}
+                            }
+                            if (clicked > 150) break;
+                        }
+                        return clicked;
+                    }"""
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(2)
+            # Re-scroll to let newly expanded leagues render.
+            for _ in range(10):
                 try:
                     await page.evaluate("window.scrollBy(0, 1500)")
                 except Exception:
                     pass
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.2)
             try:
                 links = await page.evaluate(
                     """() => {
@@ -413,18 +453,15 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
                             "a[href*='/grp/soccer/']"
                         )) {
                             const h = a.getAttribute('href') || '';
-                            // Path looks like /g/en-ca/sports/grp/soccer/{country}/{league}
                             const m = h.match(
                                 /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
                             );
                             if (!m) continue;
                             const path = `/sports/grp/soccer/${m[1]}/${m[2]}`;
-                            // Anchor text is usually the league name
                             const txt = (a.innerText || '').trim();
                             if (txt && txt.length > 1 && txt.length < 80) {
                                 out[txt] = path;
                             } else {
-                                // Fallback: derive a name from the slug
                                 const slug = m[2].replace(/-/g, ' ');
                                 out[slug] = path;
                             }
@@ -443,6 +480,14 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
             continue
     if discovered:
         logger.info(f"discovered {len(discovered)} Betway league paths")
+        # Iter 90c — publish into the automation's dynamic map so
+        # subsequent bet placements can resolve newly-listed leagues
+        # (Copa do Brasil U20, Paulista U20, …) without a code change.
+        try:
+            from betway_automation import set_dynamic_league_map
+            set_dynamic_league_map(discovered)
+        except Exception as pub_err:
+            logger.warning(f"could not publish discovered leagues: {pub_err}")
     return discovered
 
 

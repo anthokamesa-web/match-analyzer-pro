@@ -190,6 +190,22 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
             logger.warning(f"[autopilot] live fetch failed: {live_err}")
 
     ranked = rank_candidates(payload, cfg, live_fixture_ids=live_ids)
+
+    # Iter 90b — Drop candidates whose league is auto-blacklisted
+    # (consistently returning "no_selections" from Betway Canada).
+    try:
+        from betway_league_blacklist import all_blacklisted_leagues
+        bl = await all_blacklisted_leagues(db)
+        if bl:
+            before = len(ranked)
+            ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
+            if before != len(ranked):
+                logger.info(
+                    f"[autopilot] filtered {before - len(ranked)} candidate(s) from "
+                    f"{len(bl)} blacklisted league(s)"
+                )
+    except Exception as bl_err:
+        logger.warning(f"[autopilot] blacklist filter failed: {bl_err}")
     used = await _existing_dedup_keys(db, user_id, today)
     cand = select_next(ranked, used)
     if cand is None:
@@ -360,6 +376,14 @@ def build_autopilot_router(db) -> APIRouter:
         schedule = await get_day_schedule(db, today, engine="standard")
         payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
         ranked = rank_candidates(payload, cfg)
+        # Iter 90b — filter blacklisted leagues from preview too
+        try:
+            from betway_league_blacklist import all_blacklisted_leagues
+            bl = await all_blacklisted_leagues(db)
+            if bl:
+                ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
+        except Exception:
+            pass
         used = await _existing_dedup_keys(db, user["id"], today)
         items = []
         for c in ranked[:limit]:
@@ -398,6 +422,67 @@ def build_autopilot_router(db) -> APIRouter:
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
         return await run_tick(db, user["id"], trigger="manual")
+
+    @router.get("/blacklist")
+    async def get_blacklist(limit: int = 100, user=Depends(get_current_user)):
+        """List currently-tracked Betway league failures (plus which are
+        active-blacklisted). Lets the user see which leagues the autopilot
+        is auto-skipping."""
+        from betway_league_blacklist import list_blacklist_entries, _iso_now as _bl_now
+        now = _bl_now()
+        items = await list_blacklist_entries(db, limit=limit)
+        active = [i for i in items if (i.get("blacklisted_until") or "") > now]
+        return {
+            "count": len(items),
+            "active_count": len(active),
+            "items": items,
+        }
+
+    @router.post("/blacklist/clear")
+    async def clear_blacklist(payload: Dict[str, Any] = Body(default={}),
+                              user=Depends(get_current_user)):
+        """Clear a specific league (payload={'league_name': 'X'}) or ALL
+        when league_name is omitted. Useful when Betway finally lists a
+        previously-missing league."""
+        league = (payload or {}).get("league_name")
+        if league:
+            res = await db.betway_league_blacklist.update_one(
+                {"league_name": (league or "").strip().lower()},
+                {"$set": {"fail_count": 0, "blacklisted_until": None}},
+            )
+            return {"cleared": 1 if res.modified_count else 0, "league_name": league}
+        res = await db.betway_league_blacklist.update_many(
+            {}, {"$set": {"fail_count": 0, "blacklisted_until": None}}
+        )
+        return {"cleared": res.modified_count}
+
+    @router.post("/blacklist/backfill")
+    async def backfill_blacklist(user=Depends(get_current_user)):
+        """One-shot: walk the last 24h of FAILED auto-bet tickets with
+        no_selections stage (ALL users — Betway coverage is global) and
+        populate the blacklist. Lets the fix take effect immediately."""
+        from betway_league_blacklist import record_failure
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        cutoff = (_dt.now(_tz.utc) - _td(hours=24)).isoformat()
+        q = {
+            "state": "failed",
+            "created_at": {"$gte": cutoff},
+            "$or": [
+                {"stage": "no_selections"},
+                {"message": {"$regex": "not listed on betway", "$options": "i"}},
+            ],
+        }
+        failures_by_league: Dict[str, int] = {}
+        cursor = db.auto_bet_tickets.find(q, {"_id": 0, "request": 1, "stage": 1})
+        async for b in cursor:
+            lg = (b.get("request") or {}).get("league") or ""
+            if not lg:
+                continue
+            failures_by_league[lg] = failures_by_league.get(lg, 0) + 1
+            await record_failure(db, lg, b.get("stage") or "no_selections",
+                                 home_team=(b.get("request") or {}).get("home_team"),
+                                 away_team=(b.get("request") or {}).get("away_team"))
+        return {"processed": len(failures_by_league), "by_league": failures_by_league}
 
     @router.get("/pnl-hourly")
     async def pnl_hourly(user=Depends(get_current_user)):

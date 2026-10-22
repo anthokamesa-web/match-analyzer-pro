@@ -494,6 +494,40 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
 
         await db.auto_bet_tickets.update_one({"id": bet_id}, {"$set": doc})
 
+        # Iter 90b — Auto-learn Betway coverage: record success / failure
+        # per league so the autopilot can skip leagues that keep failing
+        # with proven coverage markers. Only HARD evidence counts:
+        #   • stage == "league_404" — the league URL itself returns 404
+        #   • message contains "Not Found" + "Could not find requested
+        #     resource" — Betway's actual error page
+        # Soft "no_selections" alone is NOT enough — that can happen when
+        # the match card finder misses a card that IS on the page
+        # (transient UI issue). Fire-and-forget — never raise out of the
+        # worker.
+        try:
+            from betway_league_blacklist import record_failure, record_success
+            req = doc.get("request") or {}
+            league_name = req.get("league") or ""
+            stage = result.get("stage") or ""
+            msg_lc = (result.get("message") or "").lower()
+            if league_name:
+                if success:
+                    await record_success(db, league_name)
+                else:
+                    hard_404_stages = {"league_404", "league_not_found"}
+                    hard_404_markers = (
+                        "could not find requested resource" in msg_lc
+                        or "league page returned 404" in msg_lc
+                    )
+                    if stage in hard_404_stages or hard_404_markers:
+                        await record_failure(
+                            db, league_name, stage,
+                            home_team=req.get("home_team"),
+                            away_team=req.get("away_team"),
+                        )
+        except Exception as blk:
+            logger.warning(f"auto-bet worker: blacklist bookkeeping failed: {blk}")
+
     except Exception as e:  # pragma: no cover
         logger.exception(f"auto-bet worker unexpected failure: {e}")
 
