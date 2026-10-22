@@ -1,3 +1,56 @@
+## 2026-10-22 — Betway stake-fill fixed · First real $1 CAD bet placed
+
+**Context**: Live validation of the Playwright automation had been stuck in
+previous session (`invalid_credentials`, `no_selections`). Both schedulers
+(Autopilot + Auto-Bet) kept OFF during this session.
+
+**Root cause (stake stage)** — Betway's Nov 2026 Quick Bet rail replaced the
+old `[data-testid='wager-field']` contenteditable with a styled DIV
+(`role="textbox"` aria="wager"`, `.input__StyledControlledInputText`) backed
+by a React controlled-input. Two problems:
+1. A **backdrop-blur modal** (`z-[var(--zindex-backdrop-betslip)]`) covers
+   the slip while the Quick Bet is open, intercepting every Playwright
+   click on the wager-field and Place Bet button.
+2. Programmatic `.focus()` / synthetic KeyboardEvent dispatch / React fiber
+   `onKeyDown()` invocation all **failed** to update the field — Betway's
+   onKeyDown handler is bound server-side only to real browser keystrokes
+   with `isTrusted=true` on the FOCUSED element.
+
+**Fix in `backend/betway_automation.py`**:
+- `_scrub_overlays()` now also strips `[class*="backdrop-blur"]`,
+  `[class*="BetslipBackdrop"]`, `[class*="QuickBetBackdrop"]` — the Nov
+  2026 Quick Bet modal backdrop that intercepts clicks.
+- `_fill_stake()` primary path now: scrub overlays → `page.locator(wager-field).click(force=True)` → `page.keyboard.press(digit)` per
+  character (real browser keystrokes, isTrusted=true). This matches how the
+  real user types a stake.
+- `_wager_text()` generalized to also read from `role=textbox[aria=wager]`
+  and `[data-testid='wager-amount-textbox']` so verification works on both
+  old and new slip DOM.
+- Kept React fiber + synthetic KeyboardEvent paths as fallback (useful if
+  Betway ever re-adds a true contenteditable).
+
+**Live validation**:
+- Match: **Bournemouth vs AC Milan** (UEFA Europa League, kickoff 2026-10-22 19:00 UTC)
+- Market: Win/Draw/Win
+- Pick: **Bournemouth @ -130**
+- Stake: **$1.00 CAD**
+- Returns if won: $1.77
+- Result: ✅ "Bet successfully placed" (screenshot: `/app/test_reports/BET_PLACED_PROOF_2026-10-22.png`)
+- Account balance shown: $20.00 CAD
+
+**Files**:
+- `backend/betway_automation.py` (overlay scrub + stake fill)
+- `backend/tests/live_single_bet_test.py` (new — reusable live single-bet harness)
+- `backend/tests/probe_wager_fiber.py`, `probe_wager_fiber2.py`, `probe_wager_fiber3.py` (new — React fiber probes used to RCA)
+- `/app/test_reports/BET_PLACED_PROOF_2026-10-22.png` (confirmation screenshot)
+- `/app/test_reports/live_single_bet_v7.log` (full placement trace)
+
+**Autopilot + Auto-Bet schedulers remain OFF** pending user confirmation to
+re-enable.
+
+---
+
+
 ## Iter 88 (Feb 2026) — Autonomous Betting System · Phase F (single-bet live)
 
 - **`backend/auto_bet_engine.py`** (NEW) — pure risk engine + state machine.

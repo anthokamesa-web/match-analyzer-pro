@@ -542,4 +542,92 @@ def build_autopilot_router(db) -> APIRouter:
             bk["returned"] = round(bk["returned"], 2)
         return {"date": today, "buckets": buckets}
 
+    # ─────────────────────────────────────────────────────────────
+    # Balance widget — live Betway account balance for the dashboard
+    # ─────────────────────────────────────────────────────────────
+    @router.get("/balance")
+    async def get_balance(user=Depends(get_current_user)):
+        """Return the latest cached Betway account balance.
+
+        The balance is captured automatically after every successful
+        auto-bet placement (via the Playwright worker) and stored in
+        `betway_balance`. Use the companion POST endpoint to force a
+        fresh read.
+        """
+        user_id = user["id"] if isinstance(user, dict) else user.id
+        doc = await db.betway_balance.find_one({"user_id": user_id}, {"_id": 0})
+        if not doc:
+            return {
+                "balance": None,
+                "currency": None,
+                "raw": None,
+                "updated_at": None,
+                "source": None,
+                "message": "No balance captured yet — place one auto-bet to seed, or hit POST /refresh.",
+            }
+        return doc
+
+    @router.post("/balance/refresh")
+    async def refresh_balance(user=Depends(get_current_user)):
+        """Fire a lightweight Playwright run that logs in and scrapes
+        the Betway header balance. Writes to `betway_balance`.
+
+        Blocking (up to ~45s). Prefer the GET endpoint for the UI
+        poll loop.
+        """
+        user_id = user["id"] if isinstance(user, dict) else user.id
+        account = await db.betway_accounts.find_one({"user_id": user_id})
+        if not account:
+            raise HTTPException(status_code=400, detail="No Betway account linked")
+        try:
+            from routes.auto_bet_routes import decrypt_pair
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"decrypt helper missing: {e}")
+        try:
+            username, password = decrypt_pair(
+                account["enc_username"], account["enc_password"]
+            )
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Credential decrypt failed: {e}")
+
+        from betway_automation import run_betway_balance_check
+
+        try:
+            result = await asyncio.wait_for(
+                run_betway_balance_check(
+                    username=username,
+                    password=password,
+                    betway_url=account.get("betway_url"),
+                ),
+                timeout=60,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Balance check timed out")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Balance check crashed: {e}")
+
+        if not result.get("success"):
+            return {
+                "balance": None,
+                "currency": None,
+                "updated_at": _iso_now(),
+                "source": "refresh",
+                "message": result.get("message") or "Balance read failed",
+            }
+
+        doc = {
+            "user_id": user_id,
+            "balance": result["balance"],
+            "currency": result["currency"],
+            "raw": result.get("raw"),
+            "updated_at": _iso_now(),
+            "source": "refresh",
+            "message": result.get("message") or "ok",
+        }
+        await db.betway_balance.update_one(
+            {"user_id": user_id}, {"$set": doc}, upsert=True
+        )
+        doc.pop("_id", None)
+        return doc
+
     return router

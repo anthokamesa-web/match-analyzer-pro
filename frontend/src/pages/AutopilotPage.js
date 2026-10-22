@@ -32,6 +32,8 @@ export default function AutopilotPage() {
   const [candidates, setCandidates] = useState([]);
   const [bets, setBets] = useState([]);
   const [pnlBuckets, setPnlBuckets] = useState([]);
+  const [balance, setBalance] = useState(null);
+  const [refreshingBalance, setRefreshingBalance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [ticking, setTicking] = useState(false);
@@ -41,12 +43,13 @@ export default function AutopilotPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [cfg, st, cands, bts, pnl] = await Promise.all([
+      const [cfg, st, cands, bts, pnl, bal] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
         axios.get(`${API}/autopilot/status`, { headers: auth }),
         axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth }),
         axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth }),
         axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
+        axios.get(`${API}/autopilot/balance`, { headers: auth }).catch(() => ({ data: null })),
       ]);
       setConfig(cfg.data);
       setDraft(cfg.data);
@@ -54,6 +57,7 @@ export default function AutopilotPage() {
       setCandidates(cands.data.items || []);
       setBets(bts.data.items || []);
       setPnlBuckets(pnl.data.buckets || []);
+      setBalance(bal.data);
     } catch (e) {
       toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
     } finally {
@@ -62,6 +66,35 @@ export default function AutopilotPage() {
   }, [token]);
 
   useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t); }, [load]);
+
+  // Faster balance-only poll — surfaces header movement the instant a
+  // bet settles without pulling the whole dashboard again.
+  useEffect(() => {
+    const t = setInterval(async () => {
+      try {
+        const { data } = await axios.get(`${API}/autopilot/balance`, { headers: auth });
+        setBalance(data);
+      } catch { /* best-effort */ }
+    }, 15000);
+    return () => clearInterval(t);
+  }, [token]);
+
+  const refreshBalance = async () => {
+    setRefreshingBalance(true);
+    try {
+      const { data } = await axios.post(`${API}/autopilot/balance/refresh`, {}, { headers: auth });
+      setBalance(data);
+      if (data?.balance != null) {
+        toast.success(`Balance: ${data.currency} ${data.balance.toFixed(2)}`);
+      } else {
+        toast.info(data?.message || "Balance refresh returned no value");
+      }
+    } catch (e) {
+      toast.error("Balance refresh failed: " + (e?.response?.data?.detail || e.message));
+    } finally {
+      setRefreshingBalance(false);
+    }
+  };
 
   const toggleEnabled = async (checked) => {
     try {
@@ -148,6 +181,41 @@ export default function AutopilotPage() {
             </CardContent>
           </Card>
         ) : null}
+
+        {/* Live Betway Balance Widget */}
+        <Card className="bg-gradient-to-br from-emerald-950/50 to-slate-900 border-emerald-500/30" data-testid="betway-balance-widget">
+          <CardContent className="p-5 flex items-center justify-between">
+            <div>
+              <div className="text-emerald-300 text-xs uppercase tracking-wider font-semibold">Live Betway Balance</div>
+              <div className="flex items-baseline gap-2 mt-1">
+                <span className="text-white text-4xl font-bold tabular-nums" data-testid="betway-balance-value">
+                  {balance?.balance != null ? `${balance.currency || "$"} ${Number(balance.balance).toFixed(2)}` : "— —"}
+                </span>
+                {balance?.updated_at ? (
+                  <span className="text-slate-400 text-xs" data-testid="betway-balance-updated">
+                    · {new Date(balance.updated_at).toLocaleTimeString()}
+                  </span>
+                ) : null}
+              </div>
+              <div className="text-slate-400 text-xs mt-1">
+                {balance?.source === "auto_bet_placement"
+                  ? "Captured right after your last auto-bet"
+                  : balance?.source === "refresh"
+                  ? "Live-scraped from Betway header"
+                  : balance?.message || "Place a bet to seed, or refresh now"}
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={refreshBalance}
+              disabled={refreshingBalance}
+              data-testid="betway-balance-refresh-btn"
+            >
+              {refreshingBalance ? "Reading…" : "Refresh"}
+            </Button>
+          </CardContent>
+        </Card>
 
         {/* Live summary */}
         <div className="grid grid-cols-2 md:grid-cols-5 gap-4">

@@ -486,6 +486,12 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
         doc["screenshot_b64"] = result.get("screenshot_b64") or ""
         doc["stage"] = result.get("stage")
         doc["message"] = result.get("message", "")
+        if result.get("skipped_selections"):
+            doc["skipped_selections"] = result["skipped_selections"]
+            doc["skip_reason"] = result.get("skip_reason")
+            logger.warning(
+                f"auto-bet {bet_id}: skipped {result['skipped_selections']}"
+            )
         if success:
             doc["placed_at"] = _iso_now()
             _transition(doc, AutoBetState.PLACED, note=f"betway stage={result.get('stage')}")
@@ -493,6 +499,27 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
             _transition(doc, AutoBetState.FAILED, note=f"betway stage={result.get('stage')}")
 
         await db.auto_bet_tickets.update_one({"id": bet_id}, {"$set": doc})
+
+        # Iter 251 — Capture live Betway balance after each placement so
+        # the Autopilot balance widget updates in real time.
+        try:
+            acct_bal = result.get("account_balance")
+            if acct_bal and isinstance(acct_bal, dict) and acct_bal.get("balance") is not None:
+                await db.betway_balance.update_one(
+                    {"user_id": user_id},
+                    {"$set": {
+                        "user_id": user_id,
+                        "balance": acct_bal["balance"],
+                        "currency": acct_bal.get("currency") or "CAD",
+                        "raw": acct_bal.get("raw"),
+                        "updated_at": _iso_now(),
+                        "source": "auto_bet_placement",
+                        "last_bet_id": bet_id,
+                    }},
+                    upsert=True,
+                )
+        except Exception as bal_err:
+            logger.warning(f"auto-bet worker: balance capture failed: {bal_err}")
 
         # Iter 90b — Auto-learn Betway coverage: record success / failure
         # per league so the autopilot can skip leagues that keep failing
