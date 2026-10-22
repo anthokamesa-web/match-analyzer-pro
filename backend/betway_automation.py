@@ -1814,20 +1814,57 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     Betway already logged in — bypassing Betway's per-day fresh-login
     rate limit.  When None (default), a fresh anonymous context is
     created (legacy behaviour, preserved for every other caller).
+
+    `BROWSER_WS_ENDPOINT` env var (optional) — when set, connect to the
+    remote Chromium instance at that WS endpoint via Playwright's
+    `chromium.connect_over_cdp(...)` instead of launching a local
+    Chromium process.  A fresh context (with the same proxy /
+    storage_state / fingerprint settings as the local path) is then
+    created on the remote browser.  The lazy-install of Playwright
+    binaries is skipped entirely because the remote host supplies them.
     """
     from playwright.async_api import async_playwright
+
+    remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
 
     # Self-heal binaries before launching — pod recycles can wipe them.
     # First attempt is cheap (returns immediately if any chromium-* dir
     # exists); the post-launch retry below also runs the install if we
     # crash on the specific "Executable doesn't exist" message.
-    try:
-        _ensure_playwright_browsers()
-    except Exception as heal_err:
-        logger.warning(f"pre-launch heal failed: {heal_err}")
+    # Skip this entirely when running against a remote browser — the
+    # remote host owns Chromium.
+    if not remote_ws:
+        try:
+            _ensure_playwright_browsers()
+        except Exception as heal_err:
+            logger.warning(f"pre-launch heal failed: {heal_err}")
+
+    # Build the proxy config once; applies to both local launch and
+    # remote connect_over_cdp (passed as a context kwarg in the
+    # remote case because the remote browser is already running).
+    proxy_cfg: Optional[Dict[str, Any]] = None
+    if BETWAY_PROXY_SERVER:
+        proxy_user, proxy_pass = _build_proxy_credentials()
+        proxy_cfg = {"server": BETWAY_PROXY_SERVER}
+        if proxy_user:
+            proxy_cfg["username"] = proxy_user
+        if proxy_pass:
+            proxy_cfg["password"] = proxy_pass
+        sticky = bool(BETWAY_PROXY_STICKY_USERNAME_TEMPLATE and BETWAY_PROXY_USERNAME)
+        logger.info(
+            f"Betway: routing through proxy {BETWAY_PROXY_SERVER} "
+            f"(auth={'yes' if proxy_user else 'no'}, sticky={'yes' if sticky else 'no'})"
+        )
 
     async def _do_launch():
         pw_local = await async_playwright().start()
+        if remote_ws:
+            logger.info(
+                f"Betway: connecting to remote browser via "
+                f"CDP ({remote_ws.split('?')[0]})"
+            )
+            browser_local = await pw_local.chromium.connect_over_cdp(remote_ws)
+            return pw_local, browser_local
         launch_kwargs = dict(
             headless=headless,
             slow_mo=slowmo_ms,
@@ -1837,19 +1874,8 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
                 "--no-sandbox",
             ],
         )
-        if BETWAY_PROXY_SERVER:
-            proxy_user, proxy_pass = _build_proxy_credentials()
-            proxy_cfg: Dict[str, Any] = {"server": BETWAY_PROXY_SERVER}
-            if proxy_user:
-                proxy_cfg["username"] = proxy_user
-            if proxy_pass:
-                proxy_cfg["password"] = proxy_pass
+        if proxy_cfg is not None:
             launch_kwargs["proxy"] = proxy_cfg
-            sticky = bool(BETWAY_PROXY_STICKY_USERNAME_TEMPLATE and BETWAY_PROXY_USERNAME)
-            logger.info(
-                f"Betway: routing through proxy {BETWAY_PROXY_SERVER} "
-                f"(auth={'yes' if proxy_user else 'no'}, sticky={'yes' if sticky else 'no'})"
-            )
         try:
             browser_local = await pw_local.chromium.launch(
                 channel="chromium", **launch_kwargs
@@ -1865,7 +1891,10 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
         # When Playwright's browser-fetcher version doesn't match
         # what's on disk, the launch fails with this specific error.
         # Force-install the EXACT version Playwright wants and retry.
-        if "executable doesn't exist" in msg or "executable not found" in msg:
+        # Only meaningful for local launches — on remote, re-raise.
+        if not remote_ws and (
+            "executable doesn't exist" in msg or "executable not found" in msg
+        ):
             logger.warning(
                 f"chromium binary missing — forcing reinstall and retrying: {e}"
             )
@@ -1915,6 +1944,13 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     # rate-limited fresh-login round-trip.
     if storage_state is not None:
         ctx_kwargs["storage_state"] = storage_state
+    # When running against a remote CDP browser (BROWSER_WS_ENDPOINT),
+    # the proxy must be applied at the context level — launch-time
+    # proxy args don't reach an already-running browser.  For local
+    # launches this is unnecessary (proxy was set in launch_kwargs
+    # above) and we skip it to preserve the existing behaviour.
+    if remote_ws and proxy_cfg is not None:
+        ctx_kwargs["proxy"] = proxy_cfg
     ctx = await browser.new_context(**ctx_kwargs)
     # Iter 209g — comprehensive bot-fingerprint shim.  Betway's risk
     # engine fingerprints navigator.webdriver, plugins, languages,
@@ -3956,16 +3992,26 @@ async def run_betway_balance_check(
     browser = None
     try:
         pw = await async_playwright().start()
-        launch_kwargs: Dict[str, Any] = {"headless": h, "slow_mo": s}
+        remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
+        proxy_cfg: Optional[Dict[str, Any]] = None
         if BETWAY_PROXY_SERVER:
             proxy_user, proxy_pass = _build_proxy_credentials()
-            proxy_cfg: Dict[str, Any] = {"server": BETWAY_PROXY_SERVER}
+            proxy_cfg = {"server": BETWAY_PROXY_SERVER}
             if proxy_user:
                 proxy_cfg["username"] = proxy_user
             if proxy_pass:
                 proxy_cfg["password"] = proxy_pass
-            launch_kwargs["proxy"] = proxy_cfg
-        browser = await pw.chromium.launch(**launch_kwargs)
+        if remote_ws:
+            logger.info(
+                f"Betway balance-check: connecting to remote browser via "
+                f"CDP ({remote_ws.split('?')[0]})"
+            )
+            browser = await pw.chromium.connect_over_cdp(remote_ws)
+        else:
+            launch_kwargs: Dict[str, Any] = {"headless": h, "slow_mo": s}
+            if proxy_cfg is not None:
+                launch_kwargs["proxy"] = proxy_cfg
+            browser = await pw.chromium.launch(**launch_kwargs)
         ctx_kwargs: Dict[str, Any] = {
             "viewport": {"width": 1280, "height": 820},
             "user_agent": (
@@ -3982,6 +4028,9 @@ async def run_betway_balance_check(
                     ctx_kwargs["storage_state"] = st
             except Exception:
                 pass
+        # On remote CDP the proxy must be applied at context creation.
+        if remote_ws and proxy_cfg is not None:
+            ctx_kwargs["proxy"] = proxy_cfg
         context = await browser.new_context(**ctx_kwargs)
         page = await context.new_page()
         await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
