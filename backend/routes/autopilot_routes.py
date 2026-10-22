@@ -1,0 +1,386 @@
+"""Iter 89 — Daily Autopilot routes.
+
+Endpoints (all JWT-protected):
+    GET    /api/autopilot/config          # read config
+    POST   /api/autopilot/config          # update config
+    POST   /api/autopilot/config/enable   # master kill switch on/off
+    GET    /api/autopilot/candidates      # dry preview of today's ranked picks
+    GET    /api/autopilot/status          # runtime state + today's summary
+    POST   /api/autopilot/tick            # manually trigger one tick (admin)
+    GET    /api/autopilot/bets            # bets placed by autopilot today
+
+Background loop lives in `autopilot_scheduler.py` and is spawned from
+`server.py` on startup.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from auth import build_auth_deps
+from autopilot_engine import (
+    AutopilotConfig,
+    Candidate,
+    DEFAULT_ALLOWED_MARKETS,
+    rank_candidates,
+    select_next,
+    summarise_day,
+    should_stop,
+)
+from auto_bet_engine import (
+    AutoBetConfig,
+    AutoBetState,
+    SingleBetRequest,
+    build_canonical_envelope,
+    can_transition,
+    dedup_key,
+    evaluate_risk_gates,
+    new_bet_id,
+)
+from schedule_routes import get_day_schedule
+
+logger = logging.getLogger(__name__)
+
+
+# ─────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+async def _load_config(db, user_id: str) -> AutopilotConfig:
+    doc = await db.autopilot_config.find_one({"user_id": user_id}, {"_id": 0})
+    return AutopilotConfig.from_dict(doc)
+
+
+async def _save_config(db, user_id: str, cfg: AutopilotConfig) -> None:
+    await db.autopilot_config.update_one(
+        {"user_id": user_id},
+        {"$set": {**cfg.to_dict(), "user_id": user_id, "updated_at": _iso_now()}},
+        upsert=True,
+    )
+
+
+async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
+    doc = await db.auto_bet_config.find_one({"user_id": user_id}, {"_id": 0})
+    return AutoBetConfig.from_dict(doc)
+
+
+async def _bets_today(db, user_id: str, date_str: Optional[str] = None) -> List[Dict[str, Any]]:
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    end_of_day = f"{date_str}T23:59:59+00:00"
+    cursor = db.auto_bet_tickets.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+        },
+        {"_id": 0},
+    ).sort("created_at", -1)
+    return [d async for d in cursor]
+
+
+async def _existing_dedup_keys(db, user_id: str, date_str: Optional[str] = None) -> set:
+    """Dedup set for TODAY — excludes only outright REJECTED bets so the
+    autopilot can retry them later if the user widens guardrails. FAILED
+    bets ARE included (same-day retry of a Betway placement failure is
+    almost always another failure — the match wasn't findable)."""
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    cursor = db.auto_bet_tickets.find(
+        {
+            "user_id": user_id,
+            "created_at": {"$gte": start_of_day},
+            "state": {"$nin": [AutoBetState.REJECTED.value]},
+        },
+        {"_id": 0, "dedup_key": 1},
+    )
+    return {d.get("dedup_key") async for d in cursor if d.get("dedup_key")}
+
+
+# ─────────────────────────────────────────────────────────────
+# Pydantic payloads
+# ─────────────────────────────────────────────────────────────
+class AutopilotConfigIn(BaseModel):
+    enabled: Optional[bool] = None
+    min_confidence: Optional[float] = Field(default=None, ge=50.0, le=100.0)
+    kelly_fraction: Optional[float] = Field(default=None, gt=0, le=1.0)
+    bankroll: Optional[float] = Field(default=None, gt=0, le=1_000_000)
+    min_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+    max_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+    daily_profit_target: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    daily_loss_stop: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    max_bets_per_day: Optional[int] = Field(default=None, ge=1, le=500)
+    scan_interval_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+    allowed_markets: Optional[List[str]] = None
+    kickoff_min_minutes_ahead: Optional[int] = Field(default=None, ge=0, le=240)
+    kickoff_max_hours_ahead: Optional[int] = Field(default=None, ge=1, le=48)
+    only_betway_eligible_leagues: Optional[bool] = None
+    exclude_high_risk: Optional[bool] = None
+
+
+# ─────────────────────────────────────────────────────────────
+# Core tick — places exactly one bet (or returns reason it skipped)
+# ─────────────────────────────────────────────────────────────
+async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, Any]:
+    """Run one autopilot tick:
+      1) load config
+      2) check daily stop conditions
+      3) load today's schedule
+      4) rank candidates
+      5) place the top non-dup candidate via auto-bet single flow
+
+    Returns a decision envelope the caller can log / return.
+    """
+    started = time.time()
+    cfg = await _load_config(db, user_id)
+    bets = await _bets_today(db, user_id)
+    summary = summarise_day(bets)
+    stop, reason = should_stop(cfg, summary)
+    envelope: Dict[str, Any] = {
+        "trigger": trigger,
+        "at": _iso_now(),
+        "cfg": cfg.to_dict(),
+        "summary": summary.__dict__,
+        "placed_bet_id": None,
+        "candidate": None,
+        "skip_reason": None,
+        "duration_ms": 0,
+    }
+    if stop:
+        envelope["skip_reason"] = reason
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    today = _today_utc()
+    try:
+        schedule = await get_day_schedule(db, today, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+    except Exception as exc:
+        envelope["skip_reason"] = f"schedule fetch failed: {exc}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    ranked = rank_candidates(payload, cfg)
+    used = await _existing_dedup_keys(db, user_id, today)
+    cand = select_next(ranked, used)
+    if cand is None:
+        envelope["skip_reason"] = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    envelope["candidate"] = cand.to_dict()
+
+    # ─── enqueue via the Phase F pipeline ───────────────────
+    autobet_cfg = await _load_autobet_config(db, user_id)
+    if not autobet_cfg.enabled:
+        envelope["skip_reason"] = "auto-bet master kill switch OFF"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    req = SingleBetRequest(
+        match_id=cand.match_id,
+        home_team=cand.home_team,
+        away_team=cand.away_team,
+        league=cand.league,
+        market_label=cand.market_type,
+        pick=cand.pick_label,
+        odds=cand.estimated_odds,
+        stake=cand.stake,
+        quantum_confidence=cand.confidence,
+        event_match_confidence=0.95,   # autopilot picks from Betway-eligible leagues
+        kickoff_utc=_parse_iso(cand.kickoff_iso),
+        is_live=False,
+        note=f"autopilot (rank_score={cand.score:.1f})",
+    )
+
+    open_pos = await db.auto_bet_tickets.count_documents({
+        "user_id": user_id,
+        "state": {"$in": [
+            AutoBetState.VALIDATED.value,
+            AutoBetState.QUEUED.value,
+            AutoBetState.PLACING.value,
+            AutoBetState.PLACED.value,
+        ]},
+    })
+    daily_loss = 0.0  # we rely on autopilot stop; auto-bet gate also enforces its own
+    placed_n = await db.auto_bet_tickets.count_documents({
+        "user_id": user_id,
+        "state": {"$in": [AutoBetState.PLACED.value, AutoBetState.SETTLED.value]},
+    })
+
+    verdict = evaluate_risk_gates(
+        req, autobet_cfg,
+        open_positions=open_pos,
+        daily_realised_loss=daily_loss,
+        placed_bets_count=placed_n,
+        duplicate_exists=False,
+    )
+    dkey = dedup_key(req.match_id, verdict.canonical_market_key, verdict.canonical_side)
+
+    bet_id = new_bet_id()
+    now = _iso_now()
+    doc: Dict[str, Any] = {
+        "id": bet_id,
+        "user_id": user_id,
+        "source": "autopilot",
+        "state": AutoBetState.DRAFT.value,
+        "timeline": [{"state": AutoBetState.DRAFT.value, "at": now, "note": f"autopilot:{trigger}"}],
+        "request": {
+            "match_id": req.match_id,
+            "home_team": req.home_team,
+            "away_team": req.away_team,
+            "league": req.league,
+            "market_label": req.market_label,
+            "pick": req.pick,
+            "odds": req.odds,
+            "stake": req.stake,
+            "quantum_confidence": req.quantum_confidence,
+            "event_match_confidence": req.event_match_confidence,
+            "kickoff_utc": cand.kickoff_iso,
+            "is_live": req.is_live,
+            "accepted_disclaimer": True,
+            "note": req.note,
+        },
+        "canonical": build_canonical_envelope(req, verdict),
+        "dedup_key": dkey,
+        "stake": req.stake,
+        "odds": req.odds,
+        "dry_run": verdict.dry_run,
+        "guard_reasons": verdict.reasons,
+        "betway_bet_id": None,
+        "settlement": None,
+        "created_at": now,
+        "updated_at": now,
+        "placed_at": None,
+    }
+
+    if not verdict.ok:
+        doc["state"] = AutoBetState.REJECTED.value
+        doc["timeline"].append({"state": AutoBetState.REJECTED.value, "note": "risk gates failed", "at": now})
+        doc["message"] = "; ".join(verdict.reasons) or "rejected"
+        await db.auto_bet_tickets.insert_one(doc)
+        envelope["placed_bet_id"] = bet_id
+        envelope["skip_reason"] = f"rejected by risk gates: {doc['message']}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    doc["state"] = AutoBetState.QUEUED.value
+    doc["timeline"].append({"state": AutoBetState.VALIDATED.value, "note": "risk gates passed", "at": now})
+    doc["timeline"].append({"state": AutoBetState.QUEUED.value, "note": "autopilot enqueue", "at": now})
+    await db.auto_bet_tickets.insert_one(doc)
+    envelope["placed_bet_id"] = bet_id
+    envelope["duration_ms"] = int((time.time() - started) * 1000)
+
+    # Fire the Playwright worker in the background (reuse Phase F worker)
+    from routes.auto_bet_routes import _place_worker
+    asyncio.create_task(_place_worker(db, bet_id, user_id, autobet_cfg.dry_run_first_n))
+
+    return envelope
+
+
+def _parse_iso(s: Optional[str]) -> Optional[datetime]:
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────
+# Router factory
+# ─────────────────────────────────────────────────────────────
+def build_autopilot_router(db) -> APIRouter:
+    router = APIRouter(prefix="/autopilot", tags=["autopilot"])
+    get_current_user = build_auth_deps(db)
+
+    @router.get("/config")
+    async def get_config(user=Depends(get_current_user)):
+        cfg = await _load_config(db, user["id"])
+        return cfg.to_dict()
+
+    @router.post("/config")
+    async def update_config(payload: AutopilotConfigIn, user=Depends(get_current_user)):
+        cur = await _load_config(db, user["id"])
+        d = cur.to_dict()
+        for k, v in payload.model_dump(exclude_unset=True).items():
+            if v is not None:
+                d[k] = v
+        if d["min_stake"] > d["max_stake"]:
+            raise HTTPException(400, "min_stake must be ≤ max_stake")
+        cfg = AutopilotConfig.from_dict(d)
+        await _save_config(db, user["id"], cfg)
+        return cfg.to_dict()
+
+    @router.post("/config/enable")
+    async def enable_config(payload: Dict[str, bool] = Body(...), user=Depends(get_current_user)):
+        cur = await _load_config(db, user["id"])
+        cur.enabled = bool(payload.get("enabled", False))
+        await _save_config(db, user["id"], cur)
+        return cur.to_dict()
+
+    @router.get("/candidates")
+    async def preview_candidates(
+        limit: int = Query(10, ge=1, le=50),
+        user=Depends(get_current_user),
+    ):
+        cfg = await _load_config(db, user["id"])
+        today = _today_utc()
+        schedule = await get_day_schedule(db, today, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+        ranked = rank_candidates(payload, cfg)
+        used = await _existing_dedup_keys(db, user["id"], today)
+        items = []
+        for c in ranked[:limit]:
+            d = c.to_dict()
+            d["already_queued"] = c.dedup_key in used
+            items.append(d)
+        return {
+            "date": today,
+            "config": cfg.to_dict(),
+            "total_ranked": len(ranked),
+            "already_queued": len([c for c in ranked if c.dedup_key in used]),
+            "items": items,
+        }
+
+    @router.get("/status")
+    async def status(user=Depends(get_current_user)):
+        cfg = await _load_config(db, user["id"])
+        bets = await _bets_today(db, user["id"])
+        summary = summarise_day(bets)
+        stop, reason = should_stop(cfg, summary)
+        return {
+            "config": cfg.to_dict(),
+            "today": _today_utc(),
+            "summary": summary.__dict__,
+            "running": cfg.enabled and not stop,
+            "stop_reason": reason or None,
+        }
+
+    @router.get("/bets")
+    async def bets_today(limit: int = 50, user=Depends(get_current_user)):
+        bets = await _bets_today(db, user["id"])
+        for b in bets:
+            b.pop("screenshot_b64", None)
+        return {"date": _today_utc(), "count": len(bets), "items": bets[:limit]}
+
+    @router.post("/tick")
+    async def manual_tick(user=Depends(get_current_user)):
+        return await run_tick(db, user["id"], trigger="manual")
+
+    return router

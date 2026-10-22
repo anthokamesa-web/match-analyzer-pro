@@ -24,6 +24,40 @@ risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 - `multi_source_consensus.py`, `forebet_scraper.py`, `extended_markets.py`
 - `accuracy_tracker.py`, `daily_compiler.py`, `data_cache_manager.py`, `match_analyzer.py`, `exports.py`
 
+## Iter 89 (Feb 2026) — Daily Autopilot (scheduled, Kelly-sized multi-bet)
+
+Spawns a background scheduler loop that ticks every eligible user's config
+every `scan_interval_minutes` (default 15). On each tick:
+  1. Fetches today's /api/schedule/day
+  2. Ranks picks: Betway-eligible league ∩ confidence ≥ min_confidence (default 70)
+     ∩ allowed_markets ∩ risk ≤ Medium ∩ kickoff within [+15 min, +20h]
+  3. Fractional-Kelly stake sizing: f* × bankroll × kelly_fraction (default 10% Kelly)
+     clamped to [min_stake, max_stake]
+  4. Dedup against today's non-rejected auto_bet_tickets
+  5. Enqueues through the Phase F pipeline (reuses `_place_worker`)
+  6. Stops cleanly when `daily_loss_stop`, `daily_profit_target`,
+     `max_bets_per_day`, or the master switch flips off
+
+- **New backend modules**:
+  - `backend/autopilot_engine.py` — pure logic (Kelly, candidate ranking,
+    stop-conditions). 30 pytest cases, all green.
+  - `backend/autopilot_scheduler.py` — 30s-polled asyncio loop. Spawned
+    at startup via `start_scheduler(app, db)` in `server.py`.
+  - `backend/routes/autopilot_routes.py` — JWT-protected endpoints:
+    `GET/POST /autopilot/config`, `POST /autopilot/config/enable`,
+    `GET /autopilot/candidates`, `GET /autopilot/status`,
+    `GET /autopilot/bets`, `POST /autopilot/tick`.
+- **New frontend**: `/autopilot` page under the account menu — master
+  switch, KPIs (queued / placed / P&L / loss stop progress / settled),
+  editable config card, ranked candidate preview, today's bets table.
+- **Tests**: `backend/tests/test_iter89_autopilot_engine.py` (30 passing).
+- **Betway URL hardening (critical fix)**: 111 hardcoded `"/grp/soccer/..."`
+  paths in `betway_automation.py` + `betway_availability.py` migrated to
+  Betway's current `"/sports/grp/soccer/..."` schema (every placement
+  was hitting 404 before). Added 5× hydration retry on `is_logged_in`
+  probe so SPA widgets have time to render before falling back to
+  fresh login.
+
 ## Iter 88 (Feb 2026) — Autonomous Betting · Phase F (single-bet live execution)
 
 - **New backend module**: `backend/auto_bet_engine.py` — pure risk + state

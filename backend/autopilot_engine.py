@@ -1,0 +1,426 @@
+"""Iter 89 — Daily Autopilot Engine
+================================================================================
+
+Purpose
+-------
+Scan TODAY's analysed Schedule, filter to Betway-eligible high-confidence picks,
+compute fractional-Kelly stakes, and enqueue them through the existing Phase F
+Auto-Bet state machine. Keep running throughout the day until the daily loss
+stop is hit (or the master kill switch is flipped off).
+
+Pure functions here (`kelly_stake`, `rank_candidates`, `select_next`) are easy
+to pytest without Mongo / Playwright. I/O lives in `routes/autopilot_routes.py`.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+
+# ─────────────────────────────────────────────────────────────
+# Provider market_type → canonical autobet key + default side
+# (used to filter and to derive canonical envelope)
+# ─────────────────────────────────────────────────────────────
+PROVIDER_MARKET_MAP: Dict[str, str] = {
+    # Provider label (as shown in /api/schedule/day) → canonical taxonomy key
+    "1X2": "FT_1X2",
+    "1X2 Match Result": "FT_1X2",
+    "Draw No Bet (DNB)": "FT_DNB",
+    "Over/Under 2.5": "FT_OU_GOALS",
+    "Over/Under 1.5": "FT_OU_GOALS",
+    "Over/Under 3.5": "FT_OU_GOALS",
+    "Both Teams to Score (BTTS)": "FT_BTTS",
+    "BTTS": "FT_BTTS",
+    "Double Chance": "FT_DOUBLE_CHANCE",
+}
+
+# Fallback odds estimates per (canonical_key, prediction keyword) when the
+# schedule markets don't carry live odds. These are intentionally mid-range —
+# the real Playwright worker still reads the actual Betway slip; this is only
+# used for the engine's risk-gate pre-check and for Kelly sizing.
+_DEFAULT_ODDS_TABLE: Dict[Tuple[str, str], float] = {
+    ("FT_1X2", "home"): 2.10,
+    ("FT_1X2", "away"): 3.40,
+    ("FT_1X2", "draw"): 3.30,
+    ("FT_DNB", "home"): 1.30,
+    ("FT_DNB", "away"): 2.70,
+    ("FT_OU_GOALS", "over"): 1.90,
+    ("FT_OU_GOALS", "under"): 1.95,
+    ("FT_BTTS", "yes"): 1.75,
+    ("FT_BTTS", "no"): 2.00,
+    ("FT_DOUBLE_CHANCE", "1x"): 1.28,
+    ("FT_DOUBLE_CHANCE", "12"): 1.30,
+    ("FT_DOUBLE_CHANCE", "x2"): 1.55,
+}
+
+# Provider "prediction" text → canonical side alias normaliser. Keep it
+# forgiving — the auto-bet engine's canonical resolver also normalises,
+# but we need to pick a short pick label to pass through.
+def normalize_pick(canonical_key: str, prediction: str) -> Optional[Tuple[str, str]]:
+    """Return (short_pick_label, canonical_side) or None if unrecognised."""
+    if not prediction:
+        return None
+    p = prediction.strip().lower()
+    if canonical_key == "FT_1X2":
+        if "home" in p:   return ("Home", "home")
+        if "away" in p:   return ("Away", "away")
+        if "draw" in p:   return ("Draw", "draw")
+    if canonical_key == "FT_DNB":
+        if "home" in p:   return ("Home", "home")
+        if "away" in p:   return ("Away", "away")
+    if canonical_key == "FT_OU_GOALS":
+        if "over"  in p:  return ("Over",  "over")
+        if "under" in p:  return ("Under", "under")
+    if canonical_key == "FT_BTTS":
+        if "yes" in p:    return ("Yes", "yes")
+        if "no"  in p:    return ("No",  "no")
+    if canonical_key == "FT_DOUBLE_CHANCE":
+        if "home or draw" in p or "home win or draw" in p or p == "1x":
+            return ("1X", "1x")
+        if "draw or away" in p or "draw or away win" in p or p == "x2":
+            return ("X2", "x2")
+        if "home or away" in p or p == "12":
+            return ("12", "12")
+    return None
+
+
+def estimate_odds(canonical_key: str, canonical_side: str) -> float:
+    """Return a conservative mid-market odds estimate. Returns 1.9 as a
+    safe default if the key isn't in the table."""
+    return _DEFAULT_ODDS_TABLE.get((canonical_key, canonical_side), 1.90)
+
+
+# ─────────────────────────────────────────────────────────────
+# Config dataclass
+# ─────────────────────────────────────────────────────────────
+DEFAULT_ALLOWED_MARKETS = ["FT_1X2", "FT_OU_GOALS", "FT_BTTS", "FT_DNB", "FT_DOUBLE_CHANCE"]
+
+@dataclass
+class AutopilotConfig:
+    """User-tunable settings for the daily autopilot."""
+    enabled: bool = False
+    min_confidence: float = 70.0            # 0-100 — user chose 70
+    kelly_fraction: float = 0.10            # fractional Kelly (0.1 = 10% Kelly)
+    bankroll: float = 100.0                 # notional bankroll for Kelly sizing
+    min_stake: float = 1.0
+    max_stake: float = 10.0                 # ceiling per bet (mirrors auto-bet)
+    daily_profit_target: float = 0.0        # 0 = disabled (run until loss-stop)
+    daily_loss_stop: float = 200.0          # mirrors auto-bet
+    max_bets_per_day: int = 50              # hard ceiling
+    scan_interval_minutes: int = 15         # spacing between placements
+    allowed_markets: List[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_MARKETS))
+    kickoff_min_minutes_ahead: int = 15     # don't bet matches that already kicked off
+    kickoff_max_hours_ahead: int = 20       # same-day only
+    only_betway_eligible_leagues: bool = True
+    exclude_high_risk: bool = True          # drop markets with risk_level=High
+
+    @classmethod
+    def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutopilotConfig":
+        if not d:
+            return cls()
+        return cls(
+            enabled=bool(d.get("enabled", False)),
+            min_confidence=float(d.get("min_confidence", 70.0)),
+            kelly_fraction=float(d.get("kelly_fraction", 0.10)),
+            bankroll=float(d.get("bankroll", 100.0)),
+            min_stake=float(d.get("min_stake", 1.0)),
+            max_stake=float(d.get("max_stake", 10.0)),
+            daily_profit_target=float(d.get("daily_profit_target", 0.0)),
+            daily_loss_stop=float(d.get("daily_loss_stop", 200.0)),
+            max_bets_per_day=int(d.get("max_bets_per_day", 50)),
+            scan_interval_minutes=int(d.get("scan_interval_minutes", 15)),
+            allowed_markets=list(d.get("allowed_markets") or DEFAULT_ALLOWED_MARKETS),
+            kickoff_min_minutes_ahead=int(d.get("kickoff_min_minutes_ahead", 15)),
+            kickoff_max_hours_ahead=int(d.get("kickoff_max_hours_ahead", 20)),
+            only_betway_eligible_leagues=bool(d.get("only_betway_eligible_leagues", True)),
+            exclude_high_risk=bool(d.get("exclude_high_risk", True)),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "min_confidence": self.min_confidence,
+            "kelly_fraction": self.kelly_fraction,
+            "bankroll": self.bankroll,
+            "min_stake": self.min_stake,
+            "max_stake": self.max_stake,
+            "daily_profit_target": self.daily_profit_target,
+            "daily_loss_stop": self.daily_loss_stop,
+            "max_bets_per_day": self.max_bets_per_day,
+            "scan_interval_minutes": self.scan_interval_minutes,
+            "allowed_markets": list(self.allowed_markets),
+            "kickoff_min_minutes_ahead": self.kickoff_min_minutes_ahead,
+            "kickoff_max_hours_ahead": self.kickoff_max_hours_ahead,
+            "only_betway_eligible_leagues": self.only_betway_eligible_leagues,
+            "exclude_high_risk": self.exclude_high_risk,
+        }
+
+
+# ─────────────────────────────────────────────────────────────
+# Kelly stake — PURE
+# ─────────────────────────────────────────────────────────────
+def kelly_stake(
+    confidence_pct: float,
+    odds: float,
+    bankroll: float,
+    kelly_fraction: float = 0.10,
+    min_stake: float = 1.0,
+    max_stake: float = 10.0,
+) -> float:
+    """Fractional Kelly stake.
+        p = confidence/100 (probability of winning)
+        b = odds - 1 (profit multiplier)
+        f* = (b*p - q) / b  with q = 1-p
+        stake = bankroll * f* * kelly_fraction
+    Returns a stake clamped between [min_stake, max_stake]. Returns 0.0
+    when edge is non-positive (f* <= 0) — caller should SKIP those.
+    """
+    if confidence_pct is None or odds is None:
+        return 0.0
+    p = max(0.0, min(1.0, float(confidence_pct) / 100.0))
+    b = float(odds) - 1.0
+    if b <= 0:
+        return 0.0
+    q = 1.0 - p
+    f_star = (b * p - q) / b
+    if f_star <= 0:
+        return 0.0  # negative edge → skip
+    raw = bankroll * f_star * kelly_fraction
+    if raw < min_stake:
+        # Round up to min_stake only if the raw stake is at least half of
+        # min_stake — otherwise the edge is too thin to justify minimum.
+        return min_stake if raw >= (min_stake * 0.5) else 0.0
+    return min(max_stake, round(raw, 2))
+
+
+# ─────────────────────────────────────────────────────────────
+# Candidate selection — PURE
+# ─────────────────────────────────────────────────────────────
+@dataclass
+class Candidate:
+    match_id: str
+    home_team: str
+    away_team: str
+    league: str
+    kickoff_iso: str
+    market_type: str            # provider label e.g. "Both Teams to Score (BTTS)"
+    prediction: str             # provider label e.g. "Yes - Both Teams Will Score"
+    canonical_market_key: str   # e.g. "FT_BTTS"
+    canonical_side: str         # e.g. "yes"
+    pick_label: str             # short label passed to the auto-bet single API
+    confidence: float
+    risk_level: str
+    estimated_odds: float
+    stake: float                # Kelly-sized
+    dedup_key: str
+    score: float                # ranking score (higher is better)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "match_id": self.match_id,
+            "home_team": self.home_team,
+            "away_team": self.away_team,
+            "league": self.league,
+            "kickoff_iso": self.kickoff_iso,
+            "market_type": self.market_type,
+            "prediction": self.prediction,
+            "canonical_market_key": self.canonical_market_key,
+            "canonical_side": self.canonical_side,
+            "pick_label": self.pick_label,
+            "confidence": self.confidence,
+            "risk_level": self.risk_level,
+            "estimated_odds": self.estimated_odds,
+            "stake": self.stake,
+            "dedup_key": self.dedup_key,
+            "score": self.score,
+        }
+
+
+def _hours_ahead(kickoff_iso: str, now: Optional[datetime] = None) -> Optional[float]:
+    if not kickoff_iso:
+        return None
+    try:
+        d = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    now = now or datetime.now(timezone.utc)
+    return (d - now).total_seconds() / 3600.0
+
+
+def rank_candidates(
+    schedule_payload: Dict[str, Any],
+    config: AutopilotConfig,
+    now: Optional[datetime] = None,
+) -> List[Candidate]:
+    """Walk a /api/schedule/day response and emit a RANKED list of
+    Candidates that pass the autopilot filters. Highest score first.
+
+    Pure — no I/O.
+    """
+    now = now or datetime.now(timezone.utc)
+    out: List[Candidate] = []
+    leagues = (schedule_payload or {}).get("leagues") or []
+    for lg in leagues:
+        if config.only_betway_eligible_leagues and not lg.get("betway_eligible"):
+            continue
+        league_name = lg.get("league_name") or lg.get("name") or ""
+        for fx in lg.get("fixtures") or []:
+            if fx.get("status") not in (None, "", "NS", "TBD"):
+                continue  # only pre-match
+            ko = fx.get("kickoff_iso") or ""
+            h = _hours_ahead(ko, now)
+            if h is None:
+                continue
+            if h < (config.kickoff_min_minutes_ahead / 60.0):
+                continue
+            if h > config.kickoff_max_hours_ahead:
+                continue
+            home = (fx.get("home_team") or {}).get("name") or ""
+            away = (fx.get("away_team") or {}).get("name") or ""
+            match_id = fx.get("match_id") or ""
+            if not (home and away and match_id):
+                continue
+            for m in fx.get("markets") or []:
+                mt = m.get("market_type") or ""
+                canonical_key = PROVIDER_MARKET_MAP.get(mt)
+                if not canonical_key or canonical_key not in config.allowed_markets:
+                    continue
+                prediction = m.get("prediction") or ""
+                tup = normalize_pick(canonical_key, prediction)
+                if not tup:
+                    continue
+                pick_label, canonical_side = tup
+                conf = float(m.get("confidence") or 0.0)
+                if conf < config.min_confidence:
+                    continue
+                risk = (m.get("risk_level") or "").strip()
+                if config.exclude_high_risk and risk.lower() == "high":
+                    continue
+                odds = float(m.get("odds") or 0.0) or estimate_odds(canonical_key, canonical_side)
+                stake = kelly_stake(
+                    conf, odds, config.bankroll, config.kelly_fraction,
+                    config.min_stake, config.max_stake,
+                )
+                if stake <= 0:
+                    continue
+                # Ranking score: confidence * (1 + risk_bonus) + edge_bonus.
+                # Risk bonus favours Low over Medium; High already excluded.
+                risk_bonus = 0.05 if risk.lower() == "low" else 0.0
+                p = conf / 100.0
+                b = max(0.001, odds - 1.0)
+                edge_bonus = max(0.0, b * p - (1.0 - p)) * 10.0   # scale into same ballpark
+                score = conf * (1.0 + risk_bonus) + edge_bonus
+                dedup = f"{match_id}|{canonical_key}|{canonical_side}"
+                out.append(Candidate(
+                    match_id=match_id,
+                    home_team=home,
+                    away_team=away,
+                    league=league_name,
+                    kickoff_iso=ko,
+                    market_type=mt,
+                    prediction=prediction,
+                    canonical_market_key=canonical_key,
+                    canonical_side=canonical_side,
+                    pick_label=pick_label,
+                    confidence=conf,
+                    risk_level=risk,
+                    estimated_odds=odds,
+                    stake=stake,
+                    dedup_key=dedup,
+                    score=round(score, 4),
+                ))
+    out.sort(key=lambda c: -c.score)
+    return out
+
+
+def select_next(
+    ranked: List[Candidate],
+    already_used_dedup_keys: set,
+    one_market_per_fixture: bool = True,
+) -> Optional[Candidate]:
+    """Return the highest-ranked candidate not yet used.
+
+    When `one_market_per_fixture` is True (default) we also skip candidates
+    whose fixture already has a non-rejected bet queued for TODAY — reduces
+    correlated exposure.
+    """
+    used_matches = {k.split("|", 1)[0] for k in already_used_dedup_keys}
+    for c in ranked:
+        if c.dedup_key in already_used_dedup_keys:
+            continue
+        if one_market_per_fixture and c.match_id in used_matches:
+            continue
+        return c
+    return None
+
+
+# ─────────────────────────────────────────────────────────────
+# Day summary — PURE
+# ─────────────────────────────────────────────────────────────
+@dataclass
+class DaySummary:
+    bets_queued: int = 0
+    bets_placed: int = 0
+    bets_rejected: int = 0
+    bets_failed: int = 0
+    bets_settled_won: int = 0
+    bets_settled_lost: int = 0
+    bets_settled_void: int = 0
+    total_staked: float = 0.0
+    total_returned: float = 0.0
+    realised_pnl: float = 0.0         # settled only
+    daily_realised_loss: float = 0.0  # abs value of lost stakes
+
+
+def summarise_day(bets_today: List[Dict[str, Any]]) -> DaySummary:
+    s = DaySummary()
+    for b in bets_today or []:
+        state = (b.get("state") or "").lower()
+        stake = float(b.get("stake") or 0)
+        odds = float(b.get("odds") or 0)
+        if state in ("queued", "validated", "placing", "placed", "settled"):
+            s.bets_queued += 1
+        if state == "placed":
+            s.bets_placed += 1
+        if state == "rejected":
+            s.bets_rejected += 1
+        if state == "failed":
+            s.bets_failed += 1
+        if state == "settled":
+            verdict = ((b.get("settlement") or {}).get("verdict") or "").lower()
+            payout = float((b.get("settlement") or {}).get("payout") or 0)
+            s.total_staked += stake
+            s.total_returned += payout
+            if verdict == "won":
+                s.bets_settled_won += 1
+                s.realised_pnl += (payout - stake)
+            elif verdict == "lost":
+                s.bets_settled_lost += 1
+                s.realised_pnl -= stake
+                s.daily_realised_loss += stake
+            elif verdict == "void":
+                s.bets_settled_void += 1
+    return s
+
+
+# ─────────────────────────────────────────────────────────────
+# Stop-condition evaluator — PURE
+# ─────────────────────────────────────────────────────────────
+def should_stop(
+    config: AutopilotConfig, summary: DaySummary
+) -> Tuple[bool, str]:
+    """Return (stop?, reason)."""
+    if not config.enabled:
+        return True, "autopilot_disabled"
+    if summary.daily_realised_loss >= config.daily_loss_stop:
+        return True, f"daily_loss_stop reached ({summary.daily_realised_loss:.2f} ≥ {config.daily_loss_stop:.2f})"
+    if config.daily_profit_target > 0 and summary.realised_pnl >= config.daily_profit_target:
+        return True, f"daily_profit_target reached ({summary.realised_pnl:.2f} ≥ {config.daily_profit_target:.2f})"
+    if summary.bets_queued >= config.max_bets_per_day:
+        return True, f"max_bets_per_day reached ({summary.bets_queued}/{config.max_bets_per_day})"
+    return False, ""

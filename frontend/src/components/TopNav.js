@@ -209,6 +209,13 @@ const AccountMenu = ({ user, navigate, logout, t }) => {
         >
           <Sparkles className="w-4 h-4 text-emerald-400" /> Autonomous bets
         </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => navigate("/autopilot")}
+          data-testid="account-menu-autopilot"
+          className="cursor-pointer flex items-center gap-2 py-2"
+        >
+          <Sparkles className="w-4 h-4 text-amber-400" /> Daily Autopilot
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={handleLogout}

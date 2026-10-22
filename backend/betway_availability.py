@@ -142,7 +142,7 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
     exception returns an empty list so one broken league doesn't kill
     the whole refresh.  Retries once on network timeouts to dodge
     transient proxy flakiness."""
-    url = f"https://betway.com/g/en-ca/sports{path}"
+    url = f"https://betway.com/g/en-ca{path}"
     last_exc = None
     for attempt in (1, 2):
         try:
@@ -418,7 +418,7 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
                                 /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
                             );
                             if (!m) continue;
-                            const path = `/grp/soccer/${m[1]}/${m[2]}`;
+                            const path = `/sports/grp/soccer/${m[1]}/${m[2]}`;
                             // Anchor text is usually the league name
                             const txt = (a.innerText || '').trim();
                             if (txt && txt.length > 1 && txt.length < 80) {

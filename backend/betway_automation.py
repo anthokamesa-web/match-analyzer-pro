@@ -167,80 +167,80 @@ BETWAY_URL = os.environ.get("BETWAY_URL", "https://www.betway.com").rstrip("/")
 # punctuation removed).  Values are the URL path (no host).
 _LEAGUE_URL_MAP: Dict[str, str] = {
     # Europe top 5
-    "premier league":      "/grp/soccer/england/premier-league",
-    "la liga":             "/grp/soccer/spain/la-liga",
-    "laliga":              "/grp/soccer/spain/la-liga",
-    "serie a":             "/grp/soccer/italy/serie-a",
-    "bundesliga":          "/grp/soccer/germany/bundesliga",
-    "ligue 1":             "/grp/soccer/france/ligue-1",
+    "premier league":      "/sports/grp/soccer/england/premier-league",
+    "la liga":             "/sports/grp/soccer/spain/la-liga",
+    "laliga":              "/sports/grp/soccer/spain/la-liga",
+    "serie a":             "/sports/grp/soccer/italy/serie-a",
+    "bundesliga":          "/sports/grp/soccer/germany/bundesliga",
+    "ligue 1":             "/sports/grp/soccer/france/ligue-1",
     # Next tier
-    "championship":        "/grp/soccer/england/championship",
-    "league one":          "/grp/soccer/england/league-one",
-    "league two":          "/grp/soccer/england/league-two",
-    "eredivisie":          "/grp/soccer/netherlands/eredivisie",
-    "eerste divisie":      "/grp/soccer/netherlands/eerste-divisie",
-    "primeira liga":       "/grp/soccer/portugal/primeira-liga",
-    "super lig":           "/grp/soccer/turkey/super-lig",
-    "jupiler pro league":  "/grp/soccer/belgium/pro-league",
-    "pro league":          "/grp/soccer/belgium/pro-league",
-    "belgian pro league":  "/grp/soccer/belgium/pro-league",
-    "scottish premiership": "/grp/soccer/scotland/premiership",
-    "premiership":         "/grp/soccer/scotland/premiership",
-    "2 bundesliga":        "/grp/soccer/germany/2-bundesliga",
-    "serie b":             "/grp/soccer/italy/serie-b",
-    "la liga 2":           "/grp/soccer/spain/la-liga-2",
-    "ligue 2":             "/grp/soccer/france/ligue-2",
+    "championship":        "/sports/grp/soccer/england/championship",
+    "league one":          "/sports/grp/soccer/england/league-one",
+    "league two":          "/sports/grp/soccer/england/league-two",
+    "eredivisie":          "/sports/grp/soccer/netherlands/eredivisie",
+    "eerste divisie":      "/sports/grp/soccer/netherlands/eerste-divisie",
+    "primeira liga":       "/sports/grp/soccer/portugal/primeira-liga",
+    "super lig":           "/sports/grp/soccer/turkey/super-lig",
+    "jupiler pro league":  "/sports/grp/soccer/belgium/pro-league",
+    "pro league":          "/sports/grp/soccer/belgium/pro-league",
+    "belgian pro league":  "/sports/grp/soccer/belgium/pro-league",
+    "scottish premiership": "/sports/grp/soccer/scotland/premiership",
+    "premiership":         "/sports/grp/soccer/scotland/premiership",
+    "2 bundesliga":        "/sports/grp/soccer/germany/2-bundesliga",
+    "serie b":             "/sports/grp/soccer/italy/serie-b",
+    "la liga 2":           "/sports/grp/soccer/spain/la-liga-2",
+    "ligue 2":             "/sports/grp/soccer/france/ligue-2",
     # European competitions
     # UEFA competitions — Betway nests them under `uefa-club-competitions/`,
     # NOT `international/`.  The league slugs also differ: CL is bare
     # `champions-league`, while Europa / Conference get an explicit
     # `uefa-` prefix.  Getting these right unlocks every Tuesday-Thursday
     # Champions-League / Europa-League fixture for bet-placement.
-    "uefa champions league":         "/grp/soccer/uefa-club-competitions/champions-league",
-    "champions league":              "/grp/soccer/uefa-club-competitions/champions-league",
-    "uefa europa league":            "/grp/soccer/uefa-club-competitions/uefa-europa-league",
-    "europa league":                 "/grp/soccer/uefa-club-competitions/uefa-europa-league",
-    "uefa europa conference league": "/grp/soccer/uefa-club-competitions/uefa-conference-league",
-    "uefa conference league":        "/grp/soccer/uefa-club-competitions/uefa-conference-league",
-    "conference league":             "/grp/soccer/uefa-club-competitions/uefa-conference-league",
-    "europa conference league":      "/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "uefa champions league":         "/sports/grp/soccer/uefa-club-competitions/champions-league",
+    "champions league":              "/sports/grp/soccer/uefa-club-competitions/champions-league",
+    "uefa europa league":            "/sports/grp/soccer/uefa-club-competitions/uefa-europa-league",
+    "europa league":                 "/sports/grp/soccer/uefa-club-competitions/uefa-europa-league",
+    "uefa europa conference league": "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "uefa conference league":        "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "conference league":             "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "europa conference league":      "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     # Americas
-    "mls":                 "/grp/soccer/usa/mls",
-    "major league soccer": "/grp/soccer/usa/mls",
-    "mls usa":             "/grp/soccer/usa/mls",
-    "mls next pro":        "/grp/soccer/usa/mls-next-pro",
-    "usl championship":    "/grp/soccer/usa/usl-championship",
-    "copa libertadores":   "/grp/soccer/south-america/copa-libertadores",
-    "copa sudamericana":   "/grp/soccer/south-america/copa-sudamericana",
-    "brasileirao":         "/grp/soccer/brazil/brasileiro-serie-a",
-    "brasileirao serie a": "/grp/soccer/brazil/brasileiro-serie-a",
-    "brasileiro":          "/grp/soccer/brazil/brasileiro-serie-a",
-    "brasileiro serie a":  "/grp/soccer/brazil/brasileiro-serie-a",
-    "campeonato brasileiro": "/grp/soccer/brazil/brasileiro-serie-a",
-    "brasileir o":         "/grp/soccer/brazil/brasileiro-serie-a",  # accent-stripped Brasileirão
-    "serie a brazil":      "/grp/soccer/brazil/brasileiro-serie-a",
-    "brasileirao serie b": "/grp/soccer/brazil/brasileiro-serie-b",
-    "brasileiro serie b":  "/grp/soccer/brazil/brasileiro-serie-b",
-    "serie b brazil":      "/grp/soccer/brazil/brasileiro-serie-b",
-    "brasileirao serie c": "/grp/soccer/brazil/brasileiro-serie-c",
-    "brasileiro serie c":  "/grp/soccer/brazil/brasileiro-serie-c",
-    "serie c brazil":      "/grp/soccer/brazil/brasileiro-serie-c",
-    "brasileirao serie d": "/grp/soccer/brazil/brasileiro-serie-d",
-    "brasileiro serie d":  "/grp/soccer/brazil/brasileiro-serie-d",
-    "serie d brazil":      "/grp/soccer/brazil/brasileiro-serie-d",
-    "copa do brasil":      "/grp/soccer/brazil/copa-do-brasil",
-    "copa brasil":         "/grp/soccer/brazil/copa-do-brasil",
-    "liga mx":             "/grp/soccer/mexico/liga-mx",
-    "liga de expansion mx": "/grp/soccer/mexico/liga-de-expansion-mx",
-    "liga de expansion":   "/grp/soccer/mexico/liga-de-expansion-mx",
-    "liga expansion mx":   "/grp/soccer/mexico/liga-de-expansion-mx",
-    "expansion mx":        "/grp/soccer/mexico/liga-de-expansion-mx",
-    "liga profesional":              "/grp/soccer/argentina/primera-division",
-    "liga profesional argentina":    "/grp/soccer/argentina/primera-division",
-    "primera division argentina":    "/grp/soccer/argentina/primera-division",
-    "primera division":              "/grp/soccer/argentina/primera-division",
-    "argentina primera division":    "/grp/soccer/argentina/primera-division",
-    "copa america":        "/grp/soccer/international/copa-america",
+    "mls":                 "/sports/grp/soccer/usa/mls",
+    "major league soccer": "/sports/grp/soccer/usa/mls",
+    "mls usa":             "/sports/grp/soccer/usa/mls",
+    "mls next pro":        "/sports/grp/soccer/usa/mls-next-pro",
+    "usl championship":    "/sports/grp/soccer/usa/usl-championship",
+    "copa libertadores":   "/sports/grp/soccer/south-america/copa-libertadores",
+    "copa sudamericana":   "/sports/grp/soccer/south-america/copa-sudamericana",
+    "brasileirao":         "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileirao serie a": "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileiro":          "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileiro serie a":  "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "campeonato brasileiro": "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileir o":         "/sports/grp/soccer/brazil/brasileiro-serie-a",  # accent-stripped Brasileirão
+    "serie a brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileirao serie b": "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "brasileiro serie b":  "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "serie b brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "brasileirao serie c": "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "brasileiro serie c":  "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "serie c brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "brasileirao serie d": "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "brasileiro serie d":  "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "serie d brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "copa do brasil":      "/sports/grp/soccer/brazil/copa-do-brasil",
+    "copa brasil":         "/sports/grp/soccer/brazil/copa-do-brasil",
+    "liga mx":             "/sports/grp/soccer/mexico/liga-mx",
+    "liga de expansion mx": "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga de expansion":   "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga expansion mx":   "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "expansion mx":        "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga profesional":              "/sports/grp/soccer/argentina/primera-division",
+    "liga profesional argentina":    "/sports/grp/soccer/argentina/primera-division",
+    "primera division argentina":    "/sports/grp/soccer/argentina/primera-division",
+    "primera division":              "/sports/grp/soccer/argentina/primera-division",
+    "argentina primera division":    "/sports/grp/soccer/argentina/primera-division",
+    "copa america":        "/sports/grp/soccer/international/copa-america",
     # FIFA World Cup 2026 — Betway uses a year-suffixed slug
     # under /sports/grp/soccer (NOT /international/) and the full
     # URL requires /sports prefix + /matches suffix.
@@ -249,25 +249,25 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "world cup 2026":      "/sports/grp/soccer/world-cup-2026/matches",
     "fifa world cup 2026": "/sports/grp/soccer/world-cup-2026/matches",
     # Rest of world
-    "k league":            "/grp/soccer/south-korea/k-league",
-    "k league 1":          "/grp/soccer/south-korea/k-league",
-    "k-league":            "/grp/soccer/south-korea/k-league",
-    "j league":            "/grp/soccer/japan/j-league",          # Betway CA: pre-season gap — URL kept
-    "j1 league":           "/grp/soccer/japan/j-league",
-    "meiji yasuda j1 league": "/grp/soccer/japan/j-league",
-    "a league":            "/grp/soccer/australia/a-league",
+    "k league":            "/sports/grp/soccer/south-korea/k-league",
+    "k league 1":          "/sports/grp/soccer/south-korea/k-league",
+    "k-league":            "/sports/grp/soccer/south-korea/k-league",
+    "j league":            "/sports/grp/soccer/japan/j-league",          # Betway CA: pre-season gap — URL kept
+    "j1 league":           "/sports/grp/soccer/japan/j-league",
+    "meiji yasuda j1 league": "/sports/grp/soccer/japan/j-league",
+    "a league":            "/sports/grp/soccer/australia/a-league",
     # Australian state leagues — Betway lists them seasonally
     # (Mar–Sept Australian season).  Paths kept here so the moment they
     # come back online the scraper auto-picks them up.
-    "victoria npl":        "/grp/soccer/australia/npl-victoria",
-    "npl victoria":        "/grp/soccer/australia/npl-victoria",
-    "national premier leagues victoria": "/grp/soccer/australia/npl-victoria",
-    "new south wales npl": "/grp/soccer/australia/npl-nsw",
-    "nsw npl":             "/grp/soccer/australia/npl-nsw",
-    "northern nsw npl":    "/grp/soccer/australia/npl-northern-nsw",
-    "saudi pro league":    "/grp/soccer/saudi-arabia/professional-league",
-    "saudi professional league": "/grp/soccer/saudi-arabia/professional-league",
-    "roshn saudi league":  "/grp/soccer/saudi-arabia/professional-league",
+    "victoria npl":        "/sports/grp/soccer/australia/npl-victoria",
+    "npl victoria":        "/sports/grp/soccer/australia/npl-victoria",
+    "national premier leagues victoria": "/sports/grp/soccer/australia/npl-victoria",
+    "new south wales npl": "/sports/grp/soccer/australia/npl-nsw",
+    "nsw npl":             "/sports/grp/soccer/australia/npl-nsw",
+    "northern nsw npl":    "/sports/grp/soccer/australia/npl-northern-nsw",
+    "saudi pro league":    "/sports/grp/soccer/saudi-arabia/professional-league",
+    "saudi professional league": "/sports/grp/soccer/saudi-arabia/professional-league",
+    "roshn saudi league":  "/sports/grp/soccer/saudi-arabia/professional-league",
 }
 
 
@@ -277,43 +277,43 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
 # top-level map if no country-specific override is registered.
 _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
     "brazil": {
-        "serie a":  "/grp/soccer/brazil/brasileiro-serie-a",
-        "serie b":  "/grp/soccer/brazil/brasileiro-serie-b",
-        "serie c":  "/grp/soccer/brazil/brasileiro-serie-c",
-        "serie d":  "/grp/soccer/brazil/brasileiro-serie-d",
-        "copa do brasil": "/grp/soccer/brazil/copa-do-brasil",
-        "copa brasil":    "/grp/soccer/brazil/copa-do-brasil",
-        "brasileiro":     "/grp/soccer/brazil/brasileiro-serie-a",
-        "brasileirao":    "/grp/soccer/brazil/brasileiro-serie-a",
+        "serie a":  "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        "serie b":  "/sports/grp/soccer/brazil/brasileiro-serie-b",
+        "serie c":  "/sports/grp/soccer/brazil/brasileiro-serie-c",
+        "serie d":  "/sports/grp/soccer/brazil/brasileiro-serie-d",
+        "copa do brasil": "/sports/grp/soccer/brazil/copa-do-brasil",
+        "copa brasil":    "/sports/grp/soccer/brazil/copa-do-brasil",
+        "brasileiro":     "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        "brasileirao":    "/sports/grp/soccer/brazil/brasileiro-serie-a",
     },
     "italy": {
-        "serie a":  "/grp/soccer/italy/serie-a",
-        "serie b":  "/grp/soccer/italy/serie-b",
+        "serie a":  "/sports/grp/soccer/italy/serie-a",
+        "serie b":  "/sports/grp/soccer/italy/serie-b",
     },
     "england": {
-        "premier league": "/grp/soccer/england/premier-league",
-        "championship":   "/grp/soccer/england/championship",
-        "league one":     "/grp/soccer/england/league-one",
-        "league two":     "/grp/soccer/england/league-two",
+        "premier league": "/sports/grp/soccer/england/premier-league",
+        "championship":   "/sports/grp/soccer/england/championship",
+        "league one":     "/sports/grp/soccer/england/league-one",
+        "league two":     "/sports/grp/soccer/england/league-two",
     },
     "spain": {
-        "la liga":    "/grp/soccer/spain/la-liga",
-        "la liga 2":  "/grp/soccer/spain/la-liga-2",
-        "laliga":     "/grp/soccer/spain/la-liga",
-        "laliga 2":   "/grp/soccer/spain/la-liga-2",
-        "segunda division": "/grp/soccer/spain/la-liga-2",
+        "la liga":    "/sports/grp/soccer/spain/la-liga",
+        "la liga 2":  "/sports/grp/soccer/spain/la-liga-2",
+        "laliga":     "/sports/grp/soccer/spain/la-liga",
+        "laliga 2":   "/sports/grp/soccer/spain/la-liga-2",
+        "segunda division": "/sports/grp/soccer/spain/la-liga-2",
     },
     "germany": {
-        "bundesliga":   "/grp/soccer/germany/bundesliga",
-        "2 bundesliga": "/grp/soccer/germany/2-bundesliga",
-        "2. bundesliga": "/grp/soccer/germany/2-bundesliga",
+        "bundesliga":   "/sports/grp/soccer/germany/bundesliga",
+        "2 bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
+        "2. bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
     },
     "france": {
-        "ligue 1": "/grp/soccer/france/ligue-1",
-        "ligue 2": "/grp/soccer/france/ligue-2",
+        "ligue 1": "/sports/grp/soccer/france/ligue-1",
+        "ligue 2": "/sports/grp/soccer/france/ligue-2",
     },
     "scotland": {
-        "premiership": "/grp/soccer/scotland/premiership",
+        "premiership": "/sports/grp/soccer/scotland/premiership",
     },
 }
 
@@ -1994,11 +1994,19 @@ async def _run(
         # to a normal fresh login below.
         session_reused = False
         if loaded_state is not None and action != "booking_code":
-            try:
-                session_reused = await betway_session.is_logged_in(page)
-            except Exception as probe_err:
-                logger.warning(f"Betway: logged-in probe failed — {probe_err}")
-                session_reused = False
+            # Wait up to ~5s for user-authenticated widgets (deposit CTA /
+            # balance / avatar) to hydrate — Betway's SPA renders them
+            # only after a few hundred ms post-goto.  Probing immediately
+            # yields a false negative that trips a wasteful fresh login.
+            for probe_attempt in range(5):
+                try:
+                    session_reused = await betway_session.is_logged_in(page)
+                except Exception as probe_err:
+                    logger.warning(f"Betway: logged-in probe failed — {probe_err}")
+                    session_reused = False
+                if session_reused:
+                    break
+                await asyncio.sleep(1.0)
             if session_reused:
                 logger.info("Betway: session reused — skipping fresh login")
             else:
