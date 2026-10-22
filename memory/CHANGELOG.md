@@ -1,3 +1,59 @@
+## 2026-10-22 (f) — Iter 239 · Harness uses is_league_betway_eligible + probe expands FT accordions
+
+**Scope change**: `tests/live_iter237_ht_bets.py` dropped its local
+tier-1 whitelist and now consults the app's canonical
+`betway_league_filter.is_league_betway_eligible` — the same filter the
+autopilot, email digest and schedule routes already use.  No whitelist
+drift.  `autopilot_engine.py` and `auto_bet_engine.py` are **not**
+touched (per spec).
+
+### Probe change in `backend/betway_automation.py`
+- Before enumerating section headers in the `probe_only=True` branch,
+  the probe now **expands** `Both Teams To Score` and `Total Goals` if
+  their `[data-testid='table-header']` reports `aria-expanded="false"`.
+  This forces Betway to lazy-render the inner tab bars so the probe
+  can see the `1st Half` sub-tab reliably.
+- Returned shape unchanged (`sections[].has_first_half_tab` /
+  `has_full_time_tab`) — the harness still matches HT_BTTS /
+  HT_OU_GOALS by FT header name AND the `has_first_half_tab` flag.
+- Skip-with-reason behaviour unchanged: when no probed candidate
+  exposes both, the harness stops without a fallback.
+
+### Live run (2026-10-22 23:01 UTC) — $1 CAD, autopilot OFF
+- **Fixture (from Mongo via `is_league_betway_eligible`)**:
+  Alebrijes de Oaxaca vs Cruz Azul Hidalgo — **Liga de Expansión MX
+  (Mexico)** — kickoff 2026-10-23 01:00 UTC — the fixture the app's
+  own filter said Betway covers.
+- **Market**: HT O/U 0.5 · **Pick**: Over 0.5
+- **Section matched**: `Total Goals`
+- **Active sub-tab**: `1st Half` (`aria-selected='true'`,
+  cls=`navbaritem__item-sc-77bc5716-1 htdkoe`)
+- **Slip odds**: **1.25 decimal** (-400 American, returns $1.25 /
+  stake $1.00)
+- **Stage**: `placed` · **Returns if won**: $1.25
+- **Proof**: `/app/test_reports/ITER239_HT_OU_PLACED_PROOF.png` —
+  "Bet successfully placed", Over 0.5, 1st Half - Total Goals, Wager
+  $1.00, Returns $1.25, Active Bets (2)
+
+HT_BTTS: `no_candidate` — none of the 8 probed Betway-eligible
+fixtures exposed a `Both Teams To Score` accordion with a native
+`1st Half` sub-tab in this slate.  Skipped per spec; no fallback.
+
+Autopilot + Auto-Bet both `enabled=false` post-run.
+
+### Files touched
+- `backend/betway_automation.py` (probe expands FT accordions before
+  enumerating).
+- `backend/tests/live_iter237_ht_bets.py` (whitelist removed; uses
+  `is_league_betway_eligible` from `backend/betway_league_filter.py`).
+
+### NOT touched (per spec)
+- `backend/autopilot_engine.py` — unchanged.
+- `backend/auto_bet_engine.py` — unchanged.
+
+---
+
+
 ## 2026-10-22 (e) — Iter 238 · HT = FT section + "1st Half" sub-tab click (real $1 placed)
 
 **Context**: Per user clarification, Betway CA has NO separate 1st Half

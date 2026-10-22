@@ -49,51 +49,10 @@ logger = logging.getLogger("iter237_live")
 
 from motor.motor_asyncio import AsyncIOMotorClient  # noqa: E402
 from betway_automation import run_betway_parlay  # noqa: E402
+from betway_league_filter import is_league_betway_eligible  # noqa: E402
 
 OUT_DIR = Path("/app/test_reports")
 OUT_DIR.mkdir(exist_ok=True)
-
-
-# TIER 1: leagues Betway CA reliably covers with HT markets.  Keyed
-# by (country, league_name).  Country is tolerated flexibly — the
-# critical signal is league name uniqueness.  "Serie A" / "Premier
-# League" clash across countries, so we scope them to the right one.
-_TIER1_FIXTURES = {
-    ("england", "premier league"),
-    ("england", "championship"),
-    ("spain", "la liga"),
-    ("italy", "serie a"),
-    ("germany", "bundesliga"),
-    ("france", "ligue 1"),
-    ("portugal", "primeira liga"),
-    ("netherlands", "eredivisie"),
-    ("belgium", "jupiler pro league"),
-    ("belgium", "pro league"),
-    ("scotland", "premiership"),
-    ("turkey", "super lig"),
-    ("turkey", "süper lig"),
-    ("switzerland", "super league"),
-    ("austria", "bundesliga"),
-    ("usa", "major league soccer"),
-    ("usa", "mls"),
-    ("mexico", "liga mx"),
-    ("argentina", "liga profesional argentina"),
-    ("argentina", "primera división"),
-    ("brazil", "serie a"),
-    ("ukraine", "premier league"),
-    ("serbia", "super liga"),
-    ("saudi-arabia", "pro league"),
-    ("saudi arabia", "pro league"),
-    ("world", "uefa champions league"),
-    ("world", "uefa europa league"),
-    ("world", "uefa europa conference league"),
-    ("world", "uefa conference league"),
-    ("world", "copa libertadores"),
-    ("world", "copa sudamericana"),
-    ("world", "conmebol libertadores"),
-}
-# Fast lookup form
-_TIER1_LOOKUP = {(c.lower(), l.lower()) for c, l in _TIER1_FIXTURES}
 
 
 # Betway CA has no separate 1st Half section — HT markets live as a
@@ -126,8 +85,11 @@ async def pick_candidates(db) -> List[Dict[str, Any]]:
             continue
         ln = ((m.get("league") or {}).get("name") or "").strip()
         cn = ((m.get("league") or {}).get("country") or "").strip()
-        ll, cl = ln.lower(), cn.lower()
-        if (cl, ll) not in _TIER1_LOOKUP:
+        # Use the app's canonical Betway-eligible filter (same one the
+        # autopilot, email digest and schedule routes consult) so this
+        # harness picks exactly the fixtures Betway CA covers — no
+        # local whitelist drift.
+        if not is_league_betway_eligible(ln, cn):
             continue
         out.append({
             "fixture_id": m.get("fixture_id"),

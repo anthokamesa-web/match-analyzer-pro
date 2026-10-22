@@ -3605,6 +3605,49 @@ async def _run(
                         }""")
                     except Exception:
                         teams = []
+                    # Iter 239 — EXPAND the FT accordions we care about
+                    # (BTTS, Total Goals) if they're collapsed, THEN
+                    # check whether a `1st Half` sub-tab is present
+                    # inside them.  Checking titles alone misses lazy-
+                    # rendered tab bars.
+                    try:
+                        _targets = ["Both Teams To Score", "Total Goals"]
+                        for _hdr_name in _targets:
+                            try:
+                                _hdr = page.locator(
+                                    "section[data-testid='market-table-section']"
+                                ).filter(
+                                    has=page.locator(
+                                        "[data-testid='table-header-title']"
+                                    ).filter(has_text=re.compile(
+                                        f"^{re.escape(_hdr_name)}$", re.I
+                                    ))
+                                ).first
+                                if await _hdr.count() == 0:
+                                    continue
+                                try:
+                                    await _hdr.scroll_into_view_if_needed(timeout=1200)
+                                except Exception:
+                                    pass
+                                # If the inner header-bar's aria-expanded
+                                # says "false", click it to expand.
+                                _title_btn = _hdr.locator(
+                                    "[data-testid='table-header']"
+                                ).first
+                                try:
+                                    _aria = await _title_btn.get_attribute("aria-expanded")
+                                except Exception:
+                                    _aria = None
+                                if _aria == "false":
+                                    try:
+                                        await _title_btn.click(timeout=1500, force=True)
+                                        await asyncio.sleep(0.5)
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
                     try:
                         sections = await page.evaluate("""() => {
                             const out = [];

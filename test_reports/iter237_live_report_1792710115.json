@@ -1,0 +1,399 @@
+{
+  "status": "placed",
+  "probes": [
+    {
+      "cand": {
+        "home_team": "UCV",
+        "away_team": "Club Atletico Barinas",
+        "league": "Copa Venezuela",
+        "country": "Venezuela",
+        "kickoff_utc": "2026-10-22T23:30:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "sections": [],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "UCV",
+          "away_team": "Club Atletico Barinas",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate UCV vs Club Atletico Barinas on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Alebrijes de Oaxaca",
+        "away_team": "Cruz Azul Hidalgo",
+        "league": "Liga de Expansi\u00f3n MX",
+        "country": "Mexico",
+        "kickoff_utc": "2026-10-23T01:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17376658",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Handicap 3-Way",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "sections": [
+        {
+          "header": "Total Goals",
+          "has_first_half_tab": true,
+          "has_full_time_tab": true
+        },
+        {
+          "header": "1st Goal",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Correct Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Double Chance",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "1st Half - Win/Draw/Win",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Win/Draw/Win & Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score & Total Goals",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Handicap 3-Way",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Draw No Bet",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Half-Time - Full-Time",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        }
+      ],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": "Total Goals",
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Brisbane Roar",
+        "away_team": "Perth Glory",
+        "league": "A-League",
+        "country": "Australia",
+        "kickoff_utc": "2026-10-23T09:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17360913",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Handicap 3-Way",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "sections": [
+        {
+          "header": "Total Goals",
+          "has_first_half_tab": true,
+          "has_full_time_tab": true
+        },
+        {
+          "header": "1st Goal",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Correct Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Double Chance",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "1st Half - Win/Draw/Win",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Win/Draw/Win & Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score & Total Goals",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Handicap 3-Way",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Draw No Bet",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Half-Time - Full-Time",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        }
+      ],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": "Total Goals",
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Dynamo Kyiv",
+        "away_team": "Kudrivka",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17361226",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "sections": [
+        {
+          "header": "Total Goals",
+          "has_first_half_tab": true,
+          "has_full_time_tab": true
+        },
+        {
+          "header": "1st Goal",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Correct Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Double Chance",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "1st Half - Win/Draw/Win",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Win/Draw/Win & Both Teams To Score",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Both Teams To Score & Total Goals",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Draw No Bet",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        },
+        {
+          "header": "Half-Time - Full-Time",
+          "has_first_half_tab": false,
+          "has_full_time_tab": false
+        }
+      ],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": "Total Goals",
+      "stage": "probe_complete",
+      "skipped_selections": []
+    },
+    {
+      "cand": {
+        "home_team": "Polessya",
+        "away_team": "Obolon'-Brovar",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "sections": [],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Polessya",
+          "away_team": "Obolon'-Brovar",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Polessya vs Obolon'-Brovar on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/grp/soccer/ukraine/premier-league"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Veres Rivne",
+        "away_team": "Kolos Kovalivka",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "error": "probe_timeout",
+      "headers": []
+    },
+    {
+      "cand": {
+        "home_team": "Hoang Anh Gia Lai",
+        "away_team": "Song Lam Nghe An",
+        "league": "V.League 1",
+        "country": "Vietnam",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "sections": [],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Hoang Anh Gia Lai",
+          "away_team": "Song Lam Nghe An",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Hoang Anh Gia Lai vs Song Lam Nghe An on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ]
+    },
+    {
+      "cand": {
+        "home_team": "Inter Kashi",
+        "away_team": "East Bengal II",
+        "league": "Indian Super League",
+        "country": "India",
+        "kickoff_utc": "2026-10-23T11:30:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "sections": [],
+      "betway_teams": [],
+      "ht_btts_header": null,
+      "ht_ou_header": null,
+      "stage": "no_selections",
+      "skipped_selections": [
+        {
+          "home_team": "Inter Kashi",
+          "away_team": "East Bengal II",
+          "market_label": "1X2",
+          "pick": "Home",
+          "reason": "Couldn't locate Inter Kashi vs East Bengal II on Betway's live calendar. Betway CA opens most markets ~18-24h before kickoff \u2014 retry closer to game time if this match is >24h away.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "market": "HT BTTS",
+      "status": "no_candidate"
+    },
+    {
+      "fixture": "Alebrijes de Oaxaca vs Cruz Azul Hidalgo",
+      "league": "Liga de Expansi\u00f3n MX",
+      "kickoff_utc": "2026-10-23T01:00:00+00:00",
+      "market_label": "HT O/U 0.5",
+      "pick": "Over 0.5",
+      "section_matched": "Total Goals",
+      "stage": "placed",
+      "success": true,
+      "slip_odds": {
+        "legs": [
+          {
+            "text": "Total Returns / Stake",
+            "odds_raw": "1.25/1.00",
+            "odds_decimal": 1.25
+          }
+        ],
+        "combined_decimal": 1.25,
+        "method": "returns_div_stake",
+        "slip_html_hint": ""
+      },
+      "message": "Bet placed on Betway.",
+      "screenshot": "/app/test_reports/iter237_HT_OU_0.5_1792710115.png"
+    }
+  ]
+}
