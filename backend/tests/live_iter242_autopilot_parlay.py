@@ -51,7 +51,7 @@ from security_utils import decrypt_pair
 from betway_automation import run_betway_parlay
 
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
-STAKE = 1.0
+STAKE = 10.0
 N_LEGS = 2
 
 
