@@ -53,11 +53,11 @@ from betway_automation import run_betway_parlay
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
 STAKE = 10.0
 N_LEGS = 2
-# Iter 244 — Live run per user instruction: `action='place'` so the
-# slip is actually submitted and $10 CAD goes on. Autopilot stays
-# OFF; `auto_bet_config.enabled` is flipped on only during the call
-# and restored to False in a finally.
-PLACE_BETS = True
+# Iter 245 — Verify-only run per user instruction: open both events,
+# click outcomes, verify slip holds BOTH games with the right names,
+# combined odds within 2% of expected, then STOP with a screenshot
+# BEFORE pressing Place Bet. No stake field is touched, no bet placed.
+PLACE_BETS = False
 
 
 async def main() -> None:
@@ -147,7 +147,7 @@ async def main() -> None:
         # of pressing "Place Bet" — so we can observe which buttons
         # were clicked and the slip's combined odds without putting
         # any money at risk.
-        chosen_action = "place" if PLACE_BETS else "booking_code"
+        chosen_action = "place" if PLACE_BETS else "verify_only"
         print(f"[placement] firing run_betway_parlay(action={chosen_action!r}, "
               f"require_all_legs=True, stake=${STAKE})")
         result = await asyncio.wait_for(
@@ -169,6 +169,20 @@ async def main() -> None:
           f"bet_id={result.get('bet_id')} booking_code={result.get('booking_code')}")
     print(f"message: {result.get('message')}")
     print(f"slip_odds: {result.get('slip_odds')}")
+    pps = result.get("pre_place_slip_state")
+    if pps:
+        print(f"\n=== PRE-PLACE SLIP STATE ===")
+        print(f"  mode:            {pps.get('mode')}")
+        print(f"  slip count:      {pps.get('count')}")
+        print(f"  selection names: {pps.get('selection_names')}")
+        print(f"  raw text[:300]:  {(pps.get('raw_text') or '')[:300]!r}")
+    ppo = result.get("pre_place_odds")
+    if ppo:
+        print(f"\n=== PRE-PLACE ODDS ===")
+        print(f"  per-leg decimals:  {ppo.get('per_leg_decimal')}")
+        print(f"  expected combined: {ppo.get('expected_combined_decimal')}")
+        print(f"  slip combined:     {ppo.get('slip_combined_decimal')}")
+        print(f"  diff pct:          {ppo.get('diff_pct')}")
     placed = result.get("placed_selections") or []
     if placed:
         print(f"\n=== PLACED LEGS ({len(placed)}) ===")
@@ -183,6 +197,19 @@ async def main() -> None:
             print(f"      Betway name  : {leg.get('clicked_outcome_name')!r}")
             print(f"      button odds  : {leg.get('clicked_button_text')!r}")
             print(f"      event_url    : {leg.get('event_url')}")
+            print(f"      slip count   : {leg.get('slip_count_after_click')}")
+            print(f"      slip mode    : {leg.get('slip_mode_after_click')}")
+            print(f"      slip names   : {leg.get('slip_names_after_click')}")
+            print(f"      slip diag    : {leg.get('slip_diag_after_click')}")
+            raw = (leg.get('slip_raw_text') or '')
+            if raw:
+                print(f"      slip raw[:250]: {raw[:250]!r}")
+            # Save per-leg screenshot
+            b64_leg = leg.get("slip_screenshot_b64") or ""
+            if b64_leg:
+                shot_path = Path(f"/tmp/iter245_leg{leg.get('idx')+1}_slip.png")
+                shot_path.write_bytes(base64.b64decode(b64_leg))
+                print(f"      slip screenshot: {shot_path} ({shot_path.stat().st_size} bytes)")
     skipped = result.get("skipped_selections") or []
     if skipped:
         print(f"\nskipped legs ({len(skipped)}):")
