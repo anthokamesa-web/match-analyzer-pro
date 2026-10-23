@@ -480,6 +480,162 @@ def _league_url_path(
     return None
 
 
+async def _click_back_arrow_and_find(page, team_a: str, team_b: str) -> Dict[str, Any]:
+    """Iter 246 — Click Betway's back arrow (next to the 'Team A vs
+    Team B' header, top-left under the Betway logo) to return to the
+    previous page WITHOUT a page reload, then look for a card
+    containing BOTH ``team_a`` and ``team_b``.  If found, SPA-click
+    it to open that match's event page.
+
+    Returns one of:
+      * ``{"status": "ok"}`` — we're on event B's page.
+      * ``{"status": "no_back_arrow"}`` — Betway header has no back
+        button on this page.
+      * ``{"status": "first_pick_lost"}`` — the current slip has zero
+        selections after the back arrow.
+      * ``{"status": "match_not_on_back_arrow_destination"}`` — the
+        back-arrow landed somewhere, but team_a vs team_b isn't a
+        card we can see.
+    """
+    clicked = await page.evaluate(r"""() => {
+        const selectors = [
+            "button[aria-label='Back']",
+            "button[aria-label*='back' i]",
+            "[data-testid='back-button']",
+            "[data-testid*='back' i]",
+            "a[aria-label='Back']",
+            "a[aria-label*='back' i]",
+        ];
+        const seen = new Set();
+        for (const sel of selectors) {
+            for (const el of document.querySelectorAll(sel)) {
+                if (seen.has(el)) continue; seen.add(el);
+                if (el.closest("[data-testid='betslip'], " +
+                    "[data-testid='bet-slip'], " +
+                    "[data-testid='overlay-quick-bet'], " +
+                    "[data-testid='quickbet']")) continue;
+                if (el.offsetParent === null) continue;
+                try { el.scrollIntoView({block: 'center'}); } catch(e){}
+                try {
+                    el.click();
+                    return {
+                        clicked: true,
+                        sel: sel,
+                        aria: el.getAttribute('aria-label'),
+                        testid: el.getAttribute('data-testid'),
+                    };
+                } catch(e){}
+            }
+        }
+        return { clicked: false };
+    }""")
+    if not clicked.get("clicked"):
+        logger.warning(
+            "[back-arrow] no back arrow found in event header — "
+            "cannot leave event A without page.goto"
+        )
+        return {"status": "no_back_arrow"}
+    logger.info(f"[back-arrow] clicked back arrow via {clicked!r}")
+    await asyncio.sleep(2.0)
+    try:
+        await _scrub_overlays(page)
+    except Exception:
+        pass
+    for _ in range(6):
+        try:
+            await page.evaluate("window.scrollBy(0, 1200)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.25)
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+    except Exception:
+        pass
+    await asyncio.sleep(0.6)
+
+    slip = await _read_slip_state(page)
+    logger.info(
+        f"[back-arrow] post-back slip: mode={slip.get('mode')!r} "
+        f"count={slip.get('count')} names={slip.get('selection_names')}"
+    )
+    if not slip.get("count"):
+        return {
+            "status": "first_pick_lost",
+            "slip_mode": slip.get("mode"),
+            "slip_count": slip.get("count"),
+            "slip_names": slip.get("selection_names"),
+            "slip_raw": slip.get("raw_text"),
+        }
+
+    find = await page.evaluate(
+        r"""(args) => {
+            const norm = (s) => (s || '').normalize('NFKD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, ' ')
+                .trim();
+            const a = norm(args.team_a);
+            const b = norm(args.team_b);
+            const script = document.querySelector(
+                "script[data-testid='ldjson-events']"
+            );
+            const cards = document.querySelectorAll('[class*="eventBaseCard"]');
+            for (const c of cards) {
+                const raw = norm((c.innerText || '').slice(0, 500));
+                if ((raw.includes(a) && raw.includes(b))) {
+                    const link = c.querySelector(
+                        "[data-testid='event-table-market-link']"
+                    );
+                    if (link) {
+                        try { link.scrollIntoView({block: 'center'}); } catch(e){}
+                        try {
+                            link.click();
+                            return { found: true, clicked: true, cardText: raw.slice(0, 160) };
+                        } catch (e) {
+                            return { found: true, clicked: false, err: String(e) };
+                        }
+                    }
+                    return { found: true, clicked: false, reason: 'no_more_bets_link' };
+                }
+            }
+            const seen = [];
+            if (script) {
+                try {
+                    const data = JSON.parse(script.textContent);
+                    const evs = (data['@graph'] || data || [])
+                        .filter(x => x && x['@type'] === 'SportsEvent');
+                    for (const e of evs) {
+                        seen.push(`${(e.homeTeam||'').trim()} vs ${(e.awayTeam||'').trim()}`);
+                    }
+                } catch (e) {}
+            }
+            return { found: false, fixtures_on_page: seen, url: location.href };
+        }""",
+        {"team_a": team_a, "team_b": team_b},
+    )
+    if find.get("found") and find.get("clicked"):
+        for _ in range(25):
+            await asyncio.sleep(0.4)
+            if "/sports/event/" in (page.url or ""):
+                break
+        logger.info(f"[back-arrow] navigated SPA-style to {page.url}")
+        return {"status": "ok"}
+
+    fixtures = find.get("fixtures_on_page") or []
+    logger.warning(
+        f"[back-arrow] back-arrow landed on {find.get('url')} "
+        f"but {team_a!r} vs {team_b!r} is NOT in the {len(fixtures)} fixture(s) visible there."
+    )
+    for i, name in enumerate(fixtures[:20]):
+        logger.warning(f"  [{i:02d}] {name}")
+    return {
+        "status": "match_not_on_back_arrow_destination",
+        "destination_url": find.get("url"),
+        "fixtures_on_page": fixtures,
+    }
+
+
+
 async def _navigate_via_country_menu(
     page,
     target_url: str,
@@ -1134,71 +1290,13 @@ async def _read_slip_state(page) -> Dict[str, Any]:
 
 
 async def _ensure_betslip_mode(page) -> str:
-    """Iter 245 — Force Betway out of Quick Bet into the multi-selection
-    Betslip so sequential outcome clicks accumulate.  Returns the final
-    mode (``"betslip"``, ``"quick_bet"`` or ``"unknown"``).
-
-    Betway CA's Quick Bet overlay contains a `delete-item` X (which
-    deletes the pending selection) and `place-bets-button` (which
-    places a SINGLE), but no "Add to Betslip" / Single↔Multi toggle.
-    The documented UX pattern is: ESC or click-outside the overlay →
-    overlay dismisses → the pending selection is handed off to the
-    main Betslip rail (`data-testid='betslip-header-bar'`).  Running
-    with Quick Bet enabled on Betway's user settings forces one slip
-    per click; disabling it in `Settings → Preferences → Quick Bet`
-    is the one-time per-user fix.
+    """Iter 246 — Return Betway's current slip mode WITHOUT dismissing
+    the Quick Bet overlay.  The caller handles the mode explicitly:
+    if Quick Bet is present with only one selection, the per-leg loop
+    uses the back-arrow transition to accumulate selections on the
+    main slip rail (never Escape, never page.goto — both discard the
+    pending pick).
     """
-    # Strategy 1 — click a top-level "Betslip" / "Multi Bet" toggle if
-    # present (visible when there are already selections).
-    switched = await page.evaluate(r"""() => {
-        const btns = Array.from(document.querySelectorAll(
-            "button, [role='button'], [role='tab'], [data-testid*='toggle' i]"
-        ));
-        for (const b of btns) {
-            const t = (b.innerText || '').trim();
-            if (!t || t.length > 30) continue;
-            if (/^(betslip|bet\s*slip|multi\s*bet)$/i.test(t)) {
-                try { b.scrollIntoView({block: 'center'}); } catch(e){}
-                try { b.click(); return { clicked: true, text: t }; } catch(e){}
-            }
-        }
-        return { clicked: false };
-    }""")
-    if switched.get("clicked"):
-        logger.info(f"[betslip-mode] switched via toggle text={switched.get('text')!r}")
-        await asyncio.sleep(0.6)
-
-    # Strategy 2 — If Quick Bet is open with a pending selection, press
-    # Escape so Betway hands the selection off to the main slip rail
-    # instead of asking the user to place a single.
-    overlay_present = await page.evaluate(r"""() => {
-        const o = document.querySelector(
-            "[data-testid='overlay-quick-bet'], [data-testid='quickbet']"
-        );
-        return !!(o && o.offsetParent !== null && (o.innerText || '').length > 20);
-    }""")
-    if overlay_present:
-        logger.info("[betslip-mode] QuickBet overlay visible — pressing Escape to hand off selection to main slip")
-        try:
-            await page.keyboard.press("Escape")
-            await asyncio.sleep(0.6)
-            # Sometimes Escape doesn't fire; also try clicking an inert
-            # area (top-left corner) to dismiss.
-            still = await page.evaluate(r"""() => {
-                const o = document.querySelector(
-                    "[data-testid='overlay-quick-bet'], [data-testid='quickbet']"
-                );
-                return !!(o && o.offsetParent !== null);
-            }""")
-            if still:
-                try:
-                    await page.mouse.click(50, 50)
-                    await asyncio.sleep(0.6)
-                except Exception:
-                    pass
-        except Exception as _ee:
-            logger.warning(f"[betslip-mode] escape failed: {_ee}")
-
     state = await _read_slip_state(page)
     return state.get("mode", "unknown")
 
@@ -3454,19 +3552,73 @@ async def _run(
                 })
                 last_skip_reason = "missing team info"
                 continue
+
+            # ─── Iter 246: Between-leg back-arrow navigation.
+            # Per user instruction: do NOT page.goto() between legs; do
+            # NOT press Escape.  After leg 1 was added, tap Betway's
+            # back arrow in the event header to return to the match
+            # list, then click into event B via its card.  If the back
+            # arrow is missing / the first pick is gone / event B isn't
+            # on the back-arrow destination, STOP the whole slip and
+            # tell the user — do not try another method.
+            if i > 0 and added > 0:
+                back_res = await _click_back_arrow_and_find(page, team_a, team_b)
+                st = back_res.get("status")
+                if st == "ok":
+                    # We're now on event B's page SPA-style.  Skip the
+                    # usual league/event goto blocks for this leg.
+                    skip_normal_nav = True
+                else:
+                    stop_reason = {
+                        "no_back_arrow": "no_back_arrow_in_event_header",
+                        "first_pick_lost": "first_pick_lost_after_back_arrow",
+                        "match_not_on_back_arrow_destination":
+                            "next_match_not_on_back_arrow_destination",
+                    }.get(st, f"back_arrow_nav_failed:{st}")
+                    logger.warning(
+                        f"[back-arrow] STOP the slip — {stop_reason}. "
+                        f"User rule: do not try another method."
+                    )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": stop_reason,
+                        "back_arrow_detail": back_res,
+                    })
+                    result["stage"] = "between_leg_nav_failed"
+                    result["skip_reason"] = stop_reason
+                    result["skipped_selections"] = skipped
+                    result["placed_selections"] = placed_selections
+                    result["message"] = (
+                        "Parlay aborted: between-leg back-arrow nav failed. "
+                        + stop_reason
+                    )
+                    result["screenshot_b64"] = await _screenshot_b64(page)
+                    return result
+            else:
+                skip_normal_nav = False
             try:
-                # ── STEP 0a: Check the live availability cache for an
-                # exact href.  If we have one, jump STRAIGHT to that
-                # event page — skips league-hub re-scrape, JS event-
-                # finder, and any DOM-walker variance between the cache
-                # scrape and the placement scrape.  Eliminates the
-                # "green badge but bot can't find it" class of bugs.
+                # ── Iter 246: back-arrow nav already landed us on event
+                # B's page SPA-style — skip the entire cache / league-
+                # hub / event-finder stack and go straight to market
+                # expansion + outcome click.
                 cached_href = None
-                try:
-                    from betway_availability import get_match_href
-                    cached_href = get_match_href(team_a, team_b, league_name)
-                except Exception:
-                    cached_href = None
+                cached_event_loaded = False
+                league_first_hit = False
+                menu_nav_used = False
+                on_event_page = False
+                clicked_event = False
+                if skip_normal_nav:
+                    cached_event_loaded = True
+                    on_event_page = True
+                    clicked_event = True
+                    event_url = page.url or ""
+                else:
+                    try:
+                        from betway_availability import get_match_href
+                        cached_href = get_match_href(team_a, team_b, league_name)
+                    except Exception:
+                        cached_href = None
                 # Iter 238 — caller-supplied `expected_event_url` beats
                 # the alias cache so the harness can direct-nav straight
                 # to the probed event.
@@ -4976,21 +5128,18 @@ async def _run(
                     "clicked_outcome_label": result.get("clicked_outcome_label"),
                     "clicked_button_text": result.get("clicked_button_text"),
                 })
-                # Iter 245 — After each click, nudge Betway off Quick Bet
-                # into the multi-selection Betslip and log how many
-                # selections and which names are currently on the slip.
+                # Iter 245/246 — After each click, log slip count+names.
+                # User rule #2: if we see a single-bet Quick Bet panel
+                # (Wager (x1) and no multi-bet slip bar), STOP and
+                # report. Do not press Place Bet.
                 await asyncio.sleep(1.2)
                 try:
-                    await _ensure_betslip_mode(page)
                     _slip = await _read_slip_state(page)
                     placed_selections[-1]["slip_count_after_click"] = _slip.get("count")
                     placed_selections[-1]["slip_names_after_click"] = list(_slip.get("selection_names") or [])
                     placed_selections[-1]["slip_mode_after_click"] = _slip.get("mode")
                     placed_selections[-1]["slip_diag_after_click"] = _slip.get("diag")
                     placed_selections[-1]["slip_raw_text"] = _slip.get("raw_text")
-                    # Iter 245 — capture a diagnostic screenshot per leg
-                    # so the user can SEE what Betway's rail looked like
-                    # after each click (critical when count/names mismatch).
                     try:
                         placed_selections[-1]["slip_screenshot_b64"] = await _screenshot_b64(page)
                     except Exception:
@@ -5004,17 +5153,50 @@ async def _run(
                     _rt = (_slip.get('raw_text') or '')[:400]
                     if _rt:
                         logger.info(f"[slip-state] raw_text[:400]: {_rt!r}")
-                    # Hard fail-fast if the slip SHRANK compared to how
-                    # many legs we've already clicked — means a prior
-                    # leg was dropped (classic Quick Bet overwrite).
                     expected_so_far = len(placed_selections)
+
+                    # ─── User rule #2 enforcement ─────────────────
+                    # If we've just added leg #2+ but the slip STILL
+                    # shows only 1 selection AND the Quick Bet overlay
+                    # is the only panel (no multi-bet slip bar) → STOP.
+                    _quick_bet_only = (
+                        _slip.get("mode") in ("quick_bet", "betslip")
+                        and (_slip.get("count") or 0) < expected_so_far
+                        and ("Wager (x1)" in (_slip.get("raw_text") or ""))
+                    )
+                    if expected_so_far >= 2 and _quick_bet_only:
+                        logger.warning(
+                            f"[slip-state] STOP — single-bet Quick Bet panel "
+                            f"detected after leg #{i+1} click: slip reports "
+                            f"{_slip.get('count')}/{expected_so_far} legs with "
+                            f"'Wager (x1)' present. User rule: do not press "
+                            f"Place Bet."
+                        )
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": "quick_bet_single_only_after_add",
+                            "slip_state": _slip,
+                        })
+                        result["stage"] = "quick_bet_single_only"
+                        result["skip_reason"] = "quick_bet_single_only_after_add"
+                        result["skipped_selections"] = skipped
+                        result["placed_selections"] = placed_selections
+                        result["message"] = (
+                            f"Parlay aborted: after adding leg #{i+1}, slip "
+                            f"holds {_slip.get('count')} of {expected_so_far} "
+                            f"planned leg(s) and shows the single-bet Quick "
+                            f"Bet panel ('Wager (x1)'). No Place Bet pressed."
+                        )
+                        result["screenshot_b64"] = await _screenshot_b64(page)
+                        return result
+
                     if _slip.get("count") and _slip.get("count") < expected_so_far:
                         logger.warning(
                             f"[slip-state] slip shrank: expected ≥"
                             f"{expected_so_far} selection(s), slip reports "
                             f"{_slip.get('count')}. Earlier legs were "
-                            f"discarded by Betway (likely Quick Bet "
-                            f"overwrite)."
+                            f"discarded by Betway."
                         )
                 except Exception as _sl_err:
                     logger.warning(f"[slip-state] read failed: {_sl_err}")

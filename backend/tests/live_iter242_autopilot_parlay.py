@@ -51,12 +51,11 @@ from security_utils import decrypt_pair
 from betway_automation import run_betway_parlay
 
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
-STAKE = 10.0
+STAKE = 1.0
 N_LEGS = 2
-# Iter 245 — Verify-only run per user instruction: open both events,
-# click outcomes, verify slip holds BOTH games with the right names,
-# combined odds within 2% of expected, then STOP with a screenshot
-# BEFORE pressing Place Bet. No stake field is touched, no bet placed.
+# Iter 246 — $1 verify-only run per user instruction. Between legs,
+# use Betway's back arrow (not page.goto, not Escape). Stop with a
+# screenshot before pressing Place Bet.
 PLACE_BETS = False
 
 
