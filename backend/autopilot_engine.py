@@ -150,6 +150,13 @@ class AutopilotConfig:
     include_live_fixtures: bool = False     # Iter 90 — also scan in-play matches
     live_min_minute: int = 1                # earliest minute of live match we'll bet on
     live_max_minute: int = 75               # latest (don't bet too late in-play)
+    # Iter 242 — Optional parlay mode. OFF by default. When ON each tick
+    # picks `parlay_legs` top candidates from DIFFERENT matches, submits
+    # them as ONE slip via run_betway_parlay (require_all_legs=True), and
+    # counts the slip as a single bet toward daily caps.
+    parlay_mode_enabled: bool = False
+    parlay_legs: int = 3                    # 2..4
+    parlay_stake: float = 1.0               # one stake for the whole slip
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutopilotConfig":
@@ -174,6 +181,9 @@ class AutopilotConfig:
             include_live_fixtures=bool(d.get("include_live_fixtures", False)),
             live_min_minute=int(d.get("live_min_minute", 1)),
             live_max_minute=int(d.get("live_max_minute", 75)),
+            parlay_mode_enabled=bool(d.get("parlay_mode_enabled", False)),
+            parlay_legs=max(2, min(4, int(d.get("parlay_legs", 3)))),
+            parlay_stake=float(d.get("parlay_stake", 1.0)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -196,6 +206,9 @@ class AutopilotConfig:
             "include_live_fixtures": self.include_live_fixtures,
             "live_min_minute": self.live_min_minute,
             "live_max_minute": self.live_max_minute,
+            "parlay_mode_enabled": self.parlay_mode_enabled,
+            "parlay_legs": self.parlay_legs,
+            "parlay_stake": self.parlay_stake,
         }
 
 
@@ -408,6 +421,34 @@ def select_next(
             continue
         return c
     return None
+
+
+def select_top_n(
+    ranked: List[Candidate],
+    already_used_dedup_keys: set,
+    n: int,
+) -> List[Candidate]:
+    """Iter 242 — Pick the top ``n`` ranked candidates, each from a
+    DIFFERENT match, that haven't already been queued today.  Returns an
+    empty list when fewer than ``n`` eligible candidates exist (the
+    autopilot parlay path must then skip the whole slip rather than
+    submit a shorter one than requested).
+    """
+    if n <= 0:
+        return []
+    used_matches = {k.split("|", 1)[0] for k in already_used_dedup_keys}
+    picked: List[Candidate] = []
+    seen_match_ids: set = set(used_matches)
+    for c in ranked:
+        if c.dedup_key in already_used_dedup_keys:
+            continue
+        if c.match_id in seen_match_ids:
+            continue
+        picked.append(c)
+        seen_match_ids.add(c.match_id)
+        if len(picked) >= n:
+            break
+    return picked if len(picked) >= n else []
 
 
 # ─────────────────────────────────────────────────────────────

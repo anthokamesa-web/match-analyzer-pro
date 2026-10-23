@@ -211,6 +211,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
 
         from betway_automation import run_betway_parlay
         selections = doc.get("selections") or []
+        require_all_legs = bool(doc.get("require_all_legs", False))
         try:
             result = await asyncio.wait_for(
                 run_betway_parlay(
@@ -220,6 +221,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                     selections=selections,
                     betway_url=account.get("betway_url"),
                     action="place",
+                    require_all_legs=require_all_legs,
                 ),
                 timeout=240,
             )
@@ -243,6 +245,11 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         doc["screenshot_b64"] = result.get("screenshot_b64") or ""
         doc["stage"] = result.get("stage")
         doc["message"] = result.get("message", "")
+        # Iter 242 — expose which leg(s) couldn't be found so the
+        # autopilot UI / logs can show "slip skipped because leg #X
+        # (<home> vs <away>, market=<..>, pick=<..>) failed with
+        # <reason>".
+        doc["skipped_selections"] = result.get("skipped_selections") or []
         if success:
             doc["placed_at"] = _iso_now()
             doc["state"] = AutoBetState.PLACED.value
@@ -250,6 +257,15 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         else:
             doc["state"] = AutoBetState.FAILED.value
             doc["timeline"].append({"state": AutoBetState.FAILED.value, "note": f"betway stage={result.get('stage')}", "at": _iso_now()})
+            # Iter 242 — Log the failing leg(s) explicitly so parlay-mode
+            # skips are easy to diagnose from the server logs.
+            for s in (result.get("skipped_selections") or []):
+                logger.warning(
+                    f"parlay slip {slip_id} skipped: leg "
+                    f"{s.get('home_team')!r} vs {s.get('away_team')!r} "
+                    f"market={s.get('market_label')!r} pick={s.get('pick')!r} "
+                    f"reason={s.get('reason')!r}"
+                )
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
     except Exception as e:

@@ -2865,6 +2865,7 @@ async def _run(
     max_odds: Optional[float] = None,
     probe_only: bool = False,
     expected_event_url: Optional[str] = None,
+    require_all_legs: bool = False,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -4614,6 +4615,30 @@ async def _run(
         if skipped:
             result["skipped_selections"] = skipped
 
+        # Iter 242 — Autopilot parlay mode asks for strict "all legs or
+        # nothing": if ANY leg failed to be added we must NOT submit a
+        # shorter slip than the caller planned.  The user can still see
+        # which leg failed via `skipped_selections` / `skip_reason`.
+        if require_all_legs and skipped and added > 0:
+            result["stage"] = "incomplete_slip"
+            cur_url = page.url or ""
+            for s in skipped:
+                s.setdefault("url", cur_url)
+            result["skip_reason"] = skipped[0].get("reason")
+            result["message"] = (
+                f"Aborted parlay — {len(skipped)} of "
+                f"{added + len(skipped)} leg(s) could not be added. "
+                "Slip rejected to honour all-or-nothing requirement."
+            )
+            logger.warning(
+                f"Betway: aborting slip (require_all_legs). "
+                f"added={added} skipped={len(skipped)} "
+                f"first_reason={skipped[0].get('reason')!r}"
+            )
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
         if added == 0:
             # Iter 90b — if we hit a hard 404 on the league URL earlier,
             # promote the stage so the auto-learn blacklist records this
@@ -5018,6 +5043,7 @@ async def run_betway_parlay(
     max_odds: Optional[float] = None,
     probe_only: bool = False,
     expected_event_url: Optional[str] = None,
+    require_all_legs: bool = False,
 ) -> Dict[str, Any]:
     return await _run(
         username=username,
@@ -5032,6 +5058,7 @@ async def run_betway_parlay(
         max_odds=max_odds,
         probe_only=probe_only,
         expected_event_url=expected_event_url,
+        require_all_legs=require_all_legs,
     )
 
 

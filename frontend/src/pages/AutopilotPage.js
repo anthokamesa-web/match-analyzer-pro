@@ -285,6 +285,53 @@ export default function AutopilotPage() {
           </CardContent>
         </Card>
 
+        {/* Parlay mode — Iter 242 */}
+        <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-parlay-card">
+          <CardHeader className="flex-row items-center justify-between">
+            <div>
+              <CardTitle className="text-white text-lg">Parlay mode</CardTitle>
+              <div className="text-xs text-slate-500 mt-1">
+                Off by default. When ON, each scan places one slip of 2–4 picks from
+                different matches instead of a single bet. One slip counts as one
+                bet toward the daily cap. If any leg can't be found on Betway the
+                whole slip is skipped.
+              </div>
+            </div>
+            <div className="flex items-center gap-3" data-testid="cfg-parlay-toggle">
+              <Switch
+                checked={!!draft?.parlay_mode_enabled}
+                onCheckedChange={v => setDraft({ ...draft, parlay_mode_enabled: !!v })}
+              />
+              <Label className="text-slate-300 text-sm cursor-pointer">
+                {draft?.parlay_mode_enabled ? "ON" : "OFF"}
+              </Label>
+            </div>
+          </CardHeader>
+          <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <FormNum
+              label="Legs per slip (2–4)"
+              value={draft?.parlay_legs}
+              step={1}
+              min={2}
+              max={4}
+              onChange={v => {
+                const n = Math.max(2, Math.min(4, Math.round(Number(v) || 3)));
+                setDraft({ ...draft, parlay_legs: n });
+              }}
+              testid="cfg-parlay-legs"
+              disabled={!draft?.parlay_mode_enabled}
+            />
+            <FormNum
+              label="Stake per slip ($)"
+              value={draft?.parlay_stake}
+              step={0.5}
+              onChange={v => setDraft({ ...draft, parlay_stake: v })}
+              testid="cfg-parlay-stake"
+              disabled={!draft?.parlay_mode_enabled}
+            />
+          </CardContent>
+        </Card>
+
         {/* Daily P&L sparkline + hourly table */}
         <PnlChart buckets={pnlBuckets} />
 
@@ -374,15 +421,18 @@ export default function AutopilotPage() {
   );
 }
 
-const FormNum = ({ label, value, onChange, step = 0.5, testid }) => (
+const FormNum = ({ label, value, onChange, step = 0.5, testid, min, max, disabled }) => (
   <div>
     <Label className="text-slate-400 text-xs mb-1 block">{label}</Label>
     <Input
       type="number"
       step={step}
+      min={min}
+      max={max}
+      disabled={!!disabled}
       value={value ?? ""}
       onChange={e => onChange(parseFloat(e.target.value))}
-      className="bg-slate-950 border-slate-700 text-white"
+      className="bg-slate-950 border-slate-700 text-white disabled:opacity-50"
       data-testid={testid}
     />
   </div>

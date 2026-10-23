@@ -30,6 +30,7 @@ from autopilot_engine import (
     DEFAULT_ALLOWED_MARKETS,
     rank_candidates,
     select_next,
+    select_top_n,
     summarise_day,
     should_stop,
 )
@@ -89,7 +90,22 @@ async def _bets_today(db, user_id: str, date_str: Optional[str] = None) -> List[
         },
         {"_id": 0},
     ).sort("created_at", -1)
-    return [d async for d in cursor]
+    singles = [d async for d in cursor]
+    # Iter 242 — Count autopilot parlay slips too. Each slip = 1 bet
+    # toward the daily cap (`max_bets_per_day`) and feeds the loss/profit
+    # tally via its own stake + settlement verdict.
+    cursor2 = db.auto_parlay_slips.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+        },
+        {"_id": 0},
+    ).sort("created_at", -1)
+    slips = [d async for d in cursor2]
+    for s in slips:
+        s.setdefault("odds", s.get("combined_odds"))
+    return singles + slips
 
 
 async def _existing_dedup_keys(db, user_id: str, date_str: Optional[str] = None) -> set:
@@ -108,6 +124,176 @@ async def _existing_dedup_keys(db, user_id: str, date_str: Optional[str] = None)
         {"_id": 0, "dedup_key": 1},
     )
     return {d.get("dedup_key") async for d in cursor if d.get("dedup_key")}
+
+
+async def _parlay_leg_dedup_keys_today(db, user_id: str, date_str: Optional[str] = None) -> set:
+    """Iter 242 — Match-level dedup for the parlay path. We don't want a
+    tick to re-use a match whose leg already lives inside a non-rejected
+    parlay slip earlier the same day."""
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    cursor = db.auto_parlay_slips.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day},
+            "state": {"$nin": [AutoBetState.REJECTED.value]},
+        },
+        {"_id": 0, "legs": 1},
+    )
+    out: set = set()
+    async for doc in cursor:
+        for leg in doc.get("legs") or []:
+            mid = leg.get("match_id")
+            if mid:
+                out.add(f"{mid}|*|*")
+    return out
+
+
+async def _run_parlay_tick(
+    db,
+    user_id: str,
+    cfg: AutopilotConfig,
+    today: str,
+    ranked: List[Candidate],
+    used: set,
+    envelope: Dict[str, Any],
+    started: float,
+) -> Dict[str, Any]:
+    """Iter 242 — Parlay-mode tick. Picks N top candidates from different
+    matches, runs them through ``evaluate_parlay``, persists the slip in
+    ``auto_parlay_slips`` with ``source='autopilot'`` and
+    ``require_all_legs=True`` so the Playwright worker refuses to submit
+    a shorter slip than planned.
+    """
+    from parlay_engine import (
+        ParlayLeg, ParlayRequest, evaluate_parlay,
+        new_slip_id, parlay_dedup_key, to_betway_selections,
+    )
+
+    n = max(2, min(4, int(cfg.parlay_legs or 3)))
+
+    # Combine single-bet dedup keys with per-match keys from existing
+    # autopilot slips so we don't rebuild the same slip tick-over-tick.
+    parlay_match_keys = await _parlay_leg_dedup_keys_today(db, user_id, today)
+    combined_used = set(used) | parlay_match_keys
+
+    picks = select_top_n(ranked, combined_used, n)
+    if len(picks) < n:
+        envelope["skip_reason"] = (
+            f"parlay_mode: only {len(picks)}/{n} eligible candidates from "
+            f"different matches (ranked={len(ranked)}, used={len(used)})"
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    envelope["candidate"] = {
+        "mode": "parlay",
+        "legs": [c.to_dict() for c in picks],
+    }
+
+    autobet_cfg = await _load_autobet_config(db, user_id)
+    if not autobet_cfg.enabled:
+        envelope["skip_reason"] = "auto-bet master kill switch OFF"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    # Build a ParlayRequest and run slip checks. We force the parlay
+    # engine's `enabled` + confidence floor to match the autopilot's
+    # own thresholds so a user who only configures the Autopilot page
+    # doesn't need to also configure the standalone parlay page.
+    from parlay_engine import ParlayConfig
+    parlay_cfg = ParlayConfig(
+        enabled=True,
+        min_legs=n,
+        max_legs=n,
+        min_combined_odds=1.0001,  # autopilot handles its own odds bounds
+        max_combined_odds=100000.0,
+        min_leg_confidence=cfg.min_confidence,
+        min_slip_confidence=0.0,
+        max_stake_per_slip=max(cfg.parlay_stake, cfg.max_stake, 1.0),
+        daily_slip_loss_stop=cfg.daily_loss_stop,
+        duplicate_window_hours=24,
+        allow_same_fixture_legs=False,
+    )
+
+    legs: List[ParlayLeg] = []
+    for c in picks:
+        legs.append(ParlayLeg(
+            match_id=c.match_id,
+            home_team=c.home_team,
+            away_team=c.away_team,
+            league=c.league,
+            market_label=c.market_type,
+            pick=c.pick_label,
+            odds=c.estimated_odds,
+            quantum_confidence=c.confidence,
+            event_match_confidence=0.95,
+            kickoff_utc=_parse_iso(c.kickoff_iso),
+            is_live=c.is_live,
+            note=f"autopilot parlay (rank_score={c.score:.1f})",
+        ))
+
+    req = ParlayRequest(legs=legs, stake=float(cfg.parlay_stake), note="autopilot_parlay")
+    verdict = evaluate_parlay(
+        req, parlay_cfg, autobet_cfg,
+        daily_slip_loss=0.0, duplicate_slip_exists=False,
+    )
+    dkey = parlay_dedup_key(req.legs, verdict.leg_verdicts)
+
+    slip_id = new_slip_id()
+    now = _iso_now()
+    doc: Dict[str, Any] = {
+        "id": slip_id,
+        "user_id": user_id,
+        "source": "autopilot",
+        "state": AutoBetState.DRAFT.value,
+        "timeline": [{"state": AutoBetState.DRAFT.value, "at": now, "note": "autopilot parlay tick"}],
+        "legs": [leg.to_dict() for leg in req.legs],
+        "leg_verdicts": [
+            {"ok": lv.ok, "reasons": lv.reasons,
+             "canonical_market_key": lv.canonical_market_key,
+             "canonical_side": lv.canonical_side}
+            for lv in verdict.leg_verdicts
+        ],
+        "selections": to_betway_selections(req),
+        "dedup_key": dkey,
+        "stake": req.stake,
+        "combined_odds": verdict.combined_odds,
+        "slip_confidence_pct": verdict.slip_confidence_pct,
+        "guard_reasons": verdict.reasons,
+        "betway_bet_id": None,
+        "settlement": None,
+        "created_at": now,
+        "updated_at": now,
+        "placed_at": None,
+        "note": "autopilot_parlay",
+        # Iter 242 — flag read by the parlay worker so the Playwright
+        # runner enforces all-or-nothing placement.
+        "require_all_legs": True,
+    }
+
+    if not verdict.ok:
+        doc["state"] = AutoBetState.REJECTED.value
+        doc["timeline"].append({"state": AutoBetState.REJECTED.value, "note": "parlay risk gates failed", "at": now})
+        doc["message"] = "; ".join(verdict.reasons) or "rejected"
+        await db.auto_parlay_slips.insert_one(doc)
+        envelope["placed_bet_id"] = slip_id
+        envelope["skip_reason"] = f"parlay rejected by risk gates: {doc['message']}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    doc["state"] = AutoBetState.QUEUED.value
+    doc["timeline"].append({"state": AutoBetState.VALIDATED.value, "note": "parlay risk gates passed", "at": now})
+    doc["timeline"].append({"state": AutoBetState.QUEUED.value, "note": "autopilot parlay enqueue", "at": now})
+    await db.auto_parlay_slips.insert_one(doc)
+
+    envelope["placed_bet_id"] = slip_id
+    envelope["duration_ms"] = int((time.time() - started) * 1000)
+
+    from routes.auto_parlay_routes import _parlay_worker
+    asyncio.create_task(_parlay_worker(db, slip_id, user_id))
+    return envelope
 
 
 # ─────────────────────────────────────────────────────────────
@@ -129,6 +315,10 @@ class AutopilotConfigIn(BaseModel):
     kickoff_max_hours_ahead: Optional[int] = Field(default=None, ge=1, le=48)
     only_betway_eligible_leagues: Optional[bool] = None
     exclude_high_risk: Optional[bool] = None
+    # Iter 242 — Parlay mode (OFF by default)
+    parlay_mode_enabled: Optional[bool] = None
+    parlay_legs: Optional[int] = Field(default=None, ge=2, le=4)
+    parlay_stake: Optional[float] = Field(default=None, gt=0, le=10000)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -207,6 +397,17 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
     except Exception as bl_err:
         logger.warning(f"[autopilot] blacklist filter failed: {bl_err}")
     used = await _existing_dedup_keys(db, user_id, today)
+
+    # ─── Iter 242: Parlay mode branch ────────────────────────
+    # When parlay mode is ON, pick N candidates from DIFFERENT matches
+    # and submit them as ONE slip (require_all_legs=True). Counts as a
+    # single bet toward the daily cap. OFF by default — leaves the
+    # single-bet path below completely untouched.
+    if cfg.parlay_mode_enabled:
+        return await _run_parlay_tick(
+            db, user_id, cfg, today, ranked, used, envelope, started
+        )
+
     cand = select_next(ranked, used)
     if cand is None:
         envelope["skip_reason"] = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
