@@ -1,0 +1,835 @@
+"""Iter 89 — Daily Autopilot routes.
+
+Endpoints (all JWT-protected):
+    GET    /api/autopilot/config          # read config
+    POST   /api/autopilot/config          # update config
+    POST   /api/autopilot/config/enable   # master kill switch on/off
+    GET    /api/autopilot/candidates      # dry preview of today's ranked picks
+    GET    /api/autopilot/status          # runtime state + today's summary
+    POST   /api/autopilot/tick            # manually trigger one tick (admin)
+    GET    /api/autopilot/bets            # bets placed by autopilot today
+
+Background loop lives in `autopilot_scheduler.py` and is spawned from
+`server.py` on startup.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from auth import build_auth_deps
+from autopilot_engine import (
+    AutopilotConfig,
+    Candidate,
+    DEFAULT_ALLOWED_MARKETS,
+    rank_candidates,
+    select_next,
+    select_top_n,
+    summarise_day,
+    should_stop,
+)
+from auto_bet_engine import (
+    AutoBetConfig,
+    AutoBetState,
+    SingleBetRequest,
+    build_canonical_envelope,
+    can_transition,
+    dedup_key,
+    evaluate_risk_gates,
+    new_bet_id,
+)
+from schedule_routes import get_day_schedule
+
+logger = logging.getLogger(__name__)
+
+
+# ─────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+async def _load_config(db, user_id: str) -> AutopilotConfig:
+    doc = await db.autopilot_config.find_one({"user_id": user_id}, {"_id": 0})
+    return AutopilotConfig.from_dict(doc)
+
+
+async def _save_config(db, user_id: str, cfg: AutopilotConfig) -> None:
+    await db.autopilot_config.update_one(
+        {"user_id": user_id},
+        {"$set": {**cfg.to_dict(), "user_id": user_id, "updated_at": _iso_now()}},
+        upsert=True,
+    )
+
+
+async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
+    doc = await db.auto_bet_config.find_one({"user_id": user_id}, {"_id": 0})
+    return AutoBetConfig.from_dict(doc)
+
+
+async def _bets_today(db, user_id: str, date_str: Optional[str] = None) -> List[Dict[str, Any]]:
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    end_of_day = f"{date_str}T23:59:59+00:00"
+    cursor = db.auto_bet_tickets.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+        },
+        {"_id": 0},
+    ).sort("created_at", -1)
+    singles = [d async for d in cursor]
+    # Iter 242 — Count autopilot parlay slips too. Each slip = 1 bet
+    # toward the daily cap (`max_bets_per_day`) and feeds the loss/profit
+    # tally via its own stake + settlement verdict.
+    cursor2 = db.auto_parlay_slips.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+        },
+        {"_id": 0},
+    ).sort("created_at", -1)
+    slips = [d async for d in cursor2]
+    for s in slips:
+        s.setdefault("odds", s.get("combined_odds"))
+    return singles + slips
+
+
+async def _existing_dedup_keys(db, user_id: str, date_str: Optional[str] = None) -> set:
+    """Dedup set for TODAY — excludes only outright REJECTED bets so the
+    autopilot can retry them later if the user widens guardrails. FAILED
+    bets ARE included (same-day retry of a Betway placement failure is
+    almost always another failure — the match wasn't findable)."""
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    cursor = db.auto_bet_tickets.find(
+        {
+            "user_id": user_id,
+            "created_at": {"$gte": start_of_day},
+            "state": {"$nin": [AutoBetState.REJECTED.value]},
+        },
+        {"_id": 0, "dedup_key": 1},
+    )
+    return {d.get("dedup_key") async for d in cursor if d.get("dedup_key")}
+
+
+async def _parlay_leg_dedup_keys_today(db, user_id: str, date_str: Optional[str] = None) -> set:
+    """Iter 242 — Match-level dedup for the parlay path. We don't want a
+    tick to re-use a match whose leg already lives inside a non-rejected
+    parlay slip earlier the same day."""
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    cursor = db.auto_parlay_slips.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day},
+            "state": {"$nin": [AutoBetState.REJECTED.value]},
+        },
+        {"_id": 0, "legs": 1},
+    )
+    out: set = set()
+    async for doc in cursor:
+        for leg in doc.get("legs") or []:
+            mid = leg.get("match_id")
+            if mid:
+                out.add(f"{mid}|*|*")
+    return out
+
+
+async def _run_parlay_tick(
+    db,
+    user_id: str,
+    cfg: AutopilotConfig,
+    today: str,
+    ranked: List[Candidate],
+    used: set,
+    envelope: Dict[str, Any],
+    started: float,
+) -> Dict[str, Any]:
+    """Iter 242 — Parlay-mode tick. Picks N top candidates from different
+    matches, runs them through ``evaluate_parlay``, persists the slip in
+    ``auto_parlay_slips`` with ``source='autopilot'`` and
+    ``require_all_legs=True`` so the Playwright worker refuses to submit
+    a shorter slip than planned.
+    """
+    from parlay_engine import (
+        ParlayLeg, ParlayRequest, evaluate_parlay,
+        new_slip_id, parlay_dedup_key, to_betway_selections,
+    )
+
+    n = max(2, min(4, int(cfg.parlay_legs or 3)))
+
+    # Combine single-bet dedup keys with per-match keys from existing
+    # autopilot slips so we don't rebuild the same slip tick-over-tick.
+    parlay_match_keys = await _parlay_leg_dedup_keys_today(db, user_id, today)
+    combined_used = set(used) | parlay_match_keys
+
+    picks = select_top_n(ranked, combined_used, n)
+    if len(picks) < n:
+        envelope["skip_reason"] = (
+            f"parlay_mode: only {len(picks)}/{n} eligible candidates from "
+            f"different matches (ranked={len(ranked)}, used={len(used)})"
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    envelope["candidate"] = {
+        "mode": "parlay",
+        "legs": [c.to_dict() for c in picks],
+    }
+
+    autobet_cfg = await _load_autobet_config(db, user_id)
+    if not autobet_cfg.enabled:
+        envelope["skip_reason"] = "auto-bet master kill switch OFF"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    # Build a ParlayRequest and run slip checks. We force the parlay
+    # engine's `enabled` + confidence floor to match the autopilot's
+    # own thresholds so a user who only configures the Autopilot page
+    # doesn't need to also configure the standalone parlay page.
+    from parlay_engine import ParlayConfig
+    parlay_cfg = ParlayConfig(
+        enabled=True,
+        min_legs=n,
+        max_legs=n,
+        min_combined_odds=1.0001,  # autopilot handles its own odds bounds
+        max_combined_odds=100000.0,
+        min_leg_confidence=cfg.min_confidence,
+        min_slip_confidence=0.0,
+        max_stake_per_slip=max(cfg.parlay_stake, cfg.max_stake, 1.0),
+        daily_slip_loss_stop=cfg.daily_loss_stop,
+        duplicate_window_hours=24,
+        allow_same_fixture_legs=False,
+    )
+
+    legs: List[ParlayLeg] = []
+    for c in picks:
+        legs.append(ParlayLeg(
+            match_id=c.match_id,
+            home_team=c.home_team,
+            away_team=c.away_team,
+            league=c.league,
+            country=c.country,
+            market_label=c.market_type,
+            pick=c.pick_label,
+            odds=c.estimated_odds,
+            quantum_confidence=c.confidence,
+            event_match_confidence=0.95,
+            kickoff_utc=_parse_iso(c.kickoff_iso),
+            is_live=c.is_live,
+            note=f"autopilot parlay (rank_score={c.score:.1f})",
+        ))
+
+    req = ParlayRequest(legs=legs, stake=float(cfg.parlay_stake), note="autopilot_parlay")
+    verdict = evaluate_parlay(
+        req, parlay_cfg, autobet_cfg,
+        daily_slip_loss=0.0, duplicate_slip_exists=False,
+    )
+    dkey = parlay_dedup_key(req.legs, verdict.leg_verdicts)
+
+    slip_id = new_slip_id()
+    now = _iso_now()
+    doc: Dict[str, Any] = {
+        "id": slip_id,
+        "user_id": user_id,
+        "source": "autopilot",
+        "state": AutoBetState.DRAFT.value,
+        "timeline": [{"state": AutoBetState.DRAFT.value, "at": now, "note": "autopilot parlay tick"}],
+        "legs": [leg.to_dict() for leg in req.legs],
+        "leg_verdicts": [
+            {"ok": lv.ok, "reasons": lv.reasons,
+             "canonical_market_key": lv.canonical_market_key,
+             "canonical_side": lv.canonical_side}
+            for lv in verdict.leg_verdicts
+        ],
+        "selections": to_betway_selections(req),
+        "dedup_key": dkey,
+        "stake": req.stake,
+        "combined_odds": verdict.combined_odds,
+        "slip_confidence_pct": verdict.slip_confidence_pct,
+        "guard_reasons": verdict.reasons,
+        "betway_bet_id": None,
+        "settlement": None,
+        "created_at": now,
+        "updated_at": now,
+        "placed_at": None,
+        "note": "autopilot_parlay",
+        # Iter 242 — flag read by the parlay worker so the Playwright
+        # runner enforces all-or-nothing placement.
+        "require_all_legs": True,
+    }
+
+    if not verdict.ok:
+        doc["state"] = AutoBetState.REJECTED.value
+        doc["timeline"].append({"state": AutoBetState.REJECTED.value, "note": "parlay risk gates failed", "at": now})
+        doc["message"] = "; ".join(verdict.reasons) or "rejected"
+        await db.auto_parlay_slips.insert_one(doc)
+        envelope["placed_bet_id"] = slip_id
+        envelope["skip_reason"] = f"parlay rejected by risk gates: {doc['message']}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    doc["state"] = AutoBetState.QUEUED.value
+    doc["timeline"].append({"state": AutoBetState.VALIDATED.value, "note": "parlay risk gates passed", "at": now})
+    doc["timeline"].append({"state": AutoBetState.QUEUED.value, "note": "autopilot parlay enqueue", "at": now})
+    await db.auto_parlay_slips.insert_one(doc)
+
+    envelope["placed_bet_id"] = slip_id
+    envelope["duration_ms"] = int((time.time() - started) * 1000)
+
+    from routes.auto_parlay_routes import _parlay_worker
+    asyncio.create_task(_parlay_worker(db, slip_id, user_id))
+    return envelope
+
+
+# ─────────────────────────────────────────────────────────────
+# Pydantic payloads
+# ─────────────────────────────────────────────────────────────
+class AutopilotConfigIn(BaseModel):
+    enabled: Optional[bool] = None
+    min_confidence: Optional[float] = Field(default=None, ge=50.0, le=100.0)
+    kelly_fraction: Optional[float] = Field(default=None, gt=0, le=1.0)
+    bankroll: Optional[float] = Field(default=None, gt=0, le=1_000_000)
+    min_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+    max_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+    daily_profit_target: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    daily_loss_stop: Optional[float] = Field(default=None, ge=0, le=1_000_000)
+    max_bets_per_day: Optional[int] = Field(default=None, ge=1, le=500)
+    scan_interval_minutes: Optional[int] = Field(default=None, ge=1, le=240)
+    allowed_markets: Optional[List[str]] = None
+    kickoff_min_minutes_ahead: Optional[int] = Field(default=None, ge=0, le=240)
+    kickoff_max_hours_ahead: Optional[int] = Field(default=None, ge=1, le=48)
+    only_betway_eligible_leagues: Optional[bool] = None
+    exclude_high_risk: Optional[bool] = None
+    # Iter 242 — Parlay mode (OFF by default)
+    parlay_mode_enabled: Optional[bool] = None
+    parlay_legs: Optional[int] = Field(default=None, ge=2, le=4)
+    parlay_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+
+
+# ─────────────────────────────────────────────────────────────
+# Core tick — places exactly one bet (or returns reason it skipped)
+# ─────────────────────────────────────────────────────────────
+async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, Any]:
+    """Run one autopilot tick:
+      1) load config
+      2) check daily stop conditions
+      3) load today's schedule
+      4) rank candidates
+      5) place the top non-dup candidate via auto-bet single flow
+
+    Returns a decision envelope the caller can log / return.
+    """
+    started = time.time()
+    cfg = await _load_config(db, user_id)
+    bets = await _bets_today(db, user_id)
+    summary = summarise_day(bets)
+    stop, reason = should_stop(cfg, summary)
+    envelope: Dict[str, Any] = {
+        "trigger": trigger,
+        "at": _iso_now(),
+        "cfg": cfg.to_dict(),
+        "summary": summary.__dict__,
+        "placed_bet_id": None,
+        "candidate": None,
+        "skip_reason": None,
+        "duration_ms": 0,
+    }
+    if stop:
+        envelope["skip_reason"] = reason
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    today = _today_utc()
+    try:
+        schedule = await get_day_schedule(db, today, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+    except Exception as exc:
+        envelope["skip_reason"] = f"schedule fetch failed: {exc}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    # Iter 90 — merge in live-fixture IDs when the live scanner is on.
+    live_ids: set = set()
+    if cfg.include_live_fixtures:
+        try:
+            import os as _os
+            api_key = _os.environ.get("RAPIDAPI_KEY", "")
+            if api_key:
+                from now_playing import get_now_playing
+                live = await get_now_playing(db, api_key)
+                for m in (live or {}).get("matches", []):
+                    fid = m.get("fixture_id")
+                    if fid:
+                        live_ids.add(int(fid))
+        except Exception as live_err:
+            logger.warning(f"[autopilot] live fetch failed: {live_err}")
+
+    ranked = rank_candidates(payload, cfg, live_fixture_ids=live_ids)
+
+    # Iter 90b — Drop candidates whose league is auto-blacklisted
+    # (consistently returning "no_selections" from Betway Canada).
+    try:
+        from betway_league_blacklist import all_blacklisted_leagues
+        bl = await all_blacklisted_leagues(db)
+        if bl:
+            before = len(ranked)
+            ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
+            if before != len(ranked):
+                logger.info(
+                    f"[autopilot] filtered {before - len(ranked)} candidate(s) from "
+                    f"{len(bl)} blacklisted league(s)"
+                )
+    except Exception as bl_err:
+        logger.warning(f"[autopilot] blacklist filter failed: {bl_err}")
+    used = await _existing_dedup_keys(db, user_id, today)
+
+    # ─── Iter 242: Parlay mode branch ────────────────────────
+    # When parlay mode is ON, pick N candidates from DIFFERENT matches
+    # and submit them as ONE slip (require_all_legs=True). Counts as a
+    # single bet toward the daily cap. OFF by default — leaves the
+    # single-bet path below completely untouched.
+    if cfg.parlay_mode_enabled:
+        return await _run_parlay_tick(
+            db, user_id, cfg, today, ranked, used, envelope, started
+        )
+
+    cand = select_next(ranked, used)
+    if cand is None:
+        envelope["skip_reason"] = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    envelope["candidate"] = cand.to_dict()
+
+    # ─── enqueue via the Phase F pipeline ───────────────────
+    autobet_cfg = await _load_autobet_config(db, user_id)
+    if not autobet_cfg.enabled:
+        envelope["skip_reason"] = "auto-bet master kill switch OFF"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    req = SingleBetRequest(
+        match_id=cand.match_id,
+        home_team=cand.home_team,
+        away_team=cand.away_team,
+        league=cand.league,
+        market_label=cand.market_type,
+        pick=cand.pick_label,
+        odds=cand.estimated_odds,
+        stake=cand.stake,
+        quantum_confidence=cand.confidence,
+        event_match_confidence=0.95,   # autopilot picks from Betway-eligible leagues
+        kickoff_utc=_parse_iso(cand.kickoff_iso),
+        is_live=cand.is_live,
+        note=f"autopilot{' LIVE' if cand.is_live else ''} (rank_score={cand.score:.1f})",
+    )
+
+    open_pos = await db.auto_bet_tickets.count_documents({
+        "user_id": user_id,
+        "state": {"$in": [
+            AutoBetState.VALIDATED.value,
+            AutoBetState.QUEUED.value,
+            AutoBetState.PLACING.value,
+            AutoBetState.PLACED.value,
+        ]},
+    })
+    daily_loss = 0.0  # we rely on autopilot stop; auto-bet gate also enforces its own
+    placed_n = await db.auto_bet_tickets.count_documents({
+        "user_id": user_id,
+        "state": {"$in": [AutoBetState.PLACED.value, AutoBetState.SETTLED.value]},
+    })
+
+    verdict = evaluate_risk_gates(
+        req, autobet_cfg,
+        open_positions=open_pos,
+        daily_realised_loss=daily_loss,
+        placed_bets_count=placed_n,
+        duplicate_exists=False,
+    )
+    dkey = dedup_key(req.match_id, verdict.canonical_market_key, verdict.canonical_side)
+
+    bet_id = new_bet_id()
+    now = _iso_now()
+    doc: Dict[str, Any] = {
+        "id": bet_id,
+        "user_id": user_id,
+        "source": "autopilot",
+        "state": AutoBetState.DRAFT.value,
+        "timeline": [{"state": AutoBetState.DRAFT.value, "at": now, "note": f"autopilot:{trigger}"}],
+        "request": {
+            "match_id": req.match_id,
+            "home_team": req.home_team,
+            "away_team": req.away_team,
+            "league": req.league,
+            "market_label": req.market_label,
+            "pick": req.pick,
+            "odds": req.odds,
+            "stake": req.stake,
+            "quantum_confidence": req.quantum_confidence,
+            "event_match_confidence": req.event_match_confidence,
+            "kickoff_utc": cand.kickoff_iso,
+            "is_live": req.is_live,
+            "accepted_disclaimer": True,
+            "note": req.note,
+        },
+        "canonical": build_canonical_envelope(req, verdict),
+        "dedup_key": dkey,
+        "stake": req.stake,
+        "odds": req.odds,
+        "dry_run": verdict.dry_run,
+        "guard_reasons": verdict.reasons,
+        "betway_bet_id": None,
+        "settlement": None,
+        "created_at": now,
+        "updated_at": now,
+        "placed_at": None,
+    }
+
+    if not verdict.ok:
+        doc["state"] = AutoBetState.REJECTED.value
+        doc["timeline"].append({"state": AutoBetState.REJECTED.value, "note": "risk gates failed", "at": now})
+        doc["message"] = "; ".join(verdict.reasons) or "rejected"
+        await db.auto_bet_tickets.insert_one(doc)
+        envelope["placed_bet_id"] = bet_id
+        envelope["skip_reason"] = f"rejected by risk gates: {doc['message']}"
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    doc["state"] = AutoBetState.QUEUED.value
+    doc["timeline"].append({"state": AutoBetState.VALIDATED.value, "note": "risk gates passed", "at": now})
+    doc["timeline"].append({"state": AutoBetState.QUEUED.value, "note": "autopilot enqueue", "at": now})
+    await db.auto_bet_tickets.insert_one(doc)
+    envelope["placed_bet_id"] = bet_id
+    envelope["duration_ms"] = int((time.time() - started) * 1000)
+
+    # Fire the Playwright worker in the background (reuse Phase F worker)
+    from routes.auto_bet_routes import _place_worker
+    asyncio.create_task(_place_worker(db, bet_id, user_id, autobet_cfg.dry_run_first_n))
+
+    return envelope
+
+
+def _parse_iso(s: Optional[str]) -> Optional[datetime]:
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────
+# Router factory
+# ─────────────────────────────────────────────────────────────
+def build_autopilot_router(db) -> APIRouter:
+    router = APIRouter(prefix="/autopilot", tags=["autopilot"])
+    get_current_user = build_auth_deps(db)
+
+    @router.get("/config")
+    async def get_config(user=Depends(get_current_user)):
+        cfg = await _load_config(db, user["id"])
+        return cfg.to_dict()
+
+    @router.post("/config")
+    async def update_config(payload: AutopilotConfigIn, user=Depends(get_current_user)):
+        cur = await _load_config(db, user["id"])
+        d = cur.to_dict()
+        for k, v in payload.model_dump(exclude_unset=True).items():
+            if v is not None:
+                d[k] = v
+        if d["min_stake"] > d["max_stake"]:
+            raise HTTPException(400, "min_stake must be ≤ max_stake")
+        cfg = AutopilotConfig.from_dict(d)
+        await _save_config(db, user["id"], cfg)
+        return cfg.to_dict()
+
+    @router.post("/config/enable")
+    async def enable_config(payload: Dict[str, bool] = Body(...), user=Depends(get_current_user)):
+        cur = await _load_config(db, user["id"])
+        cur.enabled = bool(payload.get("enabled", False))
+        await _save_config(db, user["id"], cur)
+        return cur.to_dict()
+
+    @router.get("/candidates")
+    async def preview_candidates(
+        limit: int = Query(50, ge=1, le=500),
+        user=Depends(get_current_user),
+    ):
+        cfg = await _load_config(db, user["id"])
+        today = _today_utc()
+        schedule = await get_day_schedule(db, today, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+        ranked = rank_candidates(payload, cfg)
+        # Iter 90b — filter blacklisted leagues from preview too
+        try:
+            from betway_league_blacklist import all_blacklisted_leagues
+            bl = await all_blacklisted_leagues(db)
+            if bl:
+                ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
+        except Exception:
+            pass
+        used = await _existing_dedup_keys(db, user["id"], today)
+        items = []
+        for c in ranked[:limit]:
+            d = c.to_dict()
+            d["already_queued"] = c.dedup_key in used
+            items.append(d)
+        return {
+            "date": today,
+            "config": cfg.to_dict(),
+            "total_ranked": len(ranked),
+            "already_queued": len([c for c in ranked if c.dedup_key in used]),
+            "items": items,
+        }
+
+    @router.get("/status")
+    async def status(user=Depends(get_current_user)):
+        cfg = await _load_config(db, user["id"])
+        bets = await _bets_today(db, user["id"])
+        summary = summarise_day(bets)
+        stop, reason = should_stop(cfg, summary)
+        return {
+            "config": cfg.to_dict(),
+            "today": _today_utc(),
+            "summary": summary.__dict__,
+            "running": cfg.enabled and not stop,
+            "stop_reason": reason or None,
+        }
+
+    @router.get("/bets")
+    async def bets_today(limit: int = 50, user=Depends(get_current_user)):
+        bets = await _bets_today(db, user["id"])
+        for b in bets:
+            b.pop("screenshot_b64", None)
+        return {"date": _today_utc(), "count": len(bets), "items": bets[:limit]}
+
+    @router.post("/tick")
+    async def manual_tick(user=Depends(get_current_user)):
+        return await run_tick(db, user["id"], trigger="manual")
+
+    @router.get("/blacklist")
+    async def get_blacklist(limit: int = 100, user=Depends(get_current_user)):
+        """List currently-tracked Betway league failures (plus which are
+        active-blacklisted). Lets the user see which leagues the autopilot
+        is auto-skipping."""
+        from betway_league_blacklist import list_blacklist_entries, _iso_now as _bl_now
+        now = _bl_now()
+        items = await list_blacklist_entries(db, limit=limit)
+        active = [i for i in items if (i.get("blacklisted_until") or "") > now]
+        return {
+            "count": len(items),
+            "active_count": len(active),
+            "items": items,
+        }
+
+    @router.post("/blacklist/clear")
+    async def clear_blacklist(payload: Dict[str, Any] = Body(default={}),
+                              user=Depends(get_current_user)):
+        """Clear a specific league (payload={'league_name': 'X'}) or ALL
+        when league_name is omitted. Useful when Betway finally lists a
+        previously-missing league."""
+        league = (payload or {}).get("league_name")
+        if league:
+            res = await db.betway_league_blacklist.update_one(
+                {"league_name": (league or "").strip().lower()},
+                {"$set": {"fail_count": 0, "blacklisted_until": None}},
+            )
+            return {"cleared": 1 if res.modified_count else 0, "league_name": league}
+        res = await db.betway_league_blacklist.update_many(
+            {}, {"$set": {"fail_count": 0, "blacklisted_until": None}}
+        )
+        return {"cleared": res.modified_count}
+
+    @router.post("/blacklist/backfill")
+    async def backfill_blacklist(user=Depends(get_current_user)):
+        """One-shot: walk the last 24h of FAILED auto-bet tickets with
+        no_selections stage (ALL users — Betway coverage is global) and
+        populate the blacklist. Lets the fix take effect immediately."""
+        from betway_league_blacklist import record_failure
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        cutoff = (_dt.now(_tz.utc) - _td(hours=24)).isoformat()
+        q = {
+            "state": "failed",
+            "created_at": {"$gte": cutoff},
+            "$or": [
+                {"stage": "no_selections"},
+                {"message": {"$regex": "not listed on betway", "$options": "i"}},
+            ],
+        }
+        failures_by_league: Dict[str, int] = {}
+        cursor = db.auto_bet_tickets.find(q, {"_id": 0, "request": 1, "stage": 1})
+        async for b in cursor:
+            lg = (b.get("request") or {}).get("league") or ""
+            if not lg:
+                continue
+            failures_by_league[lg] = failures_by_league.get(lg, 0) + 1
+            await record_failure(db, lg, b.get("stage") or "no_selections",
+                                 home_team=(b.get("request") or {}).get("home_team"),
+                                 away_team=(b.get("request") or {}).get("away_team"))
+        return {"processed": len(failures_by_league), "by_league": failures_by_league}
+
+    @router.get("/pnl-hourly")
+    async def pnl_hourly(user=Depends(get_current_user)):
+        """Hourly aggregate of today's autopilot bets. 24 buckets 00..23 UTC.
+        Used by the Autopilot page sparkline + hourly breakdown table."""
+        today = _today_utc()
+        start_of_day = f"{today}T00:00:00+00:00"
+        end_of_day = f"{today}T23:59:59+00:00"
+        cursor = db.auto_bet_tickets.find(
+            {
+                "user_id": user["id"],
+                "source": "autopilot",
+                "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+            },
+            {"_id": 0, "created_at": 1, "state": 1, "stake": 1, "odds": 1, "settlement": 1},
+        )
+        buckets = [
+            {"hour": h, "placed": 0, "settled_won": 0, "settled_lost": 0,
+             "settled_void": 0, "staked": 0.0, "returned": 0.0,
+             "pnl": 0.0, "cum_pnl": 0.0}
+            for h in range(24)
+        ]
+        async for b in cursor:
+            ts = b.get("created_at") or ""
+            try:
+                hr = int(ts[11:13])
+            except Exception:
+                continue
+            if not (0 <= hr <= 23):
+                continue
+            bk = buckets[hr]
+            state = (b.get("state") or "").lower()
+            stake = float(b.get("stake") or 0)
+            if state == "placed":
+                bk["placed"] += 1
+            if state == "settled":
+                settlement = b.get("settlement") or {}
+                v = (settlement.get("verdict") or "").lower()
+                payout = float(settlement.get("payout") or 0)
+                bk["staked"] += stake
+                bk["returned"] += payout
+                if v == "won":
+                    bk["settled_won"] += 1
+                    bk["pnl"] += (payout - stake)
+                elif v == "lost":
+                    bk["settled_lost"] += 1
+                    bk["pnl"] -= stake
+                elif v == "void":
+                    bk["settled_void"] += 1
+        # cumulative
+        running = 0.0
+        for bk in buckets:
+            running += bk["pnl"]
+            bk["cum_pnl"] = round(running, 2)
+            bk["pnl"] = round(bk["pnl"], 2)
+            bk["staked"] = round(bk["staked"], 2)
+            bk["returned"] = round(bk["returned"], 2)
+        return {"date": today, "buckets": buckets}
+
+    # ─────────────────────────────────────────────────────────────
+    # Balance widget — live Betway account balance for the dashboard
+    # ─────────────────────────────────────────────────────────────
+    @router.get("/balance")
+    async def get_balance(user=Depends(get_current_user)):
+        """Return the latest cached Betway account balance.
+
+        The balance is captured automatically after every successful
+        auto-bet placement (via the Playwright worker) and stored in
+        `betway_balance`. Use the companion POST endpoint to force a
+        fresh read.
+        """
+        user_id = user["id"] if isinstance(user, dict) else user.id
+        doc = await db.betway_balance.find_one({"user_id": user_id}, {"_id": 0})
+        if not doc:
+            return {
+                "balance": None,
+                "currency": None,
+                "raw": None,
+                "updated_at": None,
+                "source": None,
+                "message": "No balance captured yet — place one auto-bet to seed, or hit POST /refresh.",
+            }
+        return doc
+
+    @router.post("/balance/refresh")
+    async def refresh_balance(user=Depends(get_current_user)):
+        """Fire a lightweight Playwright run that logs in and scrapes
+        the Betway header balance. Writes to `betway_balance`.
+
+        Blocking (up to ~45s). Prefer the GET endpoint for the UI
+        poll loop.
+        """
+        user_id = user["id"] if isinstance(user, dict) else user.id
+        account = await db.betway_accounts.find_one({"user_id": user_id})
+        if not account:
+            raise HTTPException(status_code=400, detail="No Betway account linked")
+        try:
+            from routes.auto_bet_routes import decrypt_pair
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"decrypt helper missing: {e}")
+        try:
+            username, password = decrypt_pair(
+                account["enc_username"], account["enc_password"]
+            )
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Credential decrypt failed: {e}")
+
+        from betway_automation import run_betway_balance_check
+
+        try:
+            result = await asyncio.wait_for(
+                run_betway_balance_check(
+                    username=username,
+                    password=password,
+                    betway_url=account.get("betway_url"),
+                ),
+                timeout=60,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Balance check timed out")
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Balance check crashed: {e}")
+
+        if not result.get("success"):
+            return {
+                "balance": None,
+                "currency": None,
+                "updated_at": _iso_now(),
+                "source": "refresh",
+                "message": result.get("message") or "Balance read failed",
+            }
+
+        doc = {
+            "user_id": user_id,
+            "balance": result["balance"],
+            "currency": result["currency"],
+            "raw": result.get("raw"),
+            "updated_at": _iso_now(),
+            "source": "refresh",
+            "message": result.get("message") or "ok",
+        }
+        await db.betway_balance.update_one(
+            {"user_id": user_id}, {"$set": doc}, upsert=True
+        )
+        doc.pop("_id", None)
+        return doc
+
+    return router

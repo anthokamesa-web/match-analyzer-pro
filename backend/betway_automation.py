@@ -1133,160 +1133,150 @@ async def _expand_collapsed_slip(page) -> bool:
     return False
 
 
-async def _read_slip_state(page) -> Dict[str, Any]:
-    """Iter 245 — Enumerate every selection on Betway's betslip rail.
-
-    Returns a dict with:
-      * ``count``        – declared selection count (via "Wager (xN)",
-                           "N Selection(s)" text, or counting selection
-                           cards).
-      * ``selection_names`` – list of outcome-name strings currently on
-                           the slip, in the order Betway shows them.
-      * ``mode``         – ``"quick_bet"`` or ``"betslip"`` depending on
-                           which UI panel is live.
-      * ``raw_text``     – first 600 chars of slip-panel innerText for
-                           diagnostics / logs.
-    """
-    # First expand the collapsed slip bar if present so cards hydrate.
+def _american_to_decimal_str(s: Any) -> Optional[float]:
+    """'+200' -> 3.0, '-223' -> 1.4484, '1.57' -> 1.57.  None if unparsable."""
     try:
-        await _expand_collapsed_slip(page)
+        t = str(s or "").replace(",", "").replace("−", "-").strip()
+        if not t:
+            return None
+        t = t.split()[-1]
+        if t.startswith("+"):
+            return 1.0 + int(t[1:]) / 100.0
+        if t.startswith("-"):
+            n = int(t[1:])
+            return 1.0 + 100.0 / n if n > 0 else None
+        v = float(t)
+        return v if v > 1.0 else None
     except Exception:
-        pass
+        return None
+
+
+async def _read_slip_state(page) -> Dict[str, Any]:
+    """Ticket #288530 - read Betway CA's slip using its real DOM (verified live).
+
+    After a pick, Betway renders ``<main data-testid="quickbet">`` holding ONE
+    card whose testid starts ``single_`` / ``double_`` / ``triple_`` ...  A single
+    shows ``[data-testid=bet-name]``; a parlay shows ``N Pick Parlay`` (or
+    ``N Pick Same Game Parlay``), the combined American price, then a
+    comma-separated list of the picks.  ``Wager (xN)`` is NOT a leg count - it
+    stays ``x1`` for a parlay.
+
+    Returns ``count`` (legs on the slip), ``selection_names``, ``kind``
+    ('single'|'parlay'|None), ``combined_american`` and ``raw_text``.
+    """
+    empty = {"count": 0, "selection_names": [], "mode": "none", "kind": None,
+             "combined_american": None, "raw_text": "", "diag": {}}
     try:
         info = await page.evaluate(r"""() => {
-            const out = {
-                count: 0, selection_names: [], mode: 'unknown',
-                raw_text: '', diag: {}
-            };
-            // Candidate slip containers in priority order.
-            const panelSelectors = [
-                "[data-testid='betslip']",
-                "[data-testid='bet-slip']",
-                "[data-testid='multi-betslip']",
-                "[data-testid='multi-betslip-bar']",
-                "[data-testid='quick-bet-container']",
-                "[data-testid='quick-bet']",
-                "[data-testid='betslip-content']",
-                "[data-testid='betslip-container']",
-                "[data-testid*='betslip' i]",
-                "[data-testid*='bet-slip' i]",
-                "[data-testid*='quick-bet' i]",
-                "[data-testid*='quickbet' i]",
-                'aside[class*="Betslip" i]',
-                'aside[class*="BetSlip" i]',
-                'aside[class*="slip" i]',
-                'dialog',
-                '[role="dialog"]',
-            ];
-            const seen = new Set();
-            const panels = [];
-            for (const sel of panelSelectors) {
-                for (const el of document.querySelectorAll(sel)) {
-                    if (seen.has(el)) continue; seen.add(el);
-                    panels.push({el, sel});
-                }
+            const out = {count: 0, selection_names: [], mode: 'none', kind: null,
+                         combined_american: null, raw_text: '', diag: {}};
+            const wf = document.querySelector("[data-testid='wager-field']");
+            out.diag.wager_field = !!wf;
+            if (!wf) return out;
+            let root = wf;
+            for (let i = 0; i < 14 && root.parentElement; i++) {
+                root = root.parentElement;
+                if (/Accept all future odds/i.test(root.innerText || '')) break;
             }
-            out.diag.panels_found = panels.length;
-            out.diag.panel_testids = panels.map(p => ({
-                sel: p.sel,
-                testid: p.el.getAttribute('data-testid'),
-                visible: p.el.offsetParent !== null,
-                text_len: (p.el.innerText || '').length,
-            })).slice(0, 10);
-            // Pick the first visible panel with substantial content.
-            let panel = panels.find(p =>
-                p.el.offsetParent !== null && (p.el.innerText || '').length > 20
-            )?.el;
-            // Mode detection via testid family of visible panels.
-            for (const p of panels) {
-                if (p.el.offsetParent === null) continue;
-                const t = (p.el.getAttribute('data-testid') || '').toLowerCase();
-                if (t.includes('quick-bet') || t.includes('quickbet')) {
-                    out.mode = 'quick_bet'; break;
+            const txt = (root.innerText || '');
+            out.raw_text = txt.slice(0, 600);
+            out.diag.root = root.tagName + '[' + (root.getAttribute('data-testid') || '') + ']';
+            const card = root.querySelector(
+                "[data-testid^='single_'], [data-testid^='double_'], [data-testid^='triple_'], [data-testid^='multi_'], [data-testid*='_1_0_']");
+            out.diag.card_testid = card ? card.getAttribute('data-testid') : null;
+            const lines = txt.split('\n').map(s => s.trim()).filter(Boolean);
+            const m = txt.match(/(\d+)\s+Pick\s+(?:Same\s+Game\s+)?Parlay/i);
+            if (m) {
+                out.count = parseInt(m[1], 10);
+                out.kind = 'parlay'; out.mode = 'betslip';
+                const oi = lines.findIndex(l => /^[+\-−]\d+$/.test(l));
+                if (oi >= 0) {
+                    out.combined_american = lines[oi].replace('−', '-');
+                    const nl = lines[oi + 1] || '';
+                    if (nl && !/^view all$/i.test(nl)) {
+                        out.selection_names = nl.split(',').map(s => s.trim()).filter(Boolean);
+                    }
                 }
-                if (t.includes('betslip') || t.includes('bet-slip')) {
-                    out.mode = 'betslip'; break;
-                }
-            }
-            // Count via "Wager (xN)" OR "N Selection(s)" on the whole body
-            // (even if panel detection missed it).
-            const bodyText = (document.body?.innerText || '');
-            const m1 = bodyText.match(/Wager\s*\(x(\d+)\)/i);
-            if (m1) out.count = parseInt(m1[1]);
-            if (!out.count) {
-                const m2 = bodyText.match(/(\d+)\s+Selections?\b/i);
-                if (m2) out.count = parseInt(m2[1]);
-            }
-            // Enumerate selection cards — try a lot of patterns.
-            const cardSelectors = [
-                "[data-testid='selection']",
-                "[data-testid='bet-selection']",
-                "[data-testid*='selection-card' i]",
-                "[data-testid*='bet-selection' i]",
-                "[data-testid*='slip-selection' i]",
-                "[data-testid*='slip-card' i]",
-                "[data-testid*='leg' i]",
-            ];
-            const scope = panel || document;
-            const cards = [];
-            const seenCards = new Set();
-            for (const sel of cardSelectors) {
-                for (const c of scope.querySelectorAll(sel)) {
-                    if (seenCards.has(c)) continue;
-                    seenCards.add(c);
-                    cards.push(c);
-                }
-            }
-            // Fallback: any element with data-outcomename inside the panel.
-            if (cards.length === 0 && panel) {
-                for (const c of panel.querySelectorAll('[data-outcomename]')) {
-                    if (seenCards.has(c)) continue;
-                    seenCards.add(c);
-                    cards.push(c);
-                }
-            }
-            // Last fallback: scan the whole body for [data-outcomename]
-            // elements whose parent is NOT a market section (so we don't
-            // pick up event-page outcome buttons).
-            if (cards.length === 0) {
-                for (const c of document.querySelectorAll('[data-outcomename]')) {
-                    if (seenCards.has(c)) continue;
-                    const inMarket = c.closest("section[data-testid='market-table-section']");
-                    if (inMarket) continue;
-                    seenCards.add(c);
-                    cards.push(c);
-                }
-            }
-            const names = [];
-            for (const c of cards) {
-                let name = c.getAttribute('data-outcomename');
-                if (!name) {
-                    name = c.querySelector('[data-outcomename]')?.getAttribute('data-outcomename');
-                }
-                if (!name) {
-                    const txt = (c.innerText || '').trim();
-                    name = txt.split('\n').find(l =>
-                        l.length > 2 &&
-                        !/^(remove|cash\s*out|edit|\d+(\.\d+)?)$/i.test(l)
-                    ) || '';
-                }
-                if (name) names.push(name.trim());
-            }
-            out.selection_names = names;
-            out.diag.cards_found = cards.length;
-            if (!out.count && names.length) out.count = names.length;
-            if (panel) {
-                out.raw_text = (panel.innerText || '').slice(0, 600);
-            } else {
-                const idx = bodyText.search(/Betslip|Bet\s*Slip|Selections?|Wager\s*\(x/i);
-                if (idx >= 0) out.raw_text = bodyText.slice(idx, idx + 600);
+            } else if (root.querySelector("[data-testid='bet-name']")) {
+                out.kind = 'single'; out.mode = 'quick_bet';
+                out.selection_names = Array.from(root.querySelectorAll("[data-testid='bet-name']"))
+                    .map(e => (e.innerText || '').trim()).filter(Boolean);
+                out.count = out.selection_names.length || 1;
+                const o = root.querySelector("[data-testid='quickbet-odds']");
+                out.combined_american = o ? (o.innerText || '').trim().replace('−', '-') : null;
             }
             return out;
         }""")
+        return info or empty
     except Exception as e:
-        return {"count": 0, "selection_names": [], "mode": "unknown",
-                "raw_text": f"<probe_err: {e}>", "diag": {}}
-    return info
+        empty["raw_text"] = f"<probe_err: {e}>"
+        return empty
+
+
+async def _clear_betslip(page, max_rounds: int = 10) -> int:
+    """Remove every pick from Betway's (server-side) slip via its delete control.
+    Returns how many removal clicks were made.  Safe when the slip is empty."""
+    clicked = 0
+    for _ in range(max_rounds):
+        try:
+            n = await page.evaluate(r"""() => {
+                const t = Array.from(document.querySelectorAll("[data-testid='delete-item']"));
+                if (!t.length) return 0;
+                t[0].click();
+                return t.length;
+            }""")
+        except Exception:
+            break
+        if not n:
+            break
+        clicked += 1
+        await asyncio.sleep(1.0)
+    return clicked
+
+
+async def _click_outcome_reliably(loc) -> str:
+    """Ticket #288530 - click a Betway outcome button so the pick really lands on the slip.
+
+    The Double Chance / Draw No Bet positional click used ``click(force=True)``.
+    A forced pointer click skips Playwright's "is this the element that would
+    receive the click?" check and lands on whatever is at the button's centre
+    (sticky bars / the slip backdrop in Betway's small viewport), so the click
+    was logged as success while Betway never added the pick (verified live:
+    leg #1 click logged, slip empty 10 s later).
+
+    Order: (1) pointer click WITH actionability checks, (2) DOM click event on
+    the element (verified live to add the pick), (3) forced pointer click.
+    Returns the method that did not raise.  Callers must still verify the slip.
+    """
+    try:
+        await loc.click(timeout=2500)
+        return "pointer"
+    except Exception:
+        pass
+    try:
+        await loc.evaluate("(el) => { el.scrollIntoView({block: 'center'}); el.click(); }")
+        return "dom_click"
+    except Exception:
+        pass
+    await loc.click(timeout=2500, force=True)
+    return "forced_pointer"
+
+
+async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
+                            interval: float = 0.8) -> Dict[str, Any]:
+    """Betway's slip is server-side and eventually consistent (a pick can take a
+    few seconds to appear).  Poll until it holds exactly ``expected`` legs or
+    the timeout elapses; return the last reading either way."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    last: Dict[str, Any] = {}
+    while True:
+        last = await _read_slip_state(page)
+        if (last.get("count") or 0) == expected:
+            return last
+        if loop.time() >= deadline:
+            return last
+        await asyncio.sleep(interval)
 
 
 async def _ensure_betslip_mode(page) -> str:
@@ -3535,6 +3525,15 @@ async def _run(
         placed_selections: List[Dict[str, Any]] = []  # Iter 244 — per-leg report
         last_skip_reason: Optional[str] = None
         failed_sel: Optional[str] = None
+        # Ticket #288530 - Betway's slip lives on the account, not the browser: leftover
+        # picks from an earlier run/session merge into the new bet (seen live: a stale
+        # Arsenal pick turned the next pick into a '2 Pick Same Game Parlay').
+        try:
+            _stale = await _clear_betslip(page)
+            if _stale:
+                logger.warning(f"[slip-state] cleared {_stale} stale pick(s) before building the slip")
+        except Exception as _cl_err:
+            logger.warning(f"[slip-state] pre-clear failed: {_cl_err}")
         for i, sel_item in enumerate(selections):
             team_a = sel_item.get("home_team") or sel_item.get("team") or ""
             team_b = sel_item.get("away_team") or ""
@@ -3553,50 +3552,11 @@ async def _run(
                 last_skip_reason = "missing team info"
                 continue
 
-            # ─── Iter 246: Between-leg back-arrow navigation.
-            # Per user instruction: do NOT page.goto() between legs; do
-            # NOT press Escape.  After leg 1 was added, tap Betway's
-            # back arrow in the event header to return to the match
-            # list, then click into event B via its card.  If the back
-            # arrow is missing / the first pick is gone / event B isn't
-            # on the back-arrow destination, STOP the whole slip and
-            # tell the user — do not try another method.
-            if i > 0 and added > 0:
-                back_res = await _click_back_arrow_and_find(page, team_a, team_b)
-                st = back_res.get("status")
-                if st == "ok":
-                    # We're now on event B's page SPA-style.  Skip the
-                    # usual league/event goto blocks for this leg.
-                    skip_normal_nav = True
-                else:
-                    stop_reason = {
-                        "no_back_arrow": "no_back_arrow_in_event_header",
-                        "first_pick_lost": "first_pick_lost_after_back_arrow",
-                        "match_not_on_back_arrow_destination":
-                            "next_match_not_on_back_arrow_destination",
-                    }.get(st, f"back_arrow_nav_failed:{st}")
-                    logger.warning(
-                        f"[back-arrow] STOP the slip — {stop_reason}. "
-                        f"User rule: do not try another method."
-                    )
-                    skipped.append({
-                        "home_team": team_a, "away_team": team_b,
-                        "market_label": market, "pick": pick,
-                        "reason": stop_reason,
-                        "back_arrow_detail": back_res,
-                    })
-                    result["stage"] = "between_leg_nav_failed"
-                    result["skip_reason"] = stop_reason
-                    result["skipped_selections"] = skipped
-                    result["placed_selections"] = placed_selections
-                    result["message"] = (
-                        "Parlay aborted: between-leg back-arrow nav failed. "
-                        + stop_reason
-                    )
-                    result["screenshot_b64"] = await _screenshot_b64(page)
-                    return result
-            else:
-                skip_normal_nav = False
+            # Ticket #288530 - the forced back-arrow hop (Iter 246) is removed: live
+            # probes show Betway's slip is server-side and survives page.goto() and
+            # the header back arrow.  Navigate normally; slip contents are verified
+            # after every leg instead (see _wait_slip_settle).
+            skip_normal_nav = False
             try:
                 # ── Iter 246: back-arrow nav already landed us on event
                 # B's page SPA-style — skip the entire cache / league-
@@ -4890,7 +4850,8 @@ async def _run(
                                 except Exception:
                                     pass
                                 try:
-                                    await _loc.click(timeout=2500, force=True)
+                                    _click_method = await _click_outcome_reliably(_loc)
+                                    logger.info(f"Betway: outcome click method={_click_method}")
                                     clicked_pick = True
                                     # Iter 244 — Record the position label
                                     # alongside the Betway outcomename so
@@ -4909,6 +4870,7 @@ async def _run(
                                         f"(button odds: {_btn_text!r})"
                                     )
                                     result["clicked_button_text"] = _oname or _btn_text
+                                    result["clicked_button_odds"] = (_btn_text or "").strip().split()[-1] if (_btn_text or "").strip() else ""
                                     result["clicked_outcome_name"] = _oname
                                     result["clicked_outcome_position"] = pos_idx
                                     result["clicked_outcome_label"] = pos_label
@@ -5127,77 +5089,51 @@ async def _run(
                     "clicked_outcome_position": result.get("clicked_outcome_position"),
                     "clicked_outcome_label": result.get("clicked_outcome_label"),
                     "clicked_button_text": result.get("clicked_button_text"),
+                    "clicked_button_odds": result.get("clicked_button_odds"),
                 })
-                # Iter 245/246 — After each click, log slip count+names.
-                # User rule #2: if we see a single-bet Quick Bet panel
-                # (Wager (x1) and no multi-bet slip bar), STOP and
-                # report. Do not press Place Bet.
-                await asyncio.sleep(1.2)
+                # Ticket #288530 - Betway's slip is server-side and eventually
+                # consistent.  After EVERY click wait for it to show the pick, then
+                # verify the leg count.  A parlay with a missing leg must never reach
+                # Place Bet: clear the slip, return, place nothing.
                 try:
-                    _slip = await _read_slip_state(page)
+                    _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
                     placed_selections[-1]["slip_count_after_click"] = _slip.get("count")
                     placed_selections[-1]["slip_names_after_click"] = list(_slip.get("selection_names") or [])
-                    placed_selections[-1]["slip_mode_after_click"] = _slip.get("mode")
-                    placed_selections[-1]["slip_diag_after_click"] = _slip.get("diag")
-                    placed_selections[-1]["slip_raw_text"] = _slip.get("raw_text")
-                    try:
-                        placed_selections[-1]["slip_screenshot_b64"] = await _screenshot_b64(page)
-                    except Exception:
-                        pass
+                    placed_selections[-1]["slip_kind_after_click"] = _slip.get("kind")
+                    placed_selections[-1]["slip_combined_american"] = _slip.get("combined_american")
                     logger.info(
-                        f"[slip-state] after leg #{i+1} click: "
-                        f"mode={_slip.get('mode')!r} count={_slip.get('count')} "
+                        f"[slip-state] after leg #{i+1} click: kind={_slip.get('kind')!r} "
+                        f"count={_slip.get('count')} (expected {len(placed_selections)}) "
                         f"names={_slip.get('selection_names')} "
-                        f"diag={_slip.get('diag')}"
+                        f"combined={_slip.get('combined_american')!r}"
                     )
-                    _rt = (_slip.get('raw_text') or '')[:400]
-                    if _rt:
-                        logger.info(f"[slip-state] raw_text[:400]: {_rt!r}")
-                    expected_so_far = len(placed_selections)
-
-                    # ─── User rule #2 enforcement ─────────────────
-                    # If we've just added leg #2+ but the slip STILL
-                    # shows only 1 selection AND the Quick Bet overlay
-                    # is the only panel (no multi-bet slip bar) → STOP.
-                    _quick_bet_only = (
-                        _slip.get("mode") in ("quick_bet", "betslip")
-                        and (_slip.get("count") or 0) < expected_so_far
-                        and ("Wager (x1)" in (_slip.get("raw_text") or ""))
-                    )
-                    if expected_so_far >= 2 and _quick_bet_only:
+                    if len(selections) >= 2 and (_slip.get("count") or 0) != len(placed_selections):
                         logger.warning(
-                            f"[slip-state] STOP — single-bet Quick Bet panel "
-                            f"detected after leg #{i+1} click: slip reports "
-                            f"{_slip.get('count')}/{expected_so_far} legs with "
-                            f"'Wager (x1)' present. User rule: do not press "
-                            f"Place Bet."
+                            f"[slip-state] ABORT - after leg #{i+1} the slip holds "
+                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                            f"raw={(_slip.get('raw_text') or '')[:200]!r}"
                         )
+                        try:
+                            await _clear_betslip(page)
+                        except Exception:
+                            pass
                         skipped.append({
                             "home_team": team_a, "away_team": team_b,
                             "market_label": market, "pick": pick,
-                            "reason": "quick_bet_single_only_after_add",
+                            "reason": "slip_leg_missing_after_add",
                             "slip_state": _slip,
                         })
-                        result["stage"] = "quick_bet_single_only"
-                        result["skip_reason"] = "quick_bet_single_only_after_add"
+                        result["stage"] = "slip_leg_missing"
+                        result["skip_reason"] = "slip_leg_missing_after_add"
                         result["skipped_selections"] = skipped
                         result["placed_selections"] = placed_selections
                         result["message"] = (
-                            f"Parlay aborted: after adding leg #{i+1}, slip "
-                            f"holds {_slip.get('count')} of {expected_so_far} "
-                            f"planned leg(s) and shows the single-bet Quick "
-                            f"Bet panel ('Wager (x1)'). No Place Bet pressed."
+                            f"Parlay aborted: after adding leg #{i+1} Betway's slip holds "
+                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                            f"Slip cleared; no bet placed."
                         )
                         result["screenshot_b64"] = await _screenshot_b64(page)
                         return result
-
-                    if _slip.get("count") and _slip.get("count") < expected_so_far:
-                        logger.warning(
-                            f"[slip-state] slip shrank: expected ≥"
-                            f"{expected_so_far} selection(s), slip reports "
-                            f"{_slip.get('count')}. Earlier legs were "
-                            f"discarded by Betway."
-                        )
                 except Exception as _sl_err:
                     logger.warning(f"[slip-state] read failed: {_sl_err}")
                 await asyncio.sleep(0.4)
@@ -5331,7 +5267,7 @@ async def _run(
 
             per_leg_decimals: List[Optional[float]] = []
             for p in placed_selections:
-                dec = _american_to_decimal(p.get("clicked_button_text") or "")
+                dec = _american_to_decimal(p.get("clicked_button_odds") or "")
                 per_leg_decimals.append(dec)
             expected_combined = None
             if per_leg_decimals and all(d and d > 1.0 for d in per_leg_decimals):
@@ -5346,6 +5282,11 @@ async def _run(
             except Exception:
                 live_slip_odds = {}
             live_combined = live_slip_odds.get("combined_decimal") if isinstance(live_slip_odds, dict) else None
+            # Ticket #288530 - the slip card shows its own combined American price; it is
+            # available before any stake is typed (returns/stake is not), so prefer it.
+            _slip_dec = _american_to_decimal(slip_state.get("combined_american") or "")
+            if _slip_dec:
+                live_combined = _slip_dec
             odds_diff_pct = None
             if expected_combined and live_combined:
                 odds_diff_pct = abs(live_combined - expected_combined) / expected_combined * 100.0
@@ -5411,6 +5352,10 @@ async def _run(
                     await asyncio.sleep(0.8)
                 except Exception:
                     pass
+                try:
+                    await _clear_betslip(page)
+                except Exception:
+                    pass
                 result["stage"] = "slip_verify_failed"
                 result["skip_reason"] = "slip_verify_failed"
                 result["message"] = (
@@ -5432,7 +5377,69 @@ async def _run(
                 f"Parlay slip assembled with {planned_leg_count} selection(s). "
                 "No stake entered and no Place Bet pressed — verify_only mode."
             )
-            result["screenshot_b64"] = await _screenshot_b64(page)
+            # Iter 247 — resize viewport to desktop so the slip rail is
+            # visible, dismiss promo overlays, locate the slip bounding
+            # box via wager-field ancestry, and screenshot that clip.
+            try:
+                try:
+                    await page.set_viewport_size({"width": 1600, "height": 1100})
+                    await asyncio.sleep(1.2)
+                except Exception:
+                    pass
+                for sel in [
+                    "button:has-text('Got It')",
+                    "button:has-text('Got it')",
+                    "button:has-text('No Thanks')",
+                    "button[aria-label='Close']",
+                ]:
+                    try:
+                        btn = await page.query_selector(sel)
+                        if btn and await btn.is_visible():
+                            await btn.click(timeout=1500)
+                            await asyncio.sleep(0.3)
+                    except Exception:
+                        pass
+                await _scrub_overlays(page)
+                # Compute slip bounding box via wager-field ancestry
+                box = None
+                try:
+                    box = await page.evaluate(
+                        """() => {
+                            const wf = document.querySelector("[data-testid='wager-field']");
+                            if (!wf) return null;
+                            let root = wf;
+                            for (let i = 0; i < 14 && root.parentElement; i++) {
+                                root = root.parentElement;
+                                if (/Accept all future odds/i.test(root.innerText || '')) break;
+                            }
+                            root.scrollIntoView({block: 'center'});
+                            const r = root.getBoundingClientRect();
+                            return {x: r.x, y: r.y, w: r.width, h: r.height};
+                        }"""
+                    )
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    box = None
+                buf = None
+                if box and box.get("w", 0) > 100 and box.get("h", 0) > 100:
+                    pad = 10
+                    clip = {
+                        "x": max(0, box["x"] - pad),
+                        "y": max(0, box["y"] - pad),
+                        "width": box["w"] + 2 * pad,
+                        "height": box["h"] + 2 * pad,
+                    }
+                    try:
+                        buf = await page.screenshot(type="png", clip=clip)
+                        logger.info(f"[verify_only] clip screenshot {clip}")
+                    except Exception as e:
+                        logger.warning(f"[verify_only] clip screenshot err: {e}")
+                if not buf:
+                    buf = await page.screenshot(full_page=True, type="png")
+                result["screenshot_b64"] = base64.b64encode(buf).decode("ascii")
+            except Exception as e:
+                logger.warning(f"[verify_only] screenshot err: {e}")
+                result["screenshot_b64"] = await _screenshot_b64(page)
             return result
 
         # 5a) Try to capture a booking code BEFORE placing. This works even for

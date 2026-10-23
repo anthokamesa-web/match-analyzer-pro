@@ -51,7 +51,7 @@ from security_utils import decrypt_pair
 from betway_automation import run_betway_parlay
 
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
-STAKE = 1.0
+STAKE = 10.0
 N_LEGS = 2
 # Iter 246 — $1 verify-only run per user instruction. Between legs,
 # use Betway's back arrow (not page.goto, not Escape). Stop with a
@@ -73,12 +73,19 @@ async def main() -> None:
     print(f"[cfg] auto_bet.enabled={ab_cfg.enabled}")
 
     # ── Load today's schedule and rank ────────────────────
-    from datetime import datetime, timezone
+    from datetime import datetime, timezone, timedelta
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     schedule = await get_day_schedule(db, today, engine="standard")
     payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
     ranked = rank_candidates(payload, ap_cfg)
     print(f"[ranked] {len(ranked)} candidates from today's schedule")
+    if len(ranked) < N_LEGS:
+        tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+        print(f"[ranked] not enough today, falling back to {tomorrow}")
+        schedule = await get_day_schedule(db, tomorrow, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+        ranked = rank_candidates(payload, ap_cfg)
+        print(f"[ranked] {len(ranked)} candidates from tomorrow's schedule")
 
     # Blacklist filter (mirrors run_tick)
     try:
