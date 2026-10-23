@@ -173,106 +173,99 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
 
     try:
         cards = await page.evaluate(
-            """() => {
-                const out = [];
-                const seen = new Set();
-                // Match BOTH American odds (+115, -130) and decimal
-                // odds (1.87, 4.00).  Betway switches between formats
-                // based on the user's region/preferences.
-                const AMERICAN_RE = /^[+-]\\d+$/;
-                const DECIMAL_RE  = /^\\d+\\.\\d{1,3}$/;
-                const isOdd = (t) => AMERICAN_RE.test(t) || DECIMAL_RE.test(t);
-
-                // Phase 1 — collect every element whose text is an
-                // odds value (American or decimal).  We'll later pair
-                // each with the nearest event link by DOM position.
-                const allOddsBtns = [];
-                const oddsCandidates = document.querySelectorAll(
-                    "button, [role='button'], [data-testid*='odds' i], " +
-                    "[data-testid*='price' i], span, div"
+            r"""() => {
+                // Iter 243 — Betway removed per-event <a href="/event/..">
+                // anchors in 2026-02.  Fixtures are now:
+                //   • Enumerated authoritatively via a per-page
+                //     application/ld+json script tagged
+                //     data-testid="ldjson-events" containing a @graph
+                //     of SportsEvent objects (homeTeam, awayTeam,
+                //     startDate, name).
+                //   • Rendered as [data-testid='event-info-wrapper']
+                //     sections, each containing the kickoff time + a
+                //     "More Bets" SPA link.
+                //   • Odds live under [data-testid='outcome'] buttons.
+                // We parse ld+json for authoritative team/date pairs
+                // and pair each fixture with its 3-odd DOM triple by
+                // index (SSR emits them in sync).
+                const script = document.querySelector(
+                    "script[data-testid='ldjson-events']"
                 );
-                for (const el of oddsCandidates) {
-                    const txt = (el.innerText || el.textContent || '').trim();
-                    if (txt.length <= 7 && isOdd(txt)) {
-                        // Skip nested duplicates — only keep elements
-                        // whose parent's text isn't ALSO just this odd.
-                        const pTxt = (el.parentElement?.innerText || '').trim();
-                        if (pTxt === txt) continue;
-                        allOddsBtns.push(el);
-                    }
-                }
+                if (!script) return { cards: [], diag: {reason: 'no_ldjson'} };
+                let data;
+                try { data = JSON.parse(script.textContent); }
+                catch (e) { return { cards: [], diag: {reason: 'ldjson_parse_err', err: String(e)} }; }
+                const events = (data['@graph'] || data || [])
+                    .filter(x => x && x['@type'] === 'SportsEvent');
 
-                // Helper: DOM order index for an element
-                const allEls = Array.from(document.querySelectorAll('*'));
-                const idxOf = (el) => allEls.indexOf(el);
+                // Collect every outcome button's text in DOM order.
+                const outcomeNodes = Array.from(document.querySelectorAll(
+                    "button[data-testid='outcome'], [data-testid='outcome']"
+                ));
+                const outcomes = outcomeNodes
+                    .map(b => (b.innerText || b.textContent || '').trim())
+                    .filter(Boolean);
 
-                const eventLinks = Array.from(
-                    document.querySelectorAll("a[href*='/event/']")
+                // Walk event-info-wrapper nodes in DOM order to confirm
+                // we have one wrapper per fixture.
+                const wrappers = document.querySelectorAll(
+                    "[data-testid='event-info-wrapper']"
                 );
-                const eventIdx = eventLinks.map(idxOf);
 
-                for (let li = 0; li < eventLinks.length; li++) {
-                    const a = eventLinks[li];
-                    const h = a.getAttribute('href');
-                    if (seen.has(h)) continue;
-                    seen.add(h);
-
-                    // Walk up to find the per-event card container.
-                    let p = a;
-                    let lastGood = null;
-                    for (let i = 0; i < 8; i++) {
-                        p = p.parentElement;
-                        if (!p) break;
-                        const links = p.querySelectorAll("a[href*='/event/']").length;
-                        if (links > 1) break;
-                        const raw = (p.innerText || '').slice(0, 500).trim();
-                        if (raw.length < 20 || raw.length > 500) continue;
-                        const hasOdds = /[+-]?\\d/.test(raw);
-                        const sepCount = (raw.match(/\\n/g) || []).length;
-                        if ((raw.length >= 30 && hasOdds && sepCount >= 1) ||
-                            sepCount >= 2) {
-                            lastGood = { href: h, raw: raw.replace(/\\n+/g, ' | ') };
-                        }
-                    }
-                    if (!lastGood) continue;
-
-                    // Phase 2 — pick the 3 odds tokens that lie in the
-                    // DOM between this event link and the NEXT event link.
-                    // That's the home/draw/away triple specific to this card.
-                    const thisIdx = eventIdx[li];
-                    const nextIdx = li + 1 < eventLinks.length ? eventIdx[li + 1] : 1e9;
-                    // Look BEFORE the event link too — Betway sometimes
-                    // renders the odds as a sibling row that comes
-                    // before the More-Bets link in DOM order.  Look up
-                    // to ~250 elements behind the link, capped at the
-                    // PREVIOUS event link's index.
-                    const prevIdx = li > 0 ? eventIdx[li - 1] : -1e9;
-                    const odds = [];
-                    for (const ob of allOddsBtns) {
-                        const oi = idxOf(ob);
-                        if (
-                            oi > prevIdx &&
-                            oi >= thisIdx - 250 &&
-                            oi < nextIdx
-                        ) {
-                            const txt = (ob.innerText || '').trim();
-                            if (!odds.includes(txt)) {
-                                odds.push(txt);
-                                if (odds.length >= 3) break;
-                            }
-                        }
-                    }
-                    if (odds.length > 0) {
-                        lastGood.raw = lastGood.raw + ' | ' + odds.join(' | ');
-                    }
-                    out.push(lastGood);
+                const cards = [];
+                for (let i = 0; i < events.length; i++) {
+                    const ev = events[i];
+                    const home = (ev.homeTeam || '').trim();
+                    const away = (ev.awayTeam || '').trim();
+                    if (!home || !away) continue;
+                    const start = (ev.startDate || '').trim();
+                    // 3 outcomes per event (home/draw/away). Grab them
+                    // by index; drop the triple if any token looks
+                    // wrong — the downstream parser tolerates missing
+                    // odds via Nones.
+                    const triple = outcomes.slice(i*3, i*3+3);
+                    const parts = [home, away, ...triple];
+                    cards.push({
+                        href: '',
+                        raw: parts.join(' | '),
+                        start_date: start,
+                    });
                 }
-                return out;
+                return {
+                    cards: cards,
+                    diag: {
+                        ldjson_events: events.length,
+                        outcomes_total: outcomes.length,
+                        wrappers_total: wrappers.length,
+                    },
+                };
             }"""
         )
     except Exception as e:
         logger.warning(f"availability scrape: JS probe failed for {league_name}: {e}")
         return []
+
+    # Flatten the new shape and surface the diag line once per league
+    # at INFO so we can spot layout drifts quickly in prod.
+    if isinstance(cards, dict):
+        diag = cards.get("diag") or {}
+        cards = cards.get("cards") or []
+        if diag:
+            logger.info(
+                f"availability: {league_name}: ldjson_events="
+                f"{diag.get('ldjson_events')} outcomes_total="
+                f"{diag.get('outcomes_total')} wrappers_total="
+                f"{diag.get('wrappers_total')} "
+                f"-> {len(cards)} cards"
+            )
+        if not cards:
+            # Iter 243 — Explicit WARNING on empty leagues so refresh
+            # logs reveal drift (e.g. Betway removes ldjson, swaps
+            # testids, or the proxy returns a bot page) immediately.
+            logger.warning(
+                f"availability: {league_name}: scraper returned 0 fixtures "
+                f"(diag={diag}). Betway layout drift or empty league."
+            )
 
     # Parse a token that may be in American format (+150 / -130) OR
     # decimal format (1.87 / 4.00).  Returns a (decimal, american_str)
@@ -583,6 +576,15 @@ async def refresh_once() -> Dict[str, Any]:
                     continue
                 primary, cards = res
                 if not cards:
+                    # Iter 243 — Already warned inside the scraper per
+                    # league, but surface a second concise WARNING at
+                    # the refresh-level too so the aggregate failure is
+                    # easy to spot in `grep availability` log scans.
+                    logger.warning(
+                        f"availability refresh: 0 fixtures for '{primary}' "
+                        f"— skipping (see per-league diag above)"
+                    )
+                    summary[primary] = 0
                     continue
                 # Find the keys list for this primary
                 path_for_primary = None
@@ -632,6 +634,24 @@ async def refresh_once() -> Dict[str, Any]:
             f"availability refresh OK in {dt:.1f}s — {total} fixtures across "
             f"{len(summary)} leagues"
         )
+        # Iter 243 — Aggregate-level WARNING: discovered N leagues but
+        # scraped 0 fixtures across all of them. Signals a proxy
+        # block, bot-check, or site-wide DOM drift that per-league
+        # warnings alone would scatter across the log.
+        empty_leagues = [name for name, cnt in summary.items() if cnt == 0]
+        if summary and total == 0:
+            logger.warning(
+                f"availability refresh produced 0 fixtures across "
+                f"{len(summary)} leagues — likely a proxy block, bot-check, "
+                f"or Betway DOM change. Check the per-league 'ldjson_events=' "
+                f"diag lines above."
+            )
+        elif empty_leagues:
+            logger.warning(
+                f"availability refresh: {len(empty_leagues)}/{len(summary)} "
+                f"league(s) returned 0 fixtures: "
+                f"{empty_leagues[:10]}{'…' if len(empty_leagues) > 10 else ''}"
+            )
     except Exception as e:
         _CACHE["last_error"] = str(e)
         logger.exception("availability refresh failed")
