@@ -380,6 +380,12 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
     "austria": {
         "bundesliga": "/sports/grp/soccer/austria/bundesliga",
     },
+    # Iter 241 — Verified live on Betway CA Soccer menu (2026-02 probe).
+    # Opened `/sports/cat/soccer/all` → expanded "Lebanon" row → captured
+    # the single league link rendered inside: Premier League.
+    "lebanon": {
+        "premier league": "/sports/grp/soccer/lebanon/premier-league",
+    },
 }
 
 
@@ -472,6 +478,175 @@ def _league_url_path(
     if m:
         return m
     return None
+
+
+async def _navigate_via_country_menu(
+    page,
+    target_url: str,
+    country: str,
+    league_name: str,
+) -> Tuple[str, Optional[str]]:
+    """Replacement for the generic soccer-calendar fallback.
+
+    When the pick's league isn't in `_LEAGUE_URL_MAP` /
+    `_COUNTRY_LEAGUE_URL_MAP` we jump into Betway's Soccer menu, open
+    the country row, find the league link INSIDE that country, and
+    return the league URL.  The caller then runs its existing JS
+    event-finder restricted to that single league page.
+
+    Returns ``(status, league_url)``:
+        * ``("ok", <absolute url>)`` — nav succeeded.
+        * ``("country_not_found", None)`` — country row absent from the
+          Soccer menu.
+        * ``("league_not_found", None)`` — country row expanded but no
+          league link whose text matches ``league_name``.
+
+    Does NOT click an event card — callers remain responsible for
+    locating the match on the league page and skipping with
+    ``match_not_found`` when it isn't listed.
+    """
+    if not country or not league_name:
+        return ("country_not_found" if not country else "league_not_found", None)
+
+    try:
+        hub_url = f"{target_url.rstrip('/')}/sports/cat/soccer/all"
+        logger.info(f"Betway menu nav: opening Soccer A-Z hub {hub_url}")
+        await page.goto(hub_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        # Lazy-load every country row.
+        for _ in range(20):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+    except Exception as e:
+        logger.warning(f"menu nav: hub load failed: {e}")
+        return ("country_not_found", None)
+
+    # Step 1 — click the country row (exact or prefix match on text).
+    country_target = country.strip()
+    try:
+        clicked = await page.evaluate(
+            r"""(country) => {
+                const want = country.toLowerCase();
+                // Walk clickable element types in order of preference so
+                // we don't accidentally invoke .click() on a <section> or
+                // <header> container that owns the row but doesn't
+                // toggle the accordion.
+                const selectors = [
+                    'button', '[role="button"]', '[aria-expanded]', 'a',
+                    'div', 'span'
+                ];
+                for (const sel of selectors) {
+                    const nodes = Array.from(document.querySelectorAll(sel));
+                    for (const el of nodes) {
+                        const t = (el.textContent || '').trim();
+                        if (!t || t.length > 60) continue;
+                        const lc = t.toLowerCase();
+                        if (lc === want || lc.startsWith(want + ' ') ||
+                            lc.startsWith(want + '\n')) {
+                            try { el.scrollIntoView({block:'center'}); } catch(e){}
+                            try { el.click(); return sel + ':' + t.slice(0, 60); }
+                            catch(e){}
+                        }
+                    }
+                }
+                return null;
+            }""",
+            country_target,
+        )
+    except Exception as e:
+        logger.warning(f"menu nav: country click failed: {e}")
+        clicked = None
+    if not clicked:
+        logger.info(f"menu nav: country {country_target!r} absent from Soccer menu")
+        return ("country_not_found", None)
+    await asyncio.sleep(1.6)
+
+    # Step 2 — find a league link inside /grp/soccer/<country-slug>/...
+    try:
+        country_slug = _normalize_team(country_target).replace(" ", "-")
+        link = await page.evaluate(
+            r"""(args) => {
+                const {slug, league} = args;
+                const norm = (s) => (s || '')
+                    .normalize('NFKD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, ' ')
+                    .trim();
+                const wantN = norm(league);
+                const links = Array.from(document.querySelectorAll(
+                    "a[href*='/grp/soccer/']"
+                )).filter(a => (a.getAttribute('href') || '').includes('/grp/soccer/' + slug + '/'));
+                // 1. Exact text match
+                for (const a of links) {
+                    if (norm(a.innerText) === wantN) {
+                        return a.getAttribute('href');
+                    }
+                }
+                // 2. Substring text match
+                for (const a of links) {
+                    const t = norm(a.innerText);
+                    if (t && (t.includes(wantN) || wantN.includes(t))) {
+                        return a.getAttribute('href');
+                    }
+                }
+                // 3. Only one league under this country → take it.
+                if (links.length === 1) return links[0].getAttribute('href');
+                return null;
+            }""",
+            {"slug": country_slug, "league": league_name},
+        )
+    except Exception as e:
+        logger.warning(f"menu nav: league link lookup failed: {e}")
+        link = None
+
+    if not link:
+        logger.info(
+            f"menu nav: league {league_name!r} not found inside country "
+            f"{country_target!r}"
+        )
+        return ("league_not_found", None)
+
+    if link.startswith("/"):
+        from urllib.parse import urlparse
+        root = urlparse(target_url)
+        league_url = f"{root.scheme}://{root.netloc}{link}"
+    else:
+        league_url = link
+
+    try:
+        logger.info(f"menu nav: navigating to league page {league_url}")
+        await page.goto(league_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        for _ in range(6):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.25)
+    except Exception as e:
+        logger.warning(f"menu nav: league page nav failed: {e}")
+        return ("league_not_found", None)
+
+    return ("ok", league_url)
+
+
 
 DEFAULT_HEADLESS = os.environ.get("BETWAY_HEADLESS", "true").lower() != "false"
 DEFAULT_SLOWMO_MS = int(os.environ.get("BETWAY_SLOWMO_MS", "50"))
@@ -1612,12 +1787,15 @@ BETWAY_MARKET_LABELS: Dict[str, List[str]] = {
     "Match Result":       ["Win/Draw/Win", "Result", "Match Result", "Full Time Result", "Match Odds", "Match Winner", "1X2"],
     "Match Odds":         ["Win/Draw/Win", "Result", "Match Odds", "Match Result", "Match Winner"],
     "Full Time Result":   ["Win/Draw/Win", "Result", "Full Time Result", "Match Result"],
-    # Double Chance
+    # Double Chance — Betway's section header is exactly "Double Chance".
+    # Iter 240: lock to the strict label only, no aliases.  Outcome
+    # buttons are "<home> or Draw", "<home> or <away>", "Draw or <away>".
     "Double Chance":      ["Double Chance"],
-    # Draw No Bet
-    "Draw No Bet (DNB)":  ["Draw No Bet", "DNB"],
-    "Draw No Bet":        ["Draw No Bet", "DNB"],
-    "DNB":                ["Draw No Bet", "DNB"],
+    # Draw No Bet — Betway header exactly "Draw No Bet"; outcomes are
+    # labelled with the team name (not "Home"/"Away").
+    "Draw No Bet (DNB)":  ["Draw No Bet"],
+    "Draw No Bet":        ["Draw No Bet"],
+    "DNB":                ["Draw No Bet"],
     # Totals  (CAN: "Total Goals", "Over/Under Goals", or sometimes
     # "Match Total Goals" / line-specific "Total Goals 1.5")
     "Over/Under 2.5 Goals": ["Total Goals", "Over/Under Goals", "Over/Under 2.5 Goals", "Total Goals 2.5", "Goals Over/Under", "Match Total Goals"],
@@ -1739,21 +1917,31 @@ def _pick_variants(pick: str, home: str, away: str, market: str = "") -> List[st
 
     # ---- Draw No Bet ---------------------------------------------------
     if is_dnb:
+        # Iter 240 — Betway labels DNB outcomes with the team name
+        # (e.g. "Chelsea" / "Arsenal"), not generic "Home"/"Away".
+        # The caller is responsible for passing Betway's displayed
+        # team names in `home` / `away`.
         if "home" in pl or pl.startswith("1") or pl == "home dnb":
-            # NOTE: never emit bare "1" — it matches any odds decimal with a '1'
-            out += ["Home", home, f"{home} (DNB)"]
+            if home:
+                out += [home]
         elif "away" in pl or pl.startswith("2") or pl == "away dnb":
-            out += ["Away", away, f"{away} (DNB)"]
+            if away:
+                out += [away]
         return _dedup(out)
 
     # ---- Double Chance -------------------------------------------------
     if is_double_chance:
+        # Iter 240 — Betway labels Double Chance outcomes with team
+        # names: "<home> or Draw", "<home> or <away>", "Draw or <away>".
         if pl in ("1x", "home/draw", "home or draw") or ("home" in pl and "draw" in pl):
-            out += ["Home/Draw", "1X", f"{home} or Draw", f"Draw or {home}"]
+            if home:
+                out += [f"{home} or Draw"]
         elif pl in ("x2", "2x", "draw/away", "away or draw") or ("away" in pl and "draw" in pl):
-            out += ["Draw/Away", "X2", f"{away} or Draw", f"Draw or {away}"]
+            if away:
+                out += [f"Draw or {away}"]
         elif pl in ("12", "home/away", "home or away") or ("home" in pl and "away" in pl):
-            out += ["Home/Away", "12", f"{home} or {away}"]
+            if home and away:
+                out += [f"{home} or {away}"]
         return _dedup(out)
 
     # ---- Totals (Over/Under 2.5 Goals, etc) ----------------------------
@@ -3142,6 +3330,38 @@ async def _run(
                         logger.warning(f"league hub nav failed for {league_full_url}: {e}")
                         league_first_hit = False
 
+                # ── STEP 0c (Iter 241): League-not-in-map fallback.
+                # When the league isn't hardcoded, open Betway's Soccer
+                # A-Z menu, drill into the country, open the league inside
+                # it, then let the JS event-finder scan ONLY that league
+                # page.  Reasons `country_not_found` / `league_not_found`
+                # short-circuit immediately; `match_not_found` is emitted
+                # downstream when the finder returns no card.  Requires a
+                # `country` on the pick — without it we can't disambiguate
+                # a bare league name, so we fall through to the legacy
+                # search/calendar flow and keep existing behaviour intact.
+                menu_nav_used = False
+                if (
+                    not cached_event_loaded
+                    and not league_first_hit
+                    and country
+                    and (league_name or "").strip()
+                ):
+                    status, league_hub_url = await _navigate_via_country_menu(
+                        page, target_url, country, league_name
+                    )
+                    if status == "ok":
+                        menu_nav_used = True
+                        league_first_hit = True
+                    elif status in ("country_not_found", "league_not_found"):
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": status,
+                        })
+                        last_skip_reason = status
+                        continue
+
                 # If league hub was used, skip the search-box step entirely —
                 # we know the match is on the page (if it's on Betway at
                 # all).  Go straight to the JS event-card finder.
@@ -3528,11 +3748,14 @@ async def _run(
                                 "trusting fixture despite team-name drift."
                             )
                     if not matched:
-                        reason = (
-                            f"Betway doesn't currently list {team_a} vs {team_b} on this "
-                            "region. Most CA markets open ~18-24h before kickoff — if this "
-                            "match is >24h away, try again closer to game time."
-                        )
+                        if menu_nav_used:
+                            reason = "match_not_found"
+                        else:
+                            reason = (
+                                f"Betway doesn't currently list {team_a} vs {team_b} on this "
+                                "region. Most CA markets open ~18-24h before kickoff — if this "
+                                "match is >24h away, try again closer to game time."
+                            )
                         skipped.append({
                             "home_team": team_a, "away_team": team_b,
                             "market_label": market, "pick": pick,
@@ -3552,11 +3775,14 @@ async def _run(
                             pass
                         continue
                 elif not on_event_page:
-                    reason = (
-                        f"Couldn't locate {team_a} vs {team_b} on Betway's live calendar. "
-                        "Betway CA opens most markets ~18-24h before kickoff — retry "
-                        "closer to game time if this match is >24h away."
-                    )
+                    if menu_nav_used:
+                        reason = "match_not_found"
+                    else:
+                        reason = (
+                            f"Couldn't locate {team_a} vs {team_b} on Betway's live calendar. "
+                            "Betway CA opens most markets ~18-24h before kickoff — retry "
+                            "closer to game time if this match is >24h away."
+                        )
                     skipped.append({
                         "home_team": team_a, "away_team": team_b,
                         "market_label": market, "pick": pick,
@@ -3923,10 +4149,268 @@ async def _run(
                 # expanded accordion so a "No" outcome on BTTS can't
                 # accidentally bind to a "No Wager" toggle or some other
                 # global page button.
-                variants = _pick_variants(pick, team_a, team_b, market)
+                #
+                # Iter 240 — Draw No Bet and Double Chance:
+                #   * Betway labels outcomes with the team name
+                #     (e.g. "Chelsea", "Chelsea or Draw") not the
+                #     generic "Home/Draw/Away".  We re-run _pick_variants
+                #     with Betway's own displayed team names so the
+                #     button-text match hits.
+                #   * Betway renders a "Full Time | 1st Half" tab bar
+                #     inside each of those sections on fixtures where
+                #     the HT line also exists.  We require the
+                #     "Full Time" tab to be active before clicking the
+                #     outcome.  If it exists and we can't activate it,
+                #     we skip with reason `ft_subtab_not_active` —
+                #     NEVER fall back to the HT prices.
+                _ml_low = (market or "").lower()
+                is_dnb_market = "draw no bet" in _ml_low or _ml_low.endswith("dnb") or " dnb" in _ml_low
+                is_dc_market = "double chance" in _ml_low
+                pick_home = team_a
+                pick_away = team_b
+                if (is_dnb_market or is_dc_market) and expanded_section_locator is not None:
+                    # Capture Betway's displayed team names from the
+                    # event page header so button text matches cleanly
+                    # even when our DB name drifts from Betway's label.
+                    try:
+                        bw_teams = await page.evaluate(
+                            """() => {
+                                const sels = [
+                                    "[data-testid='eventname-team-A']",
+                                    "[data-testid='eventname-team-B']",
+                                    "[data-testid='team-name-home']",
+                                    "[data-testid='team-name-away']",
+                                    "[data-testid*='team-name' i]",
+                                    "h1 [class*='Team' i]",
+                                ];
+                                const out = [];
+                                for (const sel of sels) {
+                                    document.querySelectorAll(sel).forEach(n => {
+                                        const t = (n.innerText || n.textContent || '').trim();
+                                        if (t && !out.includes(t)) out.push(t);
+                                    });
+                                    if (out.length >= 2) break;
+                                }
+                                return out.slice(0, 2);
+                            }"""
+                        )
+                    except Exception:
+                        bw_teams = []
+                    if isinstance(bw_teams, list) and len(bw_teams) == 2:
+                        pick_home, pick_away = bw_teams[0], bw_teams[1]
+                        logger.info(
+                            f"Betway: using Betway-displayed teams for "
+                            f"{'DNB' if is_dnb_market else 'Double Chance'}: "
+                            f"{pick_home} vs {pick_away}"
+                        )
+
+                    # Require Full Time sub-tab active.
+                    try:
+                        ft_check = await expanded_section_locator.evaluate(
+                            """(root) => {
+                                // Prefer explicit testid.
+                                const direct = root.querySelector(
+                                    "[data-testid='full time']"
+                                );
+                                const candidates = [];
+                                if (direct) candidates.push(direct);
+                                root.querySelectorAll(
+                                    "[role='tab'], button, li, div, a, span"
+                                ).forEach(n => {
+                                    const t = (n.innerText || n.textContent || '').trim();
+                                    if (t === 'Full Time') candidates.push(n);
+                                });
+                                if (!candidates.length) {
+                                    return { present: false };
+                                }
+                                for (const n of candidates) {
+                                    const aria = n.getAttribute('aria-selected');
+                                    const cls  = (n.className || '').toLowerCase();
+                                    const dstate = (n.getAttribute('data-state') || '').toLowerCase();
+                                    if (aria === 'true' || dstate === 'active'
+                                        || /\\b(active|selected|current)\\b/.test(cls)) {
+                                        return { present: true, active: true };
+                                    }
+                                    const parent = n.closest("[role='tab'], li");
+                                    if (parent) {
+                                        const pa = parent.getAttribute('aria-selected');
+                                        const pc = (parent.className || '').toLowerCase();
+                                        if (pa === 'true'
+                                            || /\\b(active|selected|current)\\b/.test(pc)) {
+                                            return { present: true, active: true };
+                                        }
+                                    }
+                                }
+                                return { present: true, active: false };
+                            }"""
+                        )
+                    except Exception:
+                        ft_check = {"present": False}
+                    if ft_check.get("present") and not ft_check.get("active"):
+                        # Click Full Time tab, verify active.
+                        activated = False
+                        for _attempt in range(3):
+                            try:
+                                ft_target = expanded_section_locator.locator(
+                                    "[data-testid='full time-link']"
+                                ).first
+                                if await ft_target.count() == 0:
+                                    ft_target = expanded_section_locator.locator(
+                                        "[data-testid='full time']"
+                                    ).first
+                                if await ft_target.count() == 0:
+                                    ft_target = expanded_section_locator.locator(
+                                        "button, [role='tab'], a, li, span"
+                                    ).filter(
+                                        has_text=re.compile(r"^Full Time$", re.I)
+                                    ).first
+                                try:
+                                    await ft_target.scroll_into_view_if_needed(timeout=1000)
+                                except Exception:
+                                    pass
+                                try:
+                                    await ft_target.click(timeout=2000, force=True)
+                                except Exception:
+                                    continue
+                                await asyncio.sleep(0.6)
+                                try:
+                                    recheck = await expanded_section_locator.evaluate(
+                                        """(root) => {
+                                            const direct = root.querySelector(
+                                                "[data-testid='full time']"
+                                            );
+                                            if (!direct) return { active: false };
+                                            const aria = direct.getAttribute('aria-selected');
+                                            const cls  = (direct.className || '').toLowerCase();
+                                            return {
+                                                active: aria === 'true'
+                                                    || /\\b(active|selected|current)\\b/.test(cls),
+                                                aria, cls: cls.slice(0, 120),
+                                            };
+                                        }"""
+                                    )
+                                except Exception:
+                                    recheck = {"active": False}
+                                if recheck.get("active"):
+                                    activated = True
+                                    logger.info(
+                                        f"Betway: 'Full Time' sub-tab ACTIVE inside "
+                                        f"'{market_labels[0] if market_labels else '?'}' "
+                                        f"(aria={recheck.get('aria')}, cls={recheck.get('cls')!r})"
+                                    )
+                                    break
+                            except Exception as _ce:
+                                logger.warning(
+                                    f"Betway: Full Time tab click error on attempt "
+                                    f"{_attempt + 1}: {_ce}"
+                                )
+                        if not activated:
+                            reason = (
+                                f"ft_subtab_not_active: 'Full Time' sub-tab exists "
+                                f"inside '{market_labels[0] if market_labels else '?'}' "
+                                f"but did not become active after 3 clicks. "
+                                f"Refusing to place {market} on possibly-HT prices."
+                            )
+                            skipped.append({
+                                "home_team": team_a, "away_team": team_b,
+                                "market_label": market, "pick": pick,
+                                "reason": reason,
+                                "ft_subtab_not_active": True,
+                            })
+                            last_skip_reason = reason
+                            try:
+                                await page.goto(
+                                    f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                                    wait_until="domcontentloaded",
+                                    timeout=20000,
+                                )
+                                await asyncio.sleep(0.8)
+                            except Exception:
+                                pass
+                            continue
+
+                variants = _pick_variants(pick, pick_home, pick_away, market)
                 clicked_pick = False
                 scope_locator = expanded_section_locator or page
+                # Iter 240 — DNB / Double Chance: click by POSITION inside
+                # the strict Betway section.  Betway renders outcomes in
+                # a canonical order (`[data-outcomename]` is the literal
+                # team name, which drifts between fixtures), so position
+                # is the stable key:
+                #   DNB:  [0] home-win, [1] away-win
+                #   DC:   [0] 1X,       [1] 12,   [2] X2
+                if (is_dnb_market or is_dc_market) and expanded_section_locator is not None:
+                    # Iter 240 — force-expand the section via el.click() in
+                    # JS land (Betway's accordions sometimes ignore
+                    # Playwright-level clicks when the Quick Bet backdrop
+                    # overlay is up).  Also wait for outcomes to hydrate.
+                    try:
+                        await expanded_section_locator.locator(
+                            "[data-testid='table-header']"
+                        ).first.evaluate("(el) => el.click()")
+                        await asyncio.sleep(0.8)
+                    except Exception as _ee:
+                        logger.warning(f"force-expand header failed: {_ee}")
+                    _pl = (pick or "").lower().strip()
+                    pos_idx: Optional[int] = None
+                    if is_dnb_market:
+                        if "home" in _pl or _pl.startswith("1"):
+                            pos_idx = 0
+                        elif "away" in _pl or _pl.startswith("2"):
+                            pos_idx = 1
+                    else:  # DC
+                        if _pl in ("1x", "home/draw", "home or draw") or ("home" in _pl and "draw" in _pl):
+                            pos_idx = 0
+                        elif _pl in ("12", "home/away", "home or away") or ("home" in _pl and "away" in _pl):
+                            pos_idx = 1
+                        elif _pl in ("x2", "2x", "draw/away", "away or draw") or ("away" in _pl and "draw" in _pl):
+                            pos_idx = 2
+                    logger.info(
+                        f"[DNB/DC-debug] market={market!r} pick={pick!r} "
+                        f"pos_idx={pos_idx} is_dnb={is_dnb_market} is_dc={is_dc_market}"
+                    )
+                    if pos_idx is not None:
+                        try:
+                            _outcomes = expanded_section_locator.locator(
+                                "[data-testid='outcome']"
+                            )
+                            _n = await _outcomes.count()
+                            logger.info(f"[DNB/DC-debug] section outcomes count={_n}")
+                            _loc = _outcomes.nth(pos_idx)
+                            if await _loc.count() > 0:
+                                try:
+                                    _oname = await _loc.get_attribute("data-outcomename")
+                                except Exception:
+                                    _oname = None
+                                try:
+                                    _btn_text = (await _loc.inner_text()) or ""
+                                except Exception:
+                                    _btn_text = ""
+                                try:
+                                    await _loc.scroll_into_view_if_needed(timeout=1000)
+                                except Exception:
+                                    pass
+                                try:
+                                    await _loc.click(timeout=2500, force=True)
+                                    clicked_pick = True
+                                    logger.info(
+                                        f"Betway: clicked [{market}] outcome #{pos_idx} "
+                                        f"data-outcomename={_oname!r} "
+                                        f"(button odds: {_btn_text!r})"
+                                    )
+                                    result["clicked_button_text"] = _oname or _btn_text
+                                    result["clicked_outcome_name"] = _oname
+                                except Exception as _ce:
+                                    logger.warning(
+                                        f"Betway: {market} outcome click error: {_ce}"
+                                    )
+                        except Exception as _e:
+                            logger.warning(
+                                f"Betway: {market} positional lookup error: {_e}"
+                            )
                 for v in variants:
+                    if clicked_pick:
+                        break
                     try:
                         loc = scope_locator.locator(
                             f"button:has-text('{v}'), "
@@ -3976,7 +4460,7 @@ async def _run(
                                     pass
                         except Exception:
                             pass
-                    if not clicked_pick and pos_idx is not None and market_labels and not is_ht_market:
+                    if not clicked_pick and pos_idx is not None and market_labels and not is_ht_market and not is_dnb_market and not is_dc_market:
                         for ml_label in market_labels:
                             try:
                                 # Preferred: Betway's canonical wrapper +
@@ -4075,10 +4559,28 @@ async def _run(
                             f"risk mis-betting on the 1X2 row."
                         )
                 if not clicked_pick:
-                    reason = (
-                        f"Couldn't find market '{market}' pick '{pick}' for "
-                        f"{team_a} vs {team_b} on Betway"
-                    )
+                    # Iter 240 — explicit skip-reason for DNB / Double
+                    # Chance so callers can see which stage failed.
+                    if is_dnb_market:
+                        reason = (
+                            f"dnb_button_not_found: no outcome button matching "
+                            f"'{pick_home if 'home' in (pick or '').lower() else pick_away}' "
+                            f"inside Betway's 'Draw No Bet' section for "
+                            f"{team_a} vs {team_b}. Not falling back to any other market."
+                        )
+                    elif is_dc_market:
+                        reason = (
+                            f"dc_button_not_found: no outcome button matching the "
+                            f"Betway-team-named Double Chance variant "
+                            f"({_pick_variants(pick, pick_home, pick_away, market)}) "
+                            f"inside Betway's 'Double Chance' section for "
+                            f"{team_a} vs {team_b}. Not falling back to any other market."
+                        )
+                    else:
+                        reason = (
+                            f"Couldn't find market '{market}' pick '{pick}' for "
+                            f"{team_a} vs {team_b} on Betway"
+                        )
                     skipped.append({
                         "home_team": team_a, "away_team": team_b,
                         "market_label": market, "pick": pick,

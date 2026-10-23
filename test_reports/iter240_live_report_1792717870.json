@@ -1,0 +1,80 @@
+{
+  "status": "placed",
+  "probes": [
+    {
+      "cand": {
+        "home": "Brisbane Roar",
+        "away": "Perth Glory",
+        "league": "A-League",
+        "country": "Australia",
+        "kickoff_utc": "2026-10-23T09:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17360913",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Handicap 3-Way",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "betway_teams": [],
+      "has_dnb": true,
+      "has_dc": true,
+      "stage": "probe_complete"
+    }
+  ],
+  "results": [
+    {
+      "fixture": "Brisbane Roar vs Perth Glory",
+      "league": "A-League",
+      "kickoff_utc": "2026-10-23T09:00:00+00:00",
+      "market_label": "Draw No Bet (DNB)",
+      "pick": "Home",
+      "expected_section": "Draw No Bet",
+      "stage": "no_selections",
+      "success": false,
+      "slip_odds": {},
+      "skipped": [
+        {
+          "home_team": "Brisbane Roar",
+          "away_team": "Perth Glory",
+          "market_label": "Draw No Bet (DNB)",
+          "pick": "Home",
+          "reason": "dnb_button_not_found: no outcome button matching 'Brisbane Roar' inside Betway's 'Draw No Bet' section for Brisbane Roar vs Perth Glory. Not falling back to any other market.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ],
+      "message": "dnb_button_not_found: no outcome button matching 'Brisbane Roar' inside Betway's 'Draw No Bet' section for Brisbane Roar vs Perth Glory. Not falling back to any other market.",
+      "screenshot": "/app/test_reports/iter240_Draw_No_Bet_DNB_1792717835.png"
+    },
+    {
+      "fixture": "Brisbane Roar vs Perth Glory",
+      "league": "A-League",
+      "kickoff_utc": "2026-10-23T09:00:00+00:00",
+      "market_label": "Double Chance",
+      "pick": "1X",
+      "expected_section": "Double Chance",
+      "stage": "no_selections",
+      "success": false,
+      "slip_odds": {},
+      "skipped": [
+        {
+          "home_team": "Brisbane Roar",
+          "away_team": "Perth Glory",
+          "market_label": "Double Chance",
+          "pick": "1X",
+          "reason": "dc_button_not_found: no outcome button matching the Betway-team-named Double Chance variant (['1X', 'Brisbane Roar or Draw']) inside Betway's 'Double Chance' section for Brisbane Roar vs Perth Glory. Not falling back to any other market.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ],
+      "message": "dc_button_not_found: no outcome button matching the Betway-team-named Double Chance variant (['1X', 'Brisbane Roar or Draw']) inside Betway's 'Double Chance' section for Brisbane Roar vs Perth Glory. Not falling back to any other market.",
+      "screenshot": "/app/test_reports/iter240_Double_Chance_1792717870.png"
+    }
+  ]
+}

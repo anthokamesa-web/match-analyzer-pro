@@ -1,0 +1,94 @@
+{
+  "status": "placed",
+  "probes": [
+    {
+      "cand": {
+        "home": "Brisbane Roar",
+        "away": "Perth Glory",
+        "league": "A-League",
+        "country": "Australia",
+        "kickoff_utc": "2026-10-23T09:00:00+00:00"
+      },
+      "event_url": null,
+      "headers": [],
+      "betway_teams": [],
+      "has_dnb": false,
+      "has_dc": false,
+      "stage": "no_selections"
+    },
+    {
+      "cand": {
+        "home": "Dynamo Kyiv",
+        "away": "Kudrivka",
+        "league": "Premier League",
+        "country": "Ukraine",
+        "kickoff_utc": "2026-10-23T10:00:00+00:00"
+      },
+      "event_url": "https://betway.com/g/en-ca/sports/event/17361226",
+      "headers": [
+        "Total Goals",
+        "1st Goal",
+        "Both Teams To Score",
+        "Correct Score",
+        "Double Chance",
+        "1st Half - Win/Draw/Win",
+        "Win/Draw/Win & Both Teams To Score",
+        "Both Teams To Score & Total Goals",
+        "Draw No Bet",
+        "Half-Time - Full-Time"
+      ],
+      "betway_teams": [],
+      "has_dnb": true,
+      "has_dc": true,
+      "stage": "probe_complete"
+    }
+  ],
+  "results": [
+    {
+      "fixture": "Dynamo Kyiv vs Kudrivka",
+      "league": "Premier League",
+      "kickoff_utc": "2026-10-23T10:00:00+00:00",
+      "market_label": "Draw No Bet (DNB)",
+      "pick": "Home",
+      "expected_section": "Draw No Bet",
+      "stage": "no_selections",
+      "success": false,
+      "slip_odds": {},
+      "skipped": [
+        {
+          "home_team": "Dynamo Kyiv",
+          "away_team": "Kudrivka",
+          "market_label": "Draw No Bet (DNB)",
+          "pick": "Home",
+          "reason": "dnb_button_not_found: no outcome button matching 'Dynamo Kyiv' inside Betway's 'Draw No Bet' section for Dynamo Kyiv vs Kudrivka. Not falling back to any other market.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ],
+      "message": "dnb_button_not_found: no outcome button matching 'Dynamo Kyiv' inside Betway's 'Draw No Bet' section for Dynamo Kyiv vs Kudrivka. Not falling back to any other market.",
+      "screenshot": "/app/test_reports/iter240_Draw_No_Bet_DNB_1792718642.png"
+    },
+    {
+      "fixture": "Dynamo Kyiv vs Kudrivka",
+      "league": "Premier League",
+      "kickoff_utc": "2026-10-23T10:00:00+00:00",
+      "market_label": "Double Chance",
+      "pick": "1X",
+      "expected_section": "Double Chance",
+      "stage": "no_selections",
+      "success": false,
+      "slip_odds": {},
+      "skipped": [
+        {
+          "home_team": "Dynamo Kyiv",
+          "away_team": "Kudrivka",
+          "market_label": "Double Chance",
+          "pick": "1X",
+          "reason": "dc_button_not_found: no outcome button matching the Betway-team-named Double Chance variant (['1X', 'Dynamo Kyiv or Draw']) inside Betway's 'Double Chance' section for Dynamo Kyiv vs Kudrivka. Not falling back to any other market.",
+          "url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+        }
+      ],
+      "message": "dc_button_not_found: no outcome button matching the Betway-team-named Double Chance variant (['1X', 'Dynamo Kyiv or Draw']) inside Betway's 'Double Chance' section for Dynamo Kyiv vs Kudrivka. Not falling back to any other market.",
+      "screenshot": "/app/test_reports/iter240_Double_Chance_1792718678.png"
+    }
+  ]
+}
