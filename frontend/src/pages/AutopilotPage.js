@@ -14,6 +14,7 @@ import { Switch } from "../components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
+import X5RolloverPanel from "./X5RolloverPanel";
 
 const STATE_BADGE = {
   queued: { label: "Queued", cls: "bg-indigo-500/20 text-indigo-300" },
@@ -334,6 +335,9 @@ export default function AutopilotPage() {
 
         {/* Daily P&L sparkline + hourly table */}
         <PnlChart buckets={pnlBuckets} />
+
+        {/* Iter 248 — X5 Rollover (DC + HT) — independent of Parlay toggle */}
+        <X5RolloverPanel />
 
         {/* Candidates preview */}
         <Card className="bg-slate-900 border-slate-800">

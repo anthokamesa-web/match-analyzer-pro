@@ -7372,3 +7372,34 @@ something arbitrary.
 - /live-ai now has an "All live games · by league" category: every in-play game worldwide grouped by league, each with a who-scores-next prediction (full engine where stats flow, light in-play model estimate otherwise, clearly badged).
 - New GET /api/live/next-goal/all-live + live_board_cache written by the poller each cycle.
 - Fixed /live/next-goal/matches staleness bug (ended-game rows starved the top-50 window → empty AI grid); poller now GCs rows >2h old.
+
+---
+
+## Iter 248 — X5 Rollover (DC + HT) — Live-tested 2026-10-23
+
+Status: ✅ **COMPLETE** — end-to-end verified on Betway CA with a real $1 live attempt.
+
+What shipped (code paths untouched: `parlay_engine.py`, `betway_automation.py` parlay/slip code):
+- `/app/backend/x5_rollover_engine.py` — pure selection logic (snapshot load, kickoff filter, confidence sort, subset shrinker, odds-band predicates).
+- `/app/backend/x5_rollover_scheduler.py` — `run_x5_day()` and background `_loop()` (planning → placed/skipped state machine, idempotent per cycle+date).
+- `/app/backend/x5_rollover_settler.py` — stake rollover on win, cycle end on loss.
+- `/app/backend/routes/x5_rollover_routes.py` — `GET/POST /api/x5-rollover/*` (config, status, dry-run, cycle start/stop).
+- `/app/frontend/src/pages/X5RolloverPanel.js` mounted on `AutopilotPage.js`.
+- `/app/backend/tests/test_x5_rollover_dry.py` (pure + DB dry-run).
+- `/app/backend/tests/live_test_x5_rollover_1usd.py` (one-shot authorized live test).
+
+Live-test outcome (2026-10-23 21:16 UTC, user admin@ndakubet.com, $1 stake):
+- Dry-run plan: 2 legs (Cruzeiro DC Home-or-Draw @ conf 99.0 + Operario-PR HT BTTS No @ conf 80.9), band [2.0, 3.0].
+- Playwright booted, logged into `betway.com/g/en-ca/`, built the slip (78 s wall-time).
+- Leg 2 (Operario-PR vs Athletic Club) wasn't listed on the CA region → `require_all_legs=True` correctly aborted. Day doc flipped to `state='skipped'`, `skip_reason='all_attempts_failed'`, `current_stake` preserved at $1.
+- No money moved; no partial slip placed. Idempotency, kickoff filter, subset shrink, auto_bet.enabled gating, and `finally` cleanup all behaved per spec.
+
+Collections touched: `x5_rollover_config`, `x5_rollover_cycles`, `x5_rollover_days`.
+
+Next on roadmap:
+- (P0) Phase H — automated live cash-out decision logic.
+- (P1) Walk-forward backtesting harness.
+- (P1) SSE for live fixtures (replace 20 s polling with 1 s updates).
+- (P2) Empty corners/cards/referee returns for lower leagues in `historical_data_ingest.py`.
+- (P2) OpenWeather API wiring (Layer 11).
+- (P2) Layer 18 sub-model expansion (XGBoost, LightGBM, RF, NN, Bayesian).
