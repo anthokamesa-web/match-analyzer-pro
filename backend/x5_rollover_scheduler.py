@@ -31,7 +31,12 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from zoneinfo import ZoneInfo  # py3.9+
+except Exception:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
 
 from x5_rollover_engine import (
     CONFIG_COL,
@@ -40,6 +45,7 @@ from x5_rollover_engine import (
     MAX_COMBINED_ODDS,
     MIN_COMBINED_ODDS,
     MIN_KICKOFF_LEAD_MIN,
+    _parse_kickoff,
     build_search_subsets,
     filter_kickoff_window,
     load_x5_snapshot_picks,
@@ -50,8 +56,17 @@ from x5_rollover_engine import (
 
 logger = logging.getLogger(__name__)
 
-# Last-tick cache (process-local).  Keep it per-day so a single
-# `placing` attempt per user per day is enough.
+# ─── Retry-window state (process-local) ──────────────────────────────
+# Terminal day cache: (user_id -> (local_date_str, outcome)).  Outcome
+# "placed" or "expired" means we're done for the day; anything else
+# (or missing) means the retry loop may try again.
+_DAY_DONE: Dict[str, Tuple[str, str]] = {}
+# Last-attempt wall-clock per user; used to enforce retry_interval_min.
+_LAST_ATTEMPT_AT: Dict[str, datetime] = {}
+# Backwards-compat alias for callers that pre-populate the cache to
+# suppress the loop (e.g. tests).  Writing to this still prevents the
+# scheduler from attempting the user today — we translate "today's date"
+# into a terminal "placed" cache entry at import-time read sites below.
 _LAST_TICK_DAY: Dict[str, str] = {}
 _ENABLED = True
 
@@ -196,12 +211,15 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     envelope["cycle_id"] = cycle_id
     envelope["stake"] = stake
 
-    # Short-circuit: today already handled on this cycle?
+    # Short-circuit: terminal state already reached today?  Only
+    # "placed" / "settled" / "expired" are terminal — the retry loop
+    # may re-enter after a transient "skipped" or crashed "planning"
+    # outcome (per 2026-11 retry-window spec).
     today_doc = None
     if cycle_id:
         today_doc = await _todays_day_doc(db, user_id, cycle_id, date_str)
     if today_doc and not dry_run and today_doc.get("state") in (
-            "planning", "placing", "placed", "settled", "skipped"
+            "placed", "settled", "expired"
     ):
         envelope["stage"] = "already_handled"
         envelope["message"] = (
@@ -212,8 +230,23 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 
-    # Load picks + candidate subsets
-    raw_picks = await load_x5_snapshot_picks(db, date_str)
+    # Load picks + candidate subsets.  Build on the server if no
+    # Schedule-page snapshot exists yet (2026-11 autonomy spec — the
+    # X5 flow must not depend on anyone opening the Schedule page).
+    try:
+        from x5_list_builder import build_or_load_x5_snapshot
+        snap_info = await build_or_load_x5_snapshot(db, date_str)
+        raw_picks = snap_info.get("picks") or []
+        if raw_picks:
+            logger.info(
+                f"[x5-rollover] user={user_id[:8]} snapshot source="
+                f"{snap_info.get('source')} picks={len(raw_picks)} "
+                f"product={snap_info.get('product')}"
+            )
+    except Exception as be:
+        logger.warning(f"[x5-rollover] server-side build failed: {be}; "
+                       f"falling back to existing snapshot")
+        raw_picks = await load_x5_snapshot_picks(db, date_str)
     if not raw_picks:
         envelope["stage"] = "no_picks"
         envelope["message"] = f"No x5 snapshot locked for {date_str}."
@@ -424,32 +457,155 @@ async def _settle_safely(db) -> None:
         logger.warning(f"[x5-rollover] settle err: {e}")
 
 
+# ─── Retry-window helpers ────────────────────────────────────────────
+
+
+def _user_now_and_date(cfg: Dict[str, Any]) -> Tuple[datetime, datetime, str]:
+    """Return (now_utc, now_local, local_date_str) for the user's config."""
+    now_utc = datetime.now(timezone.utc)
+    tz_name = cfg.get("daily_run_timezone") or "America/Toronto"
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = timezone.utc
+    else:
+        tz = timezone.utc
+    now_local = now_utc.astimezone(tz)
+    return now_utc, now_local, now_local.strftime("%Y-%m-%d")
+
+
+def _parse_hhmm(hhmm: Optional[str]) -> Tuple[int, int]:
+    try:
+        h, m = (hhmm or "09:00").split(":")
+        return max(0, min(23, int(h))), max(0, min(59, int(m)))
+    except Exception:
+        return 9, 0
+
+
+def _is_in_run_window(cfg: Dict[str, Any]) -> Tuple[bool, datetime, datetime, str]:
+    """True iff the user's local wall-clock has passed ``daily_run_time``
+    today.  Returns (in_window, now_utc, now_local, local_date_str)."""
+    now_utc, now_local, local_date = _user_now_and_date(cfg)
+    h, m = _parse_hhmm(cfg.get("daily_run_time"))
+    start_local = now_local.replace(hour=h, minute=m, second=0, microsecond=0)
+    return now_local >= start_local, now_utc, now_local, local_date
+
+
+def _compute_cutoff_utc(
+    picks: List[Dict[str, Any]],
+    *,
+    lead_min: int,
+) -> Optional[datetime]:
+    """The *latest usable kickoff* on the list minus ``lead_min``.
+
+    Once wall-clock passes this instant every leg on the list is
+    inside its lead window → nothing bookable left, scheduler stops
+    retrying for the day.
+    """
+    kos: List[datetime] = []
+    for p in picks:
+        ko = _parse_kickoff(p.get("kickoff_iso"))
+        if ko is not None:
+            kos.append(ko)
+    if not kos:
+        return None
+    return max(kos) - timedelta(minutes=lead_min)
+
+
+async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Decide whether to call ``run_x5_day`` for one user right now.
+
+    Returns the ``run_x5_day`` envelope when it was called, or a short
+    dict describing why we skipped (for logging).  Updates
+    ``_LAST_ATTEMPT_AT`` on every real attempt and ``_DAY_DONE`` on
+    terminal outcomes.
+    """
+    user_id = cfg.get("user_id")
+    if not user_id:
+        return {"skip": "no_user_id"}
+
+    in_window, now_utc, now_local, local_date = _is_in_run_window(cfg)
+    if not in_window:
+        return {"skip": "pre_window", "local": now_local.isoformat()}
+
+    # Already finished today?
+    done = _DAY_DONE.get(user_id)
+    if done and done[0] == local_date:
+        return {"skip": f"done_{done[1]}", "date": local_date}
+    # Legacy suppress-today cache (backwards-compat with pre-retry
+    # tests): translate presence into a terminal "placed" sentinel.
+    if _LAST_TICK_DAY.get(user_id) == local_date:
+        _DAY_DONE[user_id] = (local_date, "placed")
+        return {"skip": "legacy_tick_cache", "date": local_date}
+
+    # Enforce retry interval.
+    retry_min = int(cfg.get("retry_interval_min") or 15)
+    last = _LAST_ATTEMPT_AT.get(user_id)
+    if last is not None and (now_utc - last) < timedelta(minutes=retry_min):
+        return {"skip": "retry_cooldown",
+                "waits_s": int((timedelta(minutes=retry_min) - (now_utc - last)).total_seconds())}
+
+    # Peek at today's picks to compute the hard cutoff.
+    raw_picks = await load_x5_snapshot_picks(db, local_date)
+    lead_min = int(cfg.get("kickoff_lead_min") or MIN_KICKOFF_LEAD_MIN)
+    cutoff_lead_min = int(cfg.get("cutoff_before_last_kickoff_min") or 60)
+    cutoff = _compute_cutoff_utc(raw_picks, lead_min=cutoff_lead_min)
+    if cutoff is not None and now_utc >= cutoff:
+        _DAY_DONE[user_id] = (local_date, "expired")
+        logger.info(
+            f"[x5-rollover] user={user_id[:8]} cutoff passed "
+            f"(latest_ko-{cutoff_lead_min}min={cutoff.isoformat()}) — day expired"
+        )
+        return {"skip": "cutoff_passed", "cutoff_utc": cutoff.isoformat()}
+
+    # Fire a real attempt.
+    _LAST_ATTEMPT_AT[user_id] = now_utc
+    try:
+        env = await run_x5_day(db, user_id, trigger="scheduler",
+                                date_str=local_date)
+    except Exception as e:
+        logger.exception(f"[x5-rollover] run_x5_day crashed user={user_id[:8]}: {e}")
+        return {"skip": "crash", "err": str(e)}
+
+    stage = env.get("stage") or ""
+    # Cache terminal outcomes so we stop ticking.
+    if stage == "placed":
+        _DAY_DONE[user_id] = (local_date, "placed")
+    # Transient / retriable:
+    #   no_picks, not_enough_picks, already_handled (shouldn't happen),
+    #   skipped (odds band miss), no_betway_account, disabled, no_config.
+    # None of these are terminal — the loop keeps retrying every
+    # retry_interval_min until "placed" or cutoff.
+    return env
+
+
+# ─── Main loop ───────────────────────────────────────────────────────
+
+
 async def _loop(db) -> None:
-    logger.info("[x5-rollover] scheduler loop started")
+    logger.info("[x5-rollover] scheduler loop started (retry-window mode)")
     while _ENABLED:
         try:
             # 1) Settle any already-placed day whose fixtures finished.
             await _settle_safely(db)
 
-            # 2) Tick every enabled user at most once per day.
-            today = today_utc_str()
+            # 2) Tick each enabled user — the per-user helper enforces
+            #    the daily-run-time window and the 15-min retry cadence.
             async for cfg in db[CONFIG_COL].find({"enabled": True}, {"_id": 0}):
-                user_id = cfg.get("user_id")
-                if not user_id:
-                    continue
-                last_day = _LAST_TICK_DAY.get(user_id)
-                if last_day == today:
-                    continue
                 try:
-                    env = await run_x5_day(db, user_id, trigger="scheduler")
-                    _LAST_TICK_DAY[user_id] = today
-                    logger.info(
-                        f"[x5-rollover] user={user_id[:8]} stage={env.get('stage')} "
-                        f"msg={env.get('message')}"
-                    )
+                    res = await _tick_user(db, cfg)
+                    uid = (cfg.get("user_id") or "")[:8]
+                    if res and "skip" in res:
+                        logger.debug(f"[x5-rollover] user={uid} tick skipped: {res}")
+                    elif res:
+                        logger.info(
+                            f"[x5-rollover] user={uid} stage={res.get('stage')} "
+                            f"msg={res.get('message')}"
+                        )
                 except Exception as te:
                     logger.exception(
-                        f"[x5-rollover] tick failed user={user_id[:8]}: {te}"
+                        f"[x5-rollover] tick failed user={(cfg.get('user_id') or '')[:8]}: {te}"
                     )
             await asyncio.sleep(60)
         except asyncio.CancelledError:

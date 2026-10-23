@@ -7441,3 +7441,26 @@ Files touched:
 - `/app/backend/tests/x5_verify_only_today.py` (verify_only dry-run script)
 
 Scope guard honoured: `parlay_engine.py` and the parlay/slip code inside `betway_automation.py` were NOT edited. Single-bet autopilot untouched.
+
+---
+
+## Iter 277 — 2026-10-23 — X5 Rollover server-side autonomy (COMPLETE)
+
+**Problem**: X5 Rollover depended on a user opening Schedule → X5 in a browser to build the daily list and persist the snapshot. Scheduler also only fired once per day with no retry.
+
+**Changes shipped**:
+1. `/app/backend/x5_list_builder.py` — server-side port of `buildX5Parlay` (same markets, same product rule). Writes the same `daily_picks_snapshots` doc the Schedule page produces, so the UI still works unchanged.
+2. `/app/backend/x5_rollover_scheduler.py` rewritten:
+   - Hooks the server-side builder; the Playwright run no longer needs a frontend-authored snapshot.
+   - `_tick_user()` enforces the daily-run window (`daily_run_time` + `daily_run_timezone`, defaults 09:00 America/Toronto), 15-minute retry interval, and the cutoff = `max(kickoff) − cutoff_before_last_kickoff_min` (default 60).
+   - `_DAY_DONE` cache only marks "placed" or "expired" as terminal; `no_picks` / `not_enough_picks` / `odds_rejected` keep retrying.
+   - `run_x5_day` "already handled" guard now only short-circuits on `placed/settled/expired` (not on transient `skipped` or `planning`).
+3. `/app/backend/routes/x5_rollover_routes.py` already carried `daily_run_time`, `daily_run_timezone`, `retry_interval_min`, `cutoff_before_last_kickoff_min` on `X5ConfigIn` (iter 276).
+4. `/app/backend/tests/x5_verify_only.py` — verbose dry run: builds/loads server-side snapshot, classifies every leg as `already_kicked_off | inside_lead_time | league_not_on_betway | name_not_found | priced`, probes Betway via `verify_only`, derives per-leg live decimals from the running slip, feeds survivors to `pick_best_combination`, prints a table + chosen combination + combined price. **No bets placed.**
+
+**Verification**: Executed `python3 tests/x5_verify_only.py --date 2026-10-24 --user-id 24d159c5-23f0-4b77-bab6-e960d5074959`.
+- 23-pick snapshot loaded for 2026-10-24.
+- 18 priced, 5 `name_not_found` (3 Argentine Primera B Nacional leagues not carried on Betway CA; 1 Scottish SPFL League One; 1 MLS HT sub-tab timing).
+- Chosen combo: 5 legs @ **combined 1.9259** (Lazio-Parma DC, Atletico-Depor DC, Samsunspor-Amed DC, Arsenal-Everton DC, Dortmund-Frankfurt DC) — total confidence 496.0. No bet placed, script stopped as requested.
+
+Scope guard honoured: `parlay_engine.py`, Schedule page UI, slip construction in `betway_automation.py`, and single-bet autopilot were NOT edited.

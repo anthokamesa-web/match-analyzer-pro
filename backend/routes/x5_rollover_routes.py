@@ -37,6 +37,17 @@ class X5ConfigIn(BaseModel):
     max_combined_odds: Optional[float] = Field(default=None, ge=1.01, le=100.0)
     max_legs: Optional[int] = Field(default=None, ge=2, le=5)
     min_legs: Optional[int] = Field(default=None, ge=2, le=5)
+    # 2026-10-23 — Daily run clock + retry window
+    daily_run_time: Optional[str] = Field(
+        default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$",
+        description="HH:MM in daily_run_timezone (24h)",
+    )
+    daily_run_timezone: Optional[str] = Field(
+        default=None, min_length=3, max_length=48,
+        description="IANA tz, e.g. America/Toronto",
+    )
+    retry_interval_min: Optional[int] = Field(default=None, ge=1, le=120)
+    cutoff_before_last_kickoff_min: Optional[int] = Field(default=None, ge=0, le=360)
 
 
 class X5ToggleIn(BaseModel):

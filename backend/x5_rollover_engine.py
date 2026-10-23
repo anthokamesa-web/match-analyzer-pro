@@ -211,7 +211,18 @@ def default_config(user_id: str) -> Dict[str, Any]:
         "current_cycle_id": None,
         "min_combined_odds": MIN_COMBINED_ODDS,
         "max_combined_odds": MAX_COMBINED_ODDS,
-        "kickoff_lead_min": MIN_KICKOFF_LEAD_MIN,
+        "kickoff_lead_min": 60,
+        # 2026-10-23 — Daily run clock (user-configurable).  Default
+        # 09:00 America/Toronto per spec.  Scheduler polls every 15 min
+        # and only ticks a user whose local wall-clock has passed this
+        # time, giving the retry loop below a fresh entry each day.
+        "daily_run_time": "09:00",
+        "daily_run_timezone": "America/Toronto",
+        # Retry window: once we start trying for a user today we keep
+        # retrying every 15 min until a bet is placed OR until this many
+        # minutes before the LAST usable kickoff passes (default 60).
+        "retry_interval_min": 15,
+        "cutoff_before_last_kickoff_min": 60,
         "max_legs": 5,
         "min_legs": 2,
         "updated_at": None,
