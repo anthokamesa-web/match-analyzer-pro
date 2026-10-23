@@ -1,3 +1,47 @@
+## 2026-10-23 — Iter 247 · $10 2-leg parlay placed live on Betway CA
+
+**Status**: PARLAY ACCUMULATION BLOCKER RESOLVED. User-requested $10 verify
++ place run completed. Both legs accumulated on the main Betslip rail
+(not Quick Bet), slip-odds verification passed, Place Bet clicked.
+
+### Run facts (autopilot off, auto_bet off)
+- Picks (from tomorrow's schedule — today only had 1 eligible candidate):
+  - Leg 1: Arsenal vs Everton · Premier League · Double Chance 1X ·
+    Betway outcome `Arsenal or Draw` @ -1000 (1.10)
+  - Leg 2: FC Augsburg vs Union Berlin · Bundesliga · Double Chance 1X ·
+    Betway outcome `FC Augsburg or Draw` @ -400 (1.25)
+- Slip after leg #2 click: `kind='parlay' count=2 combined=-267` →
+  decimal 1.3745 (per-leg 1.10 × 1.25 = 1.375; diff 0.03%)
+- Stake entered: $10.00 · Total Returns: $13.75 (ratio 1.375 confirms
+  parlay math, not a single leg).
+- Place Bet enabled → clicked. `stage='placed' success=True`.
+
+### Code changes
+- `backend/betway_automation.py` — in the `verify_only` return branch,
+  dismiss `Got It`/`No Thanks`/close dialogs, resize viewport to
+  1600×1100, locate the slip bounding box by walking up from
+  `[data-testid='wager-field']` to the ancestor containing
+  `Accept all future odds`, scroll it into view, and screenshot that
+  clip. This gives a tight PNG of the Betslip showing both legs,
+  combined odds and the Place Bet button for human review before any
+  real placement.
+- `backend/tests/live_iter242_autopilot_parlay.py` — stake raised to
+  $10; adds a tomorrow-schedule fallback when today has fewer than
+  `N_LEGS` ranked candidates (autopilot/auto_bet remain forced off at
+  the start of the run via a Mongo helper; the harness still flips
+  `auto_bet_config.enabled=True` only around `run_betway_parlay(...)`
+  and restores it to False in `finally`).
+
+### Why this works now (vs the previous back-arrow blocker)
+Per ticket #288530 the forced back-arrow hop was removed from
+`betway_automation.py`. Each leg is navigated normally (league hub →
+event URL), and the slip state is re-read after every outcome click.
+Betway's slip is server-side and survives `page.goto()`; the earlier
+"first leg discarded" symptom was a Quick Bet transition, not a true
+loss of selection. With normal nav + per-leg `_read_slip_state`
+assertions, the slip advances `single → parlay (count=2)` as expected.
+
+
 ## 2026-10-22 (f) — Iter 239 · Harness uses is_league_betway_eligible + probe expands FT accordions
 
 **Scope change**: `tests/live_iter237_ht_bets.py` dropped its local
