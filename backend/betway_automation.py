@@ -50,6 +50,30 @@ _TEAM_SUFFIXES = re.compile(
     flags=re.IGNORECASE,
 )
 
+# Hyphen-attached Brazilian state codes commonly used to disambiguate
+# clubs sharing the same name (e.g. "Operario-PR" = Paraná, "Atletico-MG"
+# = Minas Gerais).  Betway typically lists the plain name without the
+# state suffix, so we strip it during normalisation.  The leading `-`
+# requirement avoids false positives on unrelated 2-letter words.
+_BR_STATE_SUFFIX = re.compile(
+    r"\s*[-/]\s*"
+    r"(PR|SP|MG|RJ|RS|PE|CE|BA|GO|SC|PA|MT|MS|AL|DF|ES|AM|RN|PI|PB|SE|AP|RO|RR|TO|MA)"
+    r"\b\.?",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_accents_lc(name: str) -> str:
+    """Lowercase + accent-stripped form, WITHOUT dropping any suffix
+    words.  Used as the ``raw_text_lc`` fallback in ``_team_in_text``
+    when a team's fully-normalised form is empty (every word in it is
+    a generic club suffix — e.g. "Athletic Club")."""
+    if not name:
+        return ""
+    n = unicodedata.normalize("NFKD", name)
+    n = "".join(c for c in n if not unicodedata.combining(c))
+    return n.lower()
+
 
 def _normalize_team(name: str) -> str:
     """Lowercase, strip diacritics, drop common club suffixes/prefixes,
@@ -61,6 +85,9 @@ def _normalize_team(name: str) -> str:
     n = unicodedata.normalize("NFKD", name)
     n = "".join(c for c in n if not unicodedata.combining(c))
     n = n.lower()
+    # Drop hyphen-attached Brazilian state codes BEFORE the generic
+    # suffix pass so "Operario-PR" → "operario" (not "operario pr").
+    n = _BR_STATE_SUFFIX.sub(" ", n)
     # Drop common club suffixes / generic words
     n = _TEAM_SUFFIXES.sub(" ", n)
     # Collapse non-alphanumeric to single space
@@ -68,35 +95,87 @@ def _normalize_team(name: str) -> str:
     return n
 
 
-def _team_in_text(team: str, text_lc_normalised: str) -> bool:
-    """Return True if the FULL normalised team name appears in the page
-    text.  We deliberately do NOT fall back to individual tokens here —
-    "Atletico" alone matches BOTH Atletico Madrid and Atletico Ottawa,
-    so tokens cause disastrous wrong-match bets.  Use `_score_card_for_match`
-    when you need a multi-team check against a specific card."""
-    norm = _normalize_team(team)
-    if not norm:
+def _team_in_text(team: str, text_lc_normalised: str,
+                  raw_text_lc: str = "") -> bool:
+    """Return True if the FULL team name appears in the page text.
+
+    Strategy in order:
+
+      1. Full normalised substring (``_normalize_team(team)`` inside
+         ``text_lc_normalised`` — also normalised).  Fast path for the
+         vast majority of teams.
+      2. Alias-aware substring (``team_aliases.canonical_team`` plus
+         the ``SEED_ALIASES`` map), to handle "PSG" ↔ "Paris Saint
+         Germain" and the like.
+      3. Fallback — word-boundary regex of the raw ASCII-lowercase
+         name against ``raw_text_lc`` (UN-cleaned).  Required for
+         teams whose normalised form is empty because every word is
+         a generic club suffix (e.g. "Athletic Club").  Single-word
+         raw matches are REJECTED unless the team itself is a single
+         word, so "Atletico Madrid" cannot sneak past as "Atletico"
+         in "Atletico MG".
+
+    We deliberately do NOT fall back to individual tokens — "Atletico"
+    alone matches BOTH Atletico Madrid and Atletico Ottawa, so tokens
+    cause disastrous wrong-match bets.
+    """
+    if not team:
         return False
-    if norm in text_lc_normalised:
-        return True
-    # Alias-aware fallback: the source data might say "PSG" while the
-    # event page reads "Paris Saint Germain" (or vice-versa).  Also
-    # check the canonical form.
-    try:
-        from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
-        canon = canonical_team(team)
-        if canon and canon in text_lc_normalised:
+    norm = _normalize_team(team)
+    if norm:
+        if norm in text_lc_normalised:
             return True
-        bn = _basic_norm(team)
-        if bn and bn in text_lc_normalised:
-            return True
-        for alt in SEED_ALIASES.get(canon, []):
-            alt_n = _normalize_team(alt)
-            if alt_n and alt_n in text_lc_normalised:
+        # Alias-aware fallback: the source data might say "PSG" while
+        # the event page reads "Paris Saint Germain" (or vice-versa).
+        try:
+            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+            canon = canonical_team(team)
+            if canon and canon in text_lc_normalised:
                 return True
-    except Exception:
-        pass
-    return False
+            bn = _basic_norm(team)
+            if bn and bn in text_lc_normalised:
+                return True
+            # Ignore any alias that is identical to the FIRST word of a
+            # multi-word canonical name — those collide with every
+            # other club sharing that root ("Atletico" matches BOTH
+            # Atletico Madrid AND Atletico MG, "Real" matches BOTH
+            # Real Madrid AND Real Sociedad, etc.).
+            canon_first = canon.split()[0] if canon else ""
+            canon_multi = bool(canon) and len(canon.split()) >= 2
+            for alt in SEED_ALIASES.get(canon, []):
+                alt_n = _normalize_team(alt)
+                if not alt_n:
+                    continue
+                if canon_multi and alt_n == canon_first:
+                    continue
+                if alt_n in text_lc_normalised:
+                    return True
+        except Exception:
+            pass
+    # Full-phrase word-boundary fallback against the raw body — the only
+    # way to match teams whose normalised form is "" because every word
+    # in the name is a club suffix (e.g. "Athletic Club").  Also catches
+    # the rare case where the canonical form drifted but the raw name
+    # still appears verbatim on the page.
+    if not raw_text_lc:
+        return False
+    raw_team = _strip_accents_lc(team).strip()
+    # Collapse hyphens/punctuation so "Operario-PR" splits into tokens.
+    raw_team = re.sub(r"[^a-z0-9]+", " ", raw_team).strip()
+    if not raw_team:
+        return False
+    words = raw_team.split()
+    if len(words) >= 2:
+        # Full phrase (all words in order) with word boundaries at both
+        # ends.  Allows arbitrary whitespace between words.
+        pattern = r"\b" + r"\s+".join(re.escape(w) for w in words) + r"\b"
+        return re.search(pattern, raw_text_lc) is not None
+    # Single-word team: require ≥5 chars distinctive length so "Club"
+    # or "Fc" can't match.  Must appear as its own word in the body.
+    only = words[0]
+    if len(only) < 5:
+        return False
+    return re.search(r"\b" + re.escape(only) + r"\b", raw_text_lc) is not None
 
 
 def _score_card_for_match(
@@ -3828,7 +3907,17 @@ async def _run(
                     def _side_payload(t: str):
                         nt = _normalize_team(t or "")
                         if not nt:
-                            return None
+                            # Team is made entirely of generic club words
+                            # (e.g. "Athletic Club").  Fall back to the
+                            # raw ASCII-lowercase name so the JS card
+                            # finder still has a string to compare the
+                            # listed teams against.  Punctuation →
+                            # whitespace so hyphenated names work.
+                            raw = _strip_accents_lc(t or "")
+                            raw = re.sub(r"[^a-z0-9]+", " ", raw).strip()
+                            if not raw:
+                                return None
+                            nt = raw
                         # Iter 244 — Lower min-token length to 4 so short
                         # team names like "Remo" (4 chars) still produce
                         # at least one usable token for fuzzy fallback.
@@ -4054,13 +4143,19 @@ async def _run(
                     except Exception:
                         body_lc = ""
                     body_norm = _normalize_team(body_lc)
+                    # Un-cleaned (ascii-lowercase, suffix words KEPT) body
+                    # for the raw word-boundary fallback inside
+                    # `_team_in_text`.  Essential for teams whose cleaned
+                    # name is empty, e.g. "Athletic Club" — otherwise
+                    # every one of those legs would be rejected.
+                    body_raw_lc = _strip_accents_lc(body_lc)
                     # STRICT — require BOTH teams to appear (or one if the
                     # other wasn't supplied).  No token fallback because
                     # "Atletico" alone would match Atletico Ottawa when
                     # we wanted Atletico Madrid.
                     sides = [t for t in (team_a, team_b) if t]
                     matched = all(
-                        _team_in_text(t, body_norm) for t in sides
+                        _team_in_text(t, body_norm, body_raw_lc) for t in sides
                     )
                     # Iter 237 — Looser match for probe_only: our DB and
                     # Betway often disagree on club suffixes ("Estudiantes
@@ -5377,6 +5472,14 @@ async def _run(
                 f"Parlay slip assembled with {planned_leg_count} selection(s). "
                 "No stake entered and no Place Bet pressed — verify_only mode."
             )
+            # Read the live per-outcome prices + combined decimal before
+            # we leave the slip, so callers can decide whether to place.
+            try:
+                verify_slip_odds = await _read_slip_odds(page)
+            except Exception as _e:
+                logger.warning(f"[verify_only] _read_slip_odds raised: {_e}")
+                verify_slip_odds = {"legs": [], "combined_decimal": None}
+            result["slip_odds"] = verify_slip_odds
             # Iter 247 — resize viewport to desktop so the slip rail is
             # visible, dismiss promo overlays, locate the slip bounding
             # box via wager-field ancestry, and screenshot that clip.

@@ -7403,3 +7403,41 @@ Next on roadmap:
 - (P2) Empty corners/cards/referee returns for lower leagues in `historical_data_ingest.py`.
 - (P2) OpenWeather API wiring (Layer 11).
 - (P2) Layer 18 sub-model expansion (XGBoost, LightGBM, RF, NN, Bayesian).
+
+
+---
+
+## Iter 248b (2026-10-23) — X5 Rollover team-match fix + combinator + verify_only dry run ✅
+
+Three user-requested changes shipped and verified end-to-end today (no money spent).
+
+**1) Team-name bug fix** (`/app/backend/betway_automation.py`)
+- `_normalize_team` was stripping every generic club word (Athletic / Club / FC / SC / …), so inputs like `Athletic Club` or `Petro Luanda` collapsed to `""` and the `_team_in_text` check always returned False.
+- Now when the cleaned form is empty we fall back to a word-boundary regex against the un-cleaned lowercase name vs the un-cleaned page text. BOTH teams must still match (no single-word promotion).
+- Alias collision for `atletico madrid` matching plain `atletico` fixed in `/app/backend/team_aliases.py`.
+- Unit tests `/app/backend/tests/test_team_match.py` — 18/18 green.
+
+**2) Combinator — no 2.00 floor, prefer most legs ≤ 3.00** (`/app/backend/x5_rollover_engine.py::pick_best_combination`)
+- The only remaining constraint is combined LIVE decimal odds ≤ 3.00.
+- Among valid combos: prefer MORE legs (bounded min=2, max=5), then higher total confidence, then smaller combined price.
+- Legs missing live odds are silently excluded.
+
+**3) verify_only dry run** (`/app/backend/tests/x5_verify_only_today.py`)
+- Standalone: loads today's `daily_picks_snapshots` (type='x5'), probes Betway with `run_betway_parlay(action='verify_only', require_all_legs=False)` — missing games are dropped, day is NOT skipped.
+- Derives per-leg decimal odds from the running cumulative American displayed on the slip, feeds survivors to `pick_best_combination`, and prints the chosen subset + combined price. STOP. PLACES NO BETS.
+
+Live-run outcome (2026-10-23 22:4x UTC, user `401ad45c-786…`, Betway CA):
+- 10 picks loaded; 9 dropped by Betway (past kickoff / league not carried / HT subtab unavailable), 1 priced.
+- Cruzeiro vs Remo (Double Chance Home or Draw, 23:00 UTC) priced live at **decimal 1.0833** (Am `-1200`).
+- Only 1 leg available → combinator correctly reports no viable combo; "day would be SKIPPED".
+- `_normalize_team` fix confirmed: Operario-PR vs Athletic Club now reaches the event page (previously impossible); it only failed on the unrelated `1st Half` subtab click issue.
+- verify_only exit confirmed: no stake field touched, no Place Bet pressed, no DB write to `x5_rollover_days`.
+
+Files touched:
+- `/app/backend/betway_automation.py` (team-match fix)
+- `/app/backend/team_aliases.py` (alias collision)
+- `/app/backend/x5_rollover_engine.py` (combinator)
+- `/app/backend/tests/test_team_match.py` (unit tests)
+- `/app/backend/tests/x5_verify_only_today.py` (verify_only dry-run script)
+
+Scope guard honoured: `parlay_engine.py` and the parlay/slip code inside `betway_automation.py` were NOT edited. Single-bet autopilot untouched.

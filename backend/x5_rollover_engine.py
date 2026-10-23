@@ -21,15 +21,19 @@ live combined price.  This module stays pure + unit-testable.
 """
 from __future__ import annotations
 
+import itertools
 import logging
+import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
 PICKS_COL = "daily_picks_snapshots"
 MIN_KICKOFF_LEAD_MIN = 30         # Skip games kicking off within 30 min
-MIN_COMBINED_ODDS = 2.00
+MIN_COMBINED_ODDS = 2.00           # ⚠ kept for backward compat only — the
+                                   #    live-odds engine no longer enforces
+                                   #    a lower bound (per 2026-10-23 spec).
 MAX_COMBINED_ODDS = 3.00
 
 
@@ -211,4 +215,76 @@ def default_config(user_id: str) -> Dict[str, Any]:
         "max_legs": 5,
         "min_legs": 2,
         "updated_at": None,
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# Combinatorial pick-selector (NEW — 2026-10-23 spec)
+# ─────────────────────────────────────────────────────────────
+def _pick_identity(pick: Dict[str, Any]) -> str:
+    """Stable key used to associate a pick with its probed live odds."""
+    return str(pick.get("match_id") or f"{pick.get('home') or pick.get('home_team')}|{pick.get('away') or pick.get('away_team')}|{pick.get('market_type') or pick.get('market_label')}|{pick.get('prediction') or pick.get('pick')}")
+
+
+def pick_best_combination(
+    picks: Sequence[Dict[str, Any]],
+    live_odds_by_id: Dict[str, float],
+    *,
+    min_legs: int = 2,
+    max_legs: int = 5,
+    max_combined: float = MAX_COMBINED_ODDS,
+) -> Optional[Dict[str, Any]]:
+    """Return the best in-memory combination of picks whose combined
+    live-odds product is ≤ ``max_combined``.
+
+    Rules (per 2026-10-23 spec):
+      * Legs allowed: ``min_legs`` ≤ size ≤ ``max_legs``.
+      * ONLY upper bound — there is NO 2.00 minimum anymore.
+      * Among valid combos, prefer **more legs**.  Among same-size
+        combos, prefer higher **total confidence**.
+      * Picks without a known live odds entry are silently excluded.
+
+    Returns ``None`` when no size-``min_legs``-or-larger subset fits
+    under ``max_combined``.
+    """
+    # Only picks we actually know the live price for are considered.
+    usable: List[Dict[str, Any]] = []
+    for p in picks:
+        key = _pick_identity(p)
+        if key in live_odds_by_id and live_odds_by_id[key] and live_odds_by_id[key] > 1.0:
+            usable.append(p)
+    if len(usable) < min_legs:
+        return None
+
+    best: Optional[Tuple[int, float, float, Sequence[Dict[str, Any]], float]] = None
+    # tuple layout: (n_legs, total_conf, -combined, combo, combined)
+    #   n_legs       → bigger is better
+    #   total_conf   → tiebreak, bigger is better
+    #   -combined    → final tiebreak, smaller combined odds preferred
+    #                   (lower variance for the roll-over)
+    cap_size = min(max_legs, len(usable))
+    for size in range(cap_size, min_legs - 1, -1):
+        for combo in itertools.combinations(usable, size):
+            combined = 1.0
+            for pk in combo:
+                combined *= float(live_odds_by_id[_pick_identity(pk)])
+            if combined > max_combined + 1e-9:
+                continue
+            total_conf = sum(float(pk.get("confidence") or 0.0) for pk in combo)
+            key = (size, total_conf, -combined)
+            if best is None or key > (best[0], best[1], best[2]):
+                best = (size, total_conf, -combined, combo, combined)
+        # Early exit: if we already found a valid size-k combo, no
+        # size-(k-1) combo can win on the primary key.
+        if best is not None and best[0] == size:
+            break
+
+    if best is None:
+        return None
+    n_legs, total_conf, _, combo, combined = best
+    return {
+        "picks": list(combo),
+        "combined_decimal": round(float(combined), 4),
+        "n_legs": n_legs,
+        "total_confidence": round(float(total_conf), 2),
     }
