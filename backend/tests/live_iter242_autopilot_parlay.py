@@ -53,10 +53,11 @@ from betway_automation import run_betway_parlay
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
 STAKE = 10.0
 N_LEGS = 2
-# Iter 244 — Dry run per user instruction ("place no bets"). The
-# Betway runner still navigates, clicks outcomes and verifies odds,
-# but stops before the final "Place Bet" slip submission.
-PLACE_BETS = False
+# Iter 244 — Live run per user instruction: `action='place'` so the
+# slip is actually submitted and $10 CAD goes on. Autopilot stays
+# OFF; `auto_bet_config.enabled` is flipped on only during the call
+# and restored to False in a finally.
+PLACE_BETS = True
 
 
 async def main() -> None:
