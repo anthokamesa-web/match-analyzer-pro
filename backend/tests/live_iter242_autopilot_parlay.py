@@ -53,6 +53,10 @@ from betway_automation import run_betway_parlay
 USER_ID = "256a8034-4f3c-4b3f-a9fe-e0e646d81456"
 STAKE = 10.0
 N_LEGS = 2
+# Iter 244 — Dry run per user instruction ("place no bets"). The
+# Betway runner still navigates, clicks outcomes and verifies odds,
+# but stops before the final "Place Bet" slip submission.
+PLACE_BETS = False
 
 
 async def main() -> None:
@@ -108,7 +112,8 @@ async def main() -> None:
     legs = [
         ParlayLeg(
             match_id=c.match_id, home_team=c.home_team, away_team=c.away_team,
-            league=c.league, market_label=c.market_type, pick=c.pick_label,
+            league=c.league, country=c.country,
+            market_label=c.market_type, pick=c.pick_label,
             odds=c.estimated_odds, quantum_confidence=c.confidence,
             event_match_confidence=0.95, is_live=c.is_live,
         )
@@ -135,12 +140,20 @@ async def main() -> None:
                                         {"$set": {"enabled": True}})
     try:
         selections = to_betway_selections(req)
-        print(f"[placement] firing run_betway_parlay(require_all_legs=True, stake=${STAKE})")
+        # Iter 244 — Dry run per user instruction. action='booking_code'
+        # walks every leg (selects outcomes, verifies odds, builds the
+        # slip) and generates Betway's shareable booking code INSTEAD
+        # of pressing "Place Bet" — so we can observe which buttons
+        # were clicked and the slip's combined odds without putting
+        # any money at risk.
+        chosen_action = "place" if PLACE_BETS else "booking_code"
+        print(f"[placement] firing run_betway_parlay(action={chosen_action!r}, "
+              f"require_all_legs=True, stake=${STAKE})")
         result = await asyncio.wait_for(
             run_betway_parlay(
                 username=username, password=password, stake=STAKE,
                 selections=selections, betway_url=acct.get("betway_url"),
-                action="place", require_all_legs=True,
+                action=chosen_action, require_all_legs=True,
             ),
             timeout=300,
         )
@@ -155,9 +168,23 @@ async def main() -> None:
           f"bet_id={result.get('bet_id')} booking_code={result.get('booking_code')}")
     print(f"message: {result.get('message')}")
     print(f"slip_odds: {result.get('slip_odds')}")
+    placed = result.get("placed_selections") or []
+    if placed:
+        print(f"\n=== PLACED LEGS ({len(placed)}) ===")
+        for leg in placed:
+            print(f"  [#{leg.get('idx')+1}] {leg.get('home_team')} vs "
+                  f"{leg.get('away_team')} ({leg.get('league')}, "
+                  f"{leg.get('country')!r})")
+            print(f"      market       : {leg.get('market_label')!r}  "
+                  f"pick: {leg.get('pick')!r}")
+            print(f"      clicked label: {leg.get('clicked_outcome_label')!r} "
+                  f"(position {leg.get('clicked_outcome_position')})")
+            print(f"      Betway name  : {leg.get('clicked_outcome_name')!r}")
+            print(f"      button odds  : {leg.get('clicked_button_text')!r}")
+            print(f"      event_url    : {leg.get('event_url')}")
     skipped = result.get("skipped_selections") or []
     if skipped:
-        print(f"skipped legs ({len(skipped)}):")
+        print(f"\nskipped legs ({len(skipped)}):")
         for s in skipped:
             print(f"  - home={s.get('home_team')!r} away={s.get('away_team')!r} "
                   f"market={s.get('market_label')!r} pick={s.get('pick')!r} "

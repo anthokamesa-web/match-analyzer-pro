@@ -271,6 +271,11 @@ class Candidate:
     dedup_key: str
     score: float                # ranking score (higher is better)
     is_live: bool = False       # Iter 90 — true if fixture is currently in-play
+    # Iter 244 — Country from the schedule's league metadata so the
+    # Betway runner can disambiguate same-named leagues across
+    # countries (e.g. "Serie A" in Brazil vs. Italy) and pick the
+    # correct hardcoded path from `_COUNTRY_LEAGUE_URL_MAP`.
+    country: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -291,6 +296,7 @@ class Candidate:
             "dedup_key": self.dedup_key,
             "score": self.score,
             "is_live": self.is_live,
+            "country": self.country,
         }
 
 
@@ -328,6 +334,7 @@ def rank_candidates(
         if config.only_betway_eligible_leagues and not lg.get("betway_eligible"):
             continue
         league_name = lg.get("league_name") or lg.get("name") or ""
+        league_country = lg.get("league_country") or lg.get("country") or ""
         for fx in lg.get("fixtures") or []:
             fid = fx.get("fixture_id")
             is_live = bool(fid and (fid in live_fixture_ids) and config.include_live_fixtures)
@@ -396,6 +403,7 @@ def rank_candidates(
                     dedup_key=dedup,
                     score=round(score, 4),
                     is_live=is_live,
+                    country=league_country,
                 )
                 out.append(cand)
     out.sort(key=lambda c: -c.score)

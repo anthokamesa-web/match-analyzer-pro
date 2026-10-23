@@ -224,6 +224,7 @@ async def _run_parlay_tick(
             home_team=c.home_team,
             away_team=c.away_team,
             league=c.league,
+            country=c.country,
             market_label=c.market_type,
             pick=c.pick_label,
             odds=c.estimated_odds,

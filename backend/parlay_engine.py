@@ -100,6 +100,7 @@ class ParlayLeg:
     kickoff_utc: Optional[datetime] = None
     is_live: bool = False
     note: Optional[str] = None
+    country: Optional[str] = None   # Iter 244 — Disambiguates same-named leagues
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -107,6 +108,7 @@ class ParlayLeg:
             "home_team": self.home_team,
             "away_team": self.away_team,
             "league": self.league,
+            "country": self.country,
             "market_label": self.market_label,
             "pick": self.pick,
             "odds": self.odds,
@@ -308,6 +310,12 @@ def to_betway_selections(req: ParlayRequest) -> List[Dict[str, Any]]:
             "home_team": leg.home_team,
             "away_team": leg.away_team,
             "league": leg.league,
+            "country": leg.country,
+            "kickoff_iso": (
+                leg.kickoff_utc.isoformat()
+                if isinstance(leg.kickoff_utc, datetime)
+                else leg.kickoff_utc
+            ),
             "market_label": leg.market_label,
             "pick": leg.pick,
             "odds": leg.odds,

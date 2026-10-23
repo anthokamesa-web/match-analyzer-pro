@@ -3208,6 +3208,7 @@ async def _run(
         result["stage"] = "add_selections"
         added = 0
         skipped: List[Dict[str, Any]] = []
+        placed_selections: List[Dict[str, Any]] = []  # Iter 244 — per-leg report
         last_skip_reason: Optional[str] = None
         failed_sel: Optional[str] = None
         for i, sel_item in enumerate(selections):
@@ -3490,7 +3491,10 @@ async def _run(
                         nt = _normalize_team(t or "")
                         if not nt:
                             return None
-                        tokens = [tok for tok in nt.split() if len(tok) >= 5]
+                        # Iter 244 — Lower min-token length to 4 so short
+                        # team names like "Remo" (4 chars) still produce
+                        # at least one usable token for fuzzy fallback.
+                        tokens = [tok for tok in nt.split() if len(tok) >= 4]
                         alts: List[str] = [nt]
                         try:
                             from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
@@ -3505,7 +3509,7 @@ async def _run(
                             # each alt so partial matches work.
                             for a in list(alts):
                                 for tok in a.split():
-                                    if len(tok) >= 5 and tok not in tokens:
+                                    if len(tok) >= 4 and tok not in tokens:
                                         tokens.append(tok)
                         except Exception:
                             pass
@@ -3776,6 +3780,58 @@ async def _run(
                             pass
                         continue
                 elif not on_event_page:
+                    # Iter 244 — Before declaring match_not_found, dump
+                    # every fixture Betway rendered on this league page
+                    # so logs make it obvious whether the issue is a
+                    # team-name variant (fuzzy miss), wrong country/league,
+                    # or Betway not listing the fixture at all.
+                    try:
+                        fixtures_on_page = await page.evaluate(
+                            r"""() => {
+                                const script = document.querySelector(
+                                    "script[data-testid='ldjson-events']"
+                                );
+                                let names = [];
+                                if (script) {
+                                    try {
+                                        const data = JSON.parse(script.textContent);
+                                        const evs = (data['@graph'] || data || [])
+                                            .filter(x => x && x['@type'] === 'SportsEvent');
+                                        names = evs.map(e =>
+                                            `${(e.homeTeam||'').trim()} vs ${(e.awayTeam||'').trim()}`
+                                            + (e.startDate ? ` @ ${e.startDate}` : '')
+                                        ).filter(Boolean);
+                                    } catch (e) { names = ['<ldjson_parse_err:'+String(e)+'>']; }
+                                }
+                                if (!names.length) {
+                                    // Fall back to eventBaseCard innerText scan.
+                                    for (const c of document.querySelectorAll('[class*="eventBaseCard"]')) {
+                                        const t = (c.innerText || '').trim()
+                                            .split('\n').slice(0, 2).join(' vs ');
+                                        if (t) names.push(t);
+                                    }
+                                }
+                                return {
+                                    url: location.href,
+                                    title: document.title,
+                                    fixtures: names,
+                                };
+                            }"""
+                        )
+                        logger.warning(
+                            f"Betway match-not-found: {team_a!r} vs {team_b!r} "
+                            f"on {fixtures_on_page.get('url')} "
+                            f"(title={fixtures_on_page.get('title')!r}). "
+                            f"Found {len(fixtures_on_page.get('fixtures') or [])} "
+                            f"fixtures on this league page:"
+                        )
+                        for i, name in enumerate(fixtures_on_page.get("fixtures") or []):
+                            logger.warning(f"  [{i:02d}] {name}")
+                    except Exception as _dump_err:
+                        logger.warning(
+                            f"Betway match-not-found: {team_a!r} vs {team_b!r} "
+                            f"— and league-page fixture dump failed: {_dump_err}"
+                        )
                     if menu_nav_used:
                         reason = "match_not_found"
                     else:
@@ -4341,17 +4397,37 @@ async def _run(
                 #   DNB:  [0] home-win, [1] away-win
                 #   DC:   [0] 1X,       [1] 12,   [2] X2
                 if (is_dnb_market or is_dc_market) and expanded_section_locator is not None:
-                    # Iter 240 — force-expand the section via el.click() in
-                    # JS land (Betway's accordions sometimes ignore
-                    # Playwright-level clicks when the Quick Bet backdrop
-                    # overlay is up).  Also wait for outcomes to hydrate.
+                    # Iter 244 — The earlier header.click() at
+                    # `expanded_section_locator` discovery already
+                    # expands the accordion.  Force-expanding again
+                    # TOGGLES the section (collapses it), making the
+                    # subsequent `[data-testid='outcome']` lookup return
+                    # 0 — this was the exact DC/DNB blocker.  Only force
+                    # a second click when aria-expanded is still false.
                     try:
-                        await expanded_section_locator.locator(
+                        _hdr_el = expanded_section_locator.locator(
                             "[data-testid='table-header']"
-                        ).first.evaluate("(el) => el.click()")
-                        await asyncio.sleep(0.8)
+                        ).first
+                        _aria = None
+                        try:
+                            _aria = await _hdr_el.get_attribute("aria-expanded")
+                        except Exception:
+                            pass
+                        if _aria != "true":
+                            try:
+                                await _hdr_el.evaluate("(el) => el.click()")
+                                await asyncio.sleep(0.8)
+                                logger.info(
+                                    f"Betway: force-expanded {market} section "
+                                    f"(prior aria-expanded={_aria!r})"
+                                )
+                            except Exception as _ee:
+                                logger.warning(f"force-expand header failed: {_ee}")
+                        # Give Betway's lazy outcome hydration time to
+                        # paint buttons regardless of path.
+                        await asyncio.sleep(0.6)
                     except Exception as _ee:
-                        logger.warning(f"force-expand header failed: {_ee}")
+                        logger.warning(f"force-expand probe failed: {_ee}")
                     _pl = (pick or "").lower().strip()
                     pos_idx: Optional[int] = None
                     if is_dnb_market:
@@ -4377,6 +4453,50 @@ async def _run(
                             )
                             _n = await _outcomes.count()
                             logger.info(f"[DNB/DC-debug] section outcomes count={_n}")
+                            # Iter 244 — When the section didn't paint
+                            # the expected number of outcome buttons, log
+                            # EVERY button-ish element Betway rendered
+                            # inside the section so the main agent can
+                            # update the locator against the current DOM.
+                            expected = 2 if is_dnb_market else 3
+                            if _n < expected:
+                                try:
+                                    dump = await expanded_section_locator.evaluate(
+                                        r"""(sec) => {
+                                            const items = [];
+                                            for (const el of sec.querySelectorAll(
+                                                "[data-testid='outcome'], button, [role='button'], [data-outcomename]"
+                                            )) {
+                                                items.push({
+                                                    tag: el.tagName,
+                                                    testid: el.getAttribute('data-testid'),
+                                                    outcomename: el.getAttribute('data-outcomename'),
+                                                    outcomeid: el.getAttribute('data-outcomeid'),
+                                                    aria: el.getAttribute('aria-label'),
+                                                    text: (el.innerText || '').trim().slice(0, 60),
+                                                });
+                                            }
+                                            return items;
+                                        }"""
+                                    )
+                                    logger.warning(
+                                        f"Betway {market}: expected {expected} "
+                                        f"outcome buttons but found {_n}. "
+                                        f"Dumping {len(dump)} candidate element(s):"
+                                    )
+                                    for i, el in enumerate(dump[:20]):
+                                        logger.warning(
+                                            f"  [{i:02d}] tag={el['tag']} "
+                                            f"testid={el['testid']!r} "
+                                            f"outcomename={el['outcomename']!r} "
+                                            f"outcomeid={el['outcomeid']!r} "
+                                            f"aria={el['aria']!r} "
+                                            f"text={el['text']!r}"
+                                        )
+                                except Exception as _dmp:
+                                    logger.warning(
+                                        f"Betway {market}: dump of expanded section failed: {_dmp}"
+                                    )
                             _loc = _outcomes.nth(pos_idx)
                             if await _loc.count() > 0:
                                 try:
@@ -4394,13 +4514,26 @@ async def _run(
                                 try:
                                     await _loc.click(timeout=2500, force=True)
                                     clicked_pick = True
+                                    # Iter 244 — Record the position label
+                                    # alongside the Betway outcomename so
+                                    # downstream reporters can confirm the
+                                    # click was e.g. "Home or Draw" and
+                                    # not a mis-pick.
+                                    pos_labels_dnb = ["Home win", "Away win"]
+                                    pos_labels_dc = ["Home or Draw", "Home or Away", "Draw or Away"]
+                                    pos_label = (
+                                        pos_labels_dnb[pos_idx] if is_dnb_market else pos_labels_dc[pos_idx]
+                                    )
                                     logger.info(
-                                        f"Betway: clicked [{market}] outcome #{pos_idx} "
+                                        f"Betway: clicked [{market}] "
+                                        f"position #{pos_idx} ({pos_label}) "
                                         f"data-outcomename={_oname!r} "
                                         f"(button odds: {_btn_text!r})"
                                     )
                                     result["clicked_button_text"] = _oname or _btn_text
                                     result["clicked_outcome_name"] = _oname
+                                    result["clicked_outcome_position"] = pos_idx
+                                    result["clicked_outcome_label"] = pos_label
                                 except Exception as _ce:
                                     logger.warning(
                                         f"Betway: {market} outcome click error: {_ce}"
@@ -4600,6 +4733,23 @@ async def _run(
                         pass
                     continue
                 added += 1
+                # Iter 244 — Per-leg structured report for parlay runs
+                # so the caller can confirm exactly which button was
+                # clicked and show it to the user.
+                placed_selections.append({
+                    "idx": i,
+                    "home_team": team_a,
+                    "away_team": team_b,
+                    "league": league_name,
+                    "country": country,
+                    "market_label": market,
+                    "pick": pick,
+                    "event_url": (page.url or ""),
+                    "clicked_outcome_name": result.get("clicked_outcome_name"),
+                    "clicked_outcome_position": result.get("clicked_outcome_position"),
+                    "clicked_outcome_label": result.get("clicked_outcome_label"),
+                    "clicked_button_text": result.get("clicked_button_text"),
+                })
                 await asyncio.sleep(0.4)
             except Exception as e:
                 reason = f"Error on selection {i+1}: {e}"
@@ -4614,6 +4764,8 @@ async def _run(
         # Surface skipped legs to the caller for UX messaging
         if skipped:
             result["skipped_selections"] = skipped
+        if placed_selections:
+            result["placed_selections"] = placed_selections
 
         # Iter 242 — Autopilot parlay mode asks for strict "all legs or
         # nothing": if ANY leg failed to be added we must NOT submit a
