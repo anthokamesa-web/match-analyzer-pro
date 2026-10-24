@@ -321,9 +321,17 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
 
     from betway_automation import run_betway_parlay, _american_to_decimal_str  # type: ignore
 
-    # Flip auto_bet.enabled on just for this slip so the auto-bet gate
-    # inside the Playwright runner doesn't short-circuit us (matches the
-    # existing autopilot parlay flow in live_iter242_autopilot_parlay.py).
+    # Ticket #288530 — PRESERVE the Auto-bet master switch across this run.
+    # Previously we unconditionally set it ON before the slip and OFF
+    # afterwards, which stopped Daily Autopilot every time X5 Rollover ran.
+    # Now: save the user's current value, flip ON only if it isn't already,
+    # and restore the ORIGINAL value in the `finally` below — regardless of
+    # whether the attempt placed, skipped, timed out or crashed.
+    _ab_prev_doc = await db.auto_bet_config.find_one(
+        {"user_id": user_id}, {"_id": 0, "enabled": 1}
+    )
+    _ab_prev_enabled = bool((_ab_prev_doc or {}).get("enabled"))
+    _ab_prev_existed = _ab_prev_doc is not None
     await db.auto_bet_config.update_one(
         {"user_id": user_id}, {"$set": {"enabled": True}}, upsert=True,
     )
@@ -386,9 +394,26 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             # — retry with a smaller slate.
             continue
     finally:
-        await db.auto_bet_config.update_one(
-            {"user_id": user_id}, {"$set": {"enabled": False}},
-        )
+        # Restore the master switch to EXACTLY what it was before the run
+        # (ticket #288530). The attempt may have placed, skipped, timed out
+        # or crashed — in every path the user's original Auto-bet setting
+        # survives.  If the config doc did not exist before we started, we
+        # leave the upsert in place but set enabled back to False (its
+        # natural default) so Daily Autopilot stays off.
+        try:
+            await db.auto_bet_config.update_one(
+                {"user_id": user_id},
+                {"$set": {"enabled": bool(_ab_prev_enabled)}},
+            )
+            logger.info(
+                f"[x5-rollover] user={user_id[:8]} auto_bet.enabled "
+                f"restored to {bool(_ab_prev_enabled)!r} "
+                f"(pre-run doc_existed={_ab_prev_existed})"
+            )
+        except Exception as _rest_err:
+            logger.exception(
+                f"[x5-rollover] auto_bet.enabled restore failed: {_rest_err}"
+            )
 
     duration_ms = int((time.time() - started) * 1000)
 
