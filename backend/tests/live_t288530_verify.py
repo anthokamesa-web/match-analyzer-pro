@@ -34,6 +34,12 @@ def leg(home, away, league, country):
             "market_label": "Double Chance", "pick": "1X", "odds": 1.3, "confidence": 90.0, "is_live": False}
 
 LEGS = {
+    "ht3":   [leg("Crystal Palace", "Newcastle", "Premier League", "England"),
+              {"home_team": "Liverpool", "away_team": "Brighton", "league": "Premier League", "country": "England", "market_label": "HT BTTS", "pick": "No", "odds": 1.5, "confidence": 80.0, "is_live": False},
+              leg("Manchester Utd", "Bournemouth", "Premier League", "England")],
+    "skip3": [leg("Crystal Palace", "Newcastle", "Premier League", "England"),
+              leg("Manchester Utd", "Bournemouth", "Premier League", "England"),
+              leg("Zzyzx Rovers", "Qwerty Albion", "Premier League", "England")],
     "ops":   [{"home_team": "Operario-PR", "away_team": "Athletic Club", "league": "Serie B", "country": "Brazil", "market_label": "HT BTTS", "pick": "No", "odds": 1.5, "confidence": 80.9, "is_live": False}],
     "cross": [leg("Valencia", "Villarreal", "La Liga", "Spain"), leg("Napoli", "Roma", "Serie A", "Italy")],
     "same":  [leg("Arsenal", "Everton", "Premier League", "England"), leg("Coventry City", "Fulham", "Premier League", "England")],

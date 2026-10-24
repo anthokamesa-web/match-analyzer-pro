@@ -4590,6 +4590,33 @@ async def _run(
                     ).filter(
                         has_text=re.compile(f"^{re.escape(_target_tab)}$", re.I)
                     ).first
+                    # Ticket #288530: Betway renders the tab bar a moment AFTER the section
+                    # opens (probe: present at ~1.5 s).  The old code counted the tab right
+                    # after a 0.7 s pause and skipped the leg as 'not present'.  Wait for it,
+                    # and if the section turns out to be closed, open it once more via a DOM click.
+                    _tab_sel = "[data-testid='1st half'], [data-testid='1st half-link']"
+                    for _round in range(2):
+                        try:
+                            await expanded_section_locator.locator(_tab_sel).first.wait_for(
+                                state="attached", timeout=4500
+                            )
+                            break
+                        except Exception:
+                            pass
+                        if _round == 1:
+                            break
+                        try:
+                            _is_open = await expanded_section_locator.evaluate(
+                                "(root) => root.querySelectorAll('[data-outcomename]').length > 0"
+                            )
+                            if not _is_open:
+                                logger.info("Betway: HT section still closed - opening it via DOM click")
+                                await expanded_section_locator.locator("header").first.evaluate(
+                                    "(h) => h.click()"
+                                )
+                                await asyncio.sleep(0.8)
+                        except Exception:
+                            pass
                     # Pick whichever one is actually in the DOM.
                     primary = None
                     for _loc in (tab_link, tab_by_testid, tab_locator):
@@ -4607,7 +4634,16 @@ async def _run(
                         activated = False
                         for _attempt in range(3):
                             try:
-                                await primary.click(timeout=2500, force=True)
+                                # Ticket #288530: a forced pointer click lands on whatever is at the
+                                # tab's centre and Betway never switches the tab (verified live: aria-
+                                # selected stays 'false', outcome lines unchanged).  A DOM click on the
+                                # tab does switch it (aria-selected -> 'true', lines change).
+                                if _attempt == 0:
+                                    await _click_outcome_reliably(primary)
+                                else:
+                                    await primary.evaluate(
+                                        "(el) => { const t = el.closest(\"[role='tab'], li\") || el; t.click(); }"
+                                    )
                             except Exception as _ce:
                                 logger.warning(
                                     f"Betway: sub-tab click error on attempt "
@@ -4899,7 +4935,7 @@ async def _run(
                                 except Exception:
                                     pass
                                 try:
-                                    await ft_target.click(timeout=2000, force=True)
+                                    await _click_outcome_reliably(ft_target)
                                 except Exception:
                                     continue
                                 await asyncio.sleep(0.6)
@@ -5133,7 +5169,7 @@ async def _run(
                             except Exception:
                                 pass
                             try:
-                                await loc.click(timeout=2500)
+                                await _click_outcome_reliably(loc)
                                 clicked_pick = True
                                 break
                             except Exception:
@@ -5163,7 +5199,7 @@ async def _run(
                                 except Exception:
                                     pass
                                 try:
-                                    await loc.nth(pos_idx).click(timeout=2500)
+                                    await _click_outcome_reliably(loc.nth(pos_idx))
                                     clicked_pick = True
                                 except Exception:
                                     pass
@@ -5186,7 +5222,7 @@ async def _run(
                                     except Exception:
                                         pass
                                     try:
-                                        await loc.nth(pos_idx).click(timeout=2500)
+                                        await _click_outcome_reliably(loc.nth(pos_idx))
                                         clicked_pick = True
                                         break
                                     except Exception:
@@ -5199,7 +5235,7 @@ async def _run(
                                 cnt = await loc.count()
                                 if cnt >= pos_idx + 1:
                                     try:
-                                        await loc.nth(pos_idx).click(timeout=2000)
+                                        await _click_outcome_reliably(loc.nth(pos_idx))
                                         clicked_pick = True
                                         break
                                     except Exception:
@@ -5212,7 +5248,7 @@ async def _run(
                                 cnt2 = await loc2.count()
                                 if cnt2 >= pos_idx + 1:
                                     try:
-                                        await loc2.nth(pos_idx).click(timeout=2000)
+                                        await _click_outcome_reliably(loc2.nth(pos_idx))
                                         clicked_pick = True
                                         break
                                     except Exception:
@@ -5457,7 +5493,10 @@ async def _run(
                     await _ensure_betslip_mode(page)
                 except Exception:
                     pass
-                slip_state = await _read_slip_state(page)
+                # Ticket #288530: the slip renders a few seconds after a page load / after a
+                # skipped leg sends us to the calendar, so a single immediate read returned
+                # an unreadable count.  Poll until it shows the planned legs (or time out).
+                slip_state = await _wait_slip_settle(page, planned_leg_count, timeout=10.0)
             except Exception as _sl_err:
                 slip_state = {
                     "count": None, "selection_names": [],

@@ -34,7 +34,7 @@ USER_ID = "24d159c5-23f0-4b77-bab6-e960d5074959"
 TARGETS = [
     ("lazio",       "parma"),
     ("samsunspor",  "amed"),
-    ("cf montreal", "nashville"),
+    ("partick",     "stenhousemuir"),
 ]
 
 
@@ -163,28 +163,50 @@ async def run() -> int:
     all_output = stdout_buf.getvalue() + "\n" + log_buf.getvalue()
     verify_lines: List[str] = []
     ht_lines: List[str] = []
+    click_method_lines: List[str] = []
+    slip_state_lines: List[str] = []
     for ln in all_output.splitlines():
         if "[parlay-verify]" in ln or "parlay-verify" in ln:
             verify_lines.append(ln.rstrip())
         if ("1st Half" in ln or "ht-subtab" in ln or "ht_subtab" in ln
-                or "HT placement" in ln):
+                or "HT placement" in ln or "HT section" in ln):
             ht_lines.append(ln.rstrip())
+        if "outcome click method" in ln:
+            click_method_lines.append(ln.rstrip())
+        if "slip-state" in ln or "slip_state" in ln:
+            slip_state_lines.append(ln.rstrip())
 
     print("")
-    print("─── [parlay-verify] log lines captured ───")
-    if verify_lines:
-        for ln in verify_lines:
-            print(ln)
-    else:
-        print("  (no `[parlay-verify]` lines found)")
-
-    print("")
-    print("─── '1st Half' / HT sub-tab lines captured ───")
+    print("─── '1st Half' / HT sub-tab lines ───")
     if ht_lines:
         for ln in ht_lines:
             print(ln)
     else:
-        print("  (no HT-subtab lines found)")
+        print("  (none)")
+
+    print("")
+    print("─── 'outcome click method' lines ───")
+    if click_method_lines:
+        for ln in click_method_lines:
+            print(ln)
+    else:
+        print("  (none)")
+
+    print("")
+    print("─── 'slip-state' lines ───")
+    if slip_state_lines:
+        for ln in slip_state_lines:
+            print(ln)
+    else:
+        print("  (none)")
+
+    print("")
+    print("─── [parlay-verify] odds lines ───")
+    if verify_lines:
+        for ln in verify_lines:
+            print(ln)
+    else:
+        print("  (none)")
 
     print("")
     stage   = res.get("stage")

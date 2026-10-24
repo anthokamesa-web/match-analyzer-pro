@@ -1,0 +1,6350 @@
+"""
+Betway browser automation via Playwright (headless Chromium).
+
+Strategy
+--------
+Betway changes its DOM often, so this module prefers role/text-based locators
+over brittle CSS. Every failure captures:
+  - a JPEG screenshot (base64)
+  - the first 12 KB of HTML
+  - the structured list of candidate buttons/inputs found on the page
+so the frontend can show exactly why something didn't match.
+
+Public surface
+--------------
+    run_betway_parlay(username, password, stake, selections) -> dict
+    run_betway_diagnostic() -> dict                    # no creds, just probe
+
+Called from background tasks in betway_routes.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+import sys
+import re
+import unicodedata
+import uuid
+from typing import Dict, Any, List, Optional, Tuple
+
+import betway_session
+
+logger = logging.getLogger(__name__)
+
+
+# --- Team-name normalisation -------------------------------------------------
+# Betway's listings drop suffixes like "FK", "FC", "BB", "CF", "AC" and use
+# ASCII transliterations of accented names ("Beşiktaş" → "Besiktas",
+# "Atlético" → "Atletico").  We normalise BOTH sides before substring
+# matching so "Gaziantep FK" matches Betway's "Gaziantep" and "Beşiktaş"
+# matches Betway's "Besiktas".
+_TEAM_SUFFIXES = re.compile(
+    r"\b("
+    r"FC|F\.C\.|CF|C\.F\.|FK|F\.K\.|SC|S\.C\.|AC|A\.C\.|"
+    r"AS|A\.S\.|BC|BB|BK|"
+    r"United|Utd|City|Town|Club|Sport(s|ing)?|Athletic|"
+    r"Calcio|Society|Borough|Reserves?|II|III"
+    r")\b\.?",
+    flags=re.IGNORECASE,
+)
+
+# Hyphen-attached Brazilian state codes commonly used to disambiguate
+# clubs sharing the same name (e.g. "Operario-PR" = Paraná, "Atletico-MG"
+# = Minas Gerais).  Betway typically lists the plain name without the
+# state suffix, so we strip it during normalisation.  The leading `-`
+# requirement avoids false positives on unrelated 2-letter words.
+_BR_STATE_SUFFIX = re.compile(
+    r"\s*[-/]\s*"
+    r"(PR|SP|MG|RJ|RS|PE|CE|BA|GO|SC|PA|MT|MS|AL|DF|ES|AM|RN|PI|PB|SE|AP|RO|RR|TO|MA)"
+    r"\b\.?",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_accents_lc(name: str) -> str:
+    """Lowercase + accent-stripped form, WITHOUT dropping any suffix
+    words.  Used as the ``raw_text_lc`` fallback in ``_team_in_text``
+    when a team's fully-normalised form is empty (every word in it is
+    a generic club suffix — e.g. "Athletic Club")."""
+    if not name:
+        return ""
+    n = unicodedata.normalize("NFKD", name)
+    n = "".join(c for c in n if not unicodedata.combining(c))
+    return n.lower()
+
+
+def _normalize_team(name: str) -> str:
+    """Lowercase, strip diacritics, drop common club suffixes/prefixes,
+    collapse whitespace.  Used purely for fuzzy matching against
+    Betway's listing text — never displayed to the user."""
+    if not name:
+        return ""
+    # Strip accents: "Beşiktaş" → "Besiktas", "São Paulo" → "Sao Paulo"
+    n = unicodedata.normalize("NFKD", name)
+    n = "".join(c for c in n if not unicodedata.combining(c))
+    n = n.lower()
+    # Drop hyphen-attached Brazilian state codes BEFORE the generic
+    # suffix pass so "Operario-PR" → "operario" (not "operario pr").
+    n = _BR_STATE_SUFFIX.sub(" ", n)
+    # Drop common club suffixes / generic words
+    n = _TEAM_SUFFIXES.sub(" ", n)
+    # Collapse non-alphanumeric to single space
+    n = re.sub(r"[^a-z0-9]+", " ", n).strip()
+    return n
+
+
+def _team_in_text(team: str, text_lc_normalised: str,
+                  raw_text_lc: str = "") -> bool:
+    """Return True if the FULL team name appears in the page text.
+
+    Strategy in order:
+
+      1. Full normalised substring (``_normalize_team(team)`` inside
+         ``text_lc_normalised`` — also normalised).  Fast path for the
+         vast majority of teams.
+      2. Alias-aware substring (``team_aliases.canonical_team`` plus
+         the ``SEED_ALIASES`` map), to handle "PSG" ↔ "Paris Saint
+         Germain" and the like.
+      3. Fallback — word-boundary regex of the raw ASCII-lowercase
+         name against ``raw_text_lc`` (UN-cleaned).  Required for
+         teams whose normalised form is empty because every word is
+         a generic club suffix (e.g. "Athletic Club").  Single-word
+         raw matches are REJECTED unless the team itself is a single
+         word, so "Atletico Madrid" cannot sneak past as "Atletico"
+         in "Atletico MG".
+
+    We deliberately do NOT fall back to individual tokens — "Atletico"
+    alone matches BOTH Atletico Madrid and Atletico Ottawa, so tokens
+    cause disastrous wrong-match bets.
+    """
+    if not team:
+        return False
+    norm = _normalize_team(team)
+    if norm:
+        if norm in text_lc_normalised:
+            return True
+        # Alias-aware fallback: the source data might say "PSG" while
+        # the event page reads "Paris Saint Germain" (or vice-versa).
+        try:
+            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+            canon = canonical_team(team)
+            if canon and canon in text_lc_normalised:
+                return True
+            bn = _basic_norm(team)
+            if bn and bn in text_lc_normalised:
+                return True
+            # Ignore any alias that is identical to the FIRST word of a
+            # multi-word canonical name — those collide with every
+            # other club sharing that root ("Atletico" matches BOTH
+            # Atletico Madrid AND Atletico MG, "Real" matches BOTH
+            # Real Madrid AND Real Sociedad, etc.).
+            canon_first = canon.split()[0] if canon else ""
+            canon_multi = bool(canon) and len(canon.split()) >= 2
+            for alt in SEED_ALIASES.get(canon, []):
+                alt_n = _normalize_team(alt)
+                if not alt_n:
+                    continue
+                if canon_multi and alt_n == canon_first:
+                    continue
+                if alt_n in text_lc_normalised:
+                    return True
+        except Exception:
+            pass
+    # Full-phrase word-boundary fallback against the raw body — the only
+    # way to match teams whose normalised form is "" because every word
+    # in the name is a club suffix (e.g. "Athletic Club").  Also catches
+    # the rare case where the canonical form drifted but the raw name
+    # still appears verbatim on the page.
+    if not raw_text_lc:
+        return False
+    raw_team = _strip_accents_lc(team).strip()
+    # Collapse hyphens/punctuation so "Operario-PR" splits into tokens.
+    raw_team = re.sub(r"[^a-z0-9]+", " ", raw_team).strip()
+    if not raw_team:
+        return False
+    words = raw_team.split()
+    if len(words) >= 2:
+        # Full phrase (all words in order) with word boundaries at both
+        # ends.  Allows arbitrary whitespace between words.
+        pattern = r"\b" + r"\s+".join(re.escape(w) for w in words) + r"\b"
+        return re.search(pattern, raw_text_lc) is not None
+    # Single-word team: require ≥5 chars distinctive length so "Club"
+    # or "Fc" can't match.  Must appear as its own word in the body.
+    only = words[0]
+    if len(only) < 5:
+        return False
+    return re.search(r"\b" + re.escape(only) + r"\b", raw_text_lc) is not None
+
+
+def _score_card_for_match(
+    team_a: str, team_b: str, card_text_normalised: str
+) -> int:
+    """Score how well a Betway event-card's text matches a requested
+    (team_a vs team_b) fixture.  Used to pick the RIGHT event card when
+    multiple cards share a common token (Atletico Madrid vs Atletico
+    Ottawa, Real Madrid vs Real Sociedad, etc.).
+
+    Scoring:
+      +3  full normalised team name present
+      +1  distinctive ≥5-char token present
+       0  nothing
+
+    Returns the combined score across both sides.  A card must match
+    BOTH sides (each side contributing ≥1) to be considered valid —
+    the caller should reject scores <2 that come from only one side.
+    """
+    def side_score(name: str) -> int:
+        if not name:
+            return 0
+        norm = _normalize_team(name)
+        if not norm:
+            return 0
+        if norm in card_text_normalised:
+            return 3
+        # Alias-aware match — check both directions:
+        #   1) name's canonical matches the card text (e.g. "PSG" → "paris saint germain")
+        #   2) any of the canonical's aliases match the card (e.g. team "Paris Saint Germain" → card "psg")
+        try:
+            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+            canon = canonical_team(name)
+            if canon and canon != norm and canon in card_text_normalised:
+                return 3
+            # Direction 2 — card might use the abbreviation
+            aliases = SEED_ALIASES.get(canon, [])
+            for alt in aliases:
+                alt_n = _basic_norm(alt)
+                if alt_n and alt_n in card_text_normalised:
+                    return 3
+        except Exception:
+            pass
+        # Distinctive tokens only — must be ≥5 chars to avoid matching
+        # "Real", "City", "Club", or generic words.  Madrid (6) still qualifies,
+        # Ottawa (6) still qualifies — so they can't collide via tokens alone.
+        for tok in norm.split():
+            if len(tok) >= 5 and tok in card_text_normalised:
+                return 1
+        return 0
+
+    a = side_score(team_a)
+    b = side_score(team_b)
+    # Both sides must contribute — if only one side matched, the score is
+    # unreliable (could be the wrong fixture with a shared token).
+    if a == 0 or b == 0:
+        return 0
+    return a + b
+
+
+BETWAY_URL = os.environ.get("BETWAY_URL", "https://www.betway.com").rstrip("/")
+
+
+# Betway 2026 renders inside `#app-main-content` (overflow:auto), so
+# window.scrollBy alone never triggers the lazy-loaded event cards.
+_SCROLL_DOWN_JS = """() => {
+    window.scrollBy(0, 1500);
+    const els = document.querySelectorAll('#app-main-content, [class*="scrollContainer"]');
+    for (const e of els) { try { e.scrollBy(0, 1500); } catch (_) {} }
+}"""
+_SCROLL_TOP_JS = """() => {
+    window.scrollTo(0, 0);
+    const els = document.querySelectorAll('#app-main-content, [class*="scrollContainer"]');
+    for (const e of els) { try { e.scrollTo(0, 0); } catch (_) {} }
+}"""
+
+
+# --- League → Betway URL mapping ---------------------------------------------
+# Betway CA groups fixtures under `/grp/soccer/{country-slug}/{league-slug}`.
+# These paths are reliable for at least the next ~7 days, while the
+# `/cat/soccer/calendar` surface only shows matches about to start.  When the
+# user's prediction includes a league name, jump STRAIGHT to the league hub
+# and search the card list there — avoids both the "first featured match"
+# trap and the "calendar is empty" timing problem entirely.
+#
+# Key is the _normalize_team()'d league name (lowercased, accent-stripped,
+# punctuation removed).  Values are the URL path (no host).
+_LEAGUE_URL_MAP: Dict[str, str] = {
+    # Europe top 5
+    "premier league":      "/sports/grp/soccer/england/premier-league",
+    "la liga":             "/sports/grp/soccer/spain/la-liga",
+    "laliga":              "/sports/grp/soccer/spain/la-liga",
+    "serie a":             "/sports/grp/soccer/italy/serie-a",
+    "bundesliga":          "/sports/grp/soccer/germany/bundesliga",
+    "ligue 1":             "/sports/grp/soccer/france/ligue-1",
+    # Next tier
+    "championship":        "/sports/grp/soccer/england/championship",
+    "league one":          "/sports/grp/soccer/england/league-one",
+    "league two":          "/sports/grp/soccer/england/league-two",
+    "eredivisie":          "/sports/grp/soccer/netherlands/eredivisie",
+    "eerste divisie":      "/sports/grp/soccer/netherlands/eerste-divisie",
+    "primeira liga":       "/sports/grp/soccer/portugal/primeira-liga",
+    "super lig":           "/sports/grp/soccer/turkey/super-lig",
+    "jupiler pro league":  "/sports/grp/soccer/belgium/pro-league",
+    "pro league":          "/sports/grp/soccer/belgium/pro-league",
+    "belgian pro league":  "/sports/grp/soccer/belgium/pro-league",
+    "scottish premiership": "/sports/grp/soccer/scotland/premiership",
+    "premiership":         "/sports/grp/soccer/scotland/premiership",
+    "2 bundesliga":        "/sports/grp/soccer/germany/2-bundesliga",
+    "serie b":             "/sports/grp/soccer/italy/serie-b",
+    "la liga 2":           "/sports/grp/soccer/spain/la-liga-2",
+    "ligue 2":             "/sports/grp/soccer/france/ligue-2",
+    # European competitions
+    # UEFA competitions — Betway nests them under `uefa-club-competitions/`,
+    # NOT `international/`.  The league slugs also differ: CL is bare
+    # `champions-league`, while Europa / Conference get an explicit
+    # `uefa-` prefix.  Getting these right unlocks every Tuesday-Thursday
+    # Champions-League / Europa-League fixture for bet-placement.
+    "uefa champions league":         "/sports/grp/soccer/uefa-club-competitions/champions-league",
+    "champions league":              "/sports/grp/soccer/uefa-club-competitions/champions-league",
+    "uefa europa league":            "/sports/grp/soccer/uefa-club-competitions/uefa-europa-league",
+    "europa league":                 "/sports/grp/soccer/uefa-club-competitions/uefa-europa-league",
+    "uefa europa conference league": "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "uefa conference league":        "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "conference league":             "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "europa conference league":      "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    # Americas
+    "mls":                 "/sports/grp/soccer/usa/mls",
+    "major league soccer": "/sports/grp/soccer/usa/mls",
+    "mls usa":             "/sports/grp/soccer/usa/mls",
+    "mls next pro":        "/sports/grp/soccer/usa/mls-next-pro",
+    "usl championship":    "/sports/grp/soccer/usa/usl-championship",
+    "copa libertadores":   "/sports/grp/soccer/south-america/copa-libertadores",
+    "copa sudamericana":   "/sports/grp/soccer/south-america/copa-sudamericana",
+    "brasileirao":         "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileirao serie a": "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileiro":          "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileiro serie a":  "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "campeonato brasileiro": "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileir o":         "/sports/grp/soccer/brazil/brasileiro-serie-a",  # accent-stripped Brasileirão
+    "serie a brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-a",
+    "brasileirao serie b": "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "brasileiro serie b":  "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "serie b brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-b",
+    "brasileirao serie c": "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "brasileiro serie c":  "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "serie c brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-c",
+    "brasileirao serie d": "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "brasileiro serie d":  "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "serie d brazil":      "/sports/grp/soccer/brazil/brasileiro-serie-d",
+    "copa do brasil":      "/sports/grp/soccer/brazil/copa-do-brasil",
+    "copa brasil":         "/sports/grp/soccer/brazil/copa-do-brasil",
+    "liga mx":             "/sports/grp/soccer/mexico/liga-mx",
+    "liga de expansion mx": "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga de expansion":   "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga expansion mx":   "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "expansion mx":        "/sports/grp/soccer/mexico/liga-de-expansion-mx",
+    "liga profesional":              "/sports/grp/soccer/argentina/primera-division",
+    "liga profesional argentina":    "/sports/grp/soccer/argentina/primera-division",
+    "primera division argentina":    "/sports/grp/soccer/argentina/primera-division",
+    "primera division":              "/sports/grp/soccer/argentina/primera-division",
+    "argentina primera division":    "/sports/grp/soccer/argentina/primera-division",
+    "copa america":        "/sports/grp/soccer/international/copa-america",
+    # FIFA World Cup 2026 — Betway uses a year-suffixed slug
+    # under /sports/grp/soccer (NOT /international/) and the full
+    # URL requires /sports prefix + /matches suffix.
+    "world cup":           "/sports/grp/soccer/world-cup-2026/matches",
+    "fifa world cup":      "/sports/grp/soccer/world-cup-2026/matches",
+    "world cup 2026":      "/sports/grp/soccer/world-cup-2026/matches",
+    "fifa world cup 2026": "/sports/grp/soccer/world-cup-2026/matches",
+    # Rest of world
+    "k league":            "/sports/grp/soccer/south-korea/k-league",
+    "k league 1":          "/sports/grp/soccer/south-korea/k-league",
+    "k-league":            "/sports/grp/soccer/south-korea/k-league",
+    "j league":            "/sports/grp/soccer/japan/j-league",          # Betway CA: pre-season gap — URL kept
+    "j1 league":           "/sports/grp/soccer/japan/j-league",
+    "meiji yasuda j1 league": "/sports/grp/soccer/japan/j-league",
+    "a league":            "/sports/grp/soccer/australia/a-league",
+    # Australian state leagues — Betway lists them seasonally
+    # (Mar–Sept Australian season).  Paths kept here so the moment they
+    # come back online the scraper auto-picks them up.
+    "victoria npl":        "/sports/grp/soccer/australia/npl-victoria",
+    "npl victoria":        "/sports/grp/soccer/australia/npl-victoria",
+    "national premier leagues victoria": "/sports/grp/soccer/australia/npl-victoria",
+    "new south wales npl": "/sports/grp/soccer/australia/npl-nsw",
+    "nsw npl":             "/sports/grp/soccer/australia/npl-nsw",
+    "northern nsw npl":    "/sports/grp/soccer/australia/npl-northern-nsw",
+    "saudi pro league":    "/sports/grp/soccer/saudi-arabia/professional-league",
+    "saudi professional league": "/sports/grp/soccer/saudi-arabia/professional-league",
+    "roshn saudi league":  "/sports/grp/soccer/saudi-arabia/professional-league",
+}
+
+
+# Country-scoped aliases — used when the raw league name is ambiguous
+# (e.g. "Serie A", "Serie B", "Premier League", "Championship") and we
+# need to pick the right per-country URL.  Falls through to the
+# top-level map if no country-specific override is registered.
+_COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
+    "brazil": {
+        "serie a":  "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        "serie b":  "/sports/grp/soccer/brazil/brasileiro-serie-b",
+        "serie c":  "/sports/grp/soccer/brazil/brasileiro-serie-c",
+        "serie d":  "/sports/grp/soccer/brazil/brasileiro-serie-d",
+        "copa do brasil": "/sports/grp/soccer/brazil/copa-do-brasil",
+        "copa brasil":    "/sports/grp/soccer/brazil/copa-do-brasil",
+        "brasileiro":     "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        "brasileirao":    "/sports/grp/soccer/brazil/brasileiro-serie-a",
+        # Iter 90c — Brazilian youth / women / state cups actually
+        # listed on Betway Canada (user-verified Oct 2026). Slugs
+        # discovered via /sports/cat/soccer/all → Brazil expand.
+        "copa do brasil u20":   "/sports/grp/soccer/brazil/copa-do-brasil-u20",
+        "copa brasil u20":      "/sports/grp/soccer/brazil/copa-do-brasil-u20",
+        "copa do brasil women": "/sports/grp/soccer/brazil/copa-do-brasil-women",
+        "copa brasil women":    "/sports/grp/soccer/brazil/copa-do-brasil-women",
+        "paraibano 2":          "/sports/grp/soccer/brazil/paraibano-2",
+        "paulista u20":         "/sports/grp/soccer/brazil/paulista-u20",
+        "regional cup u20":     "/sports/grp/soccer/brazil/regional-cup-u20",
+        "u20 matches":          "/sports/grp/soccer/brazil/u20-matches",
+    },
+    "italy": {
+        "serie a":  "/sports/grp/soccer/italy/serie-a",
+        "serie b":  "/sports/grp/soccer/italy/serie-b",
+    },
+    "england": {
+        "premier league": "/sports/grp/soccer/england/premier-league",
+        "championship":   "/sports/grp/soccer/england/championship",
+        "league one":     "/sports/grp/soccer/england/league-one",
+        "league two":     "/sports/grp/soccer/england/league-two",
+    },
+    "spain": {
+        "la liga":    "/sports/grp/soccer/spain/la-liga",
+        "la liga 2":  "/sports/grp/soccer/spain/la-liga-2",
+        "laliga":     "/sports/grp/soccer/spain/la-liga",
+        "laliga 2":   "/sports/grp/soccer/spain/la-liga-2",
+        "segunda division": "/sports/grp/soccer/spain/la-liga-2",
+    },
+    "germany": {
+        "bundesliga":   "/sports/grp/soccer/germany/bundesliga",
+        "2 bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
+        "2. bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
+    },
+    "france": {
+        "ligue 1": "/sports/grp/soccer/france/ligue-1",
+        "ligue 2": "/sports/grp/soccer/france/ligue-2",
+    },
+    "scotland": {
+        "premiership": "/sports/grp/soccer/scotland/premiership",
+    },
+    "ukraine": {
+        "premier league": "/sports/grp/soccer/ukraine/premier-league",
+    },
+    "saudiarabia": {
+        "pro league": "/sports/grp/soccer/saudi-arabia/pro-league",
+    },
+    "serbia": {
+        "super liga": "/sports/grp/soccer/serbia/super-liga",
+    },
+    "belgium": {
+        "jupiler pro league": "/sports/grp/soccer/belgium/jupiler-pro-league",
+        "pro league":          "/sports/grp/soccer/belgium/jupiler-pro-league",
+    },
+    "turkey": {
+        "super lig": "/sports/grp/soccer/turkey/super-lig",
+    },
+    "mexico": {
+        "liga mx": "/sports/grp/soccer/mexico/liga-mx",
+    },
+    "argentina": {
+        "liga profesional argentina": "/sports/grp/soccer/argentina/primera-division",
+        "primera division":            "/sports/grp/soccer/argentina/primera-division",
+    },
+    "netherlands": {
+        "eredivisie": "/sports/grp/soccer/netherlands/eredivisie",
+    },
+    "portugal": {
+        "primeira liga": "/sports/grp/soccer/portugal/primeira-liga",
+    },
+    "switzerland": {
+        "super league": "/sports/grp/soccer/switzerland/super-league",
+    },
+    "austria": {
+        "bundesliga": "/sports/grp/soccer/austria/bundesliga",
+    },
+    # Iter 241 — Verified live on Betway CA Soccer menu (2026-02 probe).
+    # Opened `/sports/cat/soccer/all` → expanded "Lebanon" row → captured
+    # the single league link rendered inside: Premier League.
+    "lebanon": {
+        "premier league": "/sports/grp/soccer/lebanon/premier-league",
+    },
+}
+
+
+# Iter 90c — In-memory dynamic league URL map populated by the Betway
+# catalog crawler (`betway_availability._discover_betway_leagues`).
+# When `_league_url_path` can't find a hard-coded hit, it consults
+# this map so newly-discovered Betway leagues (e.g. "Copa do Brasil
+# U20", "Paulista U20") work immediately without hardcoding each one.
+# Keys are normalised league names (via `_normalize_team`).
+DYNAMIC_LEAGUE_URL_MAP: Dict[str, str] = {}
+
+
+def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
+    """Merge a batch of discovered {normalised_name: path} entries into
+    the dynamic lookup. New values overwrite stale ones (Betway slugs
+    can change). Called by the Betway catalog sync task."""
+    global DYNAMIC_LEAGUE_URL_MAP
+    if not mapping:
+        return
+    for k, v in mapping.items():
+        if k and v:
+            DYNAMIC_LEAGUE_URL_MAP[k] = v
+
+
+def _league_url_path(
+    league_name: Optional[str],
+    country: Optional[str] = None,
+) -> Optional[str]:
+    """Map an NDAKUBET league name (e.g. 'La Liga', 'Primera División',
+    'UEFA Champions League') to the corresponding Betway CA league URL
+    path.  When provided, `country` disambiguates same-named leagues
+    across countries ("Serie A" in Brazil vs Italy — otherwise we would
+    send Brazilian fixtures to the Italian URL).  Returns None when the
+    league isn't in our whitelist — the bot then falls back to the
+    calendar/all-matches path.
+
+    Iter 90c — substring matching now prefers the LONGEST matching key
+    so "Copa do Brasil U20" picks the `-u20` slug over the senior
+    `-copa-do-brasil` slug.
+    """
+    if not league_name:
+        return None
+    norm = _normalize_team(league_name)
+    if not norm:
+        return None
+
+    def _best_substring_match(mp: Dict[str, str], query: str) -> Optional[str]:
+        """Return the path whose key is the LONGEST match (either
+        contains or is contained in) the query. Prevents 'copa do
+        brasil u20' from accidentally matching 'copa do brasil'."""
+        best_key = None
+        best_len = 0
+        for key, _ in mp.items():
+            if key in query or query in key:
+                if len(key) > best_len:
+                    best_key = key
+                    best_len = len(key)
+        return mp[best_key] if best_key else None
+
+    # Country-scoped exact hit takes precedence.
+    if country:
+        country_norm = _normalize_team(country)
+        country_map = _COUNTRY_LEAGUE_URL_MAP.get(country_norm)
+        if country_map:
+            if norm in country_map:
+                return country_map[norm]
+            m = _best_substring_match(country_map, norm)
+            if m:
+                return m
+    # Global exact hit
+    if norm in _LEAGUE_URL_MAP:
+        return _LEAGUE_URL_MAP[norm]
+    # Dynamic exact hit — catches freshly discovered leagues.
+    if norm in DYNAMIC_LEAGUE_URL_MAP:
+        return DYNAMIC_LEAGUE_URL_MAP[norm]
+    # Country-scoped substring (longest-match) when no country was given.
+    # Prefer country maps that contain BOTH words from the query (so a
+    # "u20" league doesn't match the senior one).
+    if not country:
+        for country_map in _COUNTRY_LEAGUE_URL_MAP.values():
+            m = _best_substring_match(country_map, norm)
+            if m:
+                return m
+    # Global substring (longest-match).
+    m = _best_substring_match(_LEAGUE_URL_MAP, norm)
+    if m:
+        return m
+    # Dynamic substring — last resort.
+    m = _best_substring_match(DYNAMIC_LEAGUE_URL_MAP, norm)
+    if m:
+        return m
+    return None
+
+
+async def _click_back_arrow_and_find(page, team_a: str, team_b: str) -> Dict[str, Any]:
+    """Iter 246 — Click Betway's back arrow (next to the 'Team A vs
+    Team B' header, top-left under the Betway logo) to return to the
+    previous page WITHOUT a page reload, then look for a card
+    containing BOTH ``team_a`` and ``team_b``.  If found, SPA-click
+    it to open that match's event page.
+
+    Returns one of:
+      * ``{"status": "ok"}`` — we're on event B's page.
+      * ``{"status": "no_back_arrow"}`` — Betway header has no back
+        button on this page.
+      * ``{"status": "first_pick_lost"}`` — the current slip has zero
+        selections after the back arrow.
+      * ``{"status": "match_not_on_back_arrow_destination"}`` — the
+        back-arrow landed somewhere, but team_a vs team_b isn't a
+        card we can see.
+    """
+    clicked = await page.evaluate(r"""() => {
+        const selectors = [
+            "button[aria-label='Back']",
+            "button[aria-label*='back' i]",
+            "[data-testid='back-button']",
+            "[data-testid*='back' i]",
+            "a[aria-label='Back']",
+            "a[aria-label*='back' i]",
+        ];
+        const seen = new Set();
+        for (const sel of selectors) {
+            for (const el of document.querySelectorAll(sel)) {
+                if (seen.has(el)) continue; seen.add(el);
+                if (el.closest("[data-testid='betslip'], " +
+                    "[data-testid='bet-slip'], " +
+                    "[data-testid='overlay-quick-bet'], " +
+                    "[data-testid='quickbet']")) continue;
+                if (el.offsetParent === null) continue;
+                try { el.scrollIntoView({block: 'center'}); } catch(e){}
+                try {
+                    el.click();
+                    return {
+                        clicked: true,
+                        sel: sel,
+                        aria: el.getAttribute('aria-label'),
+                        testid: el.getAttribute('data-testid'),
+                    };
+                } catch(e){}
+            }
+        }
+        return { clicked: false };
+    }""")
+    if not clicked.get("clicked"):
+        logger.warning(
+            "[back-arrow] no back arrow found in event header — "
+            "cannot leave event A without page.goto"
+        )
+        return {"status": "no_back_arrow"}
+    logger.info(f"[back-arrow] clicked back arrow via {clicked!r}")
+    await asyncio.sleep(2.0)
+    try:
+        await _scrub_overlays(page)
+    except Exception:
+        pass
+    for _ in range(6):
+        try:
+            await page.evaluate("window.scrollBy(0, 1200)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.25)
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+    except Exception:
+        pass
+    await asyncio.sleep(0.6)
+
+    slip = await _read_slip_state(page)
+    logger.info(
+        f"[back-arrow] post-back slip: mode={slip.get('mode')!r} "
+        f"count={slip.get('count')} names={slip.get('selection_names')}"
+    )
+    if not slip.get("count"):
+        return {
+            "status": "first_pick_lost",
+            "slip_mode": slip.get("mode"),
+            "slip_count": slip.get("count"),
+            "slip_names": slip.get("selection_names"),
+            "slip_raw": slip.get("raw_text"),
+        }
+
+    find = await page.evaluate(
+        r"""(args) => {
+            const norm = (s) => (s || '').normalize('NFKD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, ' ')
+                .trim();
+            const a = norm(args.team_a);
+            const b = norm(args.team_b);
+            const script = document.querySelector(
+                "script[data-testid='ldjson-events']"
+            );
+            const cards = document.querySelectorAll('[class*="eventBaseCard"]');
+            for (const c of cards) {
+                const raw = norm((c.innerText || '').slice(0, 500));
+                if ((raw.includes(a) && raw.includes(b))) {
+                    const link = c.querySelector(
+                        "[data-testid='event-table-market-link']"
+                    );
+                    if (link) {
+                        try { link.scrollIntoView({block: 'center'}); } catch(e){}
+                        try {
+                            link.click();
+                            return { found: true, clicked: true, cardText: raw.slice(0, 160) };
+                        } catch (e) {
+                            return { found: true, clicked: false, err: String(e) };
+                        }
+                    }
+                    return { found: true, clicked: false, reason: 'no_more_bets_link' };
+                }
+            }
+            const seen = [];
+            if (script) {
+                try {
+                    const data = JSON.parse(script.textContent);
+                    const evs = (data['@graph'] || data || [])
+                        .filter(x => x && x['@type'] === 'SportsEvent');
+                    for (const e of evs) {
+                        seen.push(`${(e.homeTeam||'').trim()} vs ${(e.awayTeam||'').trim()}`);
+                    }
+                } catch (e) {}
+            }
+            return { found: false, fixtures_on_page: seen, url: location.href };
+        }""",
+        {"team_a": team_a, "team_b": team_b},
+    )
+    if find.get("found") and find.get("clicked"):
+        for _ in range(25):
+            await asyncio.sleep(0.4)
+            if "/sports/event/" in (page.url or ""):
+                break
+        logger.info(f"[back-arrow] navigated SPA-style to {page.url}")
+        return {"status": "ok"}
+
+    fixtures = find.get("fixtures_on_page") or []
+    logger.warning(
+        f"[back-arrow] back-arrow landed on {find.get('url')} "
+        f"but {team_a!r} vs {team_b!r} is NOT in the {len(fixtures)} fixture(s) visible there."
+    )
+    for i, name in enumerate(fixtures[:20]):
+        logger.warning(f"  [{i:02d}] {name}")
+    return {
+        "status": "match_not_on_back_arrow_destination",
+        "destination_url": find.get("url"),
+        "fixtures_on_page": fixtures,
+    }
+
+
+
+async def _navigate_via_country_menu(
+    page,
+    target_url: str,
+    country: str,
+    league_name: str,
+) -> Tuple[str, Optional[str]]:
+    """Replacement for the generic soccer-calendar fallback.
+
+    When the pick's league isn't in `_LEAGUE_URL_MAP` /
+    `_COUNTRY_LEAGUE_URL_MAP` we jump into Betway's Soccer menu, open
+    the country row, find the league link INSIDE that country, and
+    return the league URL.  The caller then runs its existing JS
+    event-finder restricted to that single league page.
+
+    Returns ``(status, league_url)``:
+        * ``("ok", <absolute url>)`` — nav succeeded.
+        * ``("country_not_found", None)`` — country row absent from the
+          Soccer menu.
+        * ``("league_not_found", None)`` — country row expanded but no
+          league link whose text matches ``league_name``.
+
+    Does NOT click an event card — callers remain responsible for
+    locating the match on the league page and skipping with
+    ``match_not_found`` when it isn't listed.
+    """
+    if not country or not league_name:
+        return ("country_not_found" if not country else "league_not_found", None)
+
+    try:
+        hub_url = f"{target_url.rstrip('/')}/sports/cat/soccer/all"
+        logger.info(f"Betway menu nav: opening Soccer A-Z hub {hub_url}")
+        await page.goto(hub_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        # Lazy-load every country row.
+        for _ in range(20):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+    except Exception as e:
+        logger.warning(f"menu nav: hub load failed: {e}")
+        return ("country_not_found", None)
+
+    # Step 1 — click the country row (exact or prefix match on text).
+    country_target = country.strip()
+    try:
+        clicked = await page.evaluate(
+            r"""(country) => {
+                const want = country.toLowerCase();
+                // Walk clickable element types in order of preference so
+                // we don't accidentally invoke .click() on a <section> or
+                // <header> container that owns the row but doesn't
+                // toggle the accordion.
+                const selectors = [
+                    'button', '[role="button"]', '[aria-expanded]', 'a',
+                    'div', 'span'
+                ];
+                for (const sel of selectors) {
+                    const nodes = Array.from(document.querySelectorAll(sel));
+                    for (const el of nodes) {
+                        const t = (el.textContent || '').trim();
+                        if (!t || t.length > 60) continue;
+                        const lc = t.toLowerCase();
+                        if (lc === want || lc.startsWith(want + ' ') ||
+                            lc.startsWith(want + '\n')) {
+                            try { el.scrollIntoView({block:'center'}); } catch(e){}
+                            try { el.click(); return sel + ':' + t.slice(0, 60); }
+                            catch(e){}
+                        }
+                    }
+                }
+                return null;
+            }""",
+            country_target,
+        )
+    except Exception as e:
+        logger.warning(f"menu nav: country click failed: {e}")
+        clicked = None
+    if not clicked:
+        logger.info(f"menu nav: country {country_target!r} absent from Soccer menu")
+        return ("country_not_found", None)
+    await asyncio.sleep(1.6)
+
+    # Step 2 — find a league link inside /grp/soccer/<country-slug>/...
+    try:
+        country_slug = _normalize_team(country_target).replace(" ", "-")
+        link = await page.evaluate(
+            r"""(args) => {
+                const {slug, league} = args;
+                const norm = (s) => (s || '')
+                    .normalize('NFKD')
+                    .replace(/[\u0300-\u036f]/g, '')
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, ' ')
+                    .trim();
+                const wantN = norm(league);
+                const links = Array.from(document.querySelectorAll(
+                    "a[href*='/grp/soccer/']"
+                )).filter(a => (a.getAttribute('href') || '').includes('/grp/soccer/' + slug + '/'));
+                // 1. Exact text match
+                for (const a of links) {
+                    if (norm(a.innerText) === wantN) {
+                        return a.getAttribute('href');
+                    }
+                }
+                // 2. Substring text match
+                for (const a of links) {
+                    const t = norm(a.innerText);
+                    if (t && (t.includes(wantN) || wantN.includes(t))) {
+                        return a.getAttribute('href');
+                    }
+                }
+                // 3. Only one league under this country → take it.
+                if (links.length === 1) return links[0].getAttribute('href');
+                return null;
+            }""",
+            {"slug": country_slug, "league": league_name},
+        )
+    except Exception as e:
+        logger.warning(f"menu nav: league link lookup failed: {e}")
+        link = None
+
+    if not link:
+        logger.info(
+            f"menu nav: league {league_name!r} not found inside country "
+            f"{country_target!r}"
+        )
+        return ("league_not_found", None)
+
+    if link.startswith("/"):
+        from urllib.parse import urlparse
+        root = urlparse(target_url)
+        league_url = f"{root.scheme}://{root.netloc}{link}"
+    else:
+        league_url = link
+
+    try:
+        logger.info(f"menu nav: navigating to league page {league_url}")
+        await page.goto(league_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        for _ in range(6):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.25)
+    except Exception as e:
+        logger.warning(f"menu nav: league page nav failed: {e}")
+        return ("league_not_found", None)
+
+    return ("ok", league_url)
+
+
+
+DEFAULT_HEADLESS = os.environ.get("BETWAY_HEADLESS", "true").lower() != "false"
+DEFAULT_SLOWMO_MS = int(os.environ.get("BETWAY_SLOWMO_MS", "50"))
+
+# --- Optional upstream proxy for regionally geo-fenced sportsbooks -----------
+# Betway products like /g/en-ca/sports refuse logins from non-Canadian IPs.
+# Set BETWAY_PROXY_SERVER + (optional) credentials in backend/.env so every
+# launch egresses from a Canadian residential/datacentre proxy.
+#
+#   BETWAY_PROXY_SERVER=http://ca-residential-proxy.example.com:8080
+#   BETWAY_PROXY_USERNAME=your-proxy-user
+#   BETWAY_PROXY_PASSWORD=your-proxy-pass
+#
+# Verified compatible: BrightData, Oxylabs, Smartproxy residential, Webshare.
+BETWAY_PROXY_SERVER = os.environ.get("BETWAY_PROXY_SERVER", "").strip()
+BETWAY_PROXY_USERNAME = os.environ.get("BETWAY_PROXY_USERNAME", "").strip()
+BETWAY_PROXY_PASSWORD = os.environ.get("BETWAY_PROXY_PASSWORD", "").strip()
+# Iter 90 — Sticky-session support. Residential proxy providers let you
+# lock a single egress IP by appending a session token to the username.
+# Set BETWAY_PROXY_STICKY_USERNAME_TEMPLATE to e.g. "{user}-session-{sid}"
+# or "{user}-sessid-{sid}". Each _launch() generates a fresh short-lived
+# session id so every navigation in that run reuses the same IP, which
+# stops Betway from invalidating the cookie mid-flow.
+BETWAY_PROXY_STICKY_USERNAME_TEMPLATE = os.environ.get(
+    "BETWAY_PROXY_STICKY_USERNAME_TEMPLATE", ""
+).strip()
+
+
+def _build_proxy_credentials() -> Tuple[str, str]:
+    """Return (username, password) for this run — injecting a sticky
+    session id when a template is configured."""
+    if not BETWAY_PROXY_STICKY_USERNAME_TEMPLATE or not BETWAY_PROXY_USERNAME:
+        return BETWAY_PROXY_USERNAME, BETWAY_PROXY_PASSWORD
+    try:
+        sid = uuid.uuid4().hex[:8]
+        stuck = BETWAY_PROXY_STICKY_USERNAME_TEMPLATE.format(
+            user=BETWAY_PROXY_USERNAME, sid=sid
+        )
+        return stuck, BETWAY_PROXY_PASSWORD
+    except Exception as e:
+        logger.warning(f"Betway: proxy sticky template failed ({e}); using raw username")
+        return BETWAY_PROXY_USERNAME, BETWAY_PROXY_PASSWORD
+
+# --- selectors (verified against live www.betway.co.za DOM; fallbacks for
+# other regional Betway sites + the legacy .com flow) ----------------------
+SELECTORS = {
+    "cookie_accept": [
+        "button:has-text('GOT IT')",
+        "button:has-text('Got it')",
+        "button#onetrust-accept-btn-handler",
+        "button:has-text('Accept All')",
+        "button:has-text('I Accept')",
+        "button:has-text('Accept')",
+    ],
+    # Header login button — on betway.co.za the login FORM is already visible
+    # on the homepage, so clicking this is optional. Kept for other regions.
+    "login_btn": [
+        "[data-testid='login-button']",
+        "[data-testid='header-login-button']",
+        "button[aria-label='Login']",
+        "button:has-text('Login'):not(:has-text('Re'))",
+        "button:has-text('Log In')",
+        "header button:has-text('Login')",
+        "header a:has-text('Login')",
+        "a:has-text('Log In')",
+    ],
+    # Username/phone input — ZA uses mobile number; other regions use email/username
+    "username_input": [
+        "[data-testid='username']",
+        "input[name='username']",
+        "input[aria-label*='username' i]",
+        "input[placeholder='Mobile Number']",
+        "input[placeholder*='mobile' i]",
+        "input[placeholder*='phone' i]",
+        "input[name='email']",
+        "input[data-testid='login-username-input']",
+        "input[autocomplete='username']",
+        "input[type='email']",
+        "input[placeholder*='username' i]",
+        "input[placeholder*='email' i]",
+    ],
+    "password_input": [
+        "[data-testid='password']",
+        "input[name='password']",
+        "input[type='password']",
+        "input[aria-label*='password' i]",
+        "input[placeholder='Enter Password']",
+        "input[data-testid='login-password-input']",
+        "input[autocomplete='current-password']",
+    ],
+    # Submit — try to find the nearest button after the password field first,
+    # then fall back to labelled variants.
+    "submit_login": [
+        "form button[type='submit']",
+        "button[data-testid='submit-login-button']",
+        "button[type='submit']:has-text('Log In')",
+        "button[type='submit']:has-text('Login')",
+        "button:has-text('Log In')",
+        "button:has-text('Sign In')",
+    ],
+    "mfa_prompt": [
+        "[data-testid='2fa-prompt']",
+        "text=/two.?factor/i",
+        "text=/verification code/i",
+        "text=/one.?time.?(password|pin)/i",
+        "input[name*='otp' i]",
+        "input[name*='code' i]",
+    ],
+    "captcha_iframe": [
+        "iframe[src*='hcaptcha']",
+        "iframe[src*='recaptcha']",
+        "iframe[title*='captcha' i]",
+        "div#cf-challenge-running",
+    ],
+    "betslip_stake_input": [
+        # Traditional <input> (older Betway + some regional variants)
+        "input[data-testid='stake-input']",
+        "input[data-testid='wager-input']",
+        "input[data-testid*='stake' i]",
+        "input[data-testid*='wager' i]",
+        "input[placeholder='Stake']",
+        "input[placeholder*='stake' i]",
+        "input[placeholder*='wager' i]",
+        "input[aria-label*='stake' i]",
+        "input[aria-label*='wager' i]",
+        "input[name*='stake' i]",
+        "input[name*='wager' i]",
+    ],
+    # Betway Canada's "Quickbet" panel renders the stake as a <div
+    # role="textbox"> rather than an <input>. Locate by testid or
+    # role/aria for the special keyboard-typing code path.
+    # Iter 47 — Betway's Nov 2025 redesign added new selectors:
+    #   `wager-input-field`, `bet-amount-input`, `wager-amount-textbox`,
+    #   plus generic role=spinbutton on the new mobile-style slip.
+    "betslip_wager_textbox": [
+        "[data-testid='wager-field']",
+        "[data-testid='wager-field-wrapper'] [role='textbox']",
+        "[data-testid='wager-input-field']",
+        "[data-testid*='wager-input' i]",
+        "[data-testid='bet-amount-input']",
+        "[data-testid*='amount-input' i]",
+        "[data-testid='wager-amount-textbox']",
+        "[data-testid*='wager-amount' i]",
+        "[data-testid='stake-input']",
+        "[data-testid*='stake-input' i]",
+        "div[role='textbox'][aria-label*='wager' i]",
+        "div[role='textbox'][aria-label*='stake' i]",
+        "div[role='textbox'][aria-label*='amount' i]",
+        "[role='spinbutton'][aria-label*='wager' i]",
+        "[role='spinbutton'][aria-label*='stake' i]",
+        "[role='spinbutton'][aria-label*='amount' i]",
+        "div[contenteditable='true'][aria-label*='wager' i]",
+        "div[contenteditable='true'][aria-label*='stake' i]",
+    ],
+    "place_bet_btn": [
+        "button[data-testid='place-bets-button']",
+        "button[data-testid='place-bet-button']",
+        "button[data-testid*='place' i]",
+        "button:has-text('Place Bet'):not([disabled])",
+        "button:has-text('Place Bets'):not([disabled])",
+        "button:has-text('Place Accumulator')",
+        "button:has-text('Confirm Bet')",
+    ],
+    "bet_confirmation": [
+        "[data-testid='bet-confirmation-success']",
+        "text=/bet.*placed/i",
+        "text=/betslip receipt/i",
+        "text=/confirmed/i",
+    ],
+    "bet_receipt_id": [
+        "[data-testid='bet-receipt-id']",
+        "[data-test='bet-id']",
+        "[data-testid*='receipt']",
+    ],
+    # Buttons that trigger booking-code / share-bet-slip generation
+    "booking_code_btn": [
+        "button:has-text('Share Betslip')",
+        "button:has-text('Share Bet Slip')",
+        "button:has-text('Share Slip')",
+        "button:has-text('Booking Code')",
+        "button:has-text('Get Booking Code')",
+        "button:has-text('Share')",
+        "[data-testid='share-betslip-button']",
+        "[data-testid='booking-code-button']",
+        "[aria-label*='share' i]",
+    ],
+    # Where the booking code itself is displayed (after generation)
+    "booking_code_display": [
+        "[data-testid='booking-code']",
+        "[data-testid='booking-code-value']",
+        "[data-test='booking-code']",
+        "input[readonly][value]",
+        ".booking-code",
+    ],
+}
+
+
+# ------------------------------ helpers --------------------------------------
+async def _find_first(page, options: List[str], timeout: int = 4000) -> Optional[str]:
+    """Return the first selector from `options` that is visible, or None.
+
+    Races all options in parallel so we don't sit through the full
+    timeout for every failing selector — huge speedup when the live
+    button is 3rd or 4th in the list (common for regional Betway UIs).
+    """
+    if not options:
+        return None
+    if len(options) == 1:
+        try:
+            el = await page.wait_for_selector(options[0], timeout=timeout, state="visible")
+            return options[0] if el else None
+        except Exception:
+            return None
+
+    async def _probe(sel: str) -> Optional[str]:
+        try:
+            el = await page.wait_for_selector(sel, timeout=timeout, state="visible")
+            return sel if el else None
+        except Exception:
+            return None
+
+    tasks = [asyncio.create_task(_probe(sel)) for sel in options]
+    try:
+        for coro in asyncio.as_completed(tasks):
+            res = await coro
+            if res:
+                # cancel the rest to free resources
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                return res
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+    return None
+
+
+async def _find_first_attached(page, options: List[str], timeout: int = 2000) -> Optional[str]:
+    """Like _find_first but only requires the element to be attached to the DOM
+    (may be hidden). Useful for submit buttons that unhide after typing creds."""
+    if not options:
+        return None
+
+    async def _probe(sel: str) -> Optional[str]:
+        try:
+            el = await page.wait_for_selector(sel, timeout=timeout, state="attached")
+            return sel if el else None
+        except Exception:
+            return None
+
+    tasks = [asyncio.create_task(_probe(sel)) for sel in options]
+    try:
+        for coro in asyncio.as_completed(tasks):
+            res = await coro
+            if res:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                return res
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+    return None
+
+
+async def _safe_click(page, options: List[str], timeout: int = 5000) -> bool:
+    sel = await _find_first(page, options, timeout=timeout)
+    if not sel:
+        return False
+    try:
+        await page.click(sel, timeout=timeout)
+        return True
+    except Exception as e:
+        logger.warning(f"click failed on {sel}: {e}")
+        return False
+
+
+async def _safe_fill(page, options: List[str], value: str, timeout: int = 5000) -> bool:
+    sel = await _find_first(page, options, timeout=timeout)
+    if not sel:
+        return False
+    try:
+        await page.fill(sel, value, timeout=timeout)
+        return True
+    except Exception as e:
+        logger.warning(f"fill failed on {sel}: {e}")
+        return False
+
+
+async def _expand_collapsed_slip(page) -> bool:
+    """Iter 47 — Betway's Nov 2025 redesign collapses the bet slip into
+    a tiny header bar at the bottom (`data-testid='multi-betslip-bar'`)
+    when 1+ selections are added.  The stake input is HIDDEN inside this
+    collapsed shell.  Tap the bar to expand it before we hunt for the
+    stake field.
+
+    Returns True if the slip was expanded (or was already expanded).
+    """
+    expand_targets = [
+        "[data-testid='multi-betslip-bar']",
+        "[data-testid='betslip-bar']",
+        "[data-testid='bet-slip-count']",
+        "header[data-testid*='slip' i]",
+        "[data-testid*='betslip-bar' i]",
+    ]
+    for sel in expand_targets:
+        try:
+            el = await page.query_selector(sel)
+            if not el:
+                continue
+            # Already-expanded slips usually move this bar off-screen;
+            # only click when it's visible at the bottom.
+            try:
+                visible = await el.is_visible()
+            except Exception:
+                visible = True
+            if not visible:
+                continue
+            await el.click(timeout=2000)
+            logger.info(f"expanded collapsed bet slip via {sel}")
+            await page.wait_for_timeout(700)
+            return True
+        except Exception as e:
+            logger.debug(f"slip-expand attempt {sel} failed: {e}")
+            continue
+    return False
+
+
+def _american_to_decimal_str(s: Any) -> Optional[float]:
+    """'+200' -> 3.0, '-223' -> 1.4484, '1.57' -> 1.57.  None if unparsable."""
+    try:
+        t = str(s or "").replace(",", "").replace("−", "-").strip()
+        if not t:
+            return None
+        t = t.split()[-1]
+        if t.startswith("+"):
+            return 1.0 + int(t[1:]) / 100.0
+        if t.startswith("-"):
+            n = int(t[1:])
+            return 1.0 + 100.0 / n if n > 0 else None
+        v = float(t)
+        return v if v > 1.0 else None
+    except Exception:
+        return None
+
+
+async def _read_slip_state(page) -> Dict[str, Any]:
+    """Ticket #288530 - read Betway CA's slip using its real DOM (verified live).
+
+    After a pick, Betway renders ``<main data-testid="quickbet">`` holding ONE
+    card whose testid starts ``single_`` / ``double_`` / ``triple_`` ...  A single
+    shows ``[data-testid=bet-name]``; a parlay shows ``N Pick Parlay`` (or
+    ``N Pick Same Game Parlay``), the combined American price, then a
+    comma-separated list of the picks.  ``Wager (xN)`` is NOT a leg count - it
+    stays ``x1`` for a parlay.
+
+    Returns ``count`` (legs on the slip), ``selection_names``, ``kind``
+    ('single'|'parlay'|None), ``combined_american`` and ``raw_text``.
+    """
+    empty = {"count": 0, "selection_names": [], "mode": "none", "kind": None,
+             "combined_american": None, "raw_text": "", "diag": {}}
+    try:
+        info = await page.evaluate(r"""() => {
+            const out = {count: 0, selection_names: [], mode: 'none', kind: null,
+                         combined_american: null, raw_text: '', diag: {}};
+            const wf = document.querySelector("[data-testid='wager-field']");
+            out.diag.wager_field = !!wf;
+            if (!wf) return out;
+            let root = wf;
+            for (let i = 0; i < 14 && root.parentElement; i++) {
+                root = root.parentElement;
+                if (/Accept all future odds/i.test(root.innerText || '')) break;
+            }
+            const txt = (root.innerText || '');
+            out.raw_text = txt.slice(0, 600);
+            out.diag.root = root.tagName + '[' + (root.getAttribute('data-testid') || '') + ']';
+            const card = root.querySelector(
+                "[data-testid^='single_'], [data-testid^='double_'], [data-testid^='triple_'], [data-testid^='multi_'], [data-testid*='_1_0_']");
+            out.diag.card_testid = card ? card.getAttribute('data-testid') : null;
+            const lines = txt.split('\n').map(s => s.trim()).filter(Boolean);
+            const m = txt.match(/(\d+)\s+Pick\s+(?:Same\s+Game\s+)?Parlay/i);
+            if (m) {
+                out.count = parseInt(m[1], 10);
+                out.kind = 'parlay'; out.mode = 'betslip';
+                const oi = lines.findIndex(l => /^[+\-−]\d+$/.test(l));
+                if (oi >= 0) {
+                    out.combined_american = lines[oi].replace('−', '-');
+                    const nl = lines[oi + 1] || '';
+                    if (nl && !/^view all$/i.test(nl)) {
+                        out.selection_names = nl.split(',').map(s => s.trim()).filter(Boolean);
+                    }
+                }
+            } else if (root.querySelector("[data-testid='bet-name']")) {
+                out.kind = 'single'; out.mode = 'quick_bet';
+                out.selection_names = Array.from(root.querySelectorAll("[data-testid='bet-name']"))
+                    .map(e => (e.innerText || '').trim()).filter(Boolean);
+                out.count = out.selection_names.length || 1;
+                const o = root.querySelector("[data-testid='quickbet-odds']");
+                out.combined_american = o ? (o.innerText || '').trim().replace('−', '-') : null;
+            }
+            return out;
+        }""")
+        return info or empty
+    except Exception as e:
+        empty["raw_text"] = f"<probe_err: {e}>"
+        return empty
+
+
+async def _clear_betslip(page, max_rounds: int = 10) -> int:
+    """Remove every pick from Betway's (server-side) slip via its delete control.
+    Returns how many removal clicks were made.  Safe when the slip is empty."""
+    clicked = 0
+    for _ in range(max_rounds):
+        try:
+            n = await page.evaluate(r"""() => {
+                const t = Array.from(document.querySelectorAll("[data-testid='delete-item']"));
+                if (!t.length) return 0;
+                t[0].click();
+                return t.length;
+            }""")
+        except Exception:
+            break
+        if not n:
+            break
+        clicked += 1
+        await asyncio.sleep(1.0)
+    return clicked
+
+
+async def _click_outcome_reliably(loc) -> str:
+    """Ticket #288530 - click a Betway outcome button so the pick really lands on the slip.
+
+    The Double Chance / Draw No Bet positional click used ``click(force=True)``.
+    A forced pointer click skips Playwright's "is this the element that would
+    receive the click?" check and lands on whatever is at the button's centre
+    (sticky bars / the slip backdrop in Betway's small viewport), so the click
+    was logged as success while Betway never added the pick (verified live:
+    leg #1 click logged, slip empty 10 s later).
+
+    Order: (1) pointer click WITH actionability checks, (2) DOM click event on
+    the element (verified live to add the pick), (3) forced pointer click.
+    Returns the method that did not raise.  Callers must still verify the slip.
+    """
+    try:
+        await loc.click(timeout=2500)
+        return "pointer"
+    except Exception:
+        pass
+    try:
+        await loc.evaluate("(el) => { el.scrollIntoView({block: 'center'}); el.click(); }")
+        return "dom_click"
+    except Exception:
+        pass
+    await loc.click(timeout=2500, force=True)
+    return "forced_pointer"
+
+
+async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
+                            interval: float = 0.8) -> Dict[str, Any]:
+    """Betway's slip is server-side and eventually consistent (a pick can take a
+    few seconds to appear).  Poll until it holds exactly ``expected`` legs or
+    the timeout elapses; return the last reading either way."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    last: Dict[str, Any] = {}
+    while True:
+        last = await _read_slip_state(page)
+        if (last.get("count") or 0) == expected:
+            return last
+        if loop.time() >= deadline:
+            return last
+        await asyncio.sleep(interval)
+
+
+async def _ensure_betslip_mode(page) -> str:
+    """Iter 246 — Return Betway's current slip mode WITHOUT dismissing
+    the Quick Bet overlay.  The caller handles the mode explicitly:
+    if Quick Bet is present with only one selection, the per-leg loop
+    uses the back-arrow transition to accumulate selections on the
+    main slip rail (never Escape, never page.goto — both discard the
+    pending pick).
+    """
+    state = await _read_slip_state(page)
+    return state.get("mode", "unknown")
+
+
+async def _fill_stake(page, stake_value: str, timeout: int = 6000) -> bool:
+    """Fill the Betway stake/wager amount.
+
+    Tries three shapes (in order):
+      1. Traditional <input> (older Betway slip, ZA, UK)
+      2. Betway Canada's Quickbet <div role="textbox" aria-label="wager">
+         where the stake is set by CLICKING the on-screen numeric keypad
+         (buttons labelled "1".."9", "0", ".") — typing via the keyboard
+         no longer works because the wager DIV isn't editable.
+      3. Fallback — click + keyboard.type on the role=textbox (older
+         Quickbet that accepted keyboard input).
+
+    BEFORE any of those: if the slip is collapsed (Nov 2025 redesign),
+    click the multi-betslip-bar to expand it first.
+    """
+    # --- Pre-step: expand the slip if it's collapsed ------------------
+    await _expand_collapsed_slip(page)
+
+    # --- Shape 1: real <input> ---------------------------------------
+    if await _safe_fill(page, SELECTORS["betslip_stake_input"], stake_value, timeout=timeout):
+        return True
+
+    # --- Shape 1b: any visible numeric input on the page (last-resort
+    # for the Nov 2025 redesign where the slip uses anonymous inputs) -
+    try:
+        generic = [
+            "input[type='number']:visible",
+            "input[inputmode='decimal']:visible",
+            "input[inputmode='numeric']:visible",
+        ]
+        for sel in generic:
+            try:
+                el = await page.wait_for_selector(sel, state="visible", timeout=1500)
+                if not el:
+                    continue
+                # Skip search/age/etc. by checking placeholder + aria
+                aria = (await el.get_attribute("aria-label") or "").lower()
+                ph = (await el.get_attribute("placeholder") or "").lower()
+                ctx = aria + " " + ph
+                if any(k in ctx for k in ("search", "age", "dob", "phone", "zip", "post")):
+                    continue
+                await el.fill(stake_value)
+                logger.info(f"stake filled via generic input selector {sel}")
+                return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # --- Shape 2: Quickbet keypad tap ---------------------------------
+    # Click the wager DIV first to reveal the numeric keypad.
+    #
+    # Iter 226 — wait for slip hydration BEFORE iterating wager-textbox
+    # selectors.  Betway's slip rail SPA hydrates async (loading spinner
+    # `#hydrationLoading` visible until ready).  Without this gate the
+    # 15 × 2500ms attempts complete before the slip even renders, and
+    # we report `failed: stake` when the real issue was timing.
+    try:
+        await page.wait_for_function(
+            """() => {
+                const sp = document.getElementById('hydrationLoading');
+                const visible = sp && sp.offsetParent !== null
+                                && getComputedStyle(sp).display !== 'none';
+                return !visible;
+            }""",
+            timeout=15000,
+        )
+    except Exception:
+        pass  # Best-effort; continue regardless
+    # Boost first-selector wait to 8000ms so the primary `wager-field`
+    # selector has time to render after hydration completes.
+    wager_clicked = False
+    for idx, sel in enumerate(SELECTORS["betslip_wager_textbox"]):
+        wait_ms = 8000 if idx == 0 else 2500
+        try:
+            el = await page.wait_for_selector(sel, state="visible", timeout=wait_ms)
+            if not el:
+                continue
+            try:
+                await el.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            try:
+                await el.click(timeout=2000)
+            except Exception:
+                try:
+                    await page.locator(sel).first.click(timeout=2000, force=True)
+                except Exception:
+                    continue
+            wager_clicked = True
+            break
+        except Exception as e:
+            logger.warning(f"wager-textbox click failed on {sel}: {e}")
+            continue
+    if not wager_clicked:
+        return False
+
+    # Wait for the keypad to appear — buttons with aria-label="0".."9"
+    # and "." that sit inside the bet slip container. The Nov 2026
+    # Betway CA build often skips the keypad entirely and listens for
+    # real keyboard events on the wager-field div, so a missing keypad
+    # is NOT fatal — we fall through to keyboard typing + React setter.
+    keypad_present = False
+    try:
+        await page.wait_for_selector(
+            "button[aria-label='0'], button[aria-label='1']",
+            state="visible", timeout=1500,
+        )
+        keypad_present = True
+    except Exception:
+        logger.info("Quickbet numeric keypad not visible — using keyboard typing path")
+
+    # Clear any existing "0.00" by tapping a backspace-like control if
+    # present, OR by simply typing over it — the keypad "Clear" button
+    # usually has aria-label="Clear" or a back-arrow glyph.  Best-effort;
+    # Betway auto-selects the current value so typing a new digit
+    # overwrites it.
+    try:
+        clear_btn = await page.query_selector(
+            "button[aria-label*='clear' i], button[aria-label*='delete' i], "
+            "[data-testid*='clear' i]"
+        )
+        if clear_btn:
+            try:
+                await clear_btn.click(timeout=800)
+                await asyncio.sleep(0.1)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    async def _wager_text() -> str:
+        selectors = [
+            "[data-testid='wager-field']",
+            "[data-testid='wager-input-field']",
+            "[data-testid='wager-amount-textbox']",
+            "div[role='textbox'][aria-label*='wager' i]",
+            "div[contenteditable='true'][aria-label*='wager' i]",
+            "[role='textbox'][aria-label*='wager' i]",
+        ]
+        for sel in selectors:
+            try:
+                el = await page.query_selector(sel)
+                if el:
+                    try:
+                        v = await el.get_attribute("value")
+                        if v:
+                            return v
+                    except Exception:
+                        pass
+                    try:
+                        txt = (await el.inner_text()) or ""
+                        if txt:
+                            return txt
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        return ""
+
+    def _text_contains_stake(txt: str) -> bool:
+        if not txt:
+            return False
+        # Match either the exact stake value or its stripped-zeros form
+        core = stake_value.lstrip("0").rstrip(".") or stake_value
+        return (stake_value in txt) or (core in txt)
+
+    # Primary path: keyboard typing. Works on the Nov-2026 Betway CA
+    # build where the wager-field div accepts real keyboard events.
+    # We do this BEFORE the keypad path because the keypad buttons
+    # changed labels in the latest UI and now report `aria-label="num 1"`
+    # etc. — not a stable surface.
+    #
+    # CRITICAL: Betway's Quick Bet renders a backdrop-blur overlay that
+    # intercepts clicks on the wager-field.  We strip overlays again
+    # here, then click wager-field via Playwright (NOT programmatic
+    # .focus()) so React's onClick handler fires and sets `focused:true`.
+    # Only then does the onKeyDown handler accept digits.
+    try:
+        await _scrub_overlays(page)
+        # Re-click wager-field via locator so React's onClick fires
+        # (updates `focused:true` state). page.evaluate(outer.focus())
+        # does NOT trigger React — pure DOM focus is insufficient.
+        try:
+            await page.locator("[data-testid='wager-field']").first.click(
+                timeout=3000, force=True,
+            )
+        except Exception:
+            # Non-fatal — focus might already be on the field from the
+            # earlier wager-textbox click.
+            pass
+        await asyncio.sleep(0.3)
+        # The field auto-selects/clears when focused on this build, so
+        # no explicit backspace is needed.  Press each digit as a REAL
+        # browser keyboard event (isTrusted=true) which Betway listens
+        # for via a global document-level keydown handler.
+        for ch in stake_value:
+            if ch not in "0123456789.":
+                continue
+            await page.keyboard.press(ch)
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(0.4)
+        wtxt = await _wager_text()
+        logger.info(f"[stake-debug] after keyboard press, wager text: {wtxt!r}")
+        if _text_contains_stake(wtxt):
+            logger.info(f"Stake filled via keyboard typing: {stake_value}")
+            return True
+    except Exception as e:
+        logger.warning(f"keyboard typing (primary) failed: {e}")
+
+    # Primary-2 path: dispatch synthetic KeyboardEvents directly to the
+    # wager-field DIV. React (17+) uses non-passive delegation on the
+    # root so bubbling KeyboardEvents dispatched via dispatchEvent reach
+    # React's event system even when isTrusted=false.
+    try:
+        ok = await page.evaluate(
+            """(val) => {
+                const outer = document.querySelector('[data-testid="wager-field"]');
+                if (!outer) return false;
+                outer.focus();
+                // Clear any existing stake first (press Backspace ×8).
+                for (let i = 0; i < 8; i++) {
+                    const kd = new KeyboardEvent('keydown', {
+                        key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8,
+                        bubbles: true, cancelable: true,
+                    });
+                    outer.dispatchEvent(kd);
+                    const ku = new KeyboardEvent('keyup', {
+                        key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8,
+                        bubbles: true, cancelable: true,
+                    });
+                    outer.dispatchEvent(ku);
+                }
+                // Type each character
+                for (const ch of val) {
+                    const code = ch === '.' ? 'Period' : `Digit${ch}`;
+                    const keyCode = ch === '.' ? 190 : (ch.charCodeAt(0));
+                    const kd = new KeyboardEvent('keydown', {
+                        key: ch, code, keyCode, which: keyCode,
+                        bubbles: true, cancelable: true,
+                    });
+                    outer.dispatchEvent(kd);
+                    const kp = new KeyboardEvent('keypress', {
+                        key: ch, code, keyCode: ch.charCodeAt(0),
+                        which: ch.charCodeAt(0), charCode: ch.charCodeAt(0),
+                        bubbles: true, cancelable: true,
+                    });
+                    outer.dispatchEvent(kp);
+                    const ku = new KeyboardEvent('keyup', {
+                        key: ch, code, keyCode, which: keyCode,
+                        bubbles: true, cancelable: true,
+                    });
+                    outer.dispatchEvent(ku);
+                }
+                return true;
+            }""",
+            stake_value,
+        )
+        if ok:
+            await asyncio.sleep(0.5)
+            wtxt = await _wager_text()
+            logger.info(f"[stake-debug] after synthetic KeyboardEvent, wager text: {wtxt!r}")
+            if _text_contains_stake(wtxt):
+                logger.info(f"Stake filled via synthetic KeyboardEvent: {stake_value}")
+                return True
+    except Exception as e:
+        logger.warning(f"synthetic KeyboardEvent dispatch failed: {e}")
+
+    # Primary-3 path: find React fiber and invoke its onKeyDown handler
+    # directly with each key.  This bypasses event delegation entirely.
+    try:
+        ok = await page.evaluate(
+            """(val) => {
+                const outer = document.querySelector('[data-testid="wager-field"]');
+                if (!outer) return false;
+                // Locate the React fiber key (React 16+ uses __reactFiber$<hash>)
+                const fiberKey = Object.keys(outer).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+                const propsKey = Object.keys(outer).find(k => k.startsWith('__reactProps$'));
+                if (!propsKey) return false;
+                const props = outer[propsKey] || {};
+                const callKey = (key, keyCode) => {
+                    const ev = {
+                        key, keyCode, which: keyCode, code: key,
+                        preventDefault() {}, stopPropagation() {},
+                        nativeEvent: { key, keyCode },
+                        target: outer, currentTarget: outer,
+                    };
+                    if (typeof props.onKeyDown === 'function') props.onKeyDown(ev);
+                    if (typeof props.onKeyPress === 'function') props.onKeyPress(ev);
+                };
+                for (let i = 0; i < 6; i++) {
+                    callKey('Backspace', 8);
+                }
+                for (const ch of val) {
+                    const keyCode = ch === '.' ? 190 : ch.charCodeAt(0);
+                    callKey(ch, keyCode);
+                }
+                return true;
+            }""",
+            stake_value,
+        )
+        if ok:
+            await asyncio.sleep(0.5)
+            wtxt = await _wager_text()
+            logger.info(f"[stake-debug] after React fiber onKeyDown invoke, wager text: {wtxt!r}")
+            if _text_contains_stake(wtxt):
+                logger.info(f"Stake filled via React fiber onKeyDown: {stake_value}")
+                return True
+    except Exception as e:
+        logger.warning(f"React fiber onKeyDown invoke failed: {e}")
+
+    # Secondary path: React-safe synthetic input event dispatch on the
+    # wager-field. Betway's wager-field is a contenteditable div backed
+    # by a React state hook — a plain .textContent write is ignored
+    # by the reducer. Dispatching a native `beforeinput`+`input` pair
+    # with the right InputEvent.data makes React's useRef pick it up.
+    try:
+        ok = await page.evaluate(
+            """(val) => {
+                const selectors = [
+                    "[data-testid='wager-field']",
+                    "[data-testid='wager-input-field']",
+                    "[data-testid='wager-amount-textbox']",
+                    "div[role='textbox'][aria-label*='wager' i]",
+                    "div[contenteditable='true'][aria-label*='wager' i]",
+                    "[role='textbox'][aria-label*='wager' i]",
+                ];
+                let el = null;
+                for (const sel of selectors) {
+                    el = document.querySelector(sel);
+                    if (el) break;
+                }
+                if (!el) return false;
+                // If the field is an actual <input>, use the native
+                // setter which React tracks on inputs.
+                if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+                    const proto = el.tagName === 'INPUT'
+                        ? window.HTMLInputElement.prototype
+                        : window.HTMLTextAreaElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                    setter.call(el, val);
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                }
+                // Betway Quick Bet: it's a wrapper div with a nested input
+                // underneath. Prefer typing into any nested native input.
+                const nestedInput = el.querySelector('input, textarea');
+                if (nestedInput) {
+                    const proto = nestedInput.tagName === 'INPUT'
+                        ? window.HTMLInputElement.prototype
+                        : window.HTMLTextAreaElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+                    setter.call(nestedInput, val);
+                    nestedInput.dispatchEvent(new Event('input', { bubbles: true }));
+                    nestedInput.dispatchEvent(new Event('change', { bubbles: true }));
+                    return true;
+                }
+                // ContentEditable path.
+                el.focus();
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                try { document.execCommand('delete', false, null); } catch (e) {}
+                try { document.execCommand('insertText', false, val); return true; } catch (e) {}
+                // Fallback: dispatch a native InputEvent
+                el.textContent = val;
+                el.dispatchEvent(new InputEvent('beforeinput', {
+                    bubbles: true, cancelable: true,
+                    inputType: 'insertText', data: val,
+                }));
+                el.dispatchEvent(new InputEvent('input', {
+                    bubbles: true, cancelable: true,
+                    inputType: 'insertText', data: val,
+                }));
+                return true;
+            }""",
+            stake_value,
+        )
+        if ok:
+            await asyncio.sleep(0.4)
+            if _text_contains_stake(await _wager_text()):
+                logger.info(f"Stake filled via React-safe synthetic input: {stake_value}")
+                return True
+    except Exception as e:
+        logger.warning(f"React-safe input dispatch failed: {e}")
+
+    if not keypad_present:
+        # Keypad was never visible and both keyboard paths failed —
+        # nothing more to try.
+        logger.warning("Stake fill failed: no keypad + keyboard paths both failed")
+        return False
+
+    # Tap each digit/decimal on the keypad.
+    async def _tap_keypad(ch: str) -> bool:
+        # aria-label is the most reliable cross-version selector
+        selectors = [
+            f"button[aria-label='{ch}']",
+            f"[role='button'][aria-label='{ch}']",
+            # Fallback by exact text match
+            f"button:has-text(\"{ch}\"):not([disabled])",
+        ]
+        for s in selectors:
+            try:
+                btn = await page.wait_for_selector(s, state="visible", timeout=800)
+                if btn:
+                    try:
+                        await btn.click(timeout=1500)
+                        return True
+                    except Exception:
+                        try:
+                            await page.locator(s).first.click(timeout=1200, force=True)
+                            return True
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        return False
+
+    for ch in stake_value:
+        if ch not in "0123456789.":
+            continue
+        ok = await _tap_keypad(ch)
+        if not ok:
+            logger.warning(f"could not tap keypad key '{ch}'")
+            # Fall through to Shape 3 keyboard fallback
+            break
+        await asyncio.sleep(0.15)
+    else:
+        # Validate the value showed up in the wager-field text.
+        try:
+            txt = await _wager_text()
+            if txt and (stake_value.lstrip("0").rstrip(".") in txt or stake_value in txt):
+                return True
+        except Exception:
+            pass
+        # Even without explicit validation, if we reached here every
+        # key tap succeeded — trust it.
+        return True
+
+    # --- Shape 3: legacy keyboard typing fallback ---------------------
+    try:
+        await page.keyboard.press("Control+A")
+        await asyncio.sleep(0.1)
+        await page.keyboard.press("Backspace")
+        for _ in range(6):
+            await page.keyboard.press("Backspace")
+        await page.keyboard.type(stake_value, delay=80)
+        await asyncio.sleep(0.5)
+        txt = await _wager_text()
+        if txt and (stake_value.lstrip("0").rstrip(".") in txt or stake_value in txt):
+            return True
+    except Exception as e:
+        logger.warning(f"keyboard-type fallback failed: {e}")
+    return False
+
+
+async def _read_account_balance(page) -> Optional[Dict[str, Any]]:
+    """Scrape the Betway header balance widget. Returns
+    {'balance': float, 'currency': str, 'raw': str} or None.
+
+    Betway CA renders the balance in a header pill with text like
+    "$50.00" or "C$50.00". The widget uses data-testid attributes that
+    include 'balance' or 'deposit'. We try several shapes.
+    """
+    try:
+        raw = await page.evaluate(
+            """() => {
+                const sels = [
+                    "[data-testid='account-balance']",
+                    "[data-testid='header-balance']",
+                    "[data-testid*='balance' i]",
+                    "[data-testid*='deposit' i]",
+                    "[aria-label*='balance' i]",
+                    "[class*='Balance' i]",
+                ];
+                for (const s of sels) {
+                    const el = document.querySelector(s);
+                    if (el) {
+                        const t = (el.innerText || el.textContent || '').trim();
+                        if (t && /[\\d.,]/.test(t)) return t.slice(0, 60);
+                    }
+                }
+                return null;
+            }"""
+        )
+        if not raw:
+            return None
+        s = str(raw).replace("\\u00a0", " ").strip()
+        # Extract currency symbol & numeric value
+        m = re.search(r"([A-Z]{0,3}\$?|R)\s*([\d.,]+)", s)
+        if not m:
+            return None
+        sym = (m.group(1) or "").strip() or "$"
+        num_s = m.group(2).replace(",", "")
+        try:
+            bal = float(num_s)
+        except Exception:
+            return None
+        cur_map = {"$": "CAD", "C$": "CAD", "R": "ZAR", "£": "GBP", "€": "EUR"}
+        return {
+            "balance": round(bal, 2),
+            "currency": cur_map.get(sym, "CAD"),
+            "raw": s,
+        }
+    except Exception as e:
+        logger.warning(f"_read_account_balance failed: {e}")
+        return None
+
+
+def _american_to_decimal(american: float) -> float:
+    """Convert American moneyline odds to decimal odds.
+
+    Returns the decimal form.  Caller is responsible for validating the
+    input is a non-zero number.
+    """
+    a = float(american)
+    if a > 0:
+        return round(1.0 + (a / 100.0), 4)
+    return round(1.0 + (100.0 / abs(a)), 4)
+
+
+def _parse_odds_text(raw: str) -> Optional[float]:
+    """Extract a decimal odds value from an arbitrary odds token.
+
+    Betway Canada can render either American (-130, +115) or decimal
+    (1.77, 2.15) depending on the account's display preference and the
+    page/widget.  We normalise everything to decimal so the min/max
+    gate can run against a single scale.
+
+    Returns None if the token is not recognisably numeric.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    # Normalise unicode minus / en-dash / em-dash to ASCII minus.
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    s = s.replace(",", ".").replace(" ", "")
+    m = re.match(r"^([+\-]?)(\d+(?:\.\d+)?)$", s)
+    if not m:
+        return None
+    sign = m.group(1)
+    num_s = m.group(2)
+    try:
+        num = float(num_s)
+    except Exception:
+        return None
+    # American: has explicit + or - sign AND magnitude >= 100 AND no decimal
+    # Decimal: no sign, typically between 1.01 and 1000.0
+    if sign == "+" or (sign == "-" and num >= 100 and "." not in num_s):
+        signed = num if sign != "-" else -num
+        try:
+            return _american_to_decimal(signed)
+        except Exception:
+            return None
+    # Treat as decimal.  Betway never shows a leading "-" on decimal odds.
+    if sign == "-":
+        return None
+    if num < 1.001:
+        return None
+    return round(num, 4)
+
+
+async def _read_slip_odds(page) -> Dict[str, Any]:
+    """Scrape the Betway bet slip for each selection's odds + combined.
+
+    Two strategies in order:
+      1. Direct per-outcome odds nodes (data-testid="outcome-price-value"
+         / CSS class "OutcomePrice" / "OddsValue" / "Price").
+      2. Derived — read "Total Returns" dollar amount and the stake and
+         compute `decimal = returns / stake`.  This is what Betway CA
+         actually shows most prominently on the Quick-Bet rail
+         ("Total Returns $1.40" next to a "$1.00" wager → decimal 1.40).
+
+    Returns:
+      {
+        "legs": [{"text": ..., "odds_raw": ..., "odds_decimal": ...}, ...],
+        "combined_decimal": <float|None>,       # product of legs or derived
+        "method": "per_outcome" | "returns_div_stake" | None,
+        "slip_html_hint": <str|None>,
+      }
+    """
+    out: Dict[str, Any] = {
+        "legs": [],
+        "combined_decimal": None,
+        "method": None,
+        "slip_html_hint": None,
+    }
+    # ── Strategy 1: per-outcome odds nodes ─────────────────────────
+    try:
+        legs = await page.evaluate(
+            """() => {
+                const scope = (
+                    document.querySelector('[data-testid*="betslip" i]')
+                    || document.querySelector('[class*="BetSlip" i]')
+                    || document.querySelector('[class*="Betslip" i]')
+                    || document.querySelector('aside')
+                    || document
+                );
+                const price_sels = [
+                    '[data-testid="outcome-price-value"]',
+                    '[data-testid="price-value"]',
+                    '[data-testid*="odds" i]',
+                    '[data-testid*="price" i]',
+                    '[class*="OutcomePrice" i]',
+                    '[class*="OddsValue" i]',
+                ];
+                const seen = new Set();
+                const out = [];
+                for (const sel of price_sels) {
+                    const nodes = scope.querySelectorAll(sel);
+                    for (const n of nodes) {
+                        const txt = (n.innerText || n.textContent || '').trim();
+                        if (!txt || txt.length > 10) continue;
+                        if (!/^[+\\-]?\\d+(?:\\.\\d+)?$/.test(txt)) continue;
+                        if (seen.has(txt + '|' + sel)) continue;
+                        seen.add(txt + '|' + sel);
+                        let ctx = null;
+                        let node = n.parentElement;
+                        for (let i = 0; i < 6 && node; i++) {
+                            const t = (node.innerText || '').trim();
+                            if (t && t.length > 2 && t.length < 160 && t !== txt) {
+                                ctx = t.split('\\n').slice(0, 3).join(' | ');
+                                break;
+                            }
+                            node = node.parentElement;
+                        }
+                        out.push({ text: ctx, odds_raw: txt });
+                        if (out.length >= 20) break;
+                    }
+                    if (out.length >= 20) break;
+                }
+                const hint = (scope.innerText || '').slice(0, 240);
+                return { legs: out, hint };
+            }"""
+        )
+    except Exception as e:
+        logger.warning(f"_read_slip_odds strategy1 failed: {e}")
+        legs = {"legs": [], "hint": None}
+    if isinstance(legs, dict):
+        out["slip_html_hint"] = legs.get("hint")
+        parsed: List[Dict[str, Any]] = []
+        for leg in (legs.get("legs") or []):
+            raw = leg.get("odds_raw")
+            dec = _parse_odds_text(raw)
+            if dec is None:
+                continue
+            parsed.append({
+                "text": leg.get("text"),
+                "odds_raw": raw,
+                "odds_decimal": dec,
+            })
+        if parsed:
+            combined = 1.0
+            for leg in parsed:
+                combined *= float(leg["odds_decimal"])
+            out["legs"] = parsed
+            out["combined_decimal"] = round(combined, 4)
+            out["method"] = "per_outcome"
+            return out
+
+    # ── Strategy 2: derive from Total Returns / stake ──────────────
+    # Betway CA's Quick-Bet rail shows:
+    #   Wager (x1)  $1.00     Place Bet   Total Returns $1.40
+    # which maps directly to decimal odds (returns / stake).  We do
+    # NOT scope to a betslip wrapper because Betway's slip root is
+    # unpredictable — instead we go straight to the stable
+    # [data-testid='place-bets-button'] and [data-testid='wager-field']
+    # testids, which live on the slip regardless of where it mounts.
+    try:
+        derived = await page.evaluate(
+            """() => {
+                let returns = null, stake = null;
+                // Place Bet pill — contains "Total Returns $X.YY"
+                const retNode = document.querySelector(
+                    "[data-testid='place-bets-button']"
+                );
+                if (retNode) {
+                    const t = (retNode.innerText || '');
+                    const m = t.match(/\\$([\\d,]+\\.\\d{2})/g);
+                    if (m && m.length) {
+                        const vals = m.map(x => parseFloat(x.replace(/[$,]/g, '')));
+                        returns = Math.max.apply(null, vals);
+                    }
+                }
+                // Wager textbox.
+                const wager = document.querySelector("[data-testid='wager-field']");
+                if (wager) {
+                    // Betway renders "Wager (x1)\\n$\\n1.00".  Grab the
+                    // decimal-with-two-fraction-digits number only.
+                    const t = (wager.innerText || '');
+                    const m = t.match(/\\$\\s*([0-9]+(?:\\.[0-9]{1,2}))/)
+                        || t.match(/([0-9]+\\.[0-9]{2})\\s*$/);
+                    if (m) {
+                        const v = parseFloat(m[1]);
+                        if (!isNaN(v)) stake = v;
+                    }
+                }
+                return { stake, returns };
+            }"""
+        )
+    except Exception as e:
+        logger.warning(f"_read_slip_odds strategy2 failed: {e}")
+        derived = None
+    logger.info(f"[slip-odds] derived returns/stake = {derived!r}")
+    if derived and derived.get("stake") and derived.get("returns"):
+        try:
+            stake = float(derived["stake"])
+            returns = float(derived["returns"])
+            if stake > 0 and returns >= stake:
+                dec = round(returns / stake, 4)
+                out["legs"] = [{
+                    "text": "Total Returns / Stake",
+                    "odds_raw": f"{returns:.2f}/{stake:.2f}",
+                    "odds_decimal": dec,
+                }]
+                out["combined_decimal"] = dec
+                out["method"] = "returns_div_stake"
+                return out
+        except Exception:
+            pass
+    return out
+
+
+async def _screenshot_b64(page) -> str:
+    try:
+        buf = await page.screenshot(full_page=False, type="jpeg", quality=60)
+        return base64.b64encode(buf).decode("ascii")
+    except Exception:
+        return ""
+
+
+_BOOKING_CODE_RE = re.compile(r"\b([A-Z0-9]{6,10})\b")
+
+
+async def _extract_booking_code(page) -> Optional[str]:
+    """Click Betway's 'Share Betslip' / 'Booking Code' control and parse the
+    generated code out of the resulting dialog.
+
+    Betway uses 6–10 character alphanumeric codes. Returns None if no
+    share-slip UI is exposed on this regional site.
+    """
+    clicked = await _safe_click(page, SELECTORS["booking_code_btn"], timeout=3500)
+    if not clicked:
+        # Try an "attached" find + force-click as a fallback
+        attached = await _find_first_attached(page, SELECTORS["booking_code_btn"], timeout=2000)
+        if not attached:
+            return None
+        try:
+            await page.locator(attached).first.click(timeout=3000, force=True)
+        except Exception:
+            return None
+    await asyncio.sleep(0.6)
+
+    # Strategy 1: an input[value] inside the share dialog
+    for sel in SELECTORS["booking_code_display"]:
+        try:
+            el = await page.wait_for_selector(sel, timeout=2500, state="attached")
+            if not el:
+                continue
+            val = await el.get_attribute("value")
+            if val:
+                m = _BOOKING_CODE_RE.search(val)
+                if m:
+                    return m.group(1)
+            txt = await el.text_content()
+            if txt:
+                m = _BOOKING_CODE_RE.search(txt)
+                if m:
+                    return m.group(1)
+        except Exception:
+            continue
+
+    # Strategy 2: dialog-scoped scan
+    try:
+        body = await page.locator("[role='dialog'], .modal, .share-dialog").first.inner_text(timeout=2000)
+        m = _BOOKING_CODE_RE.search(body or "")
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Betway market / pick label mapping
+# ---------------------------------------------------------------------------
+# Betway uses very specific market and pick labels on their match pages.
+# We map our internal names (generated by prediction_aggregator) to the
+# labels actually shown on Betway so the automation can find the exact
+# odds button without guesswork.
+
+# Our-market → Betway market-section label(s). First item is preferred.
+# Betway renders section headers very differently per region:
+#   • .ca  (Canada)     → "Win/Draw/Win", "Match Winner & Both Teams To Score"
+#   • .co.za (ZA)       → "Result", "Both Teams to Score"
+#   • .com/en (UK)      → "Match Result", "Match Odds"
+# We try ALL known variants so the market-section lookup succeeds globally.
+BETWAY_MARKET_LABELS: Dict[str, List[str]] = {
+    # 1X2  (CAN uses "Win/Draw/Win")
+    "1X2":                ["Win/Draw/Win", "Result", "Match Result", "Full Time Result", "Match Odds", "Match Winner", "1X2"],
+    "1X2 Match Result":   ["Win/Draw/Win", "Result", "Match Result", "Full Time Result", "Match Odds", "Match Winner", "1X2"],
+    "Match Result":       ["Win/Draw/Win", "Result", "Match Result", "Full Time Result", "Match Odds", "Match Winner", "1X2"],
+    "Match Odds":         ["Win/Draw/Win", "Result", "Match Odds", "Match Result", "Match Winner"],
+    "Full Time Result":   ["Win/Draw/Win", "Result", "Full Time Result", "Match Result"],
+    # Double Chance — Betway's section header is exactly "Double Chance".
+    # Iter 240: lock to the strict label only, no aliases.  Outcome
+    # buttons are "<home> or Draw", "<home> or <away>", "Draw or <away>".
+    "Double Chance":      ["Double Chance"],
+    # Draw No Bet — Betway header exactly "Draw No Bet"; outcomes are
+    # labelled with the team name (not "Home"/"Away").
+    "Draw No Bet (DNB)":  ["Draw No Bet"],
+    "Draw No Bet":        ["Draw No Bet"],
+    "DNB":                ["Draw No Bet"],
+    # Totals  (CAN: "Total Goals", "Over/Under Goals", or sometimes
+    # "Match Total Goals" / line-specific "Total Goals 1.5")
+    "Over/Under 2.5 Goals": ["Total Goals", "Over/Under Goals", "Over/Under 2.5 Goals", "Total Goals 2.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under 1.5 Goals": ["Total Goals", "Over/Under Goals", "Over/Under 1.5 Goals", "Total Goals 1.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under 3.5 Goals": ["Total Goals", "Over/Under Goals", "Over/Under 3.5 Goals", "Total Goals 3.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under 1.5":     ["Total Goals", "Over/Under Goals", "Over/Under 1.5", "Over/Under 1.5 Goals", "Total Goals 1.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under 2.5":     ["Total Goals", "Over/Under Goals", "Over/Under 2.5", "Over/Under 2.5 Goals", "Total Goals 2.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under 3.5":     ["Total Goals", "Over/Under Goals", "Over/Under 3.5", "Over/Under 3.5 Goals", "Total Goals 3.5", "Goals Over/Under", "Match Total Goals"],
+    "Over/Under Goals":   ["Total Goals", "Over/Under Goals", "Goals Over/Under", "Match Total Goals"],
+    "Total Goals":        ["Total Goals", "Over/Under Goals", "Match Total Goals"],
+    "Total Goals O/U":    ["Total Goals", "Over/Under Goals", "Match Total Goals"],
+    # BTTS  (CAN combines w/ match winner in one tab)
+    "BTTS":               ["Both Teams to Score", "Both Teams To Score", "Match Winner & Both Teams To Score", "BTTS"],
+    "Both Teams to Score": ["Both Teams to Score", "Match Winner & Both Teams To Score", "BTTS"],
+    # Halftime
+    # Iter 238 — Betway CA has NO separate 1st Half BTTS or 1st Half
+    # Total Goals ACCORDION.  HT markets live as a "1st Half" sub-tab
+    # inside the corresponding FULL-TIME section.  So the top-level
+    # header we match is the FT one — but the `is_ht_market` flow then
+    # REQUIRES the sub-tab to be clicked AND confirmed active before
+    # any pick is clicked.  No sub-tab = `ht_subtab_not_found` skip.
+    "Halftime Result":    ["Half Time Result", "Halftime Result", "1st Half - Win/Draw/Win", "1st Half Win/Draw/Win"],
+    "HT Result":          ["Half Time Result", "Halftime Result", "1st Half - Win/Draw/Win", "1st Half Win/Draw/Win"],
+    "HT Over/Under":      ["Total Goals"],
+    "HT O/U 0.5":         ["Total Goals"],
+    "HT O/U 1.5":         ["Total Goals"],
+    "HT BTTS":            ["Both Teams To Score"],
+    # Correct Score
+    "Correct Score":      ["Correct Score"],
+    # Asian Handicap
+    "Asian Handicap":     ["Asian Handicap", "Handicap"],
+    # Corners
+    "Total Corners":      ["Total Corners", "Match Corners"],
+    "Corners":            ["Total Corners", "Match Corners"],
+    # Cards / Bookings
+    "Total Cards":        ["Total Bookings", "Total Cards"],
+    "Cards":              ["Total Bookings", "Total Cards"],
+}
+
+
+def _betway_market_labels(our_market: str) -> List[str]:
+    """Return Betway's canonical market-section labels for a given internal market name."""
+    if not our_market:
+        return []
+    # exact first
+    if our_market in BETWAY_MARKET_LABELS:
+        return BETWAY_MARKET_LABELS[our_market]
+    # fuzzy by lowercase key
+    low = our_market.lower()
+    for k, v in BETWAY_MARKET_LABELS.items():
+        if k.lower() == low:
+            return v
+    # keywords — order matters: check specific markets BEFORE the
+    # generic "ht " prefix sweep so labels like "HT BTTS" route to BTTS
+    # variants (which now include the full-time fallback) rather than
+    # the HT Result accordion.
+    if "btts" in low or "both teams" in low:
+        return BETWAY_MARKET_LABELS["HT BTTS"] if low.startswith("ht ") or "halftime" in low else BETWAY_MARKET_LABELS["BTTS"]
+    if "double chance" in low:
+        return BETWAY_MARKET_LABELS["Double Chance"]
+    if "dnb" in low or "draw no bet" in low:
+        return BETWAY_MARKET_LABELS["DNB"]
+    if "over" in low or "under" in low or "total goal" in low:
+        if low.startswith("ht ") or "halftime" in low or "half time" in low:
+            return BETWAY_MARKET_LABELS["HT O/U 0.5"]
+        return BETWAY_MARKET_LABELS["Total Goals"]
+    if "corner" in low:
+        return BETWAY_MARKET_LABELS["Corners"]
+    if "card" in low or "booking" in low:
+        return BETWAY_MARKET_LABELS["Cards"]
+    if "halftime" in low or "half time" in low or "ht " in low or low.startswith("ht"):
+        return BETWAY_MARKET_LABELS["HT Result"]
+    if "correct score" in low:
+        return BETWAY_MARKET_LABELS["Correct Score"]
+    if "asian" in low or "handicap" in low:
+        return BETWAY_MARKET_LABELS["Asian Handicap"]
+    # default to 1X2
+    return BETWAY_MARKET_LABELS["1X2"]
+
+
+def _pick_variants(pick: str, home: str, away: str, market: str = "") -> List[str]:
+    """Generate Betway-friendly candidate button texts for a given prediction pick.
+
+    Betway displays picks using specific short labels — e.g. "Home" / "Draw" /
+    "Away" for the Result market, "Home/Draw" for Double Chance, "Over 2.5"
+    for Total Goals, team names for Draw No Bet. This function yields the
+    shortlist that actually matches buttons on the Betway UI. The `market`
+    arg disambiguates overlapping phrasing (e.g. "Away Win (Draw Refunded)"
+    is DNB, not Double Chance).
+    """
+    p = (pick or "").strip()
+    pl = p.lower()
+    ml = (market or "").lower()
+    out: List[str] = []
+    if p:
+        out.append(p)
+
+    is_dnb = (
+        "dnb" in ml
+        or "draw no bet" in ml
+        or "refund" in pl
+        or "(dnb)" in pl
+        or pl in ("home dnb", "away dnb")
+    )
+
+    is_double_chance = (
+        "double chance" in ml
+        or pl in ("1x", "x2", "12")
+        or ("home" in pl and "draw" in pl and not is_dnb)
+        or ("away" in pl and "draw" in pl and not is_dnb)
+        or ("home" in pl and "away" in pl and "draw" not in pl)
+    )
+
+    is_btts = "btts" in ml or "both teams to score" in ml
+    is_totals = ("total goal" in ml or "over" in ml or "under" in ml
+                 or pl.startswith(("over ", "under ")))
+    is_correct_score = "correct score" in ml
+    is_asian = "handicap" in ml or "asian" in ml
+
+    # ---- Draw No Bet ---------------------------------------------------
+    if is_dnb:
+        # Iter 240 — Betway labels DNB outcomes with the team name
+        # (e.g. "Chelsea" / "Arsenal"), not generic "Home"/"Away".
+        # The caller is responsible for passing Betway's displayed
+        # team names in `home` / `away`.
+        if "home" in pl or pl.startswith("1") or pl == "home dnb":
+            if home:
+                out += [home]
+        elif "away" in pl or pl.startswith("2") or pl == "away dnb":
+            if away:
+                out += [away]
+        return _dedup(out)
+
+    # ---- Double Chance -------------------------------------------------
+    if is_double_chance:
+        # Iter 240 — Betway labels Double Chance outcomes with team
+        # names: "<home> or Draw", "<home> or <away>", "Draw or <away>".
+        if pl in ("1x", "home/draw", "home or draw") or ("home" in pl and "draw" in pl):
+            if home:
+                out += [f"{home} or Draw"]
+        elif pl in ("x2", "2x", "draw/away", "away or draw") or ("away" in pl and "draw" in pl):
+            if away:
+                out += [f"Draw or {away}"]
+        elif pl in ("12", "home/away", "home or away") or ("home" in pl and "away" in pl):
+            if home and away:
+                out += [f"{home} or {away}"]
+        return _dedup(out)
+
+    # ---- Totals (Over/Under 2.5 Goals, etc) ----------------------------
+    if is_totals:
+        m = re.search(r"(over|under)\s*(\d+(?:\.\d+)?)", pl)
+        side = thr = None
+        if m:
+            side, thr = m.group(1).capitalize(), m.group(2)
+        elif pl in ("over", "under", "o", "u"):
+            # Line lives in the market label ("Over/Under 1.5").
+            side = "Over" if pl.startswith("o") else "Under"
+            lm = re.search(r"(\d+\.\d+|\d+)", ml)
+            thr = lm.group(1) if lm else None
+        if side and thr:
+            # Betway CA 2026 outcome buttons read "O 1.5" / "U 1.5".
+            # No bare "Over" here — it would hit the wrong goal line.
+            out = [o for o in out if o.lower() not in ("over", "under", "o", "u")]
+            out += [
+                f"{side[0]} {thr}",
+                f"{side} {thr}",
+                f"{side} {thr} Goals",
+            ]
+        elif side:
+            out.append(side)
+        return _dedup(out)
+
+    # ---- BTTS ----------------------------------------------------------
+    if is_btts:
+        if "yes" in pl:
+            out += ["Yes", "BTTS - Yes", "Both Teams to Score - Yes"]
+        elif "no" in pl:
+            out += ["No", "BTTS - No", "Both Teams to Score - No"]
+        return _dedup(out)
+
+    # ---- Correct Score -------------------------------------------------
+    if is_correct_score:
+        # pick often looks like "2-1" or "Home 2-1"
+        m = re.search(r"(\d+)\s*[-:]\s*(\d+)", pl)
+        if m:
+            out += [f"{m.group(1)}-{m.group(2)}", f"{m.group(1)}:{m.group(2)}"]
+        return _dedup(out)
+
+    # ---- Asian Handicap ------------------------------------------------
+    if is_asian:
+        m = re.search(r"(home|away)\s*([+-]?\d+(?:\.\d+)?)", pl)
+        if m:
+            who = m.group(1)
+            line = m.group(2)
+            team = home if who == "home" else away
+            out += [f"{team} {line}", f"{'Home' if who == 'home' else 'Away'} {line}", line]
+        return _dedup(out)
+
+    # ---- Halftime Result ----------------------------------------------
+    if "half time" in ml or ml.startswith("ht ") or "halftime" in ml:
+        if "home" in pl or pl == "1":
+            # Skip bare "1" — matches any odds with digit 1 via :has-text()
+            out += ["Home", home]
+        elif "away" in pl or pl == "2":
+            out += ["Away", away]
+        elif "draw" in pl or pl == "x":
+            out += ["Draw"]
+        return _dedup(out)
+
+    # ---- 1X2 (default) -------------------------------------------------
+    if pl in ("home win", "home", "1"):
+        # Skip bare "1"/"2"/"X" — they catastrophically match any odds
+        # decimal containing that digit (e.g. "1.65" matches both "1" and
+        # even "1.6"). Positional fallback handles these cleanly by index.
+        out += ["Home", home]
+    elif pl in ("away win", "away", "2"):
+        out += ["Away", away]
+    elif pl in ("draw", "x"):
+        out += ["Draw"]
+
+    return _dedup(out)
+
+
+def _dedup(items: List[str]) -> List[str]:
+    seen = set()
+    res = []
+    for v in items:
+        if v and v not in seen:
+            seen.add(v)
+            res.append(v)
+    return res
+
+
+def _positional_index(pick: str, market: str) -> Optional[int]:
+    """
+    Return the zero-based index of the pick button inside a Betway market
+    row for markets where Betway renders only the odds-decimal as button
+    text (1X2, Draw No Bet, Double Chance). We use this for a structural
+    fallback click when text-matching fails.
+
+    Returns None when the market layout is unknown (e.g. BTTS, Totals).
+    """
+    p = (pick or "").strip().lower()
+    ml = (market or "").lower()
+
+    # 1X2 / Result / Match Odds → [Home, Draw, Away]
+    if any(k in ml for k in ("1x2", "match result", "match odds", "full time result", "result")) and \
+       not any(k in ml for k in ("double chance", "draw no bet", "dnb", "half time", "halftime")):
+        if "home" in p or p == "1":
+            return 0
+        if "draw" in p or p == "x":
+            return 1
+        if "away" in p or p == "2":
+            return 2
+
+    # Draw No Bet → [Home, Away]
+    if "dnb" in ml or "draw no bet" in ml:
+        if "home" in p or p.startswith("1"):
+            return 0
+        if "away" in p or p.startswith("2"):
+            return 1
+
+    # Double Chance → [1X, 12, X2]
+    if "double chance" in ml:
+        if "1x" in p or ("home" in p and "draw" in p):
+            return 0
+        if "12" in p or ("home" in p and "away" in p and "draw" not in p):
+            return 1
+        if "x2" in p or "2x" in p or ("away" in p and "draw" in p):
+            return 2
+
+    # Halftime Result → [Home, Draw, Away]
+    if "half time" in ml or "halftime" in ml or ml.startswith("ht "):
+        if "home" in p or p == "1":
+            return 0
+        if "draw" in p or p == "x":
+            return 1
+        if "away" in p or p == "2":
+            return 2
+
+    # BTTS → [Yes, No]
+    if "btts" in ml or "both teams" in ml:
+        if "yes" in p:
+            return 0
+        if "no" in p and "yes" not in p:
+            return 1
+
+    return None
+
+
+async def _dom_probe(page) -> Dict[str, Any]:
+    """Return a summary of buttons/inputs/links currently on the page
+    so callers can tune selectors."""
+    try:
+        return await page.evaluate(
+            """() => {
+                const take = (list, n) => Array.from(list).slice(0, n);
+                const btn = take(document.querySelectorAll("button, [role='button']"), 40).map(b => ({
+                    text: (b.innerText || "").trim().slice(0, 60),
+                    aria: b.getAttribute("aria-label"),
+                    id: b.id || null,
+                    testId: b.getAttribute("data-testid"),
+                    cls: (b.className || "").slice(0, 80),
+                }));
+                const inputs = take(document.querySelectorAll("input"), 30).map(i => ({
+                    name: i.getAttribute("name"),
+                    type: i.getAttribute("type"),
+                    placeholder: i.getAttribute("placeholder"),
+                    testId: i.getAttribute("data-testid"),
+                    autocomplete: i.getAttribute("autocomplete"),
+                }));
+                return {
+                    title: document.title,
+                    url: window.location.href,
+                    buttons: btn,
+                    inputs,
+                };
+            }"""
+        )
+    except Exception as e:
+        return {"error": str(e)}
+
+
+# ----------------------- core parlay routine ---------------------------------
+def _ensure_playwright_browsers(timeout_s: int = 240, force: bool = False) -> None:
+    """Best-effort lazy install of Playwright's chromium binaries.
+
+    Pod recycles on this host periodically wipe `/pw-browsers/...`,
+    even though the FastAPI startup hook ran the install correctly.
+    Re-checking before every browser launch makes the bot self-heal
+    without requiring a server restart.
+
+    Hardened against:
+      - `playwright` CLI not being on PATH (use python -m playwright
+        as fallback, then npx playwright as last resort)
+      - install completing successfully but binary still missing (some
+        playwright versions install to PLAYWRIGHT_DOWNLOAD_HOST cache
+        instead of PLAYWRIGHT_BROWSERS_PATH when the env var isn't
+        propagated)
+      - silent failure: we re-glob AFTER the install and raise
+        RuntimeError if binaries are still missing.
+      - **stale-version mismatch** (Iter 47): when the python
+        `playwright` package is upgraded but only the OLD chromium
+        version is on disk, the wildcard glob below would falsely
+        report "present" and skip install.  Callers that hit a launch
+        error should pass `force=True` to bypass the cached check.
+    """
+    import glob
+    import shutil
+    import subprocess
+    browsers_root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/pw-browsers")
+
+    def _binaries_present():
+        full_chrome = glob.glob(f"{browsers_root}/chromium-*/chrome-linux/chrome")
+        headless = glob.glob(
+            f"{browsers_root}/chromium_headless_shell-*/chrome-linux/headless_shell"
+        )
+        if not (full_chrome and headless):
+            return False
+        # Cross-check against the version Playwright will actually
+        # request.  Read it from the package's bundled `browsers.json`
+        # so we catch version-mismatch (e.g. pip upgraded playwright
+        # to 1.59 expecting chromium 1217, but only 1208 is on disk).
+        try:
+            import json
+            from pathlib import Path
+            import playwright as _pw
+            pkg_root = Path(_pw.__file__).parent
+            for cand in (
+                pkg_root / "driver" / "package" / "browsers.json",
+                pkg_root / "_repo_version.py",  # fallback existence check only
+            ):
+                if cand.suffix == ".json" and cand.exists():
+                    data = json.loads(cand.read_text())
+                    for b in data.get("browsers", []):
+                        if b.get("name") == "chromium-headless-shell":
+                            rev = str(b.get("revision") or "")
+                            expected = (
+                                f"{browsers_root}/chromium_headless_shell-{rev}/"
+                                f"chrome-linux/headless_shell"
+                            )
+                            return os.path.exists(expected)
+                    break
+        except Exception:
+            # Best-effort — if we can't introspect, fall back to
+            # wildcard-presence (better than failing closed).
+            pass
+        return True
+
+    if not force and _binaries_present():
+        return
+
+    logger.warning(
+        f"Lazy-installing Playwright binaries into {browsers_root} — "
+        "binaries missing or pod recycle wiped them"
+    )
+
+    # Build a list of fallback install commands.  We try each in order
+    # and bail as soon as binaries appear on disk.
+    env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": browsers_root}
+    install_attempts = []
+    pw_cli = shutil.which("playwright")
+    if pw_cli:
+        install_attempts.append([pw_cli, "install", "chromium"])
+    install_attempts.append(
+        [sys.executable, "-m", "playwright", "install", "chromium"]
+    )
+    npx = shutil.which("npx")
+    if npx:
+        install_attempts.append([npx, "playwright", "install", "chromium"])
+
+    last_err = ""
+    for cmd in install_attempts:
+        try:
+            r = subprocess.run(
+                cmd, check=False, capture_output=True, timeout=timeout_s, env=env
+            )
+            if r.returncode != 0:
+                last_err = (
+                    (r.stderr or b"").decode("utf-8", errors="ignore")[:400]
+                    or f"exit={r.returncode}"
+                )
+                logger.warning(
+                    f"Playwright install via {cmd[0]} returned {r.returncode}: "
+                    f"{last_err}"
+                )
+            if _binaries_present():
+                logger.info(
+                    f"Playwright binaries restored via {' '.join(cmd[:2])}"
+                )
+                return
+        except Exception as e:
+            last_err = str(e)
+            logger.warning(f"Playwright install via {cmd[0]} crashed: {e}")
+            continue
+
+    # Final check — if we still don't have binaries, raise with a
+    # clear message instead of letting the next browser launch crash
+    # with the cryptic "Executable doesn't exist" Playwright error.
+    if not _binaries_present():
+        raise RuntimeError(
+            "Playwright chromium binaries are missing from "
+            f"{browsers_root} and lazy-install failed. "
+            f"Last error: {last_err}.  Run `playwright install chromium` "
+            "from the backend container manually."
+        )
+
+
+async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None):
+    """Launch Chromium + create the Betway browser context.
+
+    `storage_state` (Iter 230) — optional dict-shaped Playwright
+    storageState (cookies + localStorage) captured from a previous
+    authenticated session.  When supplied, Playwright will hydrate the
+    new context with those cookies on creation so the bot lands on
+    Betway already logged in — bypassing Betway's per-day fresh-login
+    rate limit.  When None (default), a fresh anonymous context is
+    created (legacy behaviour, preserved for every other caller).
+
+    `BROWSER_WS_ENDPOINT` env var (optional) — when set, connect to the
+    remote Chromium instance at that WS endpoint via Playwright's
+    `chromium.connect_over_cdp(...)` instead of launching a local
+    Chromium process.  A fresh context (with the same proxy /
+    storage_state / fingerprint settings as the local path) is then
+    created on the remote browser.  The lazy-install of Playwright
+    binaries is skipped entirely because the remote host supplies them.
+    """
+    from playwright.async_api import async_playwright
+
+    remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
+
+    # Self-heal binaries before launching — pod recycles can wipe them.
+    # First attempt is cheap (returns immediately if any chromium-* dir
+    # exists); the post-launch retry below also runs the install if we
+    # crash on the specific "Executable doesn't exist" message.
+    # Skip this entirely when running against a remote browser — the
+    # remote host owns Chromium.
+    if not remote_ws:
+        try:
+            _ensure_playwright_browsers()
+        except Exception as heal_err:
+            logger.warning(f"pre-launch heal failed: {heal_err}")
+
+    # Build the proxy config once; applies to both local launch and
+    # remote connect_over_cdp (passed as a context kwarg in the
+    # remote case because the remote browser is already running).
+    proxy_cfg: Optional[Dict[str, Any]] = None
+    if BETWAY_PROXY_SERVER:
+        proxy_user, proxy_pass = _build_proxy_credentials()
+        proxy_cfg = {"server": BETWAY_PROXY_SERVER}
+        if proxy_user:
+            proxy_cfg["username"] = proxy_user
+        if proxy_pass:
+            proxy_cfg["password"] = proxy_pass
+        sticky = bool(BETWAY_PROXY_STICKY_USERNAME_TEMPLATE and BETWAY_PROXY_USERNAME)
+        logger.info(
+            f"Betway: routing through proxy {BETWAY_PROXY_SERVER} "
+            f"(auth={'yes' if proxy_user else 'no'}, sticky={'yes' if sticky else 'no'})"
+        )
+
+    async def _do_launch():
+        pw_local = await async_playwright().start()
+        if remote_ws:
+            logger.info(
+                f"Betway: connecting to remote browser via "
+                f"CDP ({remote_ws.split('?')[0]})"
+            )
+            browser_local = await pw_local.chromium.connect_over_cdp(remote_ws)
+            return pw_local, browser_local
+        launch_kwargs = dict(
+            headless=headless,
+            slow_mo=slowmo_ms,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+            ],
+        )
+        if proxy_cfg is not None:
+            launch_kwargs["proxy"] = proxy_cfg
+        try:
+            browser_local = await pw_local.chromium.launch(
+                channel="chromium", **launch_kwargs
+            )
+        except Exception:
+            browser_local = await pw_local.chromium.launch(**launch_kwargs)
+        return pw_local, browser_local
+
+    try:
+        pw, browser = await _do_launch()
+    except Exception as e:
+        msg = str(e).lower()
+        # When Playwright's browser-fetcher version doesn't match
+        # what's on disk, the launch fails with this specific error.
+        # Force-install the EXACT version Playwright wants and retry.
+        # Only meaningful for local launches — on remote, re-raise.
+        if not remote_ws and (
+            "executable doesn't exist" in msg or "executable not found" in msg
+        ):
+            logger.warning(
+                f"chromium binary missing — forcing reinstall and retrying: {e}"
+            )
+            try:
+                # `force=True` bypasses the wildcard-present check —
+                # without it, finding an OLD chromium-1208 made the
+                # heal think 1217 was already installed.
+                _ensure_playwright_browsers(force=True)
+            except Exception as inner:
+                logger.error(f"forced reinstall failed: {inner}")
+                raise e
+            pw, browser = await _do_launch()
+        else:
+            raise
+
+    ctx_kwargs = dict(
+        # Iter 224 — revert to desktop UA.  Mobile UA exposed a richer
+        # calendar (~410 cards including non-WC leagues) but BROKE the
+        # World Cup league-hub navigation that desktop UA handles
+        # cleanly (verified Iter 220: Tunisia vs Japan placement worked
+        # on desktop UA).  When we need the non-WC calendar we can
+        # spin up a second context with mobile UA later — but the
+        # primary path (WC parlays + Bet Coach login + slip placement)
+        # all need desktop UA.
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1920, "height": 1080},
+        screen={"width": 1920, "height": 1080},
+        device_scale_factor=1,
+        locale="en-CA",
+        timezone_id="America/Toronto",
+        geolocation={"latitude": 43.6532, "longitude": -79.3832},
+        permissions=["geolocation"],
+        color_scheme="light",
+        reduced_motion="no-preference",
+        extra_http_headers={
+            "accept-language": "en-CA,en;q=0.9,en-US;q=0.8",
+            "sec-ch-ua": '"Chromium";v="138", "Not(A:Brand";v="24", "Google Chrome";v="138"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+        },
+    )
+    # Iter 230 — hydrate from a previously-captured storage_state when
+    # available so the bot re-uses Betway's auth cookies and skips the
+    # rate-limited fresh-login round-trip.
+    if storage_state is not None:
+        ctx_kwargs["storage_state"] = storage_state
+    # When running against a remote CDP browser (BROWSER_WS_ENDPOINT),
+    # the proxy must be applied at the context level — launch-time
+    # proxy args don't reach an already-running browser.  For local
+    # launches this is unnecessary (proxy was set in launch_kwargs
+    # above) and we skip it to preserve the existing behaviour.
+    if remote_ws and proxy_cfg is not None:
+        ctx_kwargs["proxy"] = proxy_cfg
+    ctx = await browser.new_context(**ctx_kwargs)
+    # Iter 209g — comprehensive bot-fingerprint shim.  Betway's risk
+    # engine fingerprints navigator.webdriver, plugins, languages,
+    # chrome.runtime, WebGL params, permissions API, screen metrics,
+    # and dozens of other vectors.  The old single-property patch
+    # ('navigator.webdriver = undefined') passes the easy check but
+    # gets caught by the next 10 — observed symptom: post-submit
+    # "An unexpected error occurred" red banner, no auth cookie.
+    await ctx.add_init_script(
+        """
+        (() => {
+          // 1. webdriver flag
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+          // 2. plugins / mimeTypes non-empty
+          const fakePlugin = (name, filename, desc) => {
+            const p = { name, filename, description: desc, length: 1 };
+            Object.defineProperty(p, '0', { value: { type: 'application/pdf', suffixes: 'pdf', description: '' } });
+            return p;
+          };
+          const plugins = [
+            fakePlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+            fakePlugin('Chrome PDF Viewer', 'internal-pdf-viewer', ''),
+            fakePlugin('Chromium PDF Viewer', 'internal-pdf-viewer', ''),
+            fakePlugin('Microsoft Edge PDF Viewer', 'internal-pdf-viewer', ''),
+            fakePlugin('WebKit built-in PDF', 'internal-pdf-viewer', ''),
+          ];
+          Object.defineProperty(navigator, 'plugins', { get: () => plugins });
+          Object.defineProperty(navigator, 'mimeTypes', {
+            get: () => [{ type: 'application/pdf', suffixes: 'pdf', description: '' }]
+          });
+          // 3. languages
+          Object.defineProperty(navigator, 'languages', { get: () => ['en-CA', 'en', 'en-US'] });
+          // 4. hardware
+          Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+          Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+          Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+          // 5. chrome.runtime (anti-bot expects this object on real Chrome)
+          window.chrome = window.chrome || {};
+          window.chrome.runtime = window.chrome.runtime || {
+            connect: () => {},
+            sendMessage: () => {},
+            onConnect: { addListener: () => {}, removeListener: () => {} },
+            onMessage: { addListener: () => {}, removeListener: () => {} },
+            id: undefined,
+          };
+          window.chrome.csi = window.chrome.csi || (() => ({}));
+          window.chrome.loadTimes = window.chrome.loadTimes || (() => ({}));
+          // 6. permissions API — answer "prompt" for notifications (real Chrome behavior)
+          const origQuery = navigator.permissions && navigator.permissions.query;
+          if (origQuery) {
+            navigator.permissions.query = (params) =>
+              params && params.name === 'notifications'
+                ? Promise.resolve({ state: Notification.permission || 'prompt' })
+                : origQuery.call(navigator.permissions, params);
+          }
+          // 7. WebGL vendor/renderer — give a real-looking GPU
+          const origGetParameter = WebGLRenderingContext.prototype.getParameter;
+          WebGLRenderingContext.prototype.getParameter = function (p) {
+            if (p === 37445) return 'Intel Inc.';                    // UNMASKED_VENDOR_WEBGL
+            if (p === 37446) return 'Intel Iris OpenGL Engine';      // UNMASKED_RENDERER_WEBGL
+            return origGetParameter.call(this, p);
+          };
+          const origGetParameter2 = WebGL2RenderingContext.prototype.getParameter;
+          WebGL2RenderingContext.prototype.getParameter = function (p) {
+            if (p === 37445) return 'Intel Inc.';
+            if (p === 37446) return 'Intel Iris OpenGL Engine';
+            return origGetParameter2.call(this, p);
+          };
+          // 8. iframe contentWindow
+          try {
+            Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+              get: function () { return window; }
+            });
+          } catch (e) {}
+          // 9. Notification permission default
+          if (window.Notification) {
+            Object.defineProperty(Notification, 'permission', { get: () => 'default' });
+          }
+          // 10. Battery API (real Chrome ships it, headless doesn't)
+          navigator.getBattery = () =>
+            Promise.resolve({ charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1 });
+          // 11. CDC props leak (Chrome DevTools driver)
+          delete window.cdc_adoQpoasnfa76pfcZLmcfl_Array;
+          delete window.cdc_adoQpoasnfa76pfcZLmcfl_Promise;
+          delete window.cdc_adoQpoasnfa76pfcZLmcfl_Symbol;
+        })();
+        """
+    )
+    # ── Permanent overlay killer ─────────────────────────────────────
+    # Inject a MutationObserver on *every* page/frame that watches for
+    # OneTrust cookie-consent / dark-filter elements and removes them the
+    # instant Betway re-injects them (post-login, post-navigation, on
+    # tab-focus, etc).  Without this, the overlay silently intercepts
+    # clicks every time the SPA re-renders.
+    await ctx.add_init_script(
+        """
+        (() => {
+            const KILL_SELECTORS = [
+                '.onetrust-pc-dark-filter',
+                '#onetrust-consent-sdk',
+                '#onetrust-banner-sdk',
+                '#onetrust-pc-sdk',
+                '.ot-fade-in',
+                '.ot-sdk-container',
+                '.modal-backdrop',
+                '.cookie-overlay',
+            ];
+            const ATTR_MATCHERS = [/onetrust/i];
+            const nuke = (root) => {
+                try {
+                    for (const sel of KILL_SELECTORS) {
+                        root.querySelectorAll(sel).forEach(e => {
+                            try { e.remove(); } catch (_) {}
+                        });
+                    }
+                    // Catch any [class*="onetrust"] / [id*="onetrust"] not in
+                    // the static list (defensive — Betway adds suffixes).
+                    root.querySelectorAll('[class],[id]').forEach(e => {
+                        const c = (e.className && e.className.toString()) || '';
+                        const i = e.id || '';
+                        if (ATTR_MATCHERS.some(rx => rx.test(c) || rx.test(i))) {
+                            try { e.remove(); } catch (_) {}
+                        }
+                    });
+                    if (document.body) {
+                        document.body.style.overflow = '';
+                        document.body.classList.remove('ot-overflow-hidden');
+                    }
+                    if (document.documentElement) {
+                        document.documentElement.style.overflow = '';
+                    }
+                } catch (_) {}
+            };
+            const start = () => {
+                if (!document.body) return;
+                nuke(document);
+                const mo = new MutationObserver(() => nuke(document));
+                mo.observe(document.documentElement, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['class', 'id'],
+                });
+            };
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', start, { once: true });
+            } else {
+                start();
+            }
+        })();
+        """
+    )
+    page = await ctx.new_page()
+    return pw, browser, page
+
+
+# ---------------------------------------------------------------------------
+# Iter 228 — Dedicated Bet Coach launcher.
+#
+# Bet Coach (`betway_my_bets_scraper.py`) scrapes the user's *own* My Bets
+# rail to surface settled / active slips back in the NDAKUBET UI.  It must
+# remain pinned to the original DESKTOP Chrome 138 profile because:
+#
+#   1. /my-bets/active renders its slip table differently on mobile UAs
+#      and our scraper selectors are tuned to the desktop DOM.
+#   2. Bet Coach is read-only — there is no business reason to ever
+#      switch UAs for it.
+#
+# Future maintainers: when adding mobile-UA support for placement (to
+# unlock the deeper non-WC league catalogue), DO NOT change
+# `_launch_classic_desktop`.  Fork a separate `_launch_mobile_placement`
+# helper and leave this one alone.
+async def _launch_classic_desktop(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None):
+    """Frozen pre-Iter 222 desktop Chrome 138 context.  Used by Bet Coach.
+
+    Iter 230: also accepts an optional `storage_state` so Bet Coach can
+    reuse authenticated cookies the same way the placement bot does.
+    """
+    return await _launch(headless, slowmo_ms, storage_state=storage_state)
+
+
+async def _dismiss_promo_dialogs(page) -> None:
+    """Click through any promo / "Continue" / cookie-consent / age-gate
+    dialog that pops up after navigation.  Betway shows these on event
+    pages and they intercept every outcome click.
+
+    Tries clicking buttons with text Continue / Accept / Got it / OK /
+    No Thanks / Maybe Later / Close, plus removes dialog-backdrop divs
+    that linger.
+    """
+    button_texts = (
+        "Continue", "Accept", "Got it", "Got It", "OK", "Ok",
+        "No Thanks", "No, thanks", "Maybe Later", "Close", "I Agree",
+        "Decline", "Not Now",
+    )
+    for txt in button_texts:
+        try:
+            loc = page.locator(
+                f"[data-testid='dialog-backdrop'] >> visible=true ~ * "
+                f"button:has-text('{txt}'), "
+                f"[role='dialog'] button:has-text('{txt}'), "
+                f"[role='dialog'] [role='button']:has-text('{txt}')"
+            ).first
+            if await loc.count() > 0 and await loc.is_visible():
+                try:
+                    await loc.click(timeout=1200)
+                    await asyncio.sleep(0.3)
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    # Force-prune ONLY clear backdrop overlays — never role=dialog itself
+    # because the Betway bet slip is rendered as one and removing it
+    # breaks every downstream step.
+    try:
+        await page.evaluate(
+            """() => {
+                const sel = [
+                    "[data-testid='dialog-backdrop']",
+                ];
+                for (const s of sel) {
+                    document.querySelectorAll(s).forEach(e => {
+                        try { e.remove(); } catch (_) {}
+                    });
+                }
+            }"""
+        )
+    except Exception:
+        pass
+
+
+async def _click_place_bet(page) -> bool:
+    """Robust Place Bet click — Betway Canada's button is sometimes
+    occluded by phantom layers, has hidden ancestors with pointer-events,
+    or only responds to a real DOM-event dispatch.  We try (in order):
+
+      1. Direct Playwright click on the canonical testId
+      2. Force-click on the testId
+      3. Native HTMLButtonElement.click() via page.evaluate — bypasses
+         every overlay and pointer-events trap
+      4. Dispatch a synthesized mousedown/mouseup/click trio
+      5. Text-based fallback ("Place Bet" / "Place Bets")
+
+    Returns True if any method appeared to fire the click. Each step
+    waits ~0.4s then checks if the bet slip cleared (indicates bet was
+    placed) — exits early once we see that change.
+    """
+    canonical = "button[data-testid='place-bets-button']"
+    text_variants = (
+        "button:has-text('Place Bet'):not([disabled])",
+        "button:has-text('Place Bets'):not([disabled])",
+        "button:has-text('Place Accumulator'):not([disabled])",
+        "button:has-text('Confirm Bet'):not([disabled])",
+    )
+
+    async def _slip_cleared() -> bool:
+        try:
+            cnt = await page.locator(canonical).count()
+            if cnt == 0:
+                return True
+            # Or button became disabled after click (Betway's "Placing…" state)
+            disabled = await page.locator(f"{canonical}[disabled]").count()
+            return disabled > 0
+        except Exception:
+            return False
+
+    # Step 1: regular click
+    try:
+        loc = page.locator(canonical).first
+        if await loc.count() > 0:
+            await loc.scroll_into_view_if_needed(timeout=1500)
+            try:
+                await loc.click(timeout=3000)
+                await asyncio.sleep(0.6)
+                if await _slip_cleared():
+                    return True
+            except Exception as e:
+                logger.warning(f"place_bet step1 click failed: {e}")
+    except Exception:
+        pass
+
+    # Step 2: force-click
+    try:
+        await page.locator(canonical).first.click(timeout=3000, force=True)
+        await asyncio.sleep(0.6)
+        if await _slip_cleared():
+            return True
+    except Exception as e:
+        logger.warning(f"place_bet step2 force-click failed: {e}")
+
+    # Step 3: native HTMLButtonElement.click() via JS
+    js_fired = False
+    try:
+        js_fired = await page.evaluate(
+            """() => {
+                const btn = document.querySelector(
+                    "button[data-testid='place-bets-button']"
+                );
+                if (!btn) return false;
+                if (btn.disabled) return false;
+                btn.click();
+                return true;
+            }"""
+        )
+        if js_fired:
+            await asyncio.sleep(0.8)
+            if await _slip_cleared():
+                return True
+    except Exception as e:
+        logger.warning(f"place_bet step3 JS click failed: {e}")
+
+    # Step 4: synthesized event dispatch (bypasses pointer-events:none)
+    try:
+        fired = await page.evaluate(
+            """() => {
+                const btn = document.querySelector(
+                    "button[data-testid='place-bets-button']"
+                );
+                if (!btn || btn.disabled) return false;
+                const opts = { bubbles: true, cancelable: true, view: window };
+                btn.dispatchEvent(new MouseEvent('mousedown', opts));
+                btn.dispatchEvent(new MouseEvent('mouseup', opts));
+                btn.dispatchEvent(new MouseEvent('click', opts));
+                return true;
+            }"""
+        )
+        if fired:
+            js_fired = True
+            await asyncio.sleep(0.8)
+            if await _slip_cleared():
+                return True
+    except Exception as e:
+        logger.warning(f"place_bet step4 dispatch failed: {e}")
+
+    # Step 5: text variants
+    for sel in text_variants:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0:
+                await loc.click(timeout=2000, force=True)
+                await asyncio.sleep(0.6)
+                if await _slip_cleared():
+                    return True
+        except Exception:
+            continue
+
+    # If a JS click fired but the slip hasn't cleared yet, return True
+    # anyway so the caller's 20s confirmation poll has a chance to detect
+    # the success banner — Betway's CA UI can take 5-10s to update the
+    # slip even when the bet was accepted.
+    return js_fired
+
+
+async def _dismiss_keypad(page) -> None:
+    """Close Betway's on-screen number-pad keypad that appears when the
+    Quickbet wager-textbox gets focused.
+
+    The keypad renders OVER the Place Bet button, so any click attempts
+    are silently swallowed by the keypad's overlay.  We try (in order):
+      1. Click any visible "Done" button inside the slip
+      2. Press Escape
+      3. Click outside the keypad (top-of-page coordinate)
+    Idempotent — safe to call even when no keypad is showing.
+    """
+    # 1) Click Done — Betway's keypad uses a button labeled exactly "Done"
+    done_selectors = [
+        "button:has-text('Done')",
+        "[role='button']:has-text('Done')",
+        "button[aria-label='Done']",
+        "[data-testid='keypad-done']",
+        "[data-testid*='done' i]",
+    ]
+    for sel in done_selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() > 0 and await loc.is_visible():
+                try:
+                    await loc.click(timeout=1500)
+                    await asyncio.sleep(0.25)
+                    return
+                except Exception:
+                    pass
+        except Exception:
+            continue
+    # 2) Escape key — closes most modal keypads
+    try:
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.2)
+    except Exception:
+        pass
+    # 3) Click outside (very top-left of page, above any modal)
+    try:
+        await page.mouse.click(10, 10)
+        await asyncio.sleep(0.2)
+    except Exception:
+        pass
+
+
+async def _scrub_overlays(page) -> None:
+    """Forcefully remove cookie/preference overlays that intercept clicks.
+
+    Betway's OneTrust 'Preference Center' (`.onetrust-pc-dark-filter`) often
+    persists after the Accept click and silently blocks every downstream
+    click via a transparent dark filter div.  We DOM-prune it.
+    Also removes generic modal/backdrop overlays that other regions inject,
+    including the Nov 2026 Quick Bet backdrop-blur modal that covers the
+    page while the bet slip is open (blocking Playwright clicks on the
+    wager-field + Place Bet button).
+    Idempotent — safe to call before every interaction stage.
+    """
+    try:
+        await page.evaluate(
+            """() => {
+                const sel = [
+                    '.onetrust-pc-dark-filter',
+                    '#onetrust-consent-sdk',
+                    '#onetrust-banner-sdk',
+                    '#onetrust-pc-sdk',
+                    '.ot-fade-in',
+                    '.ot-sdk-container',
+                    '[class*="onetrust" i]',
+                    '[id*="onetrust" i]',
+                    '.modal-backdrop',
+                    '.cookie-overlay',
+                    // Nov 2026 Quick Bet backdrop that intercepts clicks
+                    // on wager-field and Place Bet.  Betway styles it as
+                    // a fixed inset-0 div with backdrop-blur-xs and a
+                    // z-[var(--zindex-backdrop-betslip)] overlay.  Both
+                    // the backdrop and any parent dialog wrapper must go.
+                    '[class*="backdrop-blur"]',
+                    '[class*="BetslipBackdrop"]',
+                    '[class*="QuickBetBackdrop"]',
+                ];
+                for (const s of sel) {
+                    document.querySelectorAll(s).forEach(e => {
+                        try { e.remove(); } catch (_) {}
+                    });
+                }
+                // Reset locked scroll
+                document.body.style.overflow = '';
+                document.documentElement.style.overflow = '';
+                document.body.classList.remove('ot-overflow-hidden');
+            }"""
+        )
+    except Exception:
+        pass
+
+
+async def _tear_down(pw, browser):
+    try:
+        if browser is not None:
+            await browser.close()
+    except Exception:
+        pass
+    try:
+        if pw is not None:
+            await pw.stop()
+    except Exception:
+        pass
+
+
+async def _run(
+    username: str,
+    password: str,
+    stake: float,
+    selections: List[Dict[str, Any]],
+    headless: bool = DEFAULT_HEADLESS,
+    slowmo_ms: int = DEFAULT_SLOWMO_MS,
+    betway_url: Optional[str] = None,
+    action: str = "place",
+    min_odds: Optional[float] = None,
+    max_odds: Optional[float] = None,
+    probe_only: bool = False,
+    expected_event_url: Optional[str] = None,
+    require_all_legs: bool = False,
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "success": False,
+        "stage": "init",
+        "message": "",
+        "bet_id": None,
+        "booking_code": None,
+        "screenshot_b64": "",
+        "dom_probe": None,
+        "skipped_selections": [],
+        "slip_odds": None,
+        "probe": None,
+    }
+
+    target_url = (betway_url or BETWAY_URL).rstrip("/")
+    # Iter 90c — Normalise: all league/calendar paths now live under
+    # /sports/... (e.g. /sports/grp/soccer/...). If a user previously
+    # saved `betway_url=https://betway.com/g/en-ca/sports` we would
+    # produce double-/sports/ URLs → 404. Strip the trailing /sports
+    # here so `target_url` is always the TLD base.
+    if target_url.endswith("/sports"):
+        target_url = target_url[: -len("/sports")]
+    pw = browser = page = None
+    try:
+        # Iter 230 — load any previously-captured authenticated state for
+        # this username so we re-use Betway's session cookies instead of
+        # exhausting the ~5/day fresh-login rate-limit.  Stale (>12h)
+        # state is automatically ignored; load_state returns None when
+        # nothing is saved yet so the legacy fresh-login path runs.
+        loaded_state = None
+        if action != "booking_code":
+            try:
+                if betway_session.is_state_fresh(username):
+                    loaded_state = betway_session.load_state(username)
+                    if loaded_state:
+                        logger.info(
+                            f"Betway: reusing saved storage_state "
+                            f"({len(loaded_state.get('cookies', []))} cookies)"
+                        )
+            except Exception as load_err:
+                logger.warning(f"Betway: storage_state load failed — {load_err}")
+                loaded_state = None
+
+        pw, browser, page = await _launch(headless, slowmo_ms, storage_state=loaded_state)
+
+        # 1) Navigate
+        result["stage"] = "navigate"
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        await asyncio.sleep(0.8)
+        # Accept cookies (one quick pass — we nuke the overlay with JS below
+        # so retries are unnecessary on every region)
+        for _ in range(2):
+            clicked = await _safe_click(page, SELECTORS["cookie_accept"], timeout=1200)
+            if clicked:
+                await asyncio.sleep(0.4)
+                break
+            await asyncio.sleep(0.3)
+
+        # Kill residual OneTrust dark-filter overlay that sometimes stays
+        # behind after Accept and intercepts pointer events, blocking
+        # every subsequent click (verified on betway.com/g/en-ca via CA
+        # proxy).
+        await _scrub_overlays(page)
+
+        # Iter 230 — if a fresh storage_state was loaded, probe whether
+        # Betway already considers us logged in.  When True we skip the
+        # entire login block below, sidestepping rate-limits + OneTrust
+        # overlays + the slip-rail hydration trap that plague fresh
+        # logins after 5/day.  When False (cookies expired server-side
+        # or rejected mid-flow) we clear the stale state and fall back
+        # to a normal fresh login below.
+        session_reused = False
+        if loaded_state is not None and action != "booking_code":
+            # Wait up to ~5s for user-authenticated widgets (deposit CTA /
+            # balance / avatar) to hydrate — Betway's SPA renders them
+            # only after a few hundred ms post-goto.  Probing immediately
+            # yields a false negative that trips a wasteful fresh login.
+            for probe_attempt in range(5):
+                try:
+                    session_reused = await betway_session.is_logged_in(page)
+                except Exception as probe_err:
+                    logger.warning(f"Betway: logged-in probe failed — {probe_err}")
+                    session_reused = False
+                if session_reused:
+                    break
+                await asyncio.sleep(1.0)
+            if session_reused:
+                logger.info("Betway: session reused — skipping fresh login")
+            else:
+                logger.info("Betway: saved session stale — clearing and falling back to fresh login")
+                betway_session.clear_state(username)
+
+        # 2) Open login (optional — on some regional Betway sites the login
+        # form is already on the homepage, so we only click if the username
+        # input is NOT yet visible)
+        #
+        # ── SKIP LOGIN FOR booking_code ─────────────────────────────────
+        # Betway allows GUEST users to build a bet slip and generate a
+        # shareable booking code. For action='booking_code' we skip the
+        # login entirely — this lets the bot run from any IP (including
+        # sandboxes / US infra) even when the target is a regionally
+        # geo-fenced product like betway.ca. The user then scans the
+        # resulting code on their own already-authenticated device.
+        if action == "booking_code":
+            logger.info("Betway: skipping login step (action=booking_code — guest flow)")
+            # Single cookie-dismiss pass (overlay is already scrubbed above)
+            await _safe_click(page, SELECTORS["cookie_accept"], timeout=800)
+        elif session_reused:
+            # Iter 230 — already authenticated via reused storage_state.
+            # Skip the entire login flow and head straight to selections.
+            logger.info("Betway: login flow skipped (session_reused=true)")
+        else:
+            result["stage"] = "open_login"
+            needs_open = not await _find_first(
+                page, SELECTORS["username_input"], timeout=1500
+            )
+            if needs_open:
+                opened = await _safe_click(page, SELECTORS["login_btn"], timeout=8000)
+                if not opened:
+                    # Cookie overlay may still be blocking — try force-click
+                    attached = await _find_first_attached(
+                        page, SELECTORS["login_btn"], timeout=3000
+                    )
+                    if attached:
+                        try:
+                            await page.locator(attached).first.click(
+                                timeout=4000, force=True
+                            )
+                            opened = True
+                        except Exception:
+                            pass
+                if not opened:
+                    result["message"] = (
+                        f"Could not locate the Betway Login button at {target_url}. "
+                        "The site may have redirected to a regional product your account "
+                        "is not on (e.g. us.betway.com). Open /account and save a "
+                        "'Betway URL' that matches your account's region "
+                        "(e.g. https://www.betway.ca for Ontario, "
+                        "https://sports.betway.com/en for UK, "
+                        "https://www.betway.co.za for ZA)."
+                    )
+                    result["screenshot_b64"] = await _screenshot_b64(page)
+                    result["dom_probe"] = await _dom_probe(page)
+                    result["dom_probe"] = {**(result["dom_probe"] or {}), "used_url": target_url}
+                    return result
+                await asyncio.sleep(0.7)
+
+            # Captcha?
+            if await _find_first(page, SELECTORS["captcha_iframe"], timeout=1200):
+                result["stage"] = "captcha"
+                result["message"] = (
+                    "Betway served a CAPTCHA / Cloudflare challenge. Automated login cannot "
+                    "proceed — log in manually once from this IP, then retry."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                return result
+
+            # 3) Fill credentials
+            result["stage"] = "login"
+            ok_user = await _safe_fill(page, SELECTORS["username_input"], username, timeout=8000)
+            ok_pass = await _safe_fill(page, SELECTORS["password_input"], password, timeout=8000)
+            if not (ok_user and ok_pass):
+                result["message"] = "Could not find username/password inputs on Betway login form."
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                return result
+
+            # Primary submit strategy: press Enter on the password field — most
+            # reliable across Betway regional variants. Fallback: click submit.
+            submitted = False
+            try:
+                pw_sel = await _find_first(page, SELECTORS["password_input"], timeout=2000)
+                if pw_sel:
+                    await page.locator(pw_sel).first.press("Enter", timeout=3000)
+                    submitted = True
+            except Exception:
+                pass
+            if not submitted:
+                submitted = await _safe_click(page, SELECTORS["submit_login"], timeout=5000)
+            if not submitted:
+                attached = await _find_first_attached(page, SELECTORS["submit_login"], timeout=3000)
+                if attached:
+                    try:
+                        await page.locator(attached).first.click(timeout=4000, force=True)
+                        submitted = True
+                    except Exception:
+                        pass
+            if not submitted:
+                result["message"] = "Could not submit the Betway login form (no submit button or Enter handler)."
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                return result
+
+            # Smart wait for post-login state change — break out the
+            # moment Betway either logs us in or errors (instead of a
+            # blind 4-second pause on every run).
+            pre_url = page.url
+            login_succeeded = False
+            for _ in range(20):  # up to 10s
+                await asyncio.sleep(0.5)
+                try:
+                    if page.url != pre_url:
+                        login_succeeded = True
+                        break
+                    # Strict logged-in detection — must satisfy ALL of:
+                    #  • login-button removed from header
+                    #  • a balance/logout/my-account widget rendered
+                    state = await page.evaluate(
+                        """() => ({
+                            login_visible:  !!document.querySelector("[data-testid='login-button']"),
+                            signup_visible: !!document.querySelector("[data-testid='sign-up-button']"),
+                            balance:        !!document.querySelector("[data-testid*='balance' i], [data-testid*='deposit' i]"),
+                            logout:         !!document.querySelector("[data-testid*='logout' i], [aria-label*='log out' i], [aria-label*='logout' i]"),
+                            my_account:     !!document.querySelector("[data-testid='my-account-button'], [data-testid='account-menu'], [aria-label*='my account' i]"),
+                            error_banner:   !!Array.from(document.querySelectorAll("[role='alert'], [class*='error' i], [class*='banner' i]")).find(el => /unexpected error|invalid|incorrect|wrong|locked/i.test(el.innerText || '')),
+                        })"""
+                    )
+                    # Definitive success: login & signup gone AND a real auth widget present
+                    if (not state["login_visible"]) and (not state["signup_visible"]) and \
+                       (state["balance"] or state["logout"] or state["my_account"]):
+                        login_succeeded = True
+                        break
+                    # Definitive failure: error banner shown
+                    if state["error_banner"]:
+                        break
+                except Exception:
+                    pass
+
+            if await _find_first(page, SELECTORS["mfa_prompt"], timeout=2000):
+                result["stage"] = "mfa"
+                result["message"] = (
+                    "Betway is requesting a two-factor code. Automation cannot continue — "
+                    "disable 2FA or use a manual login."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                return result
+
+            # --- Verify login actually succeeded ---------------------------
+            # Many Betway regions return a generic "An unexpected error
+            # occurred" banner + keep the login modal open when the account
+            # is geo-fenced, throttled or rejected. Our previous logic only
+            # looked at page.url, which falsely reported success because the
+            # URL doesn't change when the modal stays open.
+            try:
+                login_state = await page.evaluate(
+                    """() => {
+                        const signup = !!document.querySelector("[data-testid='sign-up-button']");
+                        const login  = !!document.querySelector("[data-testid='login-button']");
+                        // Look for visible error text inside a banner / alert
+                        const keywords = [
+                            'unexpected error', 'invalid', 'incorrect', 'wrong',
+                            "doesn't match", 'not registered', 'locked',
+                            'suspended', 'verify', 'unable to log',
+                        ];
+                        let banner = null;
+                        for (const el of document.querySelectorAll(
+                            "[role='alert'], [class*='error' i], [class*='banner' i], [class*='notice' i]"
+                        )) {
+                            const t = (el.innerText || '').trim().toLowerCase();
+                            if (!t || t.length > 300) continue;
+                            if (keywords.some(k => t.includes(k))) {
+                                banner = el.innerText.trim().slice(0, 200);
+                                break;
+                            }
+                        }
+                        return { signup, login, banner };
+                    }"""
+                )
+            except Exception:
+                login_state = {"signup": False, "login": False, "banner": None}
+
+            if login_state.get("banner"):
+                result["stage"] = "login_rejected"
+                result["message"] = (
+                    f"Betway returned: '{login_state['banner']}'. "
+                    "This commonly indicates (a) wrong username/password, "
+                    "(b) the account's region doesn't match this IP "
+                    "(Betway geo-fences — a Canadian account cannot be logged "
+                    "in from a non-Canadian IP), or (c) the account is locked. "
+                    "Tip: use action='booking_code' instead — the bot will "
+                    "build the bet slip as a guest and return a shareable "
+                    "code you can enter on Betway yourself."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                # Iter 230 — bad cookies / banned IP / wrong creds: drop
+                # any cached state so the next call retries from scratch.
+                betway_session.clear_state(username)
+                return result
+
+            # Fallback: if both Sign Up and Log In buttons are still in the
+            # header AND no authenticated widget is visible, login didn't
+            # take effect even though Betway didn't explicitly error.
+            if login_state.get("signup") and login_state.get("login"):
+                result["stage"] = "invalid_credentials"
+                result["message"] = (
+                    "Betway still shows Sign Up / Log In in the header after "
+                    "submit — login did not succeed. Re-check the saved "
+                    "username/password on /account. If the creds are correct, "
+                    "Betway may be silently blocking this IP (common for "
+                    "regional products like Betway.ca when accessed from "
+                    "outside Canada). Tip: switch to action='booking_code' — "
+                    "the bot builds the slip as a guest and returns a "
+                    "shareable code you enter on Betway from your own device."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                # Iter 230 — silent rejection: clear any cached state.
+                betway_session.clear_state(username)
+                return result
+
+            # Legacy URL-based fallback check (kept for providers that DO
+            # redirect to /login on failure, e.g. betway.co.za).
+            if "login" in page.url.lower() and "signup" not in page.url.lower():
+                body_lc = (await page.content())[:3000].lower()
+                if any(w in body_lc for w in ["incorrect", "invalid", "wrong password", "try again"]):
+                    result["stage"] = "invalid_credentials"
+                    result["message"] = "Betway rejected the username or password."
+                    result["screenshot_b64"] = await _screenshot_b64(page)
+                    result["dom_probe"] = await _dom_probe(page)
+                    return result
+
+            # Iter 230 — login succeeded.  Persist the now-authenticated
+            # cookies + localStorage so the next parlay call can re-use
+            # the session and skip Betway's rate-limited fresh-login
+            # round-trip.  Failure to save is non-fatal (log warning,
+            # continue with placement).
+            try:
+                await betway_session.save_state(page.context, username)
+            except Exception as save_err:
+                logger.warning(f"Betway: storage_state save failed — {save_err}")
+
+        # 4) Add selections — if a parlay has multiple legs, we now SKIP
+        # individual unavailable matches rather than failing the entire
+        # parlay.  Removed/skipped selections are surfaced via
+        # result['skipped_selections'] so the caller can show "we removed
+        # the games Betway doesn't list — placed your remaining N picks".
+        result["stage"] = "add_selections"
+        added = 0
+        skipped: List[Dict[str, Any]] = []
+        placed_selections: List[Dict[str, Any]] = []  # Iter 244 — per-leg report
+        last_skip_reason: Optional[str] = None
+        failed_sel: Optional[str] = None
+        # Ticket #288530 - Betway's slip lives on the account, not the browser: leftover
+        # picks from an earlier run/session merge into the new bet (seen live: a stale
+        # Arsenal pick turned the next pick into a '2 Pick Same Game Parlay').
+        try:
+            _stale = await _clear_betslip(page)
+            if _stale:
+                logger.warning(f"[slip-state] cleared {_stale} stale pick(s) before building the slip")
+        except Exception as _cl_err:
+            logger.warning(f"[slip-state] pre-clear failed: {_cl_err}")
+        for i, sel_item in enumerate(selections):
+            team_a = sel_item.get("home_team") or sel_item.get("team") or ""
+            team_b = sel_item.get("away_team") or ""
+            market = sel_item.get("market_label") or sel_item.get("market") or ""
+            pick = sel_item.get("pick") or sel_item.get("selection") or ""
+            league_name = sel_item.get("league") or sel_item.get("league_name") or ""
+            country = sel_item.get("country") or sel_item.get("league_country") or ""
+
+            # Ticket #288530 - clicked_* values are only written by some click branches
+            # (e.g. Double Chance).  Reset them per leg so a leg never inherits the previous
+            # leg's odds/outcome; the pre-bet odds check skips a leg with no recorded odds
+            # instead of comparing the slip against a stale price.
+            for _k in (
+                "clicked_outcome_name", "clicked_outcome_position",
+                "clicked_outcome_label", "clicked_button_text",
+                "clicked_button_odds",
+            ):
+                result[_k] = None
+
+            query = team_a or team_b or pick
+            if not query:
+                skipped.append({
+                    "home_team": team_a, "away_team": team_b,
+                    "market_label": market, "pick": pick,
+                    "reason": "missing team info",
+                })
+                last_skip_reason = "missing team info"
+                continue
+
+            # Ticket #288530 - the forced back-arrow hop (Iter 246) is removed: live
+            # probes show Betway's slip is server-side and survives page.goto() and
+            # the header back arrow.  Navigate normally; slip contents are verified
+            # after every leg instead (see _wait_slip_settle).
+            skip_normal_nav = False
+            try:
+                # ── Iter 246: back-arrow nav already landed us on event
+                # B's page SPA-style — skip the entire cache / league-
+                # hub / event-finder stack and go straight to market
+                # expansion + outcome click.
+                cached_href = None
+                cached_event_loaded = False
+                league_first_hit = False
+                menu_nav_used = False
+                on_event_page = False
+                clicked_event = False
+                if skip_normal_nav:
+                    cached_event_loaded = True
+                    on_event_page = True
+                    clicked_event = True
+                    event_url = page.url or ""
+                else:
+                    try:
+                        from betway_availability import get_match_href
+                        cached_href = get_match_href(team_a, team_b, league_name)
+                    except Exception:
+                        cached_href = None
+                # Iter 238 — caller-supplied `expected_event_url` beats
+                # the alias cache so the harness can direct-nav straight
+                # to the probed event.
+                if expected_event_url:
+                    cached_href = expected_event_url
+
+                if cached_href:
+                    event_url = cached_href
+                    if event_url.startswith("/"):
+                        from urllib.parse import urlparse
+                        root = urlparse(target_url)
+                        event_url = f"{root.scheme}://{root.netloc}{cached_href}"
+                    try:
+                        logger.info(
+                            f"Betway: cache hit — direct nav to event {event_url}"
+                        )
+                        await page.goto(
+                            event_url,
+                            wait_until="domcontentloaded",
+                            timeout=25000,
+                        )
+                        await asyncio.sleep(1.4)
+                        await _scrub_overlays(page)
+                        # Skip the search/league-hub flow entirely
+                        league_first_hit = False
+                        search_box = None
+                        searched = True
+                        # Mark that we've already landed on an event page
+                        # so the verification + market-expand steps run.
+                        cached_event_loaded = True
+                    except Exception as e:
+                        logger.warning(f"cache-href nav failed: {e}")
+                        cached_event_loaded = False
+                else:
+                    cached_event_loaded = False
+
+                # ── STEP 0b: Try the league-specific hub when we know the
+                # league but didn't have a cached href.
+                league_path = _league_url_path(league_name, country) if not cached_event_loaded else None
+                league_first_hit = False
+                if league_path:
+                    league_full_url = f"{target_url.rstrip('/')}{league_path}"
+                    try:
+                        logger.info(
+                            f"Betway: trying league hub directly: {league_full_url}"
+                        )
+                        resp = await page.goto(
+                            league_full_url,
+                            wait_until="domcontentloaded",
+                            timeout=25000,
+                        )
+                        await asyncio.sleep(1.8)
+                        await _scrub_overlays(page)
+                        # Iter 90b — Betway Canada returns 404 for leagues
+                        # it doesn't carry (e.g. /brazil/copa-do-brasil).
+                        # If the response is 404 or the body shows the
+                        # "Not Found" marker, DO NOT mark the hub as
+                        # usable — fall through to the search / calendar
+                        # fallback below.
+                        status = resp.status if resp else 0
+                        body_404 = False
+                        try:
+                            txt = await page.evaluate(
+                                "document.body ? document.body.innerText.slice(0,300) : ''"
+                            )
+                            body_404 = ("Not Found" in txt and "Could not find" in txt)
+                        except Exception:
+                            body_404 = False
+                        if status in (404, 410) or body_404:
+                            logger.info(
+                                f"Betway: league hub 404 for {league_full_url} "
+                                f"(status={status}, body_404={body_404}) — falling back to search"
+                            )
+                            league_first_hit = False
+                            # Iter 90b — surface hard 404 to the caller
+                            # so the auto-learn blacklist records it.
+                            result["league_404_hit"] = True
+                        else:
+                            # League pages are usually short — one scroll pass
+                            # is enough to reveal every card.
+                            for _ in range(5):
+                                try:
+                                    await page.evaluate(_SCROLL_DOWN_JS)
+                                except Exception:
+                                    pass
+                                await asyncio.sleep(0.3)
+                            league_first_hit = True
+                    except Exception as e:
+                        logger.warning(f"league hub nav failed for {league_full_url}: {e}")
+                        league_first_hit = False
+
+                # ── STEP 0c (Iter 241): League-not-in-map fallback.
+                # When the league isn't hardcoded, open Betway's Soccer
+                # A-Z menu, drill into the country, open the league inside
+                # it, then let the JS event-finder scan ONLY that league
+                # page.  Reasons `country_not_found` / `league_not_found`
+                # short-circuit immediately; `match_not_found` is emitted
+                # downstream when the finder returns no card.  Requires a
+                # `country` on the pick — without it we can't disambiguate
+                # a bare league name, so we fall through to the legacy
+                # search/calendar flow and keep existing behaviour intact.
+                menu_nav_used = False
+                if (
+                    not cached_event_loaded
+                    and not league_first_hit
+                    and country
+                    and (league_name or "").strip()
+                ):
+                    status, league_hub_url = await _navigate_via_country_menu(
+                        page, target_url, country, league_name
+                    )
+                    if status == "ok":
+                        menu_nav_used = True
+                        league_first_hit = True
+                    elif status in ("country_not_found", "league_not_found"):
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": status,
+                        })
+                        last_skip_reason = status
+                        continue
+
+                # If league hub was used, skip the search-box step entirely —
+                # we know the match is on the page (if it's on Betway at
+                # all).  Go straight to the JS event-card finder.
+                if cached_event_loaded:
+                    pass  # already on the event page; skip search + finder
+                elif league_first_hit:
+                    search_box = None
+                    searched = True
+                else:
+                    search_box = await _find_first(
+                        page,
+                        [
+                            "input[placeholder*='Search' i]",
+                            "input[type='search']",
+                            "input[aria-label*='search' i]",
+                        ],
+                        timeout=1500,
+                    )
+                    searched = False
+                if search_box:
+                    await page.fill(search_box, query)
+                    await asyncio.sleep(0.6)
+                    # Betway's search shows a dropdown — look for an event
+                    # link in the suggestion list and click it directly.
+                    # Pressing Enter alone often takes you to a hub page
+                    # rather than the specific match.
+                    clicked_suggestion = False
+                    for team in (team_a, team_b):
+                        if not team:
+                            continue
+                        try:
+                            sugg = page.locator(
+                                f"a[href*='/event/']:visible:has-text('{team}'), "
+                                f"a[href*='/sports/event/']:visible:has-text('{team}')"
+                            ).first
+                            if await sugg.count() > 0:
+                                await sugg.scroll_into_view_if_needed(timeout=1500)
+                                await sugg.click(timeout=2500)
+                                await asyncio.sleep(1.4)
+                                clicked_suggestion = True
+                                searched = True
+                                break
+                        except Exception:
+                            continue
+                    if not clicked_suggestion:
+                        # Fallback: pressing Enter sometimes picks the first
+                        # search result on its own.
+                        await page.keyboard.press("Enter")
+                        await asyncio.sleep(1.2)
+                        searched = True
+
+                # After the in-page search submit, Betway sometimes lands on
+                # a "Not Found" / empty page. Detect that and fall through
+                # to the Soccer-hub browse path.
+                needs_hub = False
+                if searched:
+                    try:
+                        body = (await page.content())[:3000].lower()
+                        if ("not found" in body and "could not find" in body) or \
+                           "requested resource" in body:
+                            needs_hub = True
+                    except Exception:
+                        pass
+                    if not needs_hub:
+                        has_event = await page.locator(
+                            "a[href*='/sports/event/'], a[href*='/sports/events/'], a[href*='/event/']"
+                        ).count()
+                        if has_event == 0:
+                            needs_hub = True
+
+                if not cached_event_loaded and not league_first_hit and (not searched or needs_hub):
+                    # Try the Upcoming/Calendar hub FIRST — it lists every
+                    # upcoming match (Serie A, La Liga, Eredivisie etc),
+                    # not just the 5 featured "Popular" matches that
+                    # /cat/soccer shows.  Then fall back to /cat/soccer if
+                    # the calendar page doesn't load.
+                    for hub_path in ("/sports/cat/soccer/calendar", "/sports/cat/soccer"):
+                        hub_url = f"{target_url.rstrip('/')}{hub_path}"
+                        logger.info(f"Betway: search empty, navigating to soccer hub {hub_url}")
+                        try:
+                            await page.goto(
+                                hub_url,
+                                wait_until="domcontentloaded",
+                                timeout=25000,
+                            )
+                            await asyncio.sleep(1.4)
+                            # Scroll aggressively — calendar lazy-loads
+                            # leagues alphabetically and the user's target
+                            # fixture could be at any depth.  410+ cards
+                            # on a typical day → 32 scrolls × 1500px keeps
+                            # us within ~30 sec while exposing every card.
+                            for _ in range(32):
+                                try:
+                                    await page.evaluate(_SCROLL_DOWN_JS)
+                                except Exception:
+                                    pass
+                                await asyncio.sleep(0.25)
+                            try:
+                                await page.evaluate(_SCROLL_TOP_JS)
+                            except Exception:
+                                pass
+                            await asyncio.sleep(0.4)
+                            break
+                        except Exception as e:
+                            logger.warning(f"hub nav failed for {hub_url}: {e}")
+
+                if cached_event_loaded or league_first_hit or not searched or needs_hub:
+                    # When we already loaded the event page from the
+                    # cache href, treat selection as already-found and
+                    # let the downstream "verify body content" step
+                    # confirm both teams are present before clicking
+                    # outcomes.  Otherwise, run the JS event-finder.
+                    clicked_event = bool(cached_event_loaded)
+                    # Build normalised full names + distinctive tokens
+                    # per SIDE (home vs away) — we require BOTH sides to
+                    # have a positive score in the same card.
+                    #
+                    # Iter 90d — Betway often lists teams under their
+                    # English name while our schedule has the native
+                    # name (e.g. "Red Star Belgrade" vs "FK Crvena
+                    # Zvezda").  Pass EVERY alias from team_aliases as
+                    # an alternate full-name string so the JS card
+                    # finder scores correctly on either form.
+                    def _side_payload(t: str):
+                        nt = _normalize_team(t or "")
+                        if not nt:
+                            # Team is made entirely of generic club words
+                            # (e.g. "Athletic Club").  Fall back to the
+                            # raw ASCII-lowercase name so the JS card
+                            # finder still has a string to compare the
+                            # listed teams against.  Punctuation →
+                            # whitespace so hyphenated names work.
+                            raw = _strip_accents_lc(t or "")
+                            raw = re.sub(r"[^a-z0-9]+", " ", raw).strip()
+                            if not raw:
+                                return None
+                            nt = raw
+                        # Iter 244 — Lower min-token length to 4 so short
+                        # team names like "Remo" (4 chars) still produce
+                        # at least one usable token for fuzzy fallback.
+                        tokens = [tok for tok in nt.split() if len(tok) >= 4]
+                        alts: List[str] = [nt]
+                        try:
+                            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+                            canon = canonical_team(t) or ""
+                            if canon and canon not in alts:
+                                alts.append(canon)
+                            for alias in SEED_ALIASES.get(canon, []):
+                                an = _basic_norm(alias)
+                                if an and an not in alts:
+                                    alts.append(an)
+                            # Also add distinctive long tokens from
+                            # each alt so partial matches work.
+                            for a in list(alts):
+                                for tok in a.split():
+                                    if len(tok) >= 4 and tok not in tokens:
+                                        tokens.append(tok)
+                        except Exception:
+                            pass
+                        return {"full": nt, "alts": alts, "tokens": tokens}
+
+                    sides_payload = [
+                        p for p in (_side_payload(team_a), _side_payload(team_b))
+                        if p
+                    ]
+
+                    # Helper that runs the JS ancestor-text search against
+                    # the current DOM.  Called once initially, then a
+                    # second time after attempting to click a "Tomorrow"
+                    # or "Weekend" tab — Betway CA's Calendar defaults to
+                    # "Today" and doesn't auto-show matches >24h away.
+                    async def _js_find_event():
+                        if not sides_payload:
+                            return None
+                        try:
+                            href = await page.evaluate(
+                                """(sides) => {
+                                    const norm = (s) => (s || '')
+                                        .normalize('NFKD')
+                                        .replace(/[\\u0300-\\u036f]/g, '')
+                                        .toLowerCase()
+                                        .replace(/[^a-z0-9]+/g, ' ');
+                                    const sideScore = (side, txt) => {
+                                        const alts = side.alts || [side.full];
+                                        for (const a of alts) {
+                                            if (a && txt.includes(a)) return 3;
+                                        }
+                                        for (const t of side.tokens) {
+                                            if (t && txt.includes(t)) return 1;
+                                        }
+                                        return 0;
+                                    };
+                                    const links = Array.from(
+                                        document.querySelectorAll("a[href*='/event/']")
+                                    );
+                                    let best = { score: 0, href: null };
+                                    for (const a of links) {
+                                        let p = a;
+                                        for (let i = 0; i < 6; i++) {
+                                            p = p.parentElement;
+                                            if (!p) break;
+                                            const raw = (p.innerText || '').slice(0, 400);
+                                            if (raw.length < 10) continue;
+                                            const txt = norm(raw);
+                                            const scores = sides.map(s => sideScore(s, txt));
+                                            // Every side must score > 0 —
+                                            // we reject cards where only
+                                            // one side matches via a
+                                            // shared token.
+                                            if (scores.every(s => s > 0)) {
+                                                const total = scores.reduce((a,b) => a+b, 0);
+                                                if (total > best.score) {
+                                                    best = { score: total,
+                                                             href: a.getAttribute('href') };
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    return best.href;
+                                }""",
+                                sides_payload,
+                            )
+                            if href:
+                                return href
+                            # ── Modern Betway 2026: cards no longer expose
+                            # <a href="/event/..."> wrappers. Instead, each
+                            # eventBaseCard has a "More Bets" element with a
+                            # JS-only click handler that SPA-navigates to
+                            # /sports/event/<id>. Find a card containing
+                            # both teams, click "More Bets" via JS, then
+                            # wait for the URL to flip and return it.
+                            return await page.evaluate(
+                                """(sides) => {
+                                    const norm = (s) => (s || '')
+                                        .normalize('NFKD')
+                                        .replace(/[\\u0300-\\u036f]/g, '')
+                                        .toLowerCase()
+                                        .replace(/[^a-z0-9]+/g, ' ');
+                                    const sideScore = (side, txt) => {
+                                        const alts = side.alts || [side.full];
+                                        for (const a of alts) {
+                                            if (a && txt.includes(a)) return 3;
+                                        }
+                                        for (const t of side.tokens) {
+                                            if (t && txt.includes(t)) return 1;
+                                        }
+                                        return 0;
+                                    };
+                                    const cards = document.querySelectorAll(
+                                        '[class*="eventBaseCard"]'
+                                    );
+                                    let best = { score: 0, el: null };
+                                    for (const c of cards) {
+                                        const raw = (c.innerText || '').slice(0, 400);
+                                        if (raw.length < 10) continue;
+                                        const txt = norm(raw);
+                                        const scores = sides.map(s => sideScore(s, txt));
+                                        if (scores.every(s => s > 0)) {
+                                            const total = scores.reduce((a,b) => a+b, 0);
+                                            if (total > best.score) {
+                                                best = { score: total, el: c };
+                                            }
+                                        }
+                                    }
+                                    if (!best.el) return null;
+                                    const more = best.el.querySelector(
+                                        '[data-testid="event-table-market-link"]'
+                                    );
+                                    const clickTarget = more || best.el;
+                                    try { clickTarget.click(); }
+                                    catch (e) { return null; }
+                                    return '__JS_CLICKED__';
+                                }""",
+                                sides_payload,
+                            )
+                        except Exception:
+                            return None
+
+                    href = await _js_find_event()
+                    # If JS-click path was used, wait for SPA navigation and
+                    # read the new URL.
+                    if href == "__JS_CLICKED__":
+                        for _ in range(20):
+                            await asyncio.sleep(0.4)
+                            cur = (page.url or "")
+                            if "/sports/event/" in cur or "/event/" in cur:
+                                href = cur
+                                break
+                        else:
+                            href = None
+                    if not href:
+                        # Try clicking "Tomorrow" / "Weekend" / "Next 24h"
+                        # filter tabs — Betway CA Calendar defaults to Today.
+                        for tab_text in ("Tomorrow", "Weekend", "Next 24 Hours",
+                                         "All Soccer", "All", "Upcoming"):
+                            try:
+                                tab = page.locator(
+                                    f"button:has-text('{tab_text}'), "
+                                    f"a:has-text('{tab_text}'), "
+                                    f"[role='tab']:has-text('{tab_text}')"
+                                ).first
+                                if await tab.count() > 0 and await tab.is_visible():
+                                    await tab.click(timeout=2000)
+                                    await asyncio.sleep(1.8)
+                                    # Scroll again — the new tab lazy-loads
+                                    for _ in range(8):
+                                        try:
+                                            await page.evaluate(_SCROLL_DOWN_JS)
+                                        except Exception:
+                                            pass
+                                        await asyncio.sleep(0.3)
+                                    href = await _js_find_event()
+                                    if href:
+                                        logger.info(
+                                            f"Betway: found event after clicking '{tab_text}' tab"
+                                        )
+                                        break
+                            except Exception:
+                                continue
+
+                    if sides_payload and href:
+                        event_url = href
+                        if event_url.startswith("/"):
+                            # Build absolute URL relative to the
+                            # configured Betway region root.
+                            from urllib.parse import urlparse
+                            root = urlparse(target_url)
+                            event_url = f"{root.scheme}://{root.netloc}{href}"
+                        try:
+                            logger.info(f"Betway: navigating directly to event {event_url}")
+                            await page.goto(
+                                event_url,
+                                wait_until="domcontentloaded",
+                                timeout=25000,
+                            )
+                            await asyncio.sleep(1.4)
+                            clicked_event = True
+                        except Exception as e:
+                            logger.warning(f"event nav failed: {e}")
+                    # NOTE: NO blind fall-through to "first event link" — that
+                    # used to silently land on Betway's featured match (e.g.
+                    # Leeds vs Burnley) for any unfound fixture, then the
+                    # positional outcome lookup placed a bet on the WRONG
+                    # match.  If both team names miss, we surface
+                    # match_not_found below (after the page-content check).
+
+                # ── Verify the current event page actually contains BOTH
+                # requested teams.  If team-search dropped us on an
+                # arbitrary featured match (very common when the requested
+                # fixture isn't on Betway CA's listings), SKIP this leg
+                # (per-selection, not whole-parlay) rather than betting on
+                # the wrong game.
+                await _scrub_overlays(page)
+                cur_url = (page.url or "").lower()
+                on_event_page = "/event/" in cur_url or "/sports/event" in cur_url
+                if on_event_page and (team_a or team_b):
+                    try:
+                        body_lc = (await page.content()).lower()
+                    except Exception:
+                        body_lc = ""
+                    body_norm = _normalize_team(body_lc)
+                    # Un-cleaned (ascii-lowercase, suffix words KEPT) body
+                    # for the raw word-boundary fallback inside
+                    # `_team_in_text`.  Essential for teams whose cleaned
+                    # name is empty, e.g. "Athletic Club" — otherwise
+                    # every one of those legs would be rejected.
+                    body_raw_lc = _strip_accents_lc(body_lc)
+                    # STRICT — require BOTH teams to appear (or one if the
+                    # other wasn't supplied).  No token fallback because
+                    # "Atletico" alone would match Atletico Ottawa when
+                    # we wanted Atletico Madrid.
+                    sides = [t for t in (team_a, team_b) if t]
+                    matched = all(
+                        _team_in_text(t, body_norm, body_raw_lc) for t in sides
+                    )
+                    # Iter 237 — Looser match for probe_only: our DB and
+                    # Betway often disagree on club suffixes ("Estudiantes
+                    # L.P." vs "Estudiantes de La Plata").  In probe mode
+                    # we only need to enumerate section headers, so if
+                    # EITHER team's first token appears in the event
+                    # page body, we proceed.
+                    if not matched and probe_only:
+                        def _first_token(name: str) -> str:
+                            toks = re.findall(r"[a-z0-9]+", _normalize_team(name))
+                            return toks[0] if toks else ""
+                        loose_ok = any(
+                            _first_token(t) and _first_token(t) in body_norm
+                            for t in sides
+                        )
+                        if loose_ok:
+                            matched = True
+                    # Iter 238 — Also accept when the caller supplied an
+                    # explicit `expected_event_url` AND we landed on it.
+                    # Harness use case: the probe step already verified
+                    # the fixture is correct; placement should trust the
+                    # URL and skip the fuzzy body-text match.
+                    if (not matched) and expected_event_url:
+                        if expected_event_url.rstrip('/') == (page.url or '').rstrip('/'):
+                            matched = True
+                            logger.info(
+                                "Betway: expected_event_url matches live URL — "
+                                "trusting fixture despite team-name drift."
+                            )
+                    if not matched:
+                        if menu_nav_used:
+                            reason = "match_not_found"
+                        else:
+                            reason = (
+                                f"Betway doesn't currently list {team_a} vs {team_b} on this "
+                                "region. Most CA markets open ~18-24h before kickoff — if this "
+                                "match is >24h away, try again closer to game time."
+                            )
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": reason,
+                        })
+                        last_skip_reason = reason
+                        # Navigate back to the calendar so the next leg's
+                        # search starts from a clean state.
+                        try:
+                            await page.goto(
+                                f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                                wait_until="domcontentloaded",
+                                timeout=20000,
+                            )
+                            await asyncio.sleep(0.8)
+                        except Exception:
+                            pass
+                        continue
+                elif not on_event_page:
+                    # Iter 244 — Before declaring match_not_found, dump
+                    # every fixture Betway rendered on this league page
+                    # so logs make it obvious whether the issue is a
+                    # team-name variant (fuzzy miss), wrong country/league,
+                    # or Betway not listing the fixture at all.
+                    try:
+                        fixtures_on_page = await page.evaluate(
+                            r"""() => {
+                                const script = document.querySelector(
+                                    "script[data-testid='ldjson-events']"
+                                );
+                                let names = [];
+                                if (script) {
+                                    try {
+                                        const data = JSON.parse(script.textContent);
+                                        const evs = (data['@graph'] || data || [])
+                                            .filter(x => x && x['@type'] === 'SportsEvent');
+                                        names = evs.map(e =>
+                                            `${(e.homeTeam||'').trim()} vs ${(e.awayTeam||'').trim()}`
+                                            + (e.startDate ? ` @ ${e.startDate}` : '')
+                                        ).filter(Boolean);
+                                    } catch (e) { names = ['<ldjson_parse_err:'+String(e)+'>']; }
+                                }
+                                if (!names.length) {
+                                    // Fall back to eventBaseCard innerText scan.
+                                    for (const c of document.querySelectorAll('[class*="eventBaseCard"]')) {
+                                        const t = (c.innerText || '').trim()
+                                            .split('\n').slice(0, 2).join(' vs ');
+                                        if (t) names.push(t);
+                                    }
+                                }
+                                return {
+                                    url: location.href,
+                                    title: document.title,
+                                    fixtures: names,
+                                };
+                            }"""
+                        )
+                        logger.warning(
+                            f"Betway match-not-found: {team_a!r} vs {team_b!r} "
+                            f"on {fixtures_on_page.get('url')} "
+                            f"(title={fixtures_on_page.get('title')!r}). "
+                            f"Found {len(fixtures_on_page.get('fixtures') or [])} "
+                            f"fixtures on this league page:"
+                        )
+                        for i, name in enumerate(fixtures_on_page.get("fixtures") or []):
+                            logger.warning(f"  [{i:02d}] {name}")
+                    except Exception as _dump_err:
+                        logger.warning(
+                            f"Betway match-not-found: {team_a!r} vs {team_b!r} "
+                            f"— and league-page fixture dump failed: {_dump_err}"
+                        )
+                    if menu_nav_used:
+                        reason = "match_not_found"
+                    else:
+                        reason = (
+                            f"Couldn't locate {team_a} vs {team_b} on Betway's live calendar. "
+                            "Betway CA opens most markets ~18-24h before kickoff — retry "
+                            "closer to game time if this match is >24h away."
+                        )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": reason,
+                    })
+                    last_skip_reason = reason
+                    continue
+
+                # Iter 237/238 — Probe-only mode: scroll the event page to
+                # force every market accordion to hydrate, enumerate the
+                # headers and the per-section tabs (so callers can tell
+                # whether a native 1st Half sub-tab exists inside each
+                # section), and return without placing.
+                if probe_only:
+                    try:
+                        for _ in range(8):
+                            await page.evaluate("window.scrollBy(0, 1200)")
+                            await asyncio.sleep(0.25)
+                        await page.evaluate("window.scrollTo(0, 0)")
+                        await asyncio.sleep(0.4)
+                    except Exception:
+                        pass
+                    # Extract Betway's displayed team names so callers
+                    # can retry a strict placement with the Betway-side
+                    # labels (fixing our-DB-vs-Betway suffix drift like
+                    # "Estudiantes L.P." vs "Estudiantes de La Plata").
+                    try:
+                        teams = await page.evaluate("""() => {
+                            const sels = [
+                                '[data-testid="eventname-team-A"]',
+                                '[data-testid="eventname-team-B"]',
+                                '[data-testid="team-name-home"]',
+                                '[data-testid="team-name-away"]',
+                                '[data-testid*="team-name" i]',
+                                'h1 [class*="Team" i]',
+                            ];
+                            const found = [];
+                            for (const sel of sels) {
+                                document.querySelectorAll(sel).forEach(n => {
+                                    const t = (n.innerText || n.textContent || '').trim();
+                                    if (t && !found.includes(t)) found.push(t);
+                                });
+                                if (found.length >= 2) break;
+                            }
+                            return found.slice(0, 2);
+                        }""")
+                    except Exception:
+                        teams = []
+                    # Diagnostic (ticket #288530 verification): snapshot
+                    # each section's aria-expanded state BEFORE the probe
+                    # auto-expands anything, so verify_only callers can
+                    # report what the page looked like on first inspection.
+                    try:
+                        initial_states = await page.evaluate("""() => {
+                            const out = [];
+                            document.querySelectorAll(
+                                'section[data-testid="market-table-section"]'
+                            ).forEach(s => {
+                                const title = s.querySelector('[data-testid="table-header-title"]');
+                                const hdr   = s.querySelector('[data-testid="table-header"]');
+                                const header = title
+                                    ? (title.innerText || title.textContent || '').trim()
+                                    : '';
+                                if (!header) return;
+                                const aria = hdr ? hdr.getAttribute('aria-expanded') : null;
+                                const tab_visible = !!s.querySelector(
+                                    "[data-testid='1st half'], [data-testid='1st half-link']"
+                                );
+                                out.push({ header, aria_expanded: aria, tab_visible });
+                            });
+                            return out;
+                        }""")
+                    except Exception:
+                        initial_states = []
+                    # Iter 239 — EXPAND the FT accordions we care about
+                    # (BTTS, Total Goals) if they're collapsed, THEN
+                    # check whether a `1st Half` sub-tab is present
+                    # inside them.  Checking titles alone misses lazy-
+                    # rendered tab bars.
+                    try:
+                        _targets = ["Both Teams To Score", "Total Goals"]
+                        for _hdr_name in _targets:
+                            try:
+                                _hdr = page.locator(
+                                    "section[data-testid='market-table-section']"
+                                ).filter(
+                                    has=page.locator(
+                                        "[data-testid='table-header-title']"
+                                    ).filter(has_text=re.compile(
+                                        f"^{re.escape(_hdr_name)}$", re.I
+                                    ))
+                                ).first
+                                if await _hdr.count() == 0:
+                                    continue
+                                try:
+                                    await _hdr.scroll_into_view_if_needed(timeout=1200)
+                                except Exception:
+                                    pass
+                                # If the inner header-bar's aria-expanded
+                                # says "false", click it to expand.
+                                _title_btn = _hdr.locator(
+                                    "[data-testid='table-header']"
+                                ).first
+                                try:
+                                    _aria = await _title_btn.get_attribute("aria-expanded")
+                                except Exception:
+                                    _aria = None
+                                # Ticket #288530 - same rule as the placement path.
+                                _probe_tabs_visible = False
+                                if _aria != "false":
+                                    try:
+                                        _pt = _hdr.locator(
+                                            "[data-testid='1st half'], [data-testid='1st half-link']"
+                                        ).first
+                                        _probe_tabs_visible = (
+                                            await _pt.count() > 0 and await _pt.is_visible()
+                                        )
+                                    except Exception:
+                                        _probe_tabs_visible = False
+                                if (_aria == "false" or _aria is None) and not _probe_tabs_visible:
+                                    try:
+                                        await _title_btn.click(timeout=1500, force=True)
+                                        await asyncio.sleep(0.5)
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
+                    try:
+                        sections = await page.evaluate("""() => {
+                            const out = [];
+                            document.querySelectorAll(
+                                'section[data-testid="market-table-section"]'
+                            ).forEach(s => {
+                                const title = s.querySelector('[data-testid="table-header-title"]')
+                                    || s.querySelector('h2,h3,header');
+                                const header = title
+                                    ? (title.innerText || title.textContent || '').trim()
+                                    : '';
+                                if (!header) return;
+                                // Enumerate possible tab-like elements inside
+                                // this section (buttons / role=tab / spans).
+                                const tabs = [];
+                                s.querySelectorAll(
+                                    "button, [role='tab'], div, span"
+                                ).forEach(t => {
+                                    const txt = (t.innerText || t.textContent || '').trim();
+                                    if (!txt || txt.length > 24) return;
+                                    tabs.push(txt);
+                                });
+                                out.push({
+                                    header,
+                                    has_first_half_tab: tabs.includes('1st Half'),
+                                    has_full_time_tab:  tabs.includes('Full Time'),
+                                });
+                            });
+                            return out;
+                        }""")
+                    except Exception as _e:
+                        sections = []
+                    headers_list = [s["header"] for s in (sections or [])]
+                    result["probe"] = {
+                        "event_url": page.url,
+                        "section_headers": headers_list,
+                        "sections": sections or [],
+                        "sections_initial": initial_states or [],
+                        "betway_teams": teams or [],
+                    }
+                    result["success"] = True
+                    result["stage"] = "probe_complete"
+                    return result
+
+                # Expand the correct Betway market section first (Betway hides
+                # most markets behind collapsible headers like "Both Teams To
+                # Score" or "Draw No Bet"). Clicking opens the section so the
+                # pick buttons become visible.
+                #
+                # Iter 224 — Use EXACT text match (regex anchors ^ and $) so
+                # we don't accidentally expand a combo section like
+                # "Win/Draw/Win & Both Teams To Score" or "Both Teams To
+                # Score & Total Goals" when the user asked for plain BTTS.
+                await _scrub_overlays(page)
+                await _dismiss_promo_dialogs(page)
+                # Scroll the page down to force lazy-loaded market accordions
+                # (Total Goals, BTTS, Correct Score, Half Time, Handicaps,
+                # etc.) to hydrate into the DOM before we try to find them.
+                # Betway's event page virtualizes everything below the first
+                # ~2 markets; without this scroll, header lookups miss.
+                try:
+                    for _ in range(6):
+                        await page.evaluate("window.scrollBy(0, 1200)")
+                        await asyncio.sleep(0.25)
+                    await page.evaluate("window.scrollTo(0, 0)")
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    pass
+                market_labels = _betway_market_labels(market)
+                # Iter 238 — Classify HT markets.  Betway CA puts HT
+                # BTTS / HT Total Goals as a `1st Half` sub-tab INSIDE
+                # the full-time section (header exactly "Both Teams To
+                # Score" or "Total Goals").  So for HT markets we:
+                #   1. Match the FT header EXACTLY.
+                #   2. Expand it.
+                #   3. Click the sub-tab whose text is EXACTLY "1st Half"
+                #      inside THAT section.
+                #   4. Confirm the tab is active (aria-selected='true'
+                #      or an "active"/"selected"/"underline" class).
+                #   5. If any step fails → skip with reason
+                #      `ht_subtab_not_found`.  No fallback.
+                _m_low = (market or "").lower()
+                is_ht_market = (
+                    "halftime" in _m_low
+                    or "half time" in _m_low
+                    or "1st half" in _m_low
+                    or _m_low.startswith("ht ")
+                    or _m_low.startswith("ht/")
+                    or _m_low == "ht"
+                    or _m_low.startswith("1h")
+                )
+                expanded_section_locator = None
+                ht_section_matched_via = None  # "subtab" when active
+                # Strict-only passes for HT markets.  No loose match.
+                _header_passes = (True,) if is_ht_market else (True, False)
+                for _strict in _header_passes:
+                    if expanded_section_locator is not None:
+                        break
+                    for ml_label in market_labels:
+                        escaped = re.escape(ml_label)
+                        pat = re.compile(f"^{escaped}$" if _strict else escaped, re.I)
+                        _hdr_sel = "button, [role='button'], h2, h3, h4, header"
+                        try:
+                            header = page.locator(_hdr_sel).filter(has_text=pat).first
+                            if await header.count() > 0:
+                                try:
+                                    await header.scroll_into_view_if_needed(timeout=1500)
+                                except Exception:
+                                    pass
+                                try:
+                                    aria = await header.get_attribute("aria-expanded")
+                                except Exception:
+                                    aria = None
+                                # Ticket #288530 - a section that is already open (tab bar
+                                # visible) must not be clicked: with no aria-expanded
+                                # attribute the click would close it and hide the tab.
+                                _tabs_already_visible = False
+                                if is_ht_market and aria != "false":
+                                    try:
+                                        _open_tab = page.locator(
+                                            "section[data-testid='market-table-section']"
+                                        ).filter(
+                                            has=page.locator(_hdr_sel).filter(has_text=pat)
+                                        ).first.locator(
+                                            "[data-testid='1st half'], [data-testid='1st half-link']"
+                                        ).first
+                                        _tabs_already_visible = (
+                                            await _open_tab.count() > 0
+                                            and await _open_tab.is_visible()
+                                        )
+                                    except Exception:
+                                        _tabs_already_visible = False
+                                if (aria == "false" or aria is None) and not _tabs_already_visible:
+                                    try:
+                                        await header.click(timeout=1500)
+                                        await asyncio.sleep(0.7)
+                                    except Exception:
+                                        pass
+                                try:
+                                    expanded_section_locator = page.locator(
+                                        "section, [data-testid='market-table-section']"
+                                    ).filter(
+                                        has=page.locator(_hdr_sel).filter(has_text=pat)
+                                    ).first
+                                except Exception:
+                                    expanded_section_locator = None
+                                logger.info(
+                                    f"Betway: expanded market section '{ml_label}' "
+                                    f"({'strict' if _strict else 'loose'} match)"
+                                )
+                                break
+                        except Exception:
+                            continue
+
+                # Iter 238 — HT sub-tab requirement.
+                if is_ht_market and expanded_section_locator is not None:
+                    # The target tab text is EXACTLY "1st Half".  Betway's
+                    # tab bar renders this as:
+                    #   <li role="tab" aria-selected="..." data-testid="1st half">
+                    #     <span data-testid="1st half-link">1st Half</span>
+                    #   </li>
+                    # Click the inner anchor-span (which has the click
+                    # handler), then verify the parent LI's aria-selected
+                    # flipped to "true".
+                    _target_tab = "1st Half"
+                    # Prefer the stable data-testid when present.
+                    tab_by_testid = expanded_section_locator.locator(
+                        "[data-testid='1st half']"
+                    ).first
+                    tab_link = expanded_section_locator.locator(
+                        "[data-testid='1st half-link']"
+                    ).first
+                    tab_locator = expanded_section_locator.locator(
+                        "button, [role='tab'], a, li, span"
+                    ).filter(
+                        has_text=re.compile(f"^{re.escape(_target_tab)}$", re.I)
+                    ).first
+                    # Pick whichever one is actually in the DOM.
+                    primary = None
+                    for _loc in (tab_link, tab_by_testid, tab_locator):
+                        try:
+                            if await _loc.count() > 0:
+                                primary = _loc
+                                break
+                        except Exception:
+                            continue
+                    if primary is not None:
+                        try:
+                            await primary.scroll_into_view_if_needed(timeout=1200)
+                        except Exception:
+                            pass
+                        activated = False
+                        for _attempt in range(3):
+                            try:
+                                # Ticket #288530: a forced pointer click lands on whatever is at the
+                                # tab's centre and Betway never switches the tab (verified live: aria-
+                                # selected stays 'false', outcome lines unchanged).  A DOM click on the
+                                # tab does switch it (aria-selected -> 'true', lines change).
+                                if _attempt == 0:
+                                    await _click_outcome_reliably(primary)
+                                else:
+                                    await primary.evaluate(
+                                        "(el) => { const t = el.closest(\"[role='tab'], li\") || el; t.click(); }"
+                                    )
+                            except Exception as _ce:
+                                logger.warning(
+                                    f"Betway: sub-tab click error on attempt "
+                                    f"{_attempt + 1}: {_ce}"
+                                )
+                            await asyncio.sleep(0.9)
+                            try:
+                                check = await expanded_section_locator.evaluate(
+                                    """(root) => {
+                                        // Prefer the explicit testid.
+                                        const direct = root.querySelector(
+                                            "[data-testid='1st half']"
+                                        );
+                                        const candidates = [];
+                                        if (direct) candidates.push(direct);
+                                        root.querySelectorAll(
+                                            "[role='tab'], button, li, div, a, span"
+                                        ).forEach(n => {
+                                            const t = (n.innerText || n.textContent || '').trim();
+                                            if (t === '1st Half') candidates.push(n);
+                                        });
+                                        for (const n of candidates) {
+                                            const aria = n.getAttribute('aria-selected');
+                                            const cls  = (n.className || '').toLowerCase();
+                                            const dstate = (n.getAttribute('data-state') || '').toLowerCase();
+                                            const active = aria === 'true'
+                                                || dstate === 'active'
+                                                || /\\b(active|selected|current)\\b/.test(cls);
+                                            if (active) {
+                                                return { found: true, active: true, aria, cls: cls.slice(0,120), dstate };
+                                            }
+                                            // Also inspect the LI parent — the
+                                            // span's click handler may delegate
+                                            // the aria-selected flip up to the
+                                            // containing <li role="tab">.
+                                            const parent = n.closest("[role='tab'], li");
+                                            if (parent) {
+                                                const pa = parent.getAttribute('aria-selected');
+                                                const pc = (parent.className || '').toLowerCase();
+                                                if (pa === 'true' || /\\b(active|selected|current)\\b/.test(pc)) {
+                                                    return { found: true, active: true, aria: pa, cls: pc.slice(0,120), via: 'parent' };
+                                                }
+                                            }
+                                        }
+                                        return { found: candidates.length > 0, active: false };
+                                    }"""
+                                )
+                            except Exception:
+                                check = None
+                            if check and check.get("active"):
+                                activated = True
+                                ht_section_matched_via = "subtab"
+                                logger.info(
+                                    f"Betway: '{_target_tab}' sub-tab ACTIVE "
+                                    f"inside '{ml_label}' section "
+                                    f"(aria={check.get('aria')}, cls={check.get('cls')!r})"
+                                )
+                                break
+                            logger.warning(
+                                f"Betway: '{_target_tab}' sub-tab clicked but not "
+                                f"confirmed active on attempt {_attempt + 1} "
+                                f"(check={check!r})"
+                            )
+                        if not activated:
+                            logger.warning(
+                                f"Betway: '{_target_tab}' sub-tab click did not go "
+                                f"active on any attempt — refusing HT placement."
+                            )
+                            # Observability-only (ticket #288530): capture the
+                            # exact state of the tab + page when the 3-attempt
+                            # loop gives up, so we can diagnose future HT
+                            # misses without changing the click logic itself.
+                            try:
+                                diag = await expanded_section_locator.evaluate(
+                                    """(root) => {
+                                        const el = root.querySelector(
+                                            "[data-testid='1st half']"
+                                        );
+                                        if (!el) return { tab_present: false };
+                                        const parent = el.closest("[role='tab'], li") || el;
+                                        return {
+                                            tab_present: true,
+                                            aria_selected_tab:
+                                                el.getAttribute('aria-selected'),
+                                            class_tab:
+                                                (el.className || '').toString().slice(0, 200),
+                                            aria_selected_parent:
+                                                parent.getAttribute('aria-selected'),
+                                            class_parent:
+                                                (parent.className || '').toString().slice(0, 200),
+                                            data_state:
+                                                el.getAttribute('data-state'),
+                                        };
+                                    }"""
+                                )
+                            except Exception as _de:
+                                diag = {"diag_error": str(_de)[:200]}
+                            page_url_at_miss = None
+                            try:
+                                page_url_at_miss = page.url
+                            except Exception:
+                                pass
+                            logger.warning(
+                                "[ht-subtab-diag] section=%r url=%r "
+                                "aria_selected_tab=%r class_tab=%r "
+                                "aria_selected_parent=%r class_parent=%r "
+                                "data_state=%r tab_present=%r",
+                                ml_label, page_url_at_miss,
+                                (diag or {}).get("aria_selected_tab"),
+                                (diag or {}).get("class_tab"),
+                                (diag or {}).get("aria_selected_parent"),
+                                (diag or {}).get("class_parent"),
+                                (diag or {}).get("data_state"),
+                                (diag or {}).get("tab_present"),
+                            )
+                            try:
+                                import datetime as _dt
+                                import os as _os
+                                shot_dir = "/tmp/ht_subtab_diag"
+                                _os.makedirs(shot_dir, exist_ok=True)
+                                ts = _dt.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                                safe_label = re.sub(
+                                    r"[^A-Za-z0-9]+", "_", (ml_label or "section")
+                                ).strip("_")[:40]
+                                shot_path = (
+                                    f"{shot_dir}/ht_miss_{safe_label}_{ts}.png"
+                                )
+                                await page.screenshot(
+                                    path=shot_path, full_page=False
+                                )
+                                logger.warning(
+                                    "[ht-subtab-diag] screenshot saved: %s",
+                                    shot_path,
+                                )
+                            except Exception as _se:
+                                logger.warning(
+                                    "[ht-subtab-diag] screenshot failed: %s",
+                                    str(_se)[:200],
+                                )
+
+                if is_ht_market and ht_section_matched_via != "subtab":
+                    reason = (
+                        f"ht_subtab_not_found: '1st Half' sub-tab is not present "
+                        f"or did not become active inside Betway's '"
+                        f"{market_labels[0] if market_labels else '?'}"
+                        f"' section for {team_a} vs {team_b}. Refusing to place "
+                        f"the HT bet on the Full Time tab."
+                    )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": reason,
+                        "ht_subtab_not_found": True,
+                    })
+                    last_skip_reason = reason
+                    try:
+                        await page.goto(
+                            f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+                    continue
+
+                # Try each Betway-friendly variant of the pick text.
+                # Iter 224 — restrict the search to inside the freshly
+                # expanded accordion so a "No" outcome on BTTS can't
+                # accidentally bind to a "No Wager" toggle or some other
+                # global page button.
+                #
+                # Iter 240 — Draw No Bet and Double Chance:
+                #   * Betway labels outcomes with the team name
+                #     (e.g. "Chelsea", "Chelsea or Draw") not the
+                #     generic "Home/Draw/Away".  We re-run _pick_variants
+                #     with Betway's own displayed team names so the
+                #     button-text match hits.
+                #   * Betway renders a "Full Time | 1st Half" tab bar
+                #     inside each of those sections on fixtures where
+                #     the HT line also exists.  We require the
+                #     "Full Time" tab to be active before clicking the
+                #     outcome.  If it exists and we can't activate it,
+                #     we skip with reason `ft_subtab_not_active` —
+                #     NEVER fall back to the HT prices.
+                _ml_low = (market or "").lower()
+                is_dnb_market = "draw no bet" in _ml_low or _ml_low.endswith("dnb") or " dnb" in _ml_low
+                is_dc_market = "double chance" in _ml_low
+                pick_home = team_a
+                pick_away = team_b
+                if (is_dnb_market or is_dc_market) and expanded_section_locator is not None:
+                    # Capture Betway's displayed team names from the
+                    # event page header so button text matches cleanly
+                    # even when our DB name drifts from Betway's label.
+                    try:
+                        bw_teams = await page.evaluate(
+                            """() => {
+                                const sels = [
+                                    "[data-testid='eventname-team-A']",
+                                    "[data-testid='eventname-team-B']",
+                                    "[data-testid='team-name-home']",
+                                    "[data-testid='team-name-away']",
+                                    "[data-testid*='team-name' i]",
+                                    "h1 [class*='Team' i]",
+                                ];
+                                const out = [];
+                                for (const sel of sels) {
+                                    document.querySelectorAll(sel).forEach(n => {
+                                        const t = (n.innerText || n.textContent || '').trim();
+                                        if (t && !out.includes(t)) out.push(t);
+                                    });
+                                    if (out.length >= 2) break;
+                                }
+                                return out.slice(0, 2);
+                            }"""
+                        )
+                    except Exception:
+                        bw_teams = []
+                    if isinstance(bw_teams, list) and len(bw_teams) == 2:
+                        pick_home, pick_away = bw_teams[0], bw_teams[1]
+                        logger.info(
+                            f"Betway: using Betway-displayed teams for "
+                            f"{'DNB' if is_dnb_market else 'Double Chance'}: "
+                            f"{pick_home} vs {pick_away}"
+                        )
+
+                    # Require Full Time sub-tab active.
+                    try:
+                        ft_check = await expanded_section_locator.evaluate(
+                            """(root) => {
+                                // Prefer explicit testid.
+                                const direct = root.querySelector(
+                                    "[data-testid='full time']"
+                                );
+                                const candidates = [];
+                                if (direct) candidates.push(direct);
+                                root.querySelectorAll(
+                                    "[role='tab'], button, li, div, a, span"
+                                ).forEach(n => {
+                                    const t = (n.innerText || n.textContent || '').trim();
+                                    if (t === 'Full Time') candidates.push(n);
+                                });
+                                if (!candidates.length) {
+                                    return { present: false };
+                                }
+                                for (const n of candidates) {
+                                    const aria = n.getAttribute('aria-selected');
+                                    const cls  = (n.className || '').toLowerCase();
+                                    const dstate = (n.getAttribute('data-state') || '').toLowerCase();
+                                    if (aria === 'true' || dstate === 'active'
+                                        || /\\b(active|selected|current)\\b/.test(cls)) {
+                                        return { present: true, active: true };
+                                    }
+                                    const parent = n.closest("[role='tab'], li");
+                                    if (parent) {
+                                        const pa = parent.getAttribute('aria-selected');
+                                        const pc = (parent.className || '').toLowerCase();
+                                        if (pa === 'true'
+                                            || /\\b(active|selected|current)\\b/.test(pc)) {
+                                            return { present: true, active: true };
+                                        }
+                                    }
+                                }
+                                return { present: true, active: false };
+                            }"""
+                        )
+                    except Exception:
+                        ft_check = {"present": False}
+                    if ft_check.get("present") and not ft_check.get("active"):
+                        # Click Full Time tab, verify active.
+                        activated = False
+                        for _attempt in range(3):
+                            try:
+                                ft_target = expanded_section_locator.locator(
+                                    "[data-testid='full time-link']"
+                                ).first
+                                if await ft_target.count() == 0:
+                                    ft_target = expanded_section_locator.locator(
+                                        "[data-testid='full time']"
+                                    ).first
+                                if await ft_target.count() == 0:
+                                    ft_target = expanded_section_locator.locator(
+                                        "button, [role='tab'], a, li, span"
+                                    ).filter(
+                                        has_text=re.compile(r"^Full Time$", re.I)
+                                    ).first
+                                try:
+                                    await ft_target.scroll_into_view_if_needed(timeout=1000)
+                                except Exception:
+                                    pass
+                                try:
+                                    await _click_outcome_reliably(ft_target)
+                                except Exception:
+                                    continue
+                                await asyncio.sleep(0.6)
+                                try:
+                                    recheck = await expanded_section_locator.evaluate(
+                                        """(root) => {
+                                            const direct = root.querySelector(
+                                                "[data-testid='full time']"
+                                            );
+                                            if (!direct) return { active: false };
+                                            const aria = direct.getAttribute('aria-selected');
+                                            const cls  = (direct.className || '').toLowerCase();
+                                            return {
+                                                active: aria === 'true'
+                                                    || /\\b(active|selected|current)\\b/.test(cls),
+                                                aria, cls: cls.slice(0, 120),
+                                            };
+                                        }"""
+                                    )
+                                except Exception:
+                                    recheck = {"active": False}
+                                if recheck.get("active"):
+                                    activated = True
+                                    logger.info(
+                                        f"Betway: 'Full Time' sub-tab ACTIVE inside "
+                                        f"'{market_labels[0] if market_labels else '?'}' "
+                                        f"(aria={recheck.get('aria')}, cls={recheck.get('cls')!r})"
+                                    )
+                                    break
+                            except Exception as _ce:
+                                logger.warning(
+                                    f"Betway: Full Time tab click error on attempt "
+                                    f"{_attempt + 1}: {_ce}"
+                                )
+                        if not activated:
+                            reason = (
+                                f"ft_subtab_not_active: 'Full Time' sub-tab exists "
+                                f"inside '{market_labels[0] if market_labels else '?'}' "
+                                f"but did not become active after 3 clicks. "
+                                f"Refusing to place {market} on possibly-HT prices."
+                            )
+                            skipped.append({
+                                "home_team": team_a, "away_team": team_b,
+                                "market_label": market, "pick": pick,
+                                "reason": reason,
+                                "ft_subtab_not_active": True,
+                            })
+                            last_skip_reason = reason
+                            try:
+                                await page.goto(
+                                    f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                                    wait_until="domcontentloaded",
+                                    timeout=20000,
+                                )
+                                await asyncio.sleep(0.8)
+                            except Exception:
+                                pass
+                            continue
+
+                variants = _pick_variants(pick, pick_home, pick_away, market)
+                clicked_pick = False
+                scope_locator = expanded_section_locator or page
+                # Iter 240 — DNB / Double Chance: click by POSITION inside
+                # the strict Betway section.  Betway renders outcomes in
+                # a canonical order (`[data-outcomename]` is the literal
+                # team name, which drifts between fixtures), so position
+                # is the stable key:
+                #   DNB:  [0] home-win, [1] away-win
+                #   DC:   [0] 1X,       [1] 12,   [2] X2
+                if (is_dnb_market or is_dc_market) and expanded_section_locator is not None:
+                    # Iter 244 — The earlier header.click() at
+                    # `expanded_section_locator` discovery already
+                    # expands the accordion.  Force-expanding again
+                    # TOGGLES the section (collapses it), making the
+                    # subsequent `[data-testid='outcome']` lookup return
+                    # 0 — this was the exact DC/DNB blocker.  Only force
+                    # a second click when aria-expanded is still false.
+                    try:
+                        _hdr_el = expanded_section_locator.locator(
+                            "[data-testid='table-header']"
+                        ).first
+                        _aria = None
+                        try:
+                            _aria = await _hdr_el.get_attribute("aria-expanded")
+                        except Exception:
+                            pass
+                        if _aria != "true":
+                            try:
+                                await _hdr_el.evaluate("(el) => el.click()")
+                                await asyncio.sleep(0.8)
+                                logger.info(
+                                    f"Betway: force-expanded {market} section "
+                                    f"(prior aria-expanded={_aria!r})"
+                                )
+                            except Exception as _ee:
+                                logger.warning(f"force-expand header failed: {_ee}")
+                        # Give Betway's lazy outcome hydration time to
+                        # paint buttons regardless of path.
+                        await asyncio.sleep(0.6)
+                    except Exception as _ee:
+                        logger.warning(f"force-expand probe failed: {_ee}")
+                    _pl = (pick or "").lower().strip()
+                    pos_idx: Optional[int] = None
+                    if is_dnb_market:
+                        if "home" in _pl or _pl.startswith("1"):
+                            pos_idx = 0
+                        elif "away" in _pl or _pl.startswith("2"):
+                            pos_idx = 1
+                    else:  # DC
+                        if _pl in ("1x", "home/draw", "home or draw") or ("home" in _pl and "draw" in _pl):
+                            pos_idx = 0
+                        elif _pl in ("12", "home/away", "home or away") or ("home" in _pl and "away" in _pl):
+                            pos_idx = 1
+                        elif _pl in ("x2", "2x", "draw/away", "away or draw") or ("away" in _pl and "draw" in _pl):
+                            pos_idx = 2
+                    logger.info(
+                        f"[DNB/DC-debug] market={market!r} pick={pick!r} "
+                        f"pos_idx={pos_idx} is_dnb={is_dnb_market} is_dc={is_dc_market}"
+                    )
+                    if pos_idx is not None:
+                        try:
+                            _outcomes = expanded_section_locator.locator(
+                                "[data-testid='outcome']"
+                            )
+                            _n = await _outcomes.count()
+                            logger.info(f"[DNB/DC-debug] section outcomes count={_n}")
+                            # Iter 244 — When the section didn't paint
+                            # the expected number of outcome buttons, log
+                            # EVERY button-ish element Betway rendered
+                            # inside the section so the main agent can
+                            # update the locator against the current DOM.
+                            expected = 2 if is_dnb_market else 3
+                            if _n < expected:
+                                try:
+                                    dump = await expanded_section_locator.evaluate(
+                                        r"""(sec) => {
+                                            const items = [];
+                                            for (const el of sec.querySelectorAll(
+                                                "[data-testid='outcome'], button, [role='button'], [data-outcomename]"
+                                            )) {
+                                                items.push({
+                                                    tag: el.tagName,
+                                                    testid: el.getAttribute('data-testid'),
+                                                    outcomename: el.getAttribute('data-outcomename'),
+                                                    outcomeid: el.getAttribute('data-outcomeid'),
+                                                    aria: el.getAttribute('aria-label'),
+                                                    text: (el.innerText || '').trim().slice(0, 60),
+                                                });
+                                            }
+                                            return items;
+                                        }"""
+                                    )
+                                    logger.warning(
+                                        f"Betway {market}: expected {expected} "
+                                        f"outcome buttons but found {_n}. "
+                                        f"Dumping {len(dump)} candidate element(s):"
+                                    )
+                                    for i, el in enumerate(dump[:20]):
+                                        logger.warning(
+                                            f"  [{i:02d}] tag={el['tag']} "
+                                            f"testid={el['testid']!r} "
+                                            f"outcomename={el['outcomename']!r} "
+                                            f"outcomeid={el['outcomeid']!r} "
+                                            f"aria={el['aria']!r} "
+                                            f"text={el['text']!r}"
+                                        )
+                                except Exception as _dmp:
+                                    logger.warning(
+                                        f"Betway {market}: dump of expanded section failed: {_dmp}"
+                                    )
+                            _loc = _outcomes.nth(pos_idx)
+                            if await _loc.count() > 0:
+                                try:
+                                    _oname = await _loc.get_attribute("data-outcomename")
+                                except Exception:
+                                    _oname = None
+                                try:
+                                    _btn_text = (await _loc.inner_text()) or ""
+                                except Exception:
+                                    _btn_text = ""
+                                try:
+                                    await _loc.scroll_into_view_if_needed(timeout=1000)
+                                except Exception:
+                                    pass
+                                try:
+                                    _click_method = await _click_outcome_reliably(_loc)
+                                    logger.info(f"Betway: outcome click method={_click_method}")
+                                    clicked_pick = True
+                                    # Iter 244 — Record the position label
+                                    # alongside the Betway outcomename so
+                                    # downstream reporters can confirm the
+                                    # click was e.g. "Home or Draw" and
+                                    # not a mis-pick.
+                                    pos_labels_dnb = ["Home win", "Away win"]
+                                    pos_labels_dc = ["Home or Draw", "Home or Away", "Draw or Away"]
+                                    pos_label = (
+                                        pos_labels_dnb[pos_idx] if is_dnb_market else pos_labels_dc[pos_idx]
+                                    )
+                                    logger.info(
+                                        f"Betway: clicked [{market}] "
+                                        f"position #{pos_idx} ({pos_label}) "
+                                        f"data-outcomename={_oname!r} "
+                                        f"(button odds: {_btn_text!r})"
+                                    )
+                                    result["clicked_button_text"] = _oname or _btn_text
+                                    result["clicked_button_odds"] = (_btn_text or "").strip().split()[-1] if (_btn_text or "").strip() else ""
+                                    result["clicked_outcome_name"] = _oname
+                                    result["clicked_outcome_position"] = pos_idx
+                                    result["clicked_outcome_label"] = pos_label
+                                except Exception as _ce:
+                                    logger.warning(
+                                        f"Betway: {market} outcome click error: {_ce}"
+                                    )
+                        except Exception as _e:
+                            logger.warning(
+                                f"Betway: {market} positional lookup error: {_e}"
+                            )
+                for v in variants:
+                    if clicked_pick:
+                        break
+                    try:
+                        loc = scope_locator.locator(
+                            f"button:has-text('{v}'), "
+                            f"[role='button']:has-text('{v}'), "
+                            f"a:has-text('{v}'), "
+                            f"[data-testid='outcome']:has-text('{v}')"
+                        ).first
+                        if await loc.count() > 0:
+                            try:
+                                await loc.scroll_into_view_if_needed(timeout=1000)
+                            except Exception:
+                                pass
+                            try:
+                                await loc.click(timeout=2500)
+                                clicked_pick = True
+                                break
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+                if not clicked_pick:
+                    # --- Structural / positional fallback ---------------
+                    # Betway renders 1X2, DNB, Double Chance and most
+                    # "line" markets as a row of **clickable DIVs** whose
+                    # text is the odds decimal (e.g. "1.80 / 3.40 / 4.20")
+                    # — NOT <button> elements.
+                    #
+                    # Iter 224 — positional fallback also scoped strictly
+                    # to the expanded accordion so a default 1X2 row at
+                    # the top of the page can't sneak in.
+                    pos_idx = _positional_index(pick, market)  # 0..2 or None
+                    if pos_idx is not None and expanded_section_locator is not None:
+                        try:
+                            loc = expanded_section_locator.locator(
+                                "[data-testid='outcome']"
+                            )
+                            cnt = await loc.count()
+                            if cnt >= pos_idx + 1:
+                                try:
+                                    await loc.nth(pos_idx).scroll_into_view_if_needed(timeout=1000)
+                                except Exception:
+                                    pass
+                                try:
+                                    await loc.nth(pos_idx).click(timeout=2500)
+                                    clicked_pick = True
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+                    if not clicked_pick and pos_idx is not None and market_labels and not is_ht_market and not is_dnb_market and not is_dc_market:
+                        for ml_label in market_labels:
+                            try:
+                                # Preferred: Betway's canonical wrapper +
+                                # data-testid='outcome' (any tag, usually
+                                # <div role="button">).
+                                loc = page.locator(
+                                    f"section[data-testid='market-table-section']:has-text('{ml_label}') "
+                                    f"[data-testid='outcome']"
+                                )
+                                cnt = await loc.count()
+                                if cnt >= pos_idx + 1:
+                                    try:
+                                        await loc.nth(pos_idx).scroll_into_view_if_needed(timeout=1000)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        await loc.nth(pos_idx).click(timeout=2500)
+                                        clicked_pick = True
+                                        break
+                                    except Exception:
+                                        pass
+                                # Section scoped to any odds-decimal clickable (button OR role=button)
+                                loc = page.locator(
+                                    f"section:has(:text('{ml_label}')) "
+                                    f":is(button, [role='button']):has-text(/^\\d+\\.\\d+$/)"
+                                )
+                                cnt = await loc.count()
+                                if cnt >= pos_idx + 1:
+                                    try:
+                                        await loc.nth(pos_idx).click(timeout=2000)
+                                        clicked_pick = True
+                                        break
+                                    except Exception:
+                                        pass
+                                # Also try aria-groups / role=group containers
+                                loc2 = page.locator(
+                                    f"[role='group']:has(:text('{ml_label}')) "
+                                    f":is(button, [role='button']):has-text(/^\\d+\\.\\d+$/)"
+                                )
+                                cnt2 = await loc2.count()
+                                if cnt2 >= pos_idx + 1:
+                                    try:
+                                        await loc2.nth(pos_idx).click(timeout=2000)
+                                        clicked_pick = True
+                                        break
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                continue
+
+                if not clicked_pick:
+                    # Last-ditch: generic odds clickable. Betway uses
+                    # <div role="button" data-testid="outcome"> — NOT a
+                    # <button>, so we query tag-agnostically here too.
+                    #
+                    # CRITICAL: Only allow this unscoped fallback for
+                    # 1X2 / Match-Result markets. For Over/Under, BTTS,
+                    # DNB, Double Chance, Correct Score, Handicap, etc.
+                    # clicking the first page-level outcome will almost
+                    # always mis-bet on the 1X2 row at the top of the
+                    # page. Skip & surface a clear error instead.
+                    _ml_low = (market or "").lower()
+                    _is_1x2_market = (
+                        _ml_low in ("", "1x2")
+                        or "match result" in _ml_low
+                        or "match odds" in _ml_low
+                        or "full time result" in _ml_low
+                        or _ml_low == "result"
+                        or _ml_low.endswith(" result")
+                        or _ml_low.startswith("1x2 ")
+                    ) and not any(k in _ml_low for k in (
+                        "double chance", "draw no bet", "dnb",
+                        "half time", "halftime", "ht ",
+                        "over", "under", "total goal", "btts",
+                        "both teams", "correct score", "handicap",
+                        "asian", "corner", "card", "booking",
+                    ))
+                    if _is_1x2_market:
+                        clicked_pick = await _safe_click(
+                            page,
+                            [
+                                "[data-testid='outcome']",
+                                "[role='button'][data-testid='outcome']",
+                                "button[data-testid='outcome']",
+                                "button[data-testid*='outcome']",
+                                "button[data-testid*='odds']",
+                                "button.odds-button",
+                                "a.odds-button",
+                            ],
+                            timeout=2500,
+                        )
+                    else:
+                        logger.warning(
+                            f"Betway: refusing unscoped outcome fallback for "
+                            f"non-1X2 market '{market}' pick '{pick}' — would "
+                            f"risk mis-betting on the 1X2 row."
+                        )
+                if not clicked_pick:
+                    # Iter 240 — explicit skip-reason for DNB / Double
+                    # Chance so callers can see which stage failed.
+                    if is_dnb_market:
+                        reason = (
+                            f"dnb_button_not_found: no outcome button matching "
+                            f"'{pick_home if 'home' in (pick or '').lower() else pick_away}' "
+                            f"inside Betway's 'Draw No Bet' section for "
+                            f"{team_a} vs {team_b}. Not falling back to any other market."
+                        )
+                    elif is_dc_market:
+                        reason = (
+                            f"dc_button_not_found: no outcome button matching the "
+                            f"Betway-team-named Double Chance variant "
+                            f"({_pick_variants(pick, pick_home, pick_away, market)}) "
+                            f"inside Betway's 'Double Chance' section for "
+                            f"{team_a} vs {team_b}. Not falling back to any other market."
+                        )
+                    else:
+                        reason = (
+                            f"Couldn't find market '{market}' pick '{pick}' for "
+                            f"{team_a} vs {team_b} on Betway"
+                        )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": reason,
+                    })
+                    last_skip_reason = reason
+                    # Navigate back to the calendar before the next leg
+                    try:
+                        await page.goto(
+                            f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+                    continue
+                added += 1
+                # Iter 244 — Per-leg structured report for parlay runs
+                # so the caller can confirm exactly which button was
+                # clicked and show it to the user.
+                placed_selections.append({
+                    "idx": i,
+                    "home_team": team_a,
+                    "away_team": team_b,
+                    "league": league_name,
+                    "country": country,
+                    "market_label": market,
+                    "pick": pick,
+                    "event_url": (page.url or ""),
+                    "clicked_outcome_name": result.get("clicked_outcome_name"),
+                    "clicked_outcome_position": result.get("clicked_outcome_position"),
+                    "clicked_outcome_label": result.get("clicked_outcome_label"),
+                    "clicked_button_text": result.get("clicked_button_text"),
+                    "clicked_button_odds": result.get("clicked_button_odds"),
+                })
+                # Ticket #288530 - Betway's slip is server-side and eventually
+                # consistent.  After EVERY click wait for it to show the pick, then
+                # verify the leg count.  A parlay with a missing leg must never reach
+                # Place Bet: clear the slip, return, place nothing.
+                try:
+                    _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
+                    placed_selections[-1]["slip_count_after_click"] = _slip.get("count")
+                    placed_selections[-1]["slip_names_after_click"] = list(_slip.get("selection_names") or [])
+                    placed_selections[-1]["slip_kind_after_click"] = _slip.get("kind")
+                    placed_selections[-1]["slip_combined_american"] = _slip.get("combined_american")
+                    logger.info(
+                        f"[slip-state] after leg #{i+1} click: kind={_slip.get('kind')!r} "
+                        f"count={_slip.get('count')} (expected {len(placed_selections)}) "
+                        f"names={_slip.get('selection_names')} "
+                        f"combined={_slip.get('combined_american')!r}"
+                    )
+                    if len(selections) >= 2 and (_slip.get("count") or 0) != len(placed_selections):
+                        logger.warning(
+                            f"[slip-state] ABORT - after leg #{i+1} the slip holds "
+                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                            f"raw={(_slip.get('raw_text') or '')[:200]!r}"
+                        )
+                        try:
+                            await _clear_betslip(page)
+                        except Exception:
+                            pass
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": "slip_leg_missing_after_add",
+                            "slip_state": _slip,
+                        })
+                        result["stage"] = "slip_leg_missing"
+                        result["skip_reason"] = "slip_leg_missing_after_add"
+                        result["skipped_selections"] = skipped
+                        result["placed_selections"] = placed_selections
+                        result["message"] = (
+                            f"Parlay aborted: after adding leg #{i+1} Betway's slip holds "
+                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                            f"Slip cleared; no bet placed."
+                        )
+                        result["screenshot_b64"] = await _screenshot_b64(page)
+                        return result
+                except Exception as _sl_err:
+                    logger.warning(f"[slip-state] read failed: {_sl_err}")
+                await asyncio.sleep(0.4)
+            except Exception as e:
+                reason = f"Error on selection {i+1}: {e}"
+                skipped.append({
+                    "home_team": team_a, "away_team": team_b,
+                    "market_label": market, "pick": pick,
+                    "reason": reason,
+                })
+                last_skip_reason = reason
+                continue
+
+        # Surface skipped legs to the caller for UX messaging
+        if skipped:
+            result["skipped_selections"] = skipped
+        if placed_selections:
+            result["placed_selections"] = placed_selections
+
+        # Iter 242 — Autopilot parlay mode asks for strict "all legs or
+        # nothing": if ANY leg failed to be added we must NOT submit a
+        # shorter slip than the caller planned.  The user can still see
+        # which leg failed via `skipped_selections` / `skip_reason`.
+        if require_all_legs and skipped and added > 0:
+            result["stage"] = "incomplete_slip"
+            cur_url = page.url or ""
+            for s in skipped:
+                s.setdefault("url", cur_url)
+            result["skip_reason"] = skipped[0].get("reason")
+            result["message"] = (
+                f"Aborted parlay — {len(skipped)} of "
+                f"{added + len(skipped)} leg(s) could not be added. "
+                "Slip rejected to honour all-or-nothing requirement."
+            )
+            logger.warning(
+                f"Betway: aborting slip (require_all_legs). "
+                f"added={added} skipped={len(skipped)} "
+                f"first_reason={skipped[0].get('reason')!r}"
+            )
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
+        if added == 0:
+            # Iter 90b — if we hit a hard 404 on the league URL earlier,
+            # promote the stage so the auto-learn blacklist records this
+            # league as having no Betway coverage (rather than treating
+            # it as a transient card-finder miss).
+            if result.get("league_404_hit"):
+                result["stage"] = "league_404"
+            else:
+                result["stage"] = "no_selections"
+            if skipped:
+                cur_url = page.url or ""
+                for s in skipped:
+                    s.setdefault("url", cur_url)
+                    logger.warning(
+                        f"Betway skip: home={s.get('home_team')!r} "
+                        f"away={s.get('away_team')!r} market={s.get('market_label')!r} "
+                        f"pick={s.get('pick')!r} reason={s.get('reason')!r} url={s.get('url')}"
+                    )
+                result["skip_reason"] = skipped[0].get("reason")
+                result["message"] = " | ".join(
+                    s.get("reason") or f"{s.get('home_team')} vs {s.get('away_team')}: skipped"
+                    for s in skipped
+                )
+            else:
+                result["message"] = (
+                    failed_sel or "Could not add any selections to the bet slip."
+                )
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
+        # ─── Iter 245: Pre-stake parlay verification gate ─────
+        # Before touching the stake field or Place Bet, confirm the
+        # betslip actually holds the planned N selections with the
+        # correct outcome names, and that Betway's slip-level odds
+        # agree with the per-leg American odds we clicked.  If
+        # anything is off, CLEAR THE SLIP, place nothing, and surface
+        # the mismatch to the caller.
+        planned_leg_count = len(placed_selections)
+        if planned_leg_count >= 2:
+            try:
+                try:
+                    await _ensure_betslip_mode(page)
+                except Exception:
+                    pass
+                slip_state = await _read_slip_state(page)
+            except Exception as _sl_err:
+                slip_state = {
+                    "count": None, "selection_names": [],
+                    "mode": "unknown", "raw_text": f"<err: {_sl_err}>",
+                }
+            result["pre_place_slip_state"] = slip_state
+            logger.info(
+                f"[parlay-verify] pre-stake slip: mode={slip_state.get('mode')!r} "
+                f"count={slip_state.get('count')} "
+                f"names={slip_state.get('selection_names')}"
+            )
+
+            # 1. Count check
+            def _norm(s: str) -> str:
+                return "".join(ch for ch in (s or "").lower() if ch.isalnum() or ch == " ").strip()
+
+            slip_count = slip_state.get("count") or 0
+            slip_names_norm = [_norm(n) for n in slip_state.get("selection_names") or []]
+            planned_names_norm = [
+                _norm(p.get("clicked_outcome_name") or "")
+                for p in placed_selections
+            ]
+            missing = [
+                p for p, pn in zip(placed_selections, planned_names_norm)
+                if pn and not any(pn in sn or sn in pn for sn in slip_names_norm)
+            ]
+            # 2. Combined-odds check from the clicked buttons.
+            def _american_to_decimal(s: str) -> Optional[float]:
+                try:
+                    s = (s or "").replace(",", "").strip()
+                    if not s:
+                        return None
+                    if s.startswith("+"):
+                        return 1.0 + int(s[1:]) / 100.0
+                    if s.startswith("-"):
+                        n = int(s[1:])
+                        return 1.0 + 100.0 / n if n > 0 else None
+                    # decimal form
+                    return float(s)
+                except Exception:
+                    return None
+
+            per_leg_decimals: List[Optional[float]] = []
+            for p in placed_selections:
+                dec = _american_to_decimal(p.get("clicked_button_odds") or "")
+                per_leg_decimals.append(dec)
+            expected_combined = None
+            if per_leg_decimals and all(d and d > 1.0 for d in per_leg_decimals):
+                acc = 1.0
+                for d in per_leg_decimals:
+                    acc *= d
+                expected_combined = acc
+
+            # Betway's own slip returns/stake:
+            try:
+                live_slip_odds = await _read_slip_odds(page)
+            except Exception:
+                live_slip_odds = {}
+            live_combined = live_slip_odds.get("combined_decimal") if isinstance(live_slip_odds, dict) else None
+            # Ticket #288530 - the slip card shows its own combined American price; it is
+            # available before any stake is typed (returns/stake is not), so prefer it.
+            _slip_dec = _american_to_decimal(slip_state.get("combined_american") or "")
+            if _slip_dec:
+                live_combined = _slip_dec
+            odds_diff_pct = None
+            if expected_combined and live_combined:
+                odds_diff_pct = abs(live_combined - expected_combined) / expected_combined * 100.0
+
+            result["pre_place_odds"] = {
+                "per_leg_decimal": per_leg_decimals,
+                "expected_combined_decimal": expected_combined,
+                "slip_combined_decimal": live_combined,
+                "diff_pct": odds_diff_pct,
+            }
+            logger.info(
+                f"[parlay-verify] odds: per_leg={per_leg_decimals} "
+                f"expected={expected_combined} slip={live_combined} "
+                f"diff_pct={odds_diff_pct}"
+            )
+
+            # 3. Decide: abort or proceed?
+            fail_reasons: List[str] = []
+            if slip_count and slip_count != planned_leg_count:
+                fail_reasons.append(
+                    f"slip holds {slip_count} selection(s) but {planned_leg_count} planned"
+                )
+            if not slip_count:
+                fail_reasons.append(
+                    "could not read slip count from Betway's rail — slip may be empty or UI changed"
+                )
+            if missing:
+                fail_reasons.append(
+                    f"{len(missing)} pick(s) missing from slip: "
+                    + ", ".join(
+                        f"{m.get('clicked_outcome_name')!r}" for m in missing
+                    )
+                )
+            if (
+                require_all_legs
+                and odds_diff_pct is not None
+                and odds_diff_pct > 2.0
+            ):
+                fail_reasons.append(
+                    f"slip combined odds {live_combined} differs from "
+                    f"expected {expected_combined:.4f} by {odds_diff_pct:.2f}% "
+                    "(threshold 2%)"
+                )
+
+            if fail_reasons:
+                # Clear the slip (best effort) and bail.
+                logger.warning(
+                    f"[parlay-verify] FAIL — clearing slip and placing nothing. "
+                    f"Reasons: {fail_reasons}"
+                )
+                try:
+                    await page.evaluate(r"""() => {
+                        // Try the Betway "Remove all" / "Clear slip" button.
+                        for (const b of document.querySelectorAll(
+                            "button, [role='button']"
+                        )) {
+                            const t = (b.innerText || '').trim();
+                            if (/^(remove\s*all|clear(\s*slip)?|cancel\s*all)$/i.test(t)) {
+                                try { b.click(); return; } catch(e) {}
+                            }
+                        }
+                    }""")
+                    await asyncio.sleep(0.8)
+                except Exception:
+                    pass
+                try:
+                    await _clear_betslip(page)
+                except Exception:
+                    pass
+                result["stage"] = "slip_verify_failed"
+                result["skip_reason"] = "slip_verify_failed"
+                result["message"] = (
+                    "Parlay slip verification failed before Place Bet — no bet placed. "
+                    + " | ".join(fail_reasons)
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+
+        # ─── Iter 245: Per-user instruction stop-before-place ─
+        # If PLACE_BETS was effectively off (action='verify_only'),
+        # STOP here with a screenshot of the slip rail so the user
+        # can inspect what would be submitted. No stake field is
+        # touched, no Place Bet pressed.
+        if action == "verify_only":
+            result["success"] = True
+            result["stage"] = "verified_pre_place"
+            result["message"] = (
+                f"Parlay slip assembled with {planned_leg_count} selection(s). "
+                "No stake entered and no Place Bet pressed — verify_only mode."
+            )
+            # Read the live per-outcome prices + combined decimal before
+            # we leave the slip, so callers can decide whether to place.
+            try:
+                verify_slip_odds = await _read_slip_odds(page)
+            except Exception as _e:
+                logger.warning(f"[verify_only] _read_slip_odds raised: {_e}")
+                verify_slip_odds = {"legs": [], "combined_decimal": None}
+            result["slip_odds"] = verify_slip_odds
+            # Iter 247 — resize viewport to desktop so the slip rail is
+            # visible, dismiss promo overlays, locate the slip bounding
+            # box via wager-field ancestry, and screenshot that clip.
+            try:
+                try:
+                    await page.set_viewport_size({"width": 1600, "height": 1100})
+                    await asyncio.sleep(1.2)
+                except Exception:
+                    pass
+                for sel in [
+                    "button:has-text('Got It')",
+                    "button:has-text('Got it')",
+                    "button:has-text('No Thanks')",
+                    "button[aria-label='Close']",
+                ]:
+                    try:
+                        btn = await page.query_selector(sel)
+                        if btn and await btn.is_visible():
+                            await btn.click(timeout=1500)
+                            await asyncio.sleep(0.3)
+                    except Exception:
+                        pass
+                await _scrub_overlays(page)
+                # Compute slip bounding box via wager-field ancestry
+                box = None
+                try:
+                    box = await page.evaluate(
+                        """() => {
+                            const wf = document.querySelector("[data-testid='wager-field']");
+                            if (!wf) return null;
+                            let root = wf;
+                            for (let i = 0; i < 14 && root.parentElement; i++) {
+                                root = root.parentElement;
+                                if (/Accept all future odds/i.test(root.innerText || '')) break;
+                            }
+                            root.scrollIntoView({block: 'center'});
+                            const r = root.getBoundingClientRect();
+                            return {x: r.x, y: r.y, w: r.width, h: r.height};
+                        }"""
+                    )
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    box = None
+                buf = None
+                if box and box.get("w", 0) > 100 and box.get("h", 0) > 100:
+                    pad = 10
+                    clip = {
+                        "x": max(0, box["x"] - pad),
+                        "y": max(0, box["y"] - pad),
+                        "width": box["w"] + 2 * pad,
+                        "height": box["h"] + 2 * pad,
+                    }
+                    try:
+                        buf = await page.screenshot(type="png", clip=clip)
+                        logger.info(f"[verify_only] clip screenshot {clip}")
+                    except Exception as e:
+                        logger.warning(f"[verify_only] clip screenshot err: {e}")
+                if not buf:
+                    buf = await page.screenshot(full_page=True, type="png")
+                result["screenshot_b64"] = base64.b64encode(buf).decode("ascii")
+            except Exception as e:
+                logger.warning(f"[verify_only] screenshot err: {e}")
+                result["screenshot_b64"] = await _screenshot_b64(page)
+            return result
+
+        # 5a) Try to capture a booking code BEFORE placing. This works even for
+        # the 'place' action (user gets a shareable code as a fallback proof)
+        # and is the ONLY step for action=='booking_code'.
+        try:
+            code = await _extract_booking_code(page)
+            if code:
+                result["booking_code"] = code
+        except Exception:
+            pass
+
+        # 5b) If caller only wants the booking code, stop here.
+        if action == "booking_code":
+            if not result.get("booking_code"):
+                result["stage"] = "no_booking_code"
+                result["message"] = (
+                    "Could not generate a Betway booking code — the 'Share Betslip' "
+                    "control wasn't visible on this regional site."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                return result
+            result["success"] = True
+            result["stage"] = "booking_code"
+            result["message"] = (
+                f"Betway booking code generated: {result['booking_code']}. "
+                "Enter this code on betway.com (Bet Slip → Enter Booking Code) from any device."
+            )
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            return result
+
+        # 6) Stake + place
+        result["stage"] = "stake"
+        await _scrub_overlays(page)
+        if not await _fill_stake(page, f"{stake:.2f}", timeout=6000):
+            # Capture a raw HTML snapshot of the slip rail so the next
+            # selector-fix iteration has ground truth instead of guesses.
+            try:
+                slip_html = await page.evaluate("""() => {
+                    const sels = [
+                        '[data-testid*=\"slip\" i]', '[data-testid*=\"betslip\" i]',
+                        '[data-testid*=\"wager\" i]', '[class*=\"BetSlip\" i]',
+                        '[class*=\"Betslip\" i]', 'aside', '[role=\"complementary\"]'
+                    ];
+                    for (const s of sels) {
+                        const el = document.querySelector(s);
+                        if (el && el.outerHTML) return el.outerHTML.slice(0, 8000);
+                    }
+                    return document.body && document.body.outerHTML
+                        ? document.body.outerHTML.slice(0, 8000) : '';
+                }""")
+                if slip_html:
+                    logger.warning(f"[stake-failure-debug] slip HTML snapshot (first 8000 chars):\n{slip_html}")
+                # Also log the wager-field's full ancestor DOM for selector debugging
+                wager_dump = await page.evaluate("""() => {
+                    const el = document.querySelector('[role=\"textbox\"][aria-label*=\"wager\" i]')
+                               || document.querySelector('[aria-label*=\"wager\" i]')
+                               || document.querySelector('div[contenteditable=\"true\"]');
+                    if (!el) return null;
+                    // Dump the field + its 3 ancestors + all descendants
+                    let node = el;
+                    for (let i=0;i<3 && node.parentElement;i++) node = node.parentElement;
+                    return node.outerHTML.slice(0, 12000);
+                }""")
+                if wager_dump:
+                    logger.warning(f"[stake-failure-debug] wager ancestor+descendants HTML:\n{wager_dump}")
+                # Also enumerate every possible numeric/textbox candidate
+                candidates = await page.evaluate("""() => {
+                    const sels = [
+                        'input[type=\"number\"]', 'input[inputmode=\"decimal\"]',
+                        'input[inputmode=\"numeric\"]',
+                        '[role=\"textbox\"]', '[role=\"spinbutton\"]',
+                        '[contenteditable=\"true\"]',
+                    ];
+                    const out = [];
+                    for (const s of sels) {
+                        Array.from(document.querySelectorAll(s)).slice(0, 6).forEach(e => {
+                            out.push({
+                                sel: s, tag: e.tagName,
+                                testid: e.getAttribute('data-testid') || null,
+                                aria: e.getAttribute('aria-label') || null,
+                                role: e.getAttribute('role') || null,
+                                placeholder: e.getAttribute('placeholder') || null,
+                                visible: !!(e.offsetWidth + e.offsetHeight),
+                                cls: (e.className && typeof e.className === 'string') ? e.className.slice(0, 60) : null,
+                            });
+                        });
+                    }
+                    return out;
+                }""")
+                if candidates:
+                    logger.warning(f"[stake-failure-debug] candidate inputs/textboxes: {candidates}")
+            except Exception as _dbg_err:
+                logger.warning(f"[stake-failure-debug] HTML capture failed: {_dbg_err}")
+
+            result["message"] = (
+                "Could not find/fill the stake input on the Betway bet slip. "
+                "Checked input/textbox/spinbutton variants. Slip-rail HTML "
+                "captured in backend logs for selector-fix iteration."
+            )
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
+        await asyncio.sleep(0.4)
+        result["stage"] = "place_bet"
+        await _scrub_overlays(page)
+        await _dismiss_promo_dialogs(page)
+        # Dismiss the Quickbet on-screen number pad — it appears after the
+        # wager-textbox is focused and physically OCCLUDES the Place Bet
+        # button on Betway Canada's mobile-first layout.  The keypad
+        # exposes a "Done" button and also closes on Escape / outside-click.
+        await _dismiss_keypad(page)
+        await _scrub_overlays(page)
+
+        # Iter 237 — Read the REAL odds from the Betway slip before any
+        # Place Bet click.  Save them on the ticket so downstream
+        # ledgers/analytics have the actual price we were offered, and
+        # reject the bet if the live price is outside the caller's
+        # [min_odds, max_odds] band.  This runs after the stake has
+        # been filled (ensures Betway has repriced the slip) but
+        # before the irreversible Place Bet click.
+        try:
+            slip_odds = await _read_slip_odds(page)
+        except Exception as _e:
+            logger.warning(f"_read_slip_odds raised: {_e}")
+            slip_odds = {"legs": [], "combined_decimal": None}
+        result["slip_odds"] = slip_odds
+        combined = slip_odds.get("combined_decimal")
+        if (min_odds is not None or max_odds is not None):
+            if combined is None:
+                reason = (
+                    f"odds_rejected: could not read slip odds (min={min_odds}, "
+                    f"max={max_odds}); refusing to place blind."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            if min_odds is not None and combined < float(min_odds) - 1e-9:
+                reason = (
+                    f"odds_rejected: slip odds {combined:.3f} < min_odds "
+                    f"{float(min_odds):.3f}; refusing to place."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            if max_odds is not None and combined > float(max_odds) + 1e-9:
+                reason = (
+                    f"odds_rejected: slip odds {combined:.3f} > max_odds "
+                    f"{float(max_odds):.3f}; refusing to place."
+                )
+                logger.warning(reason)
+                result["stage"] = "odds_rejected"
+                result["message"] = reason
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            logger.info(
+                f"Slip odds {combined:.3f} within band "
+                f"[min={min_odds}, max={max_odds}] — proceeding to place."
+            )
+
+        # NEW — Wait for the Place Bet button to actually be ENABLED before
+        # clicking. If the stake didn't register with Betway's React state,
+        # the button stays disabled no matter how many times we click it.
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const btn = document.querySelector(
+                        "button[data-testid='place-bets-button']"
+                    );
+                    if (!btn) return false;
+                    if (btn.disabled) return false;
+                    const aria = btn.getAttribute('aria-disabled');
+                    if (aria === 'true') return false;
+                    return true;
+                }""",
+                timeout=6000,
+            )
+            logger.info("Place Bet button is enabled — proceeding")
+        except Exception:
+            logger.warning(
+                "Place Bet button never became enabled after stake fill — "
+                "attempting click anyway, slip may reject it."
+            )
+
+        # NEW — Attach a response listener BEFORE clicking Place Bet so we
+        # can detect a successful placement via network signal when the
+        # DOM confirmation element times out (Betway UI varies).
+        placement_signal: Dict[str, Any] = {
+            "received": False,
+            "status": None,
+            "bet_id": None,
+            "url": None,
+        }
+
+        def _on_response(resp):
+            try:
+                url = (resp.url or "")
+                low = url.lower()
+                # Betway CA uses /api/bets/... and /api/wager/... endpoints
+                if not any(k in low for k in (
+                    "/wager", "/placebet", "/place-bet", "/bets/place",
+                    "/bets/single", "/bets/multi", "/bets/accumulator",
+                    "/betslip/place", "/betslip/submit", "/submit-bet",
+                )):
+                    return
+                if resp.request.method not in ("POST", "PUT"):
+                    return
+                placement_signal["received"] = True
+                placement_signal["status"] = resp.status
+                placement_signal["url"] = url
+                # Best-effort: try to parse a bet-id out of the response
+                async def _grab_body():
+                    try:
+                        body = await resp.json()
+                    except Exception:
+                        try:
+                            txt = await resp.text()
+                            body = {"text": txt[:1500]}
+                        except Exception:
+                            body = None
+                    if not isinstance(body, dict):
+                        return
+                    for k in ("betId", "bet_id", "receiptId", "receipt_id",
+                              "id", "wagerId", "wager_id", "referenceId",
+                              "reference", "ticketId"):
+                        v = body.get(k)
+                        if v:
+                            placement_signal["bet_id"] = str(v)
+                            return
+                    # Nested slip
+                    slip = body.get("slip") or body.get("data") or {}
+                    if isinstance(slip, dict):
+                        for k in ("betId", "receiptId", "id", "wagerId"):
+                            v = slip.get(k)
+                            if v:
+                                placement_signal["bet_id"] = str(v)
+                                return
+                try:
+                    asyncio.create_task(_grab_body())
+                except Exception:
+                    pass
+            except Exception:
+                return
+
+        page.on("response", _on_response)
+
+        clicked_place = await _click_place_bet(page)
+        if not clicked_place:
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
+            result["message"] = "Could not click the Place Bet button."
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
+        # Wait for DOM confirmation OR network signal, whichever lands first.
+        confirm_sel = None
+        _deadline = asyncio.get_event_loop().time() + 20.0
+        while asyncio.get_event_loop().time() < _deadline:
+            # Network signal takes precedence — Betway's /wager POST is the
+            # ground truth, their UI confirmation element is volatile.
+            if placement_signal["received"] and placement_signal["status"] and placement_signal["status"] < 400:
+                break
+            try:
+                confirm_sel = await _find_first(page, SELECTORS["bet_confirmation"], timeout=1200)
+                if confirm_sel:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+
+        try:
+            page.remove_listener("response", _on_response)
+        except Exception:
+            pass
+
+        network_ok = (
+            placement_signal["received"]
+            and placement_signal["status"] is not None
+            and placement_signal["status"] < 400
+        )
+
+        if not confirm_sel and not network_ok:
+            result["stage"] = "no_confirmation"
+            result["message"] = (
+                "Did not see a bet confirmation (DOM or network) within 20s. "
+                "The bet may still have been placed — please check your Betway account."
+            )
+            if placement_signal["received"]:
+                result["message"] += f" (Network: {placement_signal['status']} on {placement_signal['url']})"
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+            return result
+
+        receipt_sel = await _find_first(page, SELECTORS["bet_receipt_id"], timeout=3000)
+        if receipt_sel:
+            try:
+                txt = await page.text_content(receipt_sel)
+                if txt:
+                    result["bet_id"] = txt.strip()
+            except Exception:
+                pass
+
+        # Prefer the network-captured bet_id if DOM didn't surface one.
+        if not result.get("bet_id") and placement_signal.get("bet_id"):
+            result["bet_id"] = placement_signal["bet_id"]
+        result["placement_signal"] = {
+            "network_confirmed": bool(network_ok),
+            "network_status": placement_signal.get("status"),
+            "network_url": placement_signal.get("url"),
+            "dom_confirmed": bool(confirm_sel),
+        }
+
+        # Capture live balance so the Autopilot widget sees it move in
+        # real time. Best-effort — never fails the bet result.
+        try:
+            bal = await _read_account_balance(page)
+            if bal:
+                result["account_balance"] = bal
+        except Exception:
+            pass
+
+        result["success"] = True
+        result["stage"] = "placed"
+        code_note = f" Booking code: {result['booking_code']}." if result.get("booking_code") else ""
+        skipped_note = ""
+        if result.get("skipped_selections"):
+            n_skip = len(result["skipped_selections"])
+            n_total = added + n_skip
+            skipped_names = ", ".join(
+                f"{s.get('home_team')} vs {s.get('away_team')}"
+                for s in result["skipped_selections"]
+            )
+            skipped_note = (
+                f" {n_skip}/{n_total} pick(s) were not on Betway and were "
+                f"removed from the parlay: {skipped_names}."
+            )
+        result["message"] = f"Bet placed on Betway.{skipped_note}{code_note}"
+        result["screenshot_b64"] = await _screenshot_b64(page)
+        return result
+
+    except Exception as e:
+        logger.exception("Betway automation crashed")
+        if page is not None:
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            result["dom_probe"] = await _dom_probe(page)
+        result["message"] = f"Automation crashed: {e}"
+        return result
+
+    finally:
+        await _tear_down(pw, browser)
+
+
+async def run_betway_parlay(
+    *,
+    username: str,
+    password: str,
+    stake: float,
+    selections: List[Dict[str, Any]],
+    headless: Optional[bool] = None,
+    slowmo_ms: Optional[int] = None,
+    betway_url: Optional[str] = None,
+    action: str = "place",
+    min_odds: Optional[float] = None,
+    max_odds: Optional[float] = None,
+    probe_only: bool = False,
+    expected_event_url: Optional[str] = None,
+    require_all_legs: bool = False,
+) -> Dict[str, Any]:
+    return await _run(
+        username=username,
+        password=password,
+        stake=stake,
+        selections=selections,
+        headless=DEFAULT_HEADLESS if headless is None else headless,
+        slowmo_ms=DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms,
+        betway_url=betway_url,
+        action=action,
+        min_odds=min_odds,
+        max_odds=max_odds,
+        probe_only=probe_only,
+        expected_event_url=expected_event_url,
+        require_all_legs=require_all_legs,
+    )
+
+
+async def run_betway_balance_check(
+    *,
+    username: str,
+    password: str,
+    headless: Optional[bool] = None,
+    slowmo_ms: Optional[int] = None,
+    betway_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lightweight Playwright run that only logs in and reads the
+    account balance from the Betway header pill.
+
+    Returns:
+        {
+            "success": bool,
+            "balance": float|None,
+            "currency": str|None,
+            "raw": str|None,
+            "message": str,
+        }
+    """
+    # Reuse the parlay runner in a special action mode: we pass
+    # empty selections + action="balance_only" which we handle via
+    # a tiny inline flow instead of the full placement path.
+    out: Dict[str, Any] = {
+        "success": False,
+        "balance": None,
+        "currency": None,
+        "raw": None,
+        "message": "",
+    }
+    from playwright.async_api import async_playwright
+    try:
+        import betway_session
+    except Exception:
+        betway_session = None  # type: ignore
+
+    target_url = (betway_url or BETWAY_URL).rstrip("/")
+    h = DEFAULT_HEADLESS if headless is None else headless
+    s = DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms
+
+    pw = None
+    browser = None
+    try:
+        pw = await async_playwright().start()
+        remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
+        proxy_cfg: Optional[Dict[str, Any]] = None
+        if BETWAY_PROXY_SERVER:
+            proxy_user, proxy_pass = _build_proxy_credentials()
+            proxy_cfg = {"server": BETWAY_PROXY_SERVER}
+            if proxy_user:
+                proxy_cfg["username"] = proxy_user
+            if proxy_pass:
+                proxy_cfg["password"] = proxy_pass
+        if remote_ws:
+            logger.info(
+                f"Betway balance-check: connecting to remote browser via "
+                f"CDP ({remote_ws.split('?')[0]})"
+            )
+            browser = await pw.chromium.connect_over_cdp(remote_ws)
+        else:
+            launch_kwargs: Dict[str, Any] = {"headless": h, "slow_mo": s}
+            if proxy_cfg is not None:
+                launch_kwargs["proxy"] = proxy_cfg
+            browser = await pw.chromium.launch(**launch_kwargs)
+        ctx_kwargs: Dict[str, Any] = {
+            "viewport": {"width": 1280, "height": 820},
+            "user_agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+            ),
+            "locale": "en-CA",
+            "timezone_id": "America/Toronto",
+        }
+        if betway_session is not None:
+            try:
+                st = await betway_session.load_state(username)
+                if st:
+                    ctx_kwargs["storage_state"] = st
+            except Exception:
+                pass
+        # On remote CDP the proxy must be applied at context creation.
+        if remote_ws and proxy_cfg is not None:
+            ctx_kwargs["proxy"] = proxy_cfg
+        context = await browser.new_context(**ctx_kwargs)
+        page = await context.new_page()
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.5)
+
+        # If we're already logged in via saved session, read balance now
+        bal = await _read_account_balance(page)
+        if not bal and betway_session is not None:
+            try:
+                already = await betway_session.is_logged_in(page)
+            except Exception:
+                already = False
+            if not already:
+                # Fallback: run full _run with action="balance_only"? Simpler
+                # just surface a message asking for a fresh placement to
+                # refresh the saved session. The daily autopilot run will
+                # overwrite balance after the next bet anyway.
+                out["message"] = (
+                    "No saved Betway session — balance will refresh on next "
+                    "auto-bet placement. Place one bet to seed the session."
+                )
+                return out
+            await asyncio.sleep(1.0)
+            bal = await _read_account_balance(page)
+
+        if bal:
+            out["success"] = True
+            out["balance"] = bal["balance"]
+            out["currency"] = bal["currency"]
+            out["raw"] = bal["raw"]
+            out["message"] = "Balance read from Betway header"
+        else:
+            out["message"] = "Balance widget not found in Betway header"
+        return out
+    except Exception as e:
+        logger.exception("balance check crashed")
+        out["message"] = f"Balance check failed: {e}"
+        return out
+    finally:
+        try:
+            await _tear_down(pw, browser)
+        except Exception:
+            pass
+
+
+async def run_betway_diagnostic(
+    *,
+    headless: Optional[bool] = None,
+    slowmo_ms: Optional[int] = None,
+    betway_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Credential-free probe: load Betway, try to open login dialog, and
+    report what selectors would have matched. Useful for tuning from a
+    network where Betway is actually reachable.
+
+    Returns:
+        {
+            reachable: bool,
+            login_button_found: bool,
+            username_input_found: bool,
+            password_input_found: bool,
+            submit_button_found: bool,
+            captcha_detected: bool,
+            dom_probe: {...},
+            screenshot_b64: str,
+            message: str,
+        }
+    """
+    report: Dict[str, Any] = {
+        "reachable": False,
+        "target_url": betway_url or BETWAY_URL,
+        "final_url": None,
+        "login_button_found": False,
+        "username_input_found": False,
+        "password_input_found": False,
+        "submit_button_found": False,
+        "captcha_detected": False,
+        "dom_probe": None,
+        "screenshot_b64": "",
+        "message": "",
+    }
+
+    h = DEFAULT_HEADLESS if headless is None else headless
+    s = DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms
+    target_url = (betway_url or BETWAY_URL).rstrip("/")
+    # Iter 90c — Normalise: all league/calendar paths now live under
+    # /sports/... (e.g. /sports/grp/soccer/...). If a user previously
+    # saved `betway_url=https://betway.com/g/en-ca/sports` we would
+    # produce double-/sports/ URLs → 404. Strip the trailing /sports
+    # here so `target_url` is always the TLD base.
+    if target_url.endswith("/sports"):
+        target_url = target_url[: -len("/sports")]
+
+    pw = browser = page = None
+    try:
+        pw, browser, page = await _launch(h, s)
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+        await asyncio.sleep(2)
+        report["reachable"] = True
+        report["final_url"] = page.url
+        report["target_url"] = target_url
+
+        await _safe_click(page, SELECTORS["cookie_accept"], timeout=3000)
+
+        if await _find_first(page, SELECTORS["captcha_iframe"], timeout=2000):
+            report["captcha_detected"] = True
+            report["message"] = (
+                "Betway served a Cloudflare/CAPTCHA challenge on first load. "
+                "Run the diagnostic again from an IP/browser that has passed the challenge."
+            )
+
+        # If login inputs are already on the homepage (ZA / several regional
+        # sites) we don't need to click a login button.
+        inputs_already_visible = bool(
+            await _find_first(page, SELECTORS["username_input"], timeout=1500)
+        )
+        if inputs_already_visible:
+            report["login_button_found"] = True  # inline form — N/A but equivalent
+        else:
+            login_sel = await _find_first(page, SELECTORS["login_btn"], timeout=6000)
+            if login_sel:
+                report["login_button_found"] = True
+                try:
+                    await page.click(login_sel, timeout=5000)
+                    await asyncio.sleep(2)
+                except Exception:
+                    pass
+
+        if await _find_first(page, SELECTORS["captcha_iframe"], timeout=1500):
+            report["captcha_detected"] = True
+
+        if await _find_first(page, SELECTORS["username_input"], timeout=5000):
+            report["username_input_found"] = True
+        if await _find_first(page, SELECTORS["password_input"], timeout=5000):
+            report["password_input_found"] = True
+        # Submit button is typically hidden until creds are typed, so just
+        # check for presence (attached) rather than visibility.
+        if await _find_first_attached(page, SELECTORS["submit_login"], timeout=3000):
+            report["submit_button_found"] = True
+
+        if not report["message"]:
+            if all([
+                report["login_button_found"],
+                report["username_input_found"],
+                report["password_input_found"],
+                report["submit_button_found"],
+            ]):
+                report["message"] = (
+                    "All login-flow selectors found. Betway automation should work "
+                    "from this network."
+                )
+            else:
+                missing = [
+                    k for k in (
+                        "login_button_found",
+                        "username_input_found",
+                        "password_input_found",
+                        "submit_button_found",
+                    ) if not report[k]
+                ]
+                report["message"] = (
+                    f"Missing selectors: {', '.join(missing)}. "
+                    "Use the dom_probe payload below to pick new selectors."
+                )
+
+        report["dom_probe"] = await _dom_probe(page)
+        report["screenshot_b64"] = await _screenshot_b64(page)
+        return report
+
+    except Exception as e:
+        logger.exception("diagnostic crashed")
+        if page is not None:
+            report["screenshot_b64"] = await _screenshot_b64(page)
+            report["dom_probe"] = await _dom_probe(page)
+        report["message"] = f"Diagnostic crashed: {e}"
+        return report
+
+    finally:
+        await _tear_down(pw, browser)
