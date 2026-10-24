@@ -3621,6 +3621,17 @@ async def _run(
             league_name = sel_item.get("league") or sel_item.get("league_name") or ""
             country = sel_item.get("country") or sel_item.get("league_country") or ""
 
+            # Ticket #288530 - clicked_* values are only written by some click branches
+            # (e.g. Double Chance).  Reset them per leg so a leg never inherits the previous
+            # leg's odds/outcome; the pre-bet odds check skips a leg with no recorded odds
+            # instead of comparing the slip against a stale price.
+            for _k in (
+                "clicked_outcome_name", "clicked_outcome_position",
+                "clicked_outcome_label", "clicked_button_text",
+                "clicked_button_odds",
+            ):
+                result[_k] = None
+
             query = team_a or team_b or pick
             if not query:
                 skipped.append({
