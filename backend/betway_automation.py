@@ -4321,6 +4321,32 @@ async def _run(
                         }""")
                     except Exception:
                         teams = []
+                    # Diagnostic (ticket #288530 verification): snapshot
+                    # each section's aria-expanded state BEFORE the probe
+                    # auto-expands anything, so verify_only callers can
+                    # report what the page looked like on first inspection.
+                    try:
+                        initial_states = await page.evaluate("""() => {
+                            const out = [];
+                            document.querySelectorAll(
+                                'section[data-testid="market-table-section"]'
+                            ).forEach(s => {
+                                const title = s.querySelector('[data-testid="table-header-title"]');
+                                const hdr   = s.querySelector('[data-testid="table-header"]');
+                                const header = title
+                                    ? (title.innerText || title.textContent || '').trim()
+                                    : '';
+                                if (!header) return;
+                                const aria = hdr ? hdr.getAttribute('aria-expanded') : null;
+                                const tab_visible = !!s.querySelector(
+                                    "[data-testid='1st half'], [data-testid='1st half-link']"
+                                );
+                                out.push({ header, aria_expanded: aria, tab_visible });
+                            });
+                            return out;
+                        }""")
+                    except Exception:
+                        initial_states = []
                     # Iter 239 — EXPAND the FT accordions we care about
                     # (BTTS, Total Goals) if they're collapsed, THEN
                     # check whether a `1st Half` sub-tab is present
@@ -4413,6 +4439,7 @@ async def _run(
                         "event_url": page.url,
                         "section_headers": headers_list,
                         "sections": sections or [],
+                        "sections_initial": initial_states or [],
                         "betway_teams": teams or [],
                     }
                     result["success"] = True
