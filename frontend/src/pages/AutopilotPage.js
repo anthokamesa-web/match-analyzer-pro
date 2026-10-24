@@ -41,8 +41,10 @@ export default function AutopilotPage() {
 
   const auth = token ? { Authorization: `Bearer ${token}` } : {};
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  // Ticket #288530 - background=true is the 30s poll: keep the page on screen (no
+  // "Loading autopilot..." swap) and do not overwrite settings the user is editing.
+  const load = useCallback(async (background = false) => {
+    if (!background) setLoading(true);
     try {
       const [cfg, st, cands, bts, pnl, bal] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
@@ -53,20 +55,21 @@ export default function AutopilotPage() {
         axios.get(`${API}/autopilot/balance`, { headers: auth }).catch(() => ({ data: null })),
       ]);
       setConfig(cfg.data);
-      setDraft(cfg.data);
+      setDraft((d) => (background && d ? d : cfg.data));
       setStatus(st.data);
       setCandidates(cands.data.items || []);
       setBets(bts.data.items || []);
       setPnlBuckets(pnl.data.buckets || []);
       setBalance(bal.data);
     } catch (e) {
-      toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
+      if (!background) toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
+      else console.warn("[autopilot] background refresh failed:", e?.message);
     } finally {
       setLoading(false);
     }
   }, [token]);
 
-  useEffect(() => { load(); const t = setInterval(load, 30000); return () => clearInterval(t); }, [load]);
+  useEffect(() => { load(); const t = setInterval(() => load(true), 30000); return () => clearInterval(t); }, [load]);
 
   // Faster balance-only poll — surfaces header movement the instant a
   // bet settles without pulling the whole dashboard again.
