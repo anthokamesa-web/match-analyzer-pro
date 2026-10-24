@@ -162,9 +162,13 @@ async def run() -> int:
 
     all_output = stdout_buf.getvalue() + "\n" + log_buf.getvalue()
     verify_lines: List[str] = []
+    ht_lines: List[str] = []
     for ln in all_output.splitlines():
         if "[parlay-verify]" in ln or "parlay-verify" in ln:
             verify_lines.append(ln.rstrip())
+        if ("1st Half" in ln or "ht-subtab" in ln or "ht_subtab" in ln
+                or "HT placement" in ln):
+            ht_lines.append(ln.rstrip())
 
     print("")
     print("─── [parlay-verify] log lines captured ───")
@@ -173,6 +177,14 @@ async def run() -> int:
             print(ln)
     else:
         print("  (no `[parlay-verify]` lines found)")
+
+    print("")
+    print("─── '1st Half' / HT sub-tab lines captured ───")
+    if ht_lines:
+        for ln in ht_lines:
+            print(ln)
+    else:
+        print("  (no HT-subtab lines found)")
 
     print("")
     stage   = res.get("stage")

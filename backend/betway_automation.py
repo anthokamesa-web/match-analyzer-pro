@@ -4676,6 +4676,77 @@ async def _run(
                                 f"Betway: '{_target_tab}' sub-tab click did not go "
                                 f"active on any attempt — refusing HT placement."
                             )
+                            # Observability-only (ticket #288530): capture the
+                            # exact state of the tab + page when the 3-attempt
+                            # loop gives up, so we can diagnose future HT
+                            # misses without changing the click logic itself.
+                            try:
+                                diag = await expanded_section_locator.evaluate(
+                                    """(root) => {
+                                        const el = root.querySelector(
+                                            "[data-testid='1st half']"
+                                        );
+                                        if (!el) return { tab_present: false };
+                                        const parent = el.closest("[role='tab'], li") || el;
+                                        return {
+                                            tab_present: true,
+                                            aria_selected_tab:
+                                                el.getAttribute('aria-selected'),
+                                            class_tab:
+                                                (el.className || '').toString().slice(0, 200),
+                                            aria_selected_parent:
+                                                parent.getAttribute('aria-selected'),
+                                            class_parent:
+                                                (parent.className || '').toString().slice(0, 200),
+                                            data_state:
+                                                el.getAttribute('data-state'),
+                                        };
+                                    }"""
+                                )
+                            except Exception as _de:
+                                diag = {"diag_error": str(_de)[:200]}
+                            page_url_at_miss = None
+                            try:
+                                page_url_at_miss = page.url
+                            except Exception:
+                                pass
+                            logger.warning(
+                                "[ht-subtab-diag] section=%r url=%r "
+                                "aria_selected_tab=%r class_tab=%r "
+                                "aria_selected_parent=%r class_parent=%r "
+                                "data_state=%r tab_present=%r",
+                                ml_label, page_url_at_miss,
+                                (diag or {}).get("aria_selected_tab"),
+                                (diag or {}).get("class_tab"),
+                                (diag or {}).get("aria_selected_parent"),
+                                (diag or {}).get("class_parent"),
+                                (diag or {}).get("data_state"),
+                                (diag or {}).get("tab_present"),
+                            )
+                            try:
+                                import datetime as _dt
+                                import os as _os
+                                shot_dir = "/tmp/ht_subtab_diag"
+                                _os.makedirs(shot_dir, exist_ok=True)
+                                ts = _dt.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                                safe_label = re.sub(
+                                    r"[^A-Za-z0-9]+", "_", (ml_label or "section")
+                                ).strip("_")[:40]
+                                shot_path = (
+                                    f"{shot_dir}/ht_miss_{safe_label}_{ts}.png"
+                                )
+                                await page.screenshot(
+                                    path=shot_path, full_page=False
+                                )
+                                logger.warning(
+                                    "[ht-subtab-diag] screenshot saved: %s",
+                                    shot_path,
+                                )
+                            except Exception as _se:
+                                logger.warning(
+                                    "[ht-subtab-diag] screenshot failed: %s",
+                                    str(_se)[:200],
+                                )
 
                 if is_ht_market and ht_section_matched_via != "subtab":
                     reason = (
