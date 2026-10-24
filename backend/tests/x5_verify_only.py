@@ -132,7 +132,20 @@ STATUS_ALREADY_KICKED = "already_kicked_off"
 STATUS_INSIDE_LEAD = "inside_lead_time"
 STATUS_NO_LEAGUE = "league_not_on_betway"
 STATUS_NO_NAME = "name_not_found"
+STATUS_HT_NOT_OFFERED = "ht_market_not_offered"
 STATUS_PRICED = "priced"
+
+
+def _reason_to_status(reason: Optional[str]) -> str:
+    """Map a Betway skip-reason string to a verify-only status label.
+
+    Only the LABEL changes — slip construction / placement logic in
+    `betway_automation.py` is untouched (2026-10-24 user request).
+    """
+    r = (reason or "").strip().lower()
+    if r.startswith("ht_subtab_not_found") or "1st half" in r:
+        return STATUS_HT_NOT_OFFERED
+    return STATUS_NO_NAME
 
 
 def _classify_time(ko: Optional[datetime], now: datetime, lead_min: int) -> Optional[str]:
@@ -331,8 +344,9 @@ async def run(args: argparse.Namespace) -> int:
                         break
             if idx is None:
                 continue
-            probe_statuses[idx] = STATUS_NO_NAME
-            probe_notes[idx] = (sk.get("reason") or "")[:80]
+            reason = sk.get("reason") or ""
+            probe_statuses[idx] = _reason_to_status(reason)
+            probe_notes[idx] = reason[:80]
 
         # Any candidate that didn't come back placed OR skipped is also
         # treated as name_not_found (Betway didn't acknowledge it at all).
