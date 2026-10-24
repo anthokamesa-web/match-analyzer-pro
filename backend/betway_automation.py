@@ -4354,7 +4354,19 @@ async def _run(
                                     _aria = await _title_btn.get_attribute("aria-expanded")
                                 except Exception:
                                     _aria = None
-                                if _aria == "false":
+                                # Ticket #288530 - same rule as the placement path.
+                                _probe_tabs_visible = False
+                                if _aria != "false":
+                                    try:
+                                        _pt = _hdr.locator(
+                                            "[data-testid='1st half'], [data-testid='1st half-link']"
+                                        ).first
+                                        _probe_tabs_visible = (
+                                            await _pt.count() > 0 and await _pt.is_visible()
+                                        )
+                                    except Exception:
+                                        _probe_tabs_visible = False
+                                if (_aria == "false" or _aria is None) and not _probe_tabs_visible:
                                     try:
                                         await _title_btn.click(timeout=1500, force=True)
                                         await asyncio.sleep(0.5)
@@ -4476,7 +4488,26 @@ async def _run(
                                     aria = await header.get_attribute("aria-expanded")
                                 except Exception:
                                     aria = None
-                                if aria == "false" or aria is None:
+                                # Ticket #288530 - a section that is already open (tab bar
+                                # visible) must not be clicked: with no aria-expanded
+                                # attribute the click would close it and hide the tab.
+                                _tabs_already_visible = False
+                                if is_ht_market and aria != "false":
+                                    try:
+                                        _open_tab = page.locator(
+                                            "section[data-testid='market-table-section']"
+                                        ).filter(
+                                            has=page.locator(_hdr_sel).filter(has_text=pat)
+                                        ).first.locator(
+                                            "[data-testid='1st half'], [data-testid='1st half-link']"
+                                        ).first
+                                        _tabs_already_visible = (
+                                            await _open_tab.count() > 0
+                                            and await _open_tab.is_visible()
+                                        )
+                                    except Exception:
+                                        _tabs_already_visible = False
+                                if (aria == "false" or aria is None) and not _tabs_already_visible:
                                     try:
                                         await header.click(timeout=1500)
                                         await asyncio.sleep(0.7)
