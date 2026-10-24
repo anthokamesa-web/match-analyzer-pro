@@ -1,9 +1,12 @@
-// Iter 89 — Daily Autopilot page
-// Shows: master switch, config, today's live P&L summary, candidate preview,
-// and bets placed by the autopilot today. Spawns NO new state machine of
-// its own — reuses the Phase F auto-bet endpoints under the hood.
+// Daily Autopilot page — 2026-10 redesign (ticket #288530).
+//
+// Layout only.  No betting / slip / parlay / X5 Rollover logic was touched.
+// Every data-testid, every handler, every API call and the 30-second
+// background refresh (`load(true)`) stay exactly as they were — the settings
+// draft is kept in the parent so switching tabs preserves unsaved edits.
 import { useEffect, useState, useCallback } from "react";
 import axios from "axios";
+import { useSearchParams } from "react-router-dom";
 import { API } from "../App";
 import { useAuth } from "../context/AuthContext";
 import { Button } from "../components/ui/button";
@@ -12,6 +15,8 @@ import { Label } from "../components/ui/label";
 import { Badge } from "../components/ui/badge";
 import { Switch } from "../components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs";
+import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History } from "lucide-react";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
 import X5RolloverPanel from "./X5RolloverPanel";
@@ -25,8 +30,14 @@ const STATE_BADGE = {
   failed: { label: "Failed", cls: "bg-rose-600/30 text-rose-200" },
 };
 
+const VALID_TABS = ["overview", "daily", "x5", "history"];
+
 export default function AutopilotPage() {
   const { token } = useAuth();
+  const [params, setParams] = useSearchParams();
+  const initialTab = VALID_TABS.includes(params.get("tab")) ? params.get("tab") : "overview";
+  const [activeTab, setActiveTab] = useState(initialTab);
+
   const [config, setConfig] = useState(null);
   const [draft, setDraft] = useState(null);
   const [status, setStatus] = useState(null);
@@ -34,6 +45,7 @@ export default function AutopilotPage() {
   const [bets, setBets] = useState([]);
   const [pnlBuckets, setPnlBuckets] = useState([]);
   const [balance, setBalance] = useState(null);
+  const [x5Status, setX5Status] = useState(null); // for Overview mode cards + conflict banner
   const [refreshingBalance, setRefreshingBalance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -41,18 +53,20 @@ export default function AutopilotPage() {
 
   const auth = token ? { Authorization: `Bearer ${token}` } : {};
 
-  // Ticket #288530 - background=true is the 30s poll: keep the page on screen (no
-  // "Loading autopilot..." swap) and do not overwrite settings the user is editing.
+  // Ticket #288530 - background=true is the 30s poll: keep the page on screen
+  // (no "Loading autopilot..." swap), do not overwrite settings the user is
+  // editing, and do not reset the selected tab.
   const load = useCallback(async (background = false) => {
     if (!background) setLoading(true);
     try {
-      const [cfg, st, cands, bts, pnl, bal] = await Promise.all([
+      const [cfg, st, cands, bts, pnl, bal, x5] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
         axios.get(`${API}/autopilot/status`, { headers: auth }),
         axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth }),
         axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth }),
         axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
         axios.get(`${API}/autopilot/balance`, { headers: auth }).catch(() => ({ data: null })),
+        axios.get(`${API}/x5-rollover/status`, { headers: auth }).catch(() => ({ data: null })),
       ]);
       setConfig(cfg.data);
       setDraft((d) => (background && d ? d : cfg.data));
@@ -61,6 +75,7 @@ export default function AutopilotPage() {
       setBets(bts.data.items || []);
       setPnlBuckets(pnl.data.buckets || []);
       setBalance(bal.data);
+      setX5Status(x5.data);
     } catch (e) {
       if (!background) toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
       else console.warn("[autopilot] background refresh failed:", e?.message);
@@ -82,6 +97,14 @@ export default function AutopilotPage() {
     }, 15000);
     return () => clearInterval(t);
   }, [token]);
+
+  // Tab <-> URL sync (preserves other query params).
+  const changeTab = (next) => {
+    setActiveTab(next);
+    const nextParams = new URLSearchParams(params);
+    nextParams.set("tab", next);
+    setParams(nextParams, { replace: true });
+  };
 
   const refreshBalance = async () => {
     setRefreshingBalance(true);
@@ -152,17 +175,24 @@ export default function AutopilotPage() {
 
   const s = status?.summary || {};
   const running = !!status?.running;
+  const dailyOn = !!config?.enabled;
+  const parlayOn = !!config?.parlay_mode_enabled;
+  const x5Cfg = x5Status?.config || {};
+  const x5Today = x5Status?.today || null;
+  const x5On = !!x5Cfg.enabled;
+  const bothOn = dailyOn && x5On;
+
   return (
     <div className="min-h-screen bg-slate-950">
       <TopNav />
       <div className="max-w-6xl mx-auto px-4 pt-6 pb-24 space-y-6">
-        {/* Header */}
-        <div className="flex items-center justify-between">
+        {/* ── Page header — stays above the tab bar, carries the master switch ── */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h1 className="text-3xl font-bold text-white" data-testid="autopilot-title">
+            <h1 className="text-3xl font-bold text-white tracking-tight" data-testid="autopilot-title">
               Daily Autopilot <span className="text-emerald-400">· {status?.today}</span>
             </h1>
-            <p className="text-slate-400 text-sm">
+            <p className="text-slate-400 text-sm mt-1">
               Scans today's Schedule every {config?.scan_interval_minutes || 15} min · Kelly-sized stakes · Stops at ${config?.daily_loss_stop} daily loss
             </p>
           </div>
@@ -178,255 +208,406 @@ export default function AutopilotPage() {
           </div>
         </div>
 
-        {status?.stop_reason && !running ? (
-          <Card className="bg-rose-950/30 border-rose-500/40">
-            <CardContent className="py-3 px-4 text-rose-300 text-sm" data-testid="autopilot-stop-reason">
-              ⛔ Autopilot stopped: {status.stop_reason}
-            </CardContent>
-          </Card>
-        ) : null}
-
-        {/* Live Betway Balance Widget */}
-        <Card className="bg-gradient-to-br from-emerald-950/50 to-slate-900 border-emerald-500/30" data-testid="betway-balance-widget">
-          <CardContent className="p-5 flex items-center justify-between">
-            <div>
-              <div className="text-emerald-300 text-xs uppercase tracking-wider font-semibold">Live Betway Balance</div>
-              <div className="flex items-baseline gap-2 mt-1">
-                <span className="text-white text-4xl font-bold tabular-nums" data-testid="betway-balance-value">
-                  {balance?.balance != null ? `${balance.currency || "$"} ${Number(balance.balance).toFixed(2)}` : "— —"}
-                </span>
-                {balance?.updated_at ? (
-                  <span className="text-slate-400 text-xs" data-testid="betway-balance-updated">
-                    · {new Date(balance.updated_at).toLocaleTimeString()}
-                  </span>
-                ) : null}
-              </div>
-              <div className="text-slate-400 text-xs mt-1">
-                {balance?.source === "auto_bet_placement"
-                  ? "Captured right after your last auto-bet"
-                  : balance?.source === "refresh"
-                  ? "Live-scraped from Betway header"
-                  : balance?.message || "Place a bet to seed, or refresh now"}
-              </div>
-            </div>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={refreshBalance}
-              disabled={refreshingBalance}
-              data-testid="betway-balance-refresh-btn"
+        {/* ── Tabs ── */}
+        <Tabs value={activeTab} onValueChange={changeTab} className="w-full">
+          <div className="-mx-4 px-4 overflow-x-auto scrollbar-hide">
+            <TabsList
+              className="h-auto w-full sm:w-auto bg-slate-900/70 border border-slate-800 p-1 inline-flex gap-1"
+              data-testid="autopilot-tabs"
             >
-              {refreshingBalance ? "Reading…" : "Refresh"}
-            </Button>
-          </CardContent>
-        </Card>
+              <TabsTrigger
+                value="overview"
+                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                data-testid="autopilot-tab-overview"
+              >
+                <Gauge className="h-4 w-4" /> Overview
+              </TabsTrigger>
+              <TabsTrigger
+                value="daily"
+                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                data-testid="autopilot-tab-daily"
+              >
+                <Target className="h-4 w-4" /> Daily Autopilot
+              </TabsTrigger>
+              <TabsTrigger
+                value="x5"
+                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                data-testid="autopilot-tab-x5"
+              >
+                <Repeat className="h-4 w-4" /> X5 Rollover
+              </TabsTrigger>
+              <TabsTrigger
+                value="history"
+                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                data-testid="autopilot-tab-history"
+              >
+                <History className="h-4 w-4" /> History
+              </TabsTrigger>
+            </TabsList>
+          </div>
 
-        {/* Live summary */}
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-          <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
-            <div className="text-slate-400 text-xs">Queued today</div>
-            <div className="text-white text-2xl font-bold" data-testid="autopilot-kpi-queued">{s.bets_queued || 0}</div>
-          </CardContent></Card>
-          <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
-            <div className="text-slate-400 text-xs">Placed</div>
-            <div className="text-emerald-300 text-2xl font-bold" data-testid="autopilot-kpi-placed">{s.bets_placed || 0}</div>
-          </CardContent></Card>
-          <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
-            <div className="text-slate-400 text-xs">Realised P&L</div>
-            <div className={`text-2xl font-bold ${(s.realised_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`} data-testid="autopilot-kpi-pnl">
-              ${(s.realised_pnl || 0).toFixed(2)}
-            </div>
-          </CardContent></Card>
-          <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
-            <div className="text-slate-400 text-xs">Daily loss (24h)</div>
-            <div className="text-amber-300 text-2xl font-bold" data-testid="autopilot-kpi-loss">
-              ${(s.daily_realised_loss || 0).toFixed(2)}
-            </div>
-            <div className="text-slate-500 text-xs">of ${config?.daily_loss_stop} stop</div>
-          </CardContent></Card>
-          <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
-            <div className="text-slate-400 text-xs">Settled</div>
-            <div className="text-white text-2xl font-bold" data-testid="autopilot-kpi-settled">
-              {(s.bets_settled_won || 0) + (s.bets_settled_lost || 0) + (s.bets_settled_void || 0)}
-            </div>
-            <div className="text-slate-500 text-xs">W {s.bets_settled_won || 0} · L {s.bets_settled_lost || 0}</div>
-          </CardContent></Card>
-        </div>
+          {/* ─────────────────────── OVERVIEW ─────────────────────── */}
+          <TabsContent value="overview" className="space-y-6 mt-4">
+            {status?.stop_reason && !running ? (
+              <Card className="bg-rose-950/30 border-rose-500/40">
+                <CardContent className="py-3 px-4 text-rose-300 text-sm" data-testid="autopilot-stop-reason">
+                  ⛔ Autopilot stopped: {status.stop_reason}
+                </CardContent>
+              </Card>
+            ) : null}
 
-        {/* Config */}
-        <Card className="bg-slate-900 border-slate-800">
-          <CardHeader className="flex-row items-center justify-between">
-            <CardTitle className="text-white text-lg">Configuration</CardTitle>
-            <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={manualTick} disabled={ticking || !config?.enabled}
-                data-testid="autopilot-manual-tick">
-                {ticking ? "Ticking…" : "Run tick now"}
-              </Button>
-              <Button size="sm" onClick={saveConfig} disabled={saving} data-testid="autopilot-save-config">
-                {saving ? "Saving…" : "Save"}
-              </Button>
+            {bothOn ? (
+              <Card className="bg-amber-950/30 border-amber-500/40" data-testid="autopilot-conflict-banner">
+                <CardContent className="py-3 px-4 flex items-start gap-3">
+                  <AlertTriangle className="h-5 w-5 text-amber-300 flex-shrink-0 mt-0.5" />
+                  <div className="text-amber-200 text-sm">
+                    <div className="font-semibold">Both Daily Autopilot and X5 Rollover are ON.</div>
+                    <div className="text-amber-300/80 mt-0.5">
+                      They share the Betway slip and can compete for the same stake. Keep one on at a time
+                      unless you're intentionally running them in parallel.
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : null}
+
+            {/* Betway balance (unchanged content, same testids) */}
+            <Card className="bg-gradient-to-br from-emerald-950/50 to-slate-900 border-emerald-500/30" data-testid="betway-balance-widget">
+              <CardContent className="p-5 flex items-center justify-between flex-wrap gap-3">
+                <div>
+                  <div className="text-emerald-300 text-xs uppercase tracking-wider font-semibold">Live Betway Balance</div>
+                  <div className="flex items-baseline gap-2 mt-1">
+                    <span className="text-white text-4xl font-bold tabular-nums" data-testid="betway-balance-value">
+                      {balance?.balance != null ? `${balance.currency || "$"} ${Number(balance.balance).toFixed(2)}` : "— —"}
+                    </span>
+                    {balance?.updated_at ? (
+                      <span className="text-slate-400 text-xs" data-testid="betway-balance-updated">
+                        · {new Date(balance.updated_at).toLocaleTimeString()}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="text-slate-400 text-xs mt-1">
+                    {balance?.source === "auto_bet_placement"
+                      ? "Captured right after your last auto-bet"
+                      : balance?.source === "refresh"
+                      ? "Live-scraped from Betway header"
+                      : balance?.message || "Place a bet to seed, or refresh now"}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={refreshBalance}
+                  disabled={refreshingBalance}
+                  data-testid="betway-balance-refresh-btn"
+                >
+                  {refreshingBalance ? "Reading…" : "Refresh"}
+                </Button>
+              </CardContent>
+            </Card>
+
+            {/* Summary tiles */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+              <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
+                <div className="text-slate-400 text-xs">Queued today</div>
+                <div className="text-white text-2xl font-bold" data-testid="autopilot-kpi-queued">{s.bets_queued || 0}</div>
+              </CardContent></Card>
+              <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
+                <div className="text-slate-400 text-xs">Placed</div>
+                <div className="text-emerald-300 text-2xl font-bold" data-testid="autopilot-kpi-placed">{s.bets_placed || 0}</div>
+              </CardContent></Card>
+              <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
+                <div className="text-slate-400 text-xs">Realised P&amp;L</div>
+                <div className={`text-2xl font-bold ${(s.realised_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`} data-testid="autopilot-kpi-pnl">
+                  ${(s.realised_pnl || 0).toFixed(2)}
+                </div>
+              </CardContent></Card>
+              <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
+                <div className="text-slate-400 text-xs">Daily loss (24h)</div>
+                <div className="text-amber-300 text-2xl font-bold" data-testid="autopilot-kpi-loss">
+                  ${(s.daily_realised_loss || 0).toFixed(2)}
+                </div>
+                <div className="text-slate-500 text-xs">of ${config?.daily_loss_stop} stop</div>
+              </CardContent></Card>
+              <Card className="bg-slate-900 border-slate-800"><CardContent className="p-4">
+                <div className="text-slate-400 text-xs">Settled</div>
+                <div className="text-white text-2xl font-bold" data-testid="autopilot-kpi-settled">
+                  {(s.bets_settled_won || 0) + (s.bets_settled_lost || 0) + (s.bets_settled_void || 0)}
+                </div>
+                <div className="text-slate-500 text-xs">W {s.bets_settled_won || 0} · L {s.bets_settled_lost || 0}</div>
+              </CardContent></Card>
             </div>
-          </CardHeader>
-          <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <FormNum label="Min confidence (%)" value={draft?.min_confidence} onChange={v => setDraft({ ...draft, min_confidence: v })} testid="cfg-min-conf" />
-            <FormNum label="Kelly fraction" value={draft?.kelly_fraction} step={0.05} onChange={v => setDraft({ ...draft, kelly_fraction: v })} testid="cfg-kelly" />
-            <FormNum label="Bankroll ($)" value={draft?.bankroll} onChange={v => setDraft({ ...draft, bankroll: v })} testid="cfg-bankroll" />
-            <FormNum label="Min stake ($)" value={draft?.min_stake} step={0.5} onChange={v => setDraft({ ...draft, min_stake: v })} testid="cfg-min-stake" />
-            <FormNum label="Max stake ($)" value={draft?.max_stake} step={0.5} onChange={v => setDraft({ ...draft, max_stake: v })} testid="cfg-max-stake" />
-            <FormNum label="Daily profit target ($)" value={draft?.daily_profit_target} onChange={v => setDraft({ ...draft, daily_profit_target: v })} testid="cfg-profit-target" />
-            <FormNum label="Daily loss stop ($)" value={draft?.daily_loss_stop} onChange={v => setDraft({ ...draft, daily_loss_stop: v })} testid="cfg-loss-stop" />
-            <FormNum label="Max bets / day" value={draft?.max_bets_per_day} step={1} onChange={v => setDraft({ ...draft, max_bets_per_day: v })} testid="cfg-max-bets" />
-            <FormNum label="Scan interval (min)" value={draft?.scan_interval_minutes} step={1} onChange={v => setDraft({ ...draft, scan_interval_minutes: v })} testid="cfg-scan-min" />
-            <div className="flex items-center gap-3 pt-6" data-testid="cfg-live-toggle">
-              <Switch
-                checked={!!draft?.include_live_fixtures}
-                onCheckedChange={v => setDraft({ ...draft, include_live_fixtures: !!v })}
+
+            {/* Mode status cards */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <ModeStatusCard
+                testid="mode-single"
+                icon={<Target className="h-4 w-4" />}
+                title="Single bets"
+                on={dailyOn && !parlayOn}
+                onLabel="On"
+                offLabel={dailyOn ? "Off (parlay mode active)" : "Off"}
+                detail={
+                  dailyOn && !parlayOn
+                    ? `${s.bets_placed || 0} placed · $${(s.realised_pnl || 0).toFixed(2)} today`
+                    : "Flip the master switch and keep Parlay mode OFF to arm."
+                }
               />
-              <Label className="text-slate-300 text-sm cursor-pointer">
-                Scan live fixtures too <span className="text-slate-500">(in-play)</span>
-              </Label>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Parlay mode — Iter 242 */}
-        <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-parlay-card">
-          <CardHeader className="flex-row items-center justify-between">
-            <div>
-              <CardTitle className="text-white text-lg">Parlay mode</CardTitle>
-              <div className="text-xs text-slate-500 mt-1">
-                Off by default. When ON, each scan places one slip of 2–4 picks from
-                different matches instead of a single bet. One slip counts as one
-                bet toward the daily cap. If any leg can't be found on Betway the
-                whole slip is skipped.
-              </div>
-            </div>
-            <div className="flex items-center gap-3" data-testid="cfg-parlay-toggle">
-              <Switch
-                checked={!!draft?.parlay_mode_enabled}
-                onCheckedChange={v => setDraft({ ...draft, parlay_mode_enabled: !!v })}
+              <ModeStatusCard
+                testid="mode-parlay"
+                icon={<Layers className="h-4 w-4" />}
+                title="Parlay mode"
+                on={dailyOn && parlayOn}
+                onLabel={`On · ${config?.parlay_legs ?? 3}-leg slips`}
+                offLabel={parlayOn ? "Armed (master off)" : "Off"}
+                detail={
+                  parlayOn
+                    ? `Stake $${Number(config?.parlay_stake ?? 0).toFixed(2)} / slip · one slip counts as one bet`
+                    : "Off by default. 2–4 legs from different matches."
+                }
               />
-              <Label className="text-slate-300 text-sm cursor-pointer">
-                {draft?.parlay_mode_enabled ? "ON" : "OFF"}
-              </Label>
+              <ModeStatusCard
+                testid="mode-x5"
+                icon={<Repeat className="h-4 w-4" />}
+                title="X5 Rollover"
+                on={x5On}
+                onLabel={x5Today?.state ? `On · ${x5Today.state}` : "On"}
+                offLabel="Off"
+                detail={
+                  x5Today
+                    ? `${x5Today.date || ""} · stake $${Number(x5Today.stake ?? x5Cfg.current_stake ?? 0).toFixed(2)}`
+                    : x5On
+                      ? `Next stake $${Number(x5Cfg.current_stake ?? x5Cfg.starting_stake ?? 0).toFixed(2)}`
+                      : "DC + HT 5-pick cascade. Independent of Parlay mode."
+                }
+              />
             </div>
-          </CardHeader>
-          <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <FormNum
-              label="Legs per slip (2–4)"
-              value={draft?.parlay_legs}
-              step={1}
-              min={2}
-              max={4}
-              onChange={v => {
-                const n = Math.max(2, Math.min(4, Math.round(Number(v) || 3)));
-                setDraft({ ...draft, parlay_legs: n });
-              }}
-              testid="cfg-parlay-legs"
-              disabled={!draft?.parlay_mode_enabled}
-            />
-            <FormNum
-              label="Stake per slip ($)"
-              value={draft?.parlay_stake}
-              step={0.5}
-              onChange={v => setDraft({ ...draft, parlay_stake: v })}
-              testid="cfg-parlay-stake"
-              disabled={!draft?.parlay_mode_enabled}
-            />
-          </CardContent>
-        </Card>
 
-        {/* Daily P&L sparkline + hourly table */}
-        <PnlChart buckets={pnlBuckets} />
+            <PnlChart buckets={pnlBuckets} />
+          </TabsContent>
 
-        {/* Iter 248 — X5 Rollover (DC + HT) — independent of Parlay toggle */}
-        <X5RolloverPanel />
+          {/* ─────────────────────── DAILY AUTOPILOT ─────────────────────── */}
+          <TabsContent value="daily" className="space-y-6 mt-4">
+            <Card className="bg-slate-900 border-slate-800">
+              <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+                <div>
+                  <CardTitle className="text-white text-lg">Configuration</CardTitle>
+                  <div className="text-xs text-slate-500 mt-1">
+                    Scan interval, Kelly fraction, daily caps. Edits stay on screen while tabs switch — click Save to persist.
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <Button variant="outline" size="sm" onClick={manualTick} disabled={ticking || !config?.enabled}
+                    data-testid="autopilot-manual-tick">
+                    {ticking ? "Ticking…" : "Run tick now"}
+                  </Button>
+                  <Button size="sm" onClick={saveConfig} disabled={saving} data-testid="autopilot-save-config">
+                    {saving ? "Saving…" : "Save"}
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <FormNum label="Min confidence (%)" value={draft?.min_confidence} onChange={v => setDraft({ ...draft, min_confidence: v })} testid="cfg-min-conf" />
+                <FormNum label="Kelly fraction" value={draft?.kelly_fraction} step={0.05} onChange={v => setDraft({ ...draft, kelly_fraction: v })} testid="cfg-kelly" />
+                <FormNum label="Bankroll ($)" value={draft?.bankroll} onChange={v => setDraft({ ...draft, bankroll: v })} testid="cfg-bankroll" />
+                <FormNum label="Min stake ($)" value={draft?.min_stake} step={0.5} onChange={v => setDraft({ ...draft, min_stake: v })} testid="cfg-min-stake" />
+                <FormNum label="Max stake ($)" value={draft?.max_stake} step={0.5} onChange={v => setDraft({ ...draft, max_stake: v })} testid="cfg-max-stake" />
+                <FormNum label="Daily profit target ($)" value={draft?.daily_profit_target} onChange={v => setDraft({ ...draft, daily_profit_target: v })} testid="cfg-profit-target" />
+                <FormNum label="Daily loss stop ($)" value={draft?.daily_loss_stop} onChange={v => setDraft({ ...draft, daily_loss_stop: v })} testid="cfg-loss-stop" />
+                <FormNum label="Max bets / day" value={draft?.max_bets_per_day} step={1} onChange={v => setDraft({ ...draft, max_bets_per_day: v })} testid="cfg-max-bets" />
+                <FormNum label="Scan interval (min)" value={draft?.scan_interval_minutes} step={1} onChange={v => setDraft({ ...draft, scan_interval_minutes: v })} testid="cfg-scan-min" />
+                <div className="flex items-center gap-3 pt-6" data-testid="cfg-live-toggle">
+                  <Switch
+                    checked={!!draft?.include_live_fixtures}
+                    onCheckedChange={v => setDraft({ ...draft, include_live_fixtures: !!v })}
+                  />
+                  <Label className="text-slate-300 text-sm cursor-pointer">
+                    Scan live fixtures too <span className="text-slate-500">(in-play)</span>
+                  </Label>
+                </div>
+              </CardContent>
+            </Card>
 
-        {/* Candidates preview */}
-        <Card className="bg-slate-900 border-slate-800">
-          <CardHeader>
-            <CardTitle className="text-white text-lg">
-              Next picks preview <span className="text-slate-400 text-sm">({candidates.length} shown, click "Save" after changing filters)</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="p-0">
-            <table className="w-full text-sm">
-              <thead className="text-slate-400 text-left">
-                <tr className="border-b border-slate-800">
-                  <th className="p-2">#</th><th>Match</th><th>League</th><th>Pick</th>
-                  <th>Conf</th><th>Odds</th><th>Stake</th><th>Score</th><th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {candidates.map((c, i) => (
-                  <tr key={c.dedup_key} className="border-b border-slate-800/50 hover:bg-slate-800/40">
-                    <td className="p-2 text-slate-500">{i + 1}</td>
-                    <td className="p-2 text-white">{c.home_team} <span className="text-slate-500">vs</span> {c.away_team}</td>
-                    <td className="p-2 text-slate-400">{c.league}</td>
-                    <td className="p-2 text-emerald-300">{c.market_type} / {c.pick_label}</td>
-                    <td className="p-2 text-white">{c.confidence?.toFixed(1)}%</td>
-                    <td className="p-2 text-slate-300">{c.estimated_odds?.toFixed(2)}</td>
-                    <td className="p-2 text-amber-300">${c.stake?.toFixed(2)}</td>
-                    <td className="p-2 text-slate-400">{c.score?.toFixed(1)}</td>
-                    <td className="p-2">
-                      {c.already_queued
-                        ? <Badge className="bg-slate-700 text-slate-300">queued</Badge>
-                        : <Badge className="bg-indigo-500/20 text-indigo-300">eligible</Badge>}
-                    </td>
-                  </tr>
-                ))}
-                {!candidates.length && (
-                  <tr><td colSpan={9} className="p-6 text-center text-slate-500">
-                    No eligible candidates — lower min_confidence or widen allowed markets.
-                  </td></tr>
-                )}
-              </tbody>
-            </table>
-          </CardContent>
-        </Card>
+            {/* Parlay mode — its own clearly separated section below Config */}
+            <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-parlay-card">
+              <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+                <div>
+                  <CardTitle className="text-white text-lg flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-indigo-300" /> Parlay mode
+                  </CardTitle>
+                  <div className="text-xs text-slate-500 mt-1 max-w-xl">
+                    Off by default. When ON, each scan places one slip of 2–4 picks from different matches
+                    instead of a single bet. One slip counts as one bet toward the daily cap. If any leg
+                    can't be found on Betway the whole slip is skipped.
+                  </div>
+                </div>
+                <div className="flex items-center gap-3" data-testid="cfg-parlay-toggle">
+                  <Switch
+                    checked={!!draft?.parlay_mode_enabled}
+                    onCheckedChange={v => setDraft({ ...draft, parlay_mode_enabled: !!v })}
+                  />
+                  <Label className="text-slate-300 text-sm cursor-pointer">
+                    {draft?.parlay_mode_enabled ? "ON" : "OFF"}
+                  </Label>
+                </div>
+              </CardHeader>
+              <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <FormNum
+                  label="Legs per slip (2–4)"
+                  value={draft?.parlay_legs}
+                  step={1}
+                  min={2}
+                  max={4}
+                  onChange={v => {
+                    const n = Math.max(2, Math.min(4, Math.round(Number(v) || 3)));
+                    setDraft({ ...draft, parlay_legs: n });
+                  }}
+                  testid="cfg-parlay-legs"
+                  disabled={!draft?.parlay_mode_enabled}
+                />
+                <FormNum
+                  label="Stake per slip ($)"
+                  value={draft?.parlay_stake}
+                  step={0.5}
+                  onChange={v => setDraft({ ...draft, parlay_stake: v })}
+                  testid="cfg-parlay-stake"
+                  disabled={!draft?.parlay_mode_enabled}
+                />
+              </CardContent>
+            </Card>
 
-        {/* Bets today */}
-        <Card className="bg-slate-900 border-slate-800">
-          <CardHeader>
-            <CardTitle className="text-white text-lg">Bets placed by autopilot today ({bets.length})</CardTitle>
-          </CardHeader>
-          <CardContent className="p-0">
-            <table className="w-full text-sm">
-              <thead className="text-slate-400 text-left">
-                <tr className="border-b border-slate-800">
-                  <th className="p-2">State</th><th>Match</th><th>Pick</th>
-                  <th>Stake</th><th>Odds</th><th>Message / stage</th><th>Created</th>
-                </tr>
-              </thead>
-              <tbody>
-                {bets.map(b => {
-                  const req = b.request || {};
-                  const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
-                  return (
-                    <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
-                      <td className="p-2"><Badge className={sb.cls}>{sb.label}</Badge></td>
-                      <td className="p-2 text-white">{req.home_team} vs {req.away_team}</td>
-                      <td className="p-2 text-emerald-300">{req.market_label} / {req.pick}</td>
-                      <td className="p-2 text-amber-300">${b.stake}</td>
-                      <td className="p-2 text-slate-300">{b.odds}</td>
-                      <td className="p-2 text-slate-400 max-w-md truncate">{b.message || b.stage || "—"}</td>
-                      <td className="p-2 text-slate-500">{(b.created_at || "").slice(11, 19)} UTC</td>
+            {/* Candidates preview */}
+            <Card className="bg-slate-900 border-slate-800">
+              <CardHeader>
+                <CardTitle className="text-white text-lg">
+                  Next picks preview <span className="text-slate-400 text-sm">({candidates.length} shown, click "Save" after changing filters)</span>
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="p-0 overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="text-slate-400 text-left">
+                    <tr className="border-b border-slate-800">
+                      <th className="p-2">#</th><th>Match</th><th>League</th><th>Pick</th>
+                      <th>Conf</th><th>Odds</th><th>Stake</th><th>Score</th><th>Status</th>
                     </tr>
-                  );
-                })}
-                {!bets.length && (
-                  <tr><td colSpan={7} className="p-6 text-center text-slate-500">
-                    No bets placed by autopilot yet today.
-                  </td></tr>
-                )}
-              </tbody>
-            </table>
-          </CardContent>
-        </Card>
+                  </thead>
+                  <tbody>
+                    {candidates.map((c, i) => (
+                      <tr key={c.dedup_key} className="border-b border-slate-800/50 hover:bg-slate-800/40">
+                        <td className="p-2 text-slate-500">{i + 1}</td>
+                        <td className="p-2 text-white">{c.home_team} <span className="text-slate-500">vs</span> {c.away_team}</td>
+                        <td className="p-2 text-slate-400">{c.league}</td>
+                        <td className="p-2 text-emerald-300">{c.market_type} / {c.pick_label}</td>
+                        <td className="p-2 text-white">{c.confidence?.toFixed(1)}%</td>
+                        <td className="p-2 text-slate-300">{c.estimated_odds?.toFixed(2)}</td>
+                        <td className="p-2 text-amber-300">${c.stake?.toFixed(2)}</td>
+                        <td className="p-2 text-slate-400">{c.score?.toFixed(1)}</td>
+                        <td className="p-2">
+                          {c.already_queued
+                            ? <Badge className="bg-slate-700 text-slate-300">queued</Badge>
+                            : <Badge className="bg-indigo-500/20 text-indigo-300">eligible</Badge>}
+                        </td>
+                      </tr>
+                    ))}
+                    {!candidates.length && (
+                      <tr><td colSpan={9} className="p-6 text-center text-slate-500">
+                        No eligible candidates — lower min_confidence or widen allowed markets.
+                      </td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* ─────────────────────── X5 ROLLOVER ─────────────────────── */}
+          <TabsContent value="x5" className="space-y-6 mt-4">
+            <Card className="bg-slate-900 border-slate-800">
+              <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+                <div>
+                  <CardTitle className="text-white text-lg flex items-center gap-2">
+                    <Repeat className="h-4 w-4 text-indigo-300" /> X5 Rollover
+                  </CardTitle>
+                  <div className="text-xs text-slate-500 mt-1 max-w-xl">
+                    DC + HT 5-pick cascade on a fixed schedule. Independent of Daily Autopilot and Parlay mode.
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="pt-0">
+                <X5RolloverPanel />
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* ─────────────────────── HISTORY ─────────────────────── */}
+          <TabsContent value="history" className="space-y-6 mt-4">
+            <Card className="bg-slate-900 border-slate-800">
+              <CardHeader>
+                <CardTitle className="text-white text-lg">
+                  Bets placed by autopilot today ({bets.length})
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="p-0 overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="text-slate-400 text-left">
+                    <tr className="border-b border-slate-800">
+                      <th className="p-2">State</th><th>Match</th><th>Pick</th>
+                      <th>Stake</th><th>Odds</th><th>Message / stage</th><th>Created</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {bets.map(b => {
+                      const req = b.request || {};
+                      const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
+                      return (
+                        <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
+                          <td className="p-2"><Badge className={sb.cls}>{sb.label}</Badge></td>
+                          <td className="p-2 text-white">{req.home_team} vs {req.away_team}</td>
+                          <td className="p-2 text-emerald-300">{req.market_label} / {req.pick}</td>
+                          <td className="p-2 text-amber-300">${b.stake}</td>
+                          <td className="p-2 text-slate-300">{b.odds}</td>
+                          <td className="p-2 text-slate-400 max-w-md truncate">{b.message || b.stage || "—"}</td>
+                          <td className="p-2 text-slate-500">{(b.created_at || "").slice(11, 19)} UTC</td>
+                        </tr>
+                      );
+                    })}
+                    {!bets.length && (
+                      <tr><td colSpan={7} className="p-6 text-center text-slate-500">
+                        No bets placed by autopilot yet today.
+                      </td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
       </div>
     </div>
   );
 }
+
+// ──────────────────────────────────────────────────────────────
+// Mode status card for the Overview tab
+// ──────────────────────────────────────────────────────────────
+const ModeStatusCard = ({ icon, title, on, onLabel, offLabel, detail, testid }) => (
+  <Card
+    className={`bg-slate-900 ${on ? "border-emerald-500/40" : "border-slate-800"}`}
+    data-testid={testid}
+  >
+    <CardContent className="p-4">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-slate-300 text-sm font-semibold">
+          {icon} {title}
+        </div>
+        <Badge className={on ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-700/60 text-slate-400"}>
+          {on ? onLabel : offLabel}
+        </Badge>
+      </div>
+      <div className="text-slate-400 text-xs mt-2">{detail}</div>
+    </CardContent>
+  </Card>
+);
 
 const FormNum = ({ label, value, onChange, step = 0.5, testid, min, max, disabled }) => (
   <div>
@@ -464,9 +645,10 @@ const PnlChart = ({ buckets }) => {
   const totalStaked = buckets.reduce((a, b) => a + (b.staked || 0), 0);
   return (
     <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-pnl-chart">
-      <CardHeader className="flex-row items-center justify-between">
-        <CardTitle className="text-white text-lg">
-          Daily P&amp;L <span className="text-slate-400 text-sm">(cum. by UTC hour)</span>
+      <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+        <CardTitle className="text-white text-lg flex items-center gap-2">
+          <BarChart3 className="h-4 w-4 text-emerald-300" />
+          Daily P&amp;L <span className="text-slate-400 text-sm font-normal">(cum. by UTC hour)</span>
         </CardTitle>
         <div className="flex items-center gap-5 text-sm">
           <div className="text-slate-400">Realised <span className={totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"} data-testid="pnl-chart-total">${totalPnl.toFixed(2)}</span></div>
@@ -476,48 +658,46 @@ const PnlChart = ({ buckets }) => {
       </CardHeader>
       <CardContent>
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-40">
-          {/* zero line */}
           <line x1={PAD} x2={W - PAD} y1={zeroY} y2={zeroY} stroke="#334155" strokeDasharray="4 4" />
-          {/* area */}
           <polyline
             points={`${PAD},${zeroY} ${pts} ${(W - PAD)},${zeroY}`}
             fill={finalPnl >= 0 ? "rgba(16,185,129,0.18)" : "rgba(239,68,68,0.18)"}
             stroke="none"
           />
-          {/* line */}
           <polyline points={pts} fill="none" stroke={finalPnl >= 0 ? "#10b981" : "#ef4444"} strokeWidth="2.5" />
-          {/* hour ticks */}
           {buckets.map((b, i) => (i % 3 === 0 ? (
             <text key={i} x={xFor(i)} y={H - 4} fill="#64748b" fontSize="10" textAnchor="middle">
               {String(b.hour).padStart(2, "0")}h
             </text>
           ) : null))}
         </svg>
-        <table className="w-full text-xs mt-3">
-          <thead className="text-slate-400">
-            <tr className="border-b border-slate-800 text-left">
-              <th className="p-1.5">Hr (UTC)</th>
-              <th>Placed</th><th>W</th><th>L</th><th>Staked</th><th>Returned</th><th>P&L</th><th>Cum.</th>
-            </tr>
-          </thead>
-          <tbody>
-            {buckets.filter(b => b.placed || b.settled_won || b.settled_lost || b.settled_void || b.staked).map(b => (
-              <tr key={b.hour} className="border-b border-slate-800/40">
-                <td className="p-1.5 text-slate-400">{String(b.hour).padStart(2, "0")}:00</td>
-                <td className="text-slate-300">{b.placed}</td>
-                <td className="text-emerald-300">{b.settled_won}</td>
-                <td className="text-rose-300">{b.settled_lost}</td>
-                <td className="text-amber-300">${b.staked}</td>
-                <td className="text-slate-300">${b.returned}</td>
-                <td className={(b.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.pnl}</td>
-                <td className={(b.cum_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.cum_pnl}</td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs mt-3">
+            <thead className="text-slate-400">
+              <tr className="border-b border-slate-800 text-left">
+                <th className="p-1.5">Hr (UTC)</th>
+                <th>Placed</th><th>W</th><th>L</th><th>Staked</th><th>Returned</th><th>P&amp;L</th><th>Cum.</th>
               </tr>
-            ))}
-            {!buckets.some(b => b.placed || b.staked) && (
-              <tr><td colSpan={8} className="p-4 text-center text-slate-500">No activity yet today.</td></tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {buckets.filter(b => b.placed || b.settled_won || b.settled_lost || b.settled_void || b.staked).map(b => (
+                <tr key={b.hour} className="border-b border-slate-800/40">
+                  <td className="p-1.5 text-slate-400">{String(b.hour).padStart(2, "0")}:00</td>
+                  <td className="text-slate-300">{b.placed}</td>
+                  <td className="text-emerald-300">{b.settled_won}</td>
+                  <td className="text-rose-300">{b.settled_lost}</td>
+                  <td className="text-amber-300">${b.staked}</td>
+                  <td className="text-slate-300">${b.returned}</td>
+                  <td className={(b.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.pnl}</td>
+                  <td className={(b.cum_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.cum_pnl}</td>
+                </tr>
+              ))}
+              {!buckets.some(b => b.placed || b.staked) && (
+                <tr><td colSpan={8} className="p-4 text-center text-slate-500">No activity yet today.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </CardContent>
     </Card>
   );
