@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -575,25 +576,61 @@ def build_autopilot_router(db) -> APIRouter:
     ):
         cfg = await _load_config(db, user["id"])
         today = _today_utc()
+
+        # Iter 91 — PREVIEW ONLY. The live scheduler still ranks/bets with the
+        # user's own saved `kickoff_max_hours_ahead` (unchanged below). But
+        # late in the UTC day, that same window can leave the *preview* empty
+        # even though plenty of eligible matches exist a bit further out—
+        # confusing users into thinking nothing is configured right. The
+        # preview widens its own look-ahead so it keeps showing upcoming
+        # picks; it never changes what the bot actually acts on.
+        preview_cfg = replace(
+            cfg, kickoff_max_hours_ahead=max(cfg.kickoff_max_hours_ahead, 48)
+        )
+
         schedule = await get_day_schedule(db, today, engine="standard")
         payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
-        ranked = rank_candidates(payload, cfg)
+        ranked = rank_candidates(payload, preview_cfg)
         # Iter 90b — filter blacklisted leagues from preview too
+        bl = set()
         try:
             from betway_league_blacklist import all_blacklisted_leagues
-            bl = await all_blacklisted_leagues(db)
+            bl = await all_blacklisted_leagues(db) or set()
             if bl:
                 ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
         except Exception:
             pass
-        used = await _existing_dedup_keys(db, user["id"], today)
+        # If today's widened-window preview is still empty (e.g. right at
+        # UTC day rollover), also merge in tomorrow's schedule so the list
+        # isn't just blank near the day boundary.
+        preview_date = today
+        if not ranked:
+            tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                next_schedule = await get_day_schedule(db, tomorrow, engine="standard")
+                next_payload = (
+                    next_schedule.model_dump()
+                    if hasattr(next_schedule, "model_dump")
+                    else next_schedule.dict()
+                )
+                next_ranked = rank_candidates(next_payload, preview_cfg)
+                if bl:
+                    next_ranked = [
+                        c for c in next_ranked if (c.league or "").strip().lower() not in bl
+                    ]
+                if next_ranked:
+                    ranked = next_ranked
+                    preview_date = tomorrow
+            except Exception:
+                logger.warning("[autopilot-candidates] next-day fallback failed", exc_info=True)
+        used = await _existing_dedup_keys(db, user["id"], preview_date)
         items = []
         for c in ranked[:limit]:
             d = c.to_dict()
             d["already_queued"] = c.dedup_key in used
             items.append(d)
         return {
-            "date": today,
+            "date": preview_date,
             "config": cfg.to_dict(),
             "total_ranked": len(ranked),
             "already_queued": len([c for c in ranked if c.dedup_key in used]),

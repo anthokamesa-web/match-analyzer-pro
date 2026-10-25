@@ -809,44 +809,203 @@ def _diversify(candidates: List[Dict[str, Any]], target: int) -> List[Dict[str, 
 
 
 # ────────────────────────────────────────────────────────────────────────────
+# 7b. Per-match historical selection (2026-10 rewrite)
+# ────────────────────────────────────────────────────────────────────────────
+# For each match: look up EVERY candidate market's historical performance for
+# that league, rank the match's own markets against each other by historical
+# strength, then walk that ranked list and pick the first market whose live
+# confidence >=70 %.  If no market for the match clears 70 %, drop the match.
+# This replaces the old "score every (match × market) globally, then let the
+# diversifier accept one per fixture" flow.  Profile computation, scoring
+# weights, hard floors — ALL untouched.
+# ----------------------------------------------------------------------------
+
+def _passes_hard_floors(
+    m: Dict[str, Any],
+    profile: Optional[Dict[str, Any]],
+) -> bool:
+    """True iff the market/profile pair clears every existing hard floor.
+
+    This is the same gate the current ladder's stage A applies — we hoist it
+    out so the per-match path can enforce it without reusing the ladder.
+    """
+    if (m.get("risk_level") or "") == "High":
+        return False
+    if profile is None:
+        # Profile-less markets never enter Elite under the new flow.
+        return False
+    if profile.get("n", 0) <= 0:
+        return False
+    if profile.get("accuracy", 0.0) < MIN_HISTORICAL_ACC_HARD_FLOOR:
+        return False
+    if profile.get("shrunk_acc", 0.0) < MIN_SHRUNK_ACC_HARD_FLOOR:
+        return False
+    r10 = profile.get("recent_10_acc")
+    if r10 is not None and r10 < MIN_RECENT_10_HARD_FLOOR:
+        return False
+
+    # HT-specific hardening (unchanged).
+    mt = m.get("market_type") or ""
+    if mt in HT_MARKETS:
+        if profile.get("n", 0) < HT_MIN_SAMPLE_HARD_FLOOR:
+            return False
+        if profile.get("accuracy", 0.0) < HT_MIN_HISTORICAL_ACC_FLOOR:
+            return False
+        if profile.get("shrunk_acc", 0.0) < HT_MIN_SHRUNK_ACC_FLOOR:
+            return False
+        r20 = profile.get("recent_20_acc")
+        r10h = profile.get("recent_10_acc")
+        if r20 is not None:
+            if r20 < HT_MIN_RECENT_20_FLOOR:
+                return False
+        elif r10h is not None:
+            if r10h < HT_MIN_RECENT_10_FLOOR:
+                return False
+        else:
+            # HT with zero recent-form signal → skip (same rule as before).
+            return False
+    return True
+
+
+def _historical_rank_key(profile: Dict[str, Any], market_type: str) -> Tuple[float, float, int]:
+    """Sort key for ranking a match's own candidate markets by historical
+    performance ONLY.  Primary = edge-aware hist-strength (reused from the
+    existing scoring block).  Tiebreak: shrunk accuracy, then sample size.
+    All DESC via negated floats / ints when passed to `sort`.
+    """
+    hist = _hist_strength_score(profile, market_type)
+    shrunk = profile.get("shrunk_acc", 0.0)
+    n = int(profile.get("n", 0))
+    return (hist, shrunk, n)
+
+
+def _select_match_pick(
+    match_rows: List[Dict[str, Any]],
+    profiles: Dict[Tuple[int, str, str], Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Run the new per-match selection for ONE match.
+
+    Returns the enriched candidate dict (same shape as _build_candidates
+    produces, for compatibility with downstream rationale/display code), or
+    None if no market in the match clears both the hard floors and the 70 %
+    live-confidence bar.
+    """
+    enriched: List[Tuple[Tuple[float, float, int], Dict[str, Any], Dict[str, Any]]] = []
+    for m in match_rows:
+        if not _basic_valid(m):
+            continue
+        key = (
+            int(m["league_id"]),
+            str(m["market_type"]),
+            _norm_pred(m["prediction"], m["market_type"]),
+        )
+        profile = profiles.get(key)
+        if not _passes_hard_floors(m, profile):
+            continue
+        enriched.append((_historical_rank_key(profile, m["market_type"]), m, profile))
+
+    # Rank the match's own markets by historical performance DESC.
+    enriched.sort(key=lambda t: t[0], reverse=True)
+
+    for _rank_key, m, profile in enriched:
+        if float(m.get("confidence") or 0) < CONFIDENCE_HARD_FLOOR:
+            # Fall back to the next-best historical market for this match.
+            continue
+
+        composite, breakdown = _composite_score(m, profile)
+        penalty, red_flags = _penalties(m, profile)
+        composite -= penalty
+        composite = max(0.0, min(100.0, composite))
+
+        return {
+            **m,
+            "tier": _assign_tier(composite),
+            "quality_score": round(composite, 2),
+            "score_breakdown": breakdown,
+            "red_flags": red_flags,
+            "historical_accuracy": round(profile.get("accuracy", 0.0) * 100, 1) if profile.get("n") else None,
+            "shrunk_accuracy": round(profile.get("shrunk_acc", 0.0) * 100, 1),
+            "sample_size": profile.get("n", 0),
+            "recent_10_accuracy": None if profile.get("recent_10_acc") is None else round(profile["recent_10_acc"] * 100, 1),
+            "recent_20_accuracy": None if profile.get("recent_20_acc") is None else round(profile["recent_20_acc"] * 100, 1),
+            "recent_30_accuracy": None if profile.get("recent_30_acc") is None else round(profile["recent_30_acc"] * 100, 1),
+            "consistency_score": round(profile.get("consistency_score", 0.5) * 100, 1),
+            "_stage": "per_match_historical",
+            "_hist_rank_score": round(_rank_key[0], 4),
+            "_hist_candidates_count": len(enriched),
+        }
+    return None
+
+
+def _select_per_match(
+    markets: List[Dict[str, Any]],
+    profiles: Dict[Tuple[int, str, str], Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Group markets by match_id, call `_select_match_pick` on each, then
+    rank the surviving matches by composite score DESC and keep the top 20.
+
+    Returns (picks, diagnostics) where diagnostics counts matches dropped
+    at each step for the top-level envelope.
+    """
+    by_match: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
+    for m in markets:
+        if m.get("match_id") is None:
+            continue
+        by_match[m["match_id"]].append(m)
+
+    chosen: List[Dict[str, Any]] = []
+    dropped_no_markets = 0
+    dropped_below_70 = 0
+    for match_id, rows in by_match.items():
+        pick = _select_match_pick(rows, profiles)
+        if pick is None:
+            # Distinguish "nothing passed hard floors" from "all failed 70%".
+            any_passed_floors = False
+            for r in rows:
+                if not _basic_valid(r):
+                    continue
+                key = (
+                    int(r["league_id"]),
+                    str(r["market_type"]),
+                    _norm_pred(r["prediction"], r["market_type"]),
+                )
+                if _passes_hard_floors(r, profiles.get(key)):
+                    any_passed_floors = True
+                    break
+            if any_passed_floors:
+                dropped_below_70 += 1
+            else:
+                dropped_no_markets += 1
+            continue
+        chosen.append(pick)
+
+    # Rank qualifying matches by composite DESC (confidence tiebreaker).
+    chosen.sort(key=lambda c: (-c["quality_score"], -float(c.get("confidence") or 0)))
+    diag = {
+        "matches_total": len(by_match),
+        "matches_with_pick": len(chosen),
+        "dropped_no_qualifying_market": dropped_no_markets,
+        "dropped_all_markets_below_70": dropped_below_70,
+    }
+    return chosen[:TARGET_PICKS], diag
+
+
+# ────────────────────────────────────────────────────────────────────────────
 # 8. Main selector
 # ────────────────────────────────────────────────────────────────────────────
 async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     profiles = await compute_market_profiles(db)
     markets = _flatten_day(day_payload)
 
-    # Progressive relaxation ladder — each stage relaxes ONE constraint at a
-    # time.  We stop as soon as the pooled candidate list crosses TARGET_POOL_MIN
-    # OR we've reached the last stage.
-    stages = [
-        # (name, min_conf, min_sample, allow_medium, require_profile)
-        ("A-preferred",   85, MIN_SAMPLE_PREFERRED,   False, True),
-        ("B-strong",      82, MIN_SAMPLE_PREFERRED,   False, True),
-        ("C-acceptable",  80, MIN_SAMPLE_ACCEPTABLE,  False, True),
-        ("D-fallback-1",  78, MIN_SAMPLE_ACCEPTABLE,  True,  True),   # allow Medium
-        ("D-fallback-2",  76, MIN_SAMPLE_LAST_RESORT, True,  True),   # smaller samples
-        ("D-fallback-3",  CONFIDENCE_HARD_FLOOR, 0,   True,  False),  # profileless allowed
-    ]
-
-    pool: List[Dict[str, Any]] = []
-    seen_keys: set = set()
-    stage_counts: Dict[str, int] = {}
-    for name, conf, sample, medium, require_profile in stages:
-        cand = _build_candidates(markets, profiles, name, conf, sample, medium, require_profile)
-        for c in cand:
-            key = (c["match_id"], c["market_type"], _norm_pred(c["prediction"], c["market_type"]))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            pool.append(c)
-        stage_counts[name] = len(pool)
-        if len(pool) >= TARGET_POOL_MIN:
-            break
-
-    # Rank the entire pool by quality_score DESC (higher = safer opportunity).
-    pool.sort(key=lambda c: (-c["quality_score"], -float(c.get("confidence") or 0)))
-
-    picks = _diversify(pool, TARGET_PICKS)
+    # 2026-10 rewrite — per-match historical selection.
+    # OLD flow: score every (match × market) globally, keep top-100 pool,
+    # diversifier takes the first row per fixture (= whichever market
+    # happens to be globally top-scoring for that fixture).
+    # NEW flow: for each match, rank its OWN candidate markets by
+    # historical performance, pick the strongest whose live confidence
+    # >=70 %; drop the match if none qualifies.  Rank qualifying matches
+    # by composite DESC, cap at 20.  No padding.
+    picks, per_match_diag = _select_per_match(markets, profiles)
 
     # Human-readable rationale line per pick.
     for c in picks:
@@ -866,13 +1025,13 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "count": len(picks),
         "cap": TARGET_PICKS,
-        "criteria_version": "iter73-canonical-profiles",
+        "criteria_version": "iter84-per-match-historical",
         "profile_count": len(profiles),
         "corpus_total": _PROFILE_CACHE.get("corpus_total", 0),
         "history_window": "all-time",
         "market_baselines": _baselines(),
-        "candidates_considered": len(pool),
-        "stage_progression": stage_counts,
+        "candidates_considered": per_match_diag.get("matches_total", 0),
+        "stage_progression": per_match_diag,
         "tier_counts": {t: sum(1 for c in picks if c["tier"] == t) for t in ("A", "B", "C", "D")},
         "ht_picks": sum(1 for c in picks if (c.get("market_type") or "") in HT_MARKETS),
         "ht_cap": max(1, int(math.floor(TARGET_PICKS * HT_MAX_SHARE_OF_TARGET))),
