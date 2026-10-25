@@ -621,8 +621,10 @@ def _assign_tier(composite: float) -> str:
 def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for lg in (payload or {}).get("leagues") or []:
-        if lg.get("betway_eligible") is False:
-            continue
+        # NOTE: The Betway-league filter now lives in
+        # `_apply_betway_league_filter`, which is run AFTER this flatten
+        # step inside `select_top20_elite`.  Keeping the old silent drop
+        # here would hide the real removal count from the user-visible diag.
         for f in lg.get("fixtures") or []:
             if not f.get("has_prediction"):
                 continue
@@ -991,11 +993,118 @@ def _select_per_match(
 
 
 # ────────────────────────────────────────────────────────────────────────────
+# 7c. Betway-league pre-filter (2026-10)
+# ────────────────────────────────────────────────────────────────────────────
+# Reuses the EXISTING `betway_league_filter.is_league_betway_eligible` helper
+# that Daily Autopilot / Daily Slip / Double Chance already share — no new
+# league list is built here.
+# Setting is persisted as a singleton doc in `top20_elite_settings` with
+# key `scope="global"`.  Default is ON.
+# ----------------------------------------------------------------------------
+
+_SETTINGS_COL = "top20_elite_settings"
+_SETTINGS_SCOPE = "global"
+_DEFAULT_BETWAY_FILTER_ENABLED = True
+
+
+async def get_settings(db) -> Dict[str, Any]:
+    """Return the current (and only) settings doc for Top-20 Elite (New)."""
+    doc = await db[_SETTINGS_COL].find_one({"scope": _SETTINGS_SCOPE}, {"_id": 0})
+    return {
+        "scope": _SETTINGS_SCOPE,
+        "betway_league_filter_enabled": bool((doc or {}).get(
+            "betway_league_filter_enabled", _DEFAULT_BETWAY_FILTER_ENABLED
+        )),
+        "updated_at": (doc or {}).get("updated_at"),
+    }
+
+
+async def update_settings(db, *, betway_league_filter_enabled: bool) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    await db[_SETTINGS_COL].update_one(
+        {"scope": _SETTINGS_SCOPE},
+        {"$set": {
+            "scope": _SETTINGS_SCOPE,
+            "betway_league_filter_enabled": bool(betway_league_filter_enabled),
+            "updated_at": now,
+        }},
+        upsert=True,
+    )
+    return await get_settings(db)
+
+
+def _apply_betway_league_filter(
+    markets: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Drop every market whose league is not in Betway CA's live catalogue.
+    Returns (filtered_markets, diag) with before/after match counts.
+
+    Shares the SAME eligibility helper the Daily Autopilot already uses —
+    no new league list, no new shape.  Errors from the helper are treated
+    as "not eligible" so the filter never relaxes under failure.
+    """
+    try:
+        from betway_league_filter import is_league_betway_eligible
+    except Exception:
+        is_league_betway_eligible = lambda *_a, **_kw: False  # noqa: E731
+
+    before_matches = {m.get("match_id") for m in markets if m.get("match_id")}
+    kept: List[Dict[str, Any]] = []
+    dropped_matches: set = set()
+    kept_matches: set = set()
+    # Memoise the (league_name, country) decision — same call fires a lot.
+    cache: Dict[Tuple[str, str], bool] = {}
+    for m in markets:
+        key = (str(m.get("league_name") or ""), str(m.get("league_country") or ""))
+        if key not in cache:
+            try:
+                cache[key] = bool(is_league_betway_eligible(key[0], key[1]))
+            except Exception:
+                cache[key] = False
+        if cache[key]:
+            kept.append(m)
+            if m.get("match_id"):
+                kept_matches.add(m["match_id"])
+        else:
+            if m.get("match_id"):
+                dropped_matches.add(m["match_id"])
+    # A match whose SOME rows passed and SOME didn't still counts as kept
+    # (shouldn't happen since the helper is league-level).
+    dropped_matches -= kept_matches
+    return kept, {
+        "matches_before_betway_filter": len(before_matches),
+        "matches_after_betway_filter": len(kept_matches),
+        "matches_dropped_betway_filter": len(dropped_matches),
+        "leagues_in_payload": len(cache),
+        "leagues_kept": sum(1 for v in cache.values() if v),
+        "leagues_dropped": sum(1 for v in cache.values() if not v),
+    }
+
+
+# ────────────────────────────────────────────────────────────────────────────
 # 8. Main selector
 # ────────────────────────────────────────────────────────────────────────────
 async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     profiles = await compute_market_profiles(db)
     markets = _flatten_day(day_payload)
+
+    # 2026-10 — Betway-league pre-filter, ON by default.  Applied BEFORE
+    # market selection so only fixtures Betway actually lists compete for
+    # the 20 spots.  Toggle via `top20_elite_settings.betway_league_filter_enabled`.
+    settings = await get_settings(db)
+    betway_filter_on = bool(settings.get("betway_league_filter_enabled"))
+    if betway_filter_on:
+        markets, betway_diag = _apply_betway_league_filter(markets)
+    else:
+        betway_diag = {
+            "matches_before_betway_filter": len({m.get("match_id") for m in markets if m.get("match_id")}),
+            "matches_after_betway_filter": len({m.get("match_id") for m in markets if m.get("match_id")}),
+            "matches_dropped_betway_filter": 0,
+            "leagues_in_payload": None,
+            "leagues_kept": None,
+            "leagues_dropped": None,
+            "note": "disabled via settings",
+        }
 
     # 2026-10 rewrite — per-match historical selection.
     # OLD flow: score every (match × market) globally, keep top-100 pool,
@@ -1025,13 +1134,15 @@ async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "count": len(picks),
         "cap": TARGET_PICKS,
-        "criteria_version": "iter84-per-match-historical",
+        "criteria_version": "iter85-betway-league-filter",
         "profile_count": len(profiles),
         "corpus_total": _PROFILE_CACHE.get("corpus_total", 0),
         "history_window": "all-time",
         "market_baselines": _baselines(),
         "candidates_considered": per_match_diag.get("matches_total", 0),
         "stage_progression": per_match_diag,
+        "betway_league_filter_enabled": betway_filter_on,
+        "betway_league_filter_diag": betway_diag,
         "tier_counts": {t: sum(1 for c in picks if c["tier"] == t) for t in ("A", "B", "C", "D")},
         "ht_picks": sum(1 for c in picks if (c.get("market_type") or "") in HT_MARKETS),
         "ht_cap": max(1, int(math.floor(TARGET_PICKS * HT_MAX_SHARE_OF_TARGET))),

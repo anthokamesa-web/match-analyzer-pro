@@ -1419,6 +1419,19 @@ def build_schedule_router(
         from top20_elite import select_top20_elite
         return await select_top20_elite(db, payload_dict)
 
+    @router.get("/schedule/top20-elite/settings")
+    async def schedule_top20_elite_get_settings():
+        from top20_elite import get_settings
+        return await get_settings(db)
+
+    @router.post("/schedule/top20-elite/settings")
+    async def schedule_top20_elite_update_settings(body: dict):
+        from top20_elite import update_settings
+        return await update_settings(
+            db,
+            betway_league_filter_enabled=bool(body.get("betway_league_filter_enabled", True)),
+        )
+
     # Iter 79 — Weekly TOP 20 MASTER PICKS.  Approved-leagues gate +
     # week window (Mon → Sun) + tier-A/B floor + per-league cap.
     # Same Elite scoring engine underneath so every hardening rule
