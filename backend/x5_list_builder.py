@@ -152,6 +152,7 @@ async def build_or_load_x5_snapshot(
     *,
     list_key: str = "default",
     force_rebuild: bool = False,
+    only_betway_supported: bool = True,
 ) -> Dict[str, Any]:
     """Return the locked x5 snapshot picks for ``date_iso``.
 
@@ -161,6 +162,12 @@ async def build_or_load_x5_snapshot(
        and return it.  Idempotent — a race between this call and the
        frontend's `postSnapshotAndReturn` is safe because of the unique
        index on (date, type, list_key).
+
+    With ``only_betway_supported`` (default) picks from leagues
+    ``betway_supported_leagues.verdict`` rejects are dropped: before
+    selection on a fresh build (so the list still reaches the target
+    odds from supported games) and on read for an already-stored
+    snapshot (the stored doc is left as-is).
 
     Returns:
         {"picks": [...], "built_now": bool, "source": "snapshot"|"built",
@@ -174,13 +181,19 @@ async def build_or_load_x5_snapshot(
             {"_id": 0},
         )
         if existing and existing.get("picks"):
+            stored = existing.get("picks") or []
+            removed: Dict[str, int] = {}
+            if only_betway_supported:
+                from betway_supported_leagues import filter_supported
+                stored, removed = await filter_supported(db, stored)
             return {
-                "picks": existing.get("picks") or [],
+                "picks": stored,
                 "built_now": False,
                 "source": "snapshot",
                 "total_markets_considered": None,
                 "pool_size": None,
                 "product": None,
+                "betway_filter_removed": removed,
             }
 
     # 2. Build from the live schedule payload.  Imported lazily so this
@@ -188,7 +201,14 @@ async def build_or_load_x5_snapshot(
     from schedule_routes import get_day_schedule  # type: ignore
     payload = await get_day_schedule(db, date_iso, engine="standard")
     all_markets = _flatten_markets(payload)
-    built = _build_x5_legs(all_markets)
+    removed = {}
+    pool_markets = all_markets
+    if only_betway_supported:
+        from betway_supported_leagues import filter_supported
+        pool_markets, removed = await filter_supported(db, all_markets)
+        if removed:
+            logger.info(f"[x5-list] {date_iso}: betway-supported filter removed {removed}")
+    built = _build_x5_legs(pool_markets)
     legs = built["legs"]
     picks = [_leg_to_snapshot_pick(l) for l in legs]
 
@@ -218,6 +238,9 @@ async def build_or_load_x5_snapshot(
         )
         if existing and existing.get("picks"):
             picks = existing["picks"]
+            if only_betway_supported:
+                from betway_supported_leagues import filter_supported
+                picks, removed = await filter_supported(db, picks)
 
     return {
         "picks": picks,
@@ -226,4 +249,5 @@ async def build_or_load_x5_snapshot(
         "total_markets_considered": len(all_markets),
         "pool_size": len(legs),
         "product": round(float(built["product"]), 4),
+        "betway_filter_removed": removed,
     }

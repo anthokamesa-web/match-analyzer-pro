@@ -123,13 +123,19 @@ def build_picks_router(db) -> APIRouter:
             existing["_id"] = str(existing["_id"])
             return {"snapshot": existing, "created": False}
 
+        picks_to_store = [p.model_dump() for p in body.picks]
+        if body.type == "x5":
+            # The Schedule page builds its own x5 list when none is
+            # stored; keep Betway-unsupported leagues out of that write.
+            from betway_supported_leagues import filter_supported
+            picks_to_store, _ = await filter_supported(db, picks_to_store)
         doc = {
             "date": body.date,
             "type": body.type,
             "list_key": body.list_key,
             "created_at": datetime.now(timezone.utc),
             "settled_at": None,
-            "picks": [p.model_dump() for p in body.picks],
+            "picks": picks_to_store,
         }
         ins = await db[PICKS_COL].insert_one(doc)
         doc["_id"] = str(ins.inserted_id)
@@ -142,6 +148,7 @@ def build_picks_router(db) -> APIRouter:
         snap_type: SnapshotType,
         date: str,
         list_key: str = Query("default"),
+        betway_supported: bool = Query(True),
     ) -> Dict[str, Any]:
         snap = await db[PICKS_COL].find_one(
             {"date": date, "type": snap_type, "list_key": list_key}
@@ -149,6 +156,14 @@ def build_picks_router(db) -> APIRouter:
         if not snap:
             return {"snapshot": None}
         snap["_id"] = str(snap["_id"])
+        if snap_type == "x5" and betway_supported:
+            # Already-stored lists may predate the filter; hide
+            # unsupported leagues on read (pass betway_supported=false
+            # for the raw list).
+            from betway_supported_leagues import filter_supported
+            snap["picks"], _removed = await filter_supported(db, snap.get("picks") or [])
+            if _removed:
+                snap["betway_filter_removed"] = _removed
 
         # Iter 275h — enrich each pick with `fixture_id` so the
         # frontend live-tracker (LivePickTracker) can look up

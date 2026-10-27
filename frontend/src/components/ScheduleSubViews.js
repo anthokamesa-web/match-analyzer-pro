@@ -854,7 +854,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
       if (cancelled) return;
       // Prefer the server's view (idempotent: another tab may have
       // raced us and locked a different list — defer to it).
-      const finalLegs = (saved?.picks?.length ? saved.picks : fresh.legs).map((p) => ({
+      const finalLegs = (saved?.picks ? saved.picks : fresh.legs).map((p) => ({
         ...p,
         implied_odds: impliedOdds(p.confidence),
       }));

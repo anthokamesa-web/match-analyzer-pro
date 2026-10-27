@@ -237,10 +237,21 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     # Load picks + candidate subsets.  Build on the server if no
     # Schedule-page snapshot exists yet (2026-11 autonomy spec — the
     # X5 flow must not depend on anyone opening the Schedule page).
+    # Same "Only Betway-eligible leagues" switch Single uses (autopilot_config,
+    # default ON).  OFF → X5 sees the full, unfiltered list.
+    ap_cfg = await db.autopilot_config.find_one(
+        {"user_id": user_id}, {"_id": 0, "only_betway_eligible_leagues": 1}
+    ) or {}
+    only_supported = bool(ap_cfg.get("only_betway_eligible_leagues", True))
+    envelope["only_betway_supported"] = only_supported
     try:
         from x5_list_builder import build_or_load_x5_snapshot
-        snap_info = await build_or_load_x5_snapshot(db, date_str)
+        snap_info = await build_or_load_x5_snapshot(
+            db, date_str, only_betway_supported=only_supported,
+        )
         raw_picks = snap_info.get("picks") or []
+        if snap_info.get("betway_filter_removed"):
+            envelope["betway_filter_removed"] = snap_info["betway_filter_removed"]
         if raw_picks:
             logger.info(
                 f"[x5-rollover] user={user_id[:8]} snapshot source="
@@ -251,41 +262,52 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         logger.warning(f"[x5-rollover] server-side build failed: {be}; "
                        f"falling back to existing snapshot")
         raw_picks = await load_x5_snapshot_picks(db, date_str)
-    if not raw_picks:
+    if not raw_picks and not envelope.get("betway_filter_removed"):
         envelope["stage"] = "no_picks"
         envelope["message"] = f"No x5 snapshot locked for {date_str}."
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     filtered = filter_kickoff_window(raw_picks, min_minutes=kickoff_lead)
     # Ticket 288530 — drop legs from leagues the bot can't reach on Betway
-    # Canada (same filter as the Single autopilot), so one unlisted cup game
-    # no longer sinks the whole all-or-nothing slip.
-    try:
-        from betway_supported_leagues import get_history, verdict
-        history = await get_history(db)
-        kept, removed = [], {}
-        for p in filtered:
-            ok, why = verdict(history, p.get("league_name"), p.get("league_country"))
-            if ok:
-                kept.append(p)
-            else:
-                removed[why] = removed.get(why, 0) + 1
+    # Canada (same filter as the Single autopilot).  Re-applied here to
+    # cover the fallback path that reads the stored snapshot directly.
+    if only_supported:
+        from betway_supported_leagues import filter_supported
+        before = len(filtered)
+        filtered, removed = await filter_supported(db, filtered)
         if removed:
             logger.info(
                 f"[x5-rollover] user={user_id[:8]} betway-supported filter removed "
-                f"{len(filtered) - len(kept)} of {len(filtered)} pick(s): {removed}"
+                f"{before - len(filtered)} of {before} pick(s): {removed}"
             )
-            envelope["betway_filter_removed"] = removed
-        filtered = kept
-    except Exception as sf_err:
-        logger.warning(f"[x5-rollover] betway-supported filter failed: {sf_err}")
+            envelope["betway_filter_removed"] = {
+                **(envelope.get("betway_filter_removed") or {}), **removed}
     if len(filtered) < min_legs:
-        envelope["stage"] = "not_enough_picks"
-        envelope["message"] = (
-            f"Only {len(filtered)} pick(s) left after the kickoff-lead "
-            f"({kickoff_lead} min) and Betway-supported league filters; "
-            f"need ≥ {min_legs}."
-        )
+        removed_any = bool(envelope.get("betway_filter_removed"))
+        if only_supported and removed_any:
+            envelope["stage"] = "not_enough_supported_games"
+            envelope["message"] = (
+                f"Not enough Betway-supported games: {len(filtered)} left after "
+                f"dropping unsupported leagues {envelope['betway_filter_removed']} "
+                f"and games inside the {kickoff_lead}-min kickoff lead; need ≥ {min_legs}."
+            )
+            envelope["skip_reason"] = "not_enough_betway_supported_games"
+            if not dry_run and cycle_id:
+                await _write_day(db, {
+                    "day_id": _new_day_id(), "user_id": user_id,
+                    "cycle_id": cycle_id, "date": date_str,
+                    "state": "skipped",
+                    "skip_reason": "not_enough_betway_supported_games",
+                    "message": envelope["message"],
+                    "stake": stake, "legs": [], "attempts": [],
+                    "skipped_at": _iso_now(),
+                })
+        else:
+            envelope["stage"] = "not_enough_picks"
+            envelope["message"] = (
+                f"Only {len(filtered)} pick(s) left after the kickoff-lead "
+                f"({kickoff_lead} min) filter; need ≥ {min_legs}."
+            )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     sorted_picks = sort_by_confidence_desc(filtered)
@@ -655,7 +677,7 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     stage = env.get("stage") or ""
     # Cache terminal outcomes so we stop ticking.
-    if stage in ("placed", "needs_review"):
+    if stage in ("placed", "needs_review", "not_enough_supported_games"):
         _DAY_DONE[user_id] = (local_date, stage)
     # Transient / retriable:
     #   no_picks, not_enough_picks, already_handled (shouldn't happen),

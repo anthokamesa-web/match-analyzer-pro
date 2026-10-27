@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -133,3 +133,32 @@ def verdict(history: dict, league: Optional[str], country: Optional[str]) -> Tup
     if ck in history["proven_countries"]:
         return True, "country_on_betway"
     return False, "country_not_verified_on_betway"
+
+
+async def filter_supported(
+    db,
+    items: List[Dict[str, Any]],
+    *,
+    league_key: str = "league_name",
+    country_key: str = "league_country",
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Drop items whose league `verdict()` rejects.
+
+    Returns ``(kept, removed_by_reason)``.  Uses the same ``get_history``
+    as the Single autopilot.  If history can't be loaded the list is
+    returned untouched (same fail-open as Single).
+    """
+    try:
+        history = await get_history(db)
+    except Exception as e:
+        logger.warning(f"[betway-supported] history load failed: {e}; not filtering")
+        return list(items), {}
+    kept: List[Dict[str, Any]] = []
+    removed: Dict[str, int] = {}
+    for it in items:
+        ok, why = verdict(history, it.get(league_key), it.get(country_key))
+        if ok:
+            kept.append(it)
+        else:
+            removed[why] = removed.get(why, 0) + 1
+    return kept, removed
