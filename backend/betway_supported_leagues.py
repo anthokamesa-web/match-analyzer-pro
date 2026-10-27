@@ -1,38 +1,41 @@
-"""Ticket 288530 — "Betway-supported leagues" filter for the autopilot.
+"""Betway-supported leagues filter — DB-backed whitelist edition.
 
-The schedule marks far more leagues `betway_eligible` than Betway Canada
-actually lists, so Single bets kept picking games the bot can never find
-(Bosnian / Azerbaijani cups, Uganda Premier League, National League North…).
+Used by Single bets, X5 Rollover, Top-20 Elite Rollover and the X5 list.
 
-A league is treated as supported when the bot's own history or a known
-Betway page proves it:
+A game is kept iff:
+  1. Its (country + Betway league name OR country + any app alias)
+     matches a row in `betway_supported_leagues`, OR
+  2. For UEFA / AFC / CONCACAF / CONMEBOL / Gulf CCL / UEFA Youth League
+     etc., its competition name matches an international row
+     (`is_international=true`, no country anchor).
 
-- ALLOW  the (league, country) reached Betway's bet slip before (placed,
-         no_confirmation, place_bet, no_booking_code, market not found…)
-- ALLOW  the (league, country) has an exact, country-correct Betway page
-         in the hard-coded maps
-- BLOCK  Betway reported the country or league as missing
-         (country_not_found / league_not_found; a failed menu load,
-         "menu_load_failed", is never recorded)
-- ALLOW  confederation competitions ("World" country: AFC/UEFA/CONCACAF/
-         CONMEBOL/CAF/OFC) unless that competition itself failed
-- BLOCK  2+ "match not found" results with no success
-- ALLOW  any other league in a country where a bet already reached Betway
-- BLOCK  everything else (country never seen on Betway)
+And the matched row is NOT:
+  - `manually_disabled=true`  (user removed it from the admin page)
+  - `auto_disabled=true`      (bot repeatedly got "match not found")
 
-Keys are (league, country) so "Premier League" in Uganda never affects
-"Premier League" in England. History is re-read at most every 10 min.
+If `MATCH_NOT_FOUND_LIMIT` consecutive misses are reached on an active
+row, the bot FLIPS `auto_disabled=true` so the next run skips the
+league until the user restores it from the admin page.
+
+Legacy learning from `auto_bet_tickets` (reached / country_not_found /
+league_not_found) remains available but no longer *allows* a league on
+its own — the whitelist is now the source of truth.  It still FEEDS
+auto-disable (counts match_not_found events).
 """
 from __future__ import annotations
 
 import logging
+import re
 import time
+import unicodedata
 from collections import Counter
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-_CACHE_TTL_S = 600
+COLLECTION = "betway_supported_leagues"
+_CACHE_TTL_S = 60                # whitelist re-reads every minute
 _MATCH_NOT_FOUND_LIMIT = 2
 _REACHED_STAGES = {
     "placed", "no_confirmation", "place_bet", "no_booking_code",
@@ -41,31 +44,34 @@ _REACHED_STAGES = {
 _REACHED_STATES = {"placed", "settled", "needs_review"}
 _MNF_PREFIXES = ("match_not_found", "couldn't locate", "betway doesn't currently list")
 
-_cache: Dict[str, object] = {"at": 0.0}
+_cache: Dict[str, Any] = {"at": 0.0}
+
+
+# ─── Normalisation helpers ───────────────────────────────────────────
+
+_WS_RE = re.compile(r"\s+")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _norm(value: Optional[str]) -> str:
+    """Lower-case, strip, collapse whitespace, FOLD diacritics so
+    'Türkiye' ↔ 'Turkiye' and 'Revelação' ↔ 'Revelacao' match."""
+    s = unicodedata.normalize("NFKD", (value or "").strip())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return _WS_RE.sub(" ", s).lower()
 
 
 def _key(value: Optional[str]) -> str:
-    from betway_automation import _alnum_key
-    return _alnum_key(value)
+    """Match-key: lowercase alnum-only. "NB I" → "nbi"."""
+    return _NON_ALNUM_RE.sub("", _norm(value))
 
 
 def _intl_keys() -> Set[str]:
-    import betway_automation as ba
-    return set(ba._INTL_COUNTRY_KEYS)
-
-
-def _static_page(league: str, country: str) -> Optional[str]:
-    """Exact (no substring) hit in the hard-coded maps, country-checked."""
-    import betway_automation as ba
-    norm = ba._normalize_team(league or "")
-    cmap = ba._COUNTRY_LEAGUE_URL_MAP.get(ba._normalize_team(country or ""))
-    if cmap and norm in cmap:
-        return cmap[norm]
-    for mp in (ba._LEAGUE_URL_MAP, ba.DYNAMIC_LEAGUE_URL_MAP):
-        path = mp.get(norm)
-        if path and ba._league_path_fits_country(path, country, league):
-            return path
-    return None
+    try:
+        import betway_automation as ba
+        return set(ba._INTL_COUNTRY_KEYS)
+    except Exception:
+        return {"world", "europe", "international"}
 
 
 def _stage_of(doc: dict) -> str:
@@ -74,10 +80,33 @@ def _stage_of(doc: dict) -> str:
     return note.split("stage=", 1)[1].strip() if "stage=" in note else ""
 
 
-async def _load_history(db) -> dict:
-    reached: Set[Tuple[str, str]] = set()
-    league_absent: Set[Tuple[str, str]] = set()
-    country_absent: Set[str] = set()
+# ─── Whitelist loader ────────────────────────────────────────────────
+
+
+async def _load_whitelist(db) -> Dict[str, Any]:
+    """Build in-memory indexes of the whitelist for O(1) lookup:
+
+        by_country_name_key : (country_key, name_or_alias_key) -> row
+        intl_name_key       : name_key -> row (no country)
+    """
+    by_country: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    intl: Dict[str, Dict[str, Any]] = {}
+    cursor = db[COLLECTION].find({}, {"_id": 0})
+    async for row in cursor:
+        country_key = _key(row.get("country"))
+        for name in [row.get("betway_name"), *(row.get("app_aliases") or [])]:
+            if not name:
+                continue
+            nk = _key(name)
+            if row.get("is_international"):
+                intl.setdefault(nk, row)
+            elif country_key:
+                by_country.setdefault((country_key, nk), row)
+    return {"by_country": by_country, "intl": intl}
+
+
+async def _load_mnf_counts(db) -> Counter:
+    """Aggregate per-league 'match not found' counts from tickets."""
     mnf: Counter = Counter()
     cursor = db.auto_bet_tickets.find(
         {"request.country": {"$nin": [None, ""]}},
@@ -94,67 +123,102 @@ async def _load_history(db) -> dict:
             for s in (doc.get("skipped_selections") or [])
         ]
         if (doc.get("state") in _REACHED_STATES
-                or _stage_of(doc) in _REACHED_STAGES
-                or any(r.startswith("couldn't find market") for r in reasons)):
-            reached.add(pair)
-        elif any(r.startswith("country_not_found") for r in reasons):
-            # "World"/"Europe"/... were never real Betway country rows -
-            # those records are artefacts of the old menu navigation.
-            if pair[1] not in _intl_keys():
-                country_absent.add(pair[1])
-        elif any(r.startswith("league_not_found") for r in reasons):
-            league_absent.add(pair)
-        elif any(r.startswith(_MNF_PREFIXES) for r in reasons):
+                or _stage_of(doc) in _REACHED_STAGES):
+            # successful arrivals clear prior misses
+            mnf[pair] = 0
+            continue
+        if any(r.startswith(_MNF_PREFIXES) for r in reasons):
             mnf[pair] += 1
-    # Only countries where a bet actually reached Betway count as covered;
-    # a hard-coded top-league page doesn't prove the country's cups/lower
-    # tiers are listed (Serbia/Ukraine "Cup" failed that way).
-    proven_countries = {c for _, c in reached}
-    return {
-        "reached": reached,
-        "league_absent": league_absent,
-        "country_absent": country_absent - {c for _, c in reached},
-        "mnf": mnf,
-        "proven_countries": proven_countries,
-    }
+    return mnf
 
 
-async def get_history(db) -> dict:
+async def get_history(db) -> Dict[str, Any]:
+    """Return a cached snapshot of the whitelist + mnf counts.
+
+    Call signature preserved from the pre-rewrite module — every caller
+    uses it the same way (``history = await get_history(db); verdict(
+    history, league, country)``).
+    """
     now = time.time()
     if now - float(_cache.get("at") or 0) > _CACHE_TTL_S or "data" not in _cache:
-        _cache["data"] = await _load_history(db)
+        wl = await _load_whitelist(db)
+        mnf = await _load_mnf_counts(db)
+        _cache["data"] = {**wl, "mnf": mnf}
         _cache["at"] = now
-    return _cache["data"]  # type: ignore[return-value]
+    return _cache["data"]
 
 
-def verdict(history: dict, league: Optional[str], country: Optional[str]) -> Tuple[bool, str]:
-    lk, ck = _key(league), _key(country)
-    if not lk or not ck:
+def _lookup(history: Dict[str, Any], league: Optional[str],
+            country: Optional[str]) -> Optional[Dict[str, Any]]:
+    nk = _key(league)
+    ck = _key(country)
+    if not nk:
+        return None
+    # International competitions ignore country.
+    if nk in history["intl"] and (not ck or ck in _intl_keys()):
+        return history["intl"][nk]
+    if ck:
+        return history["by_country"].get((ck, nk))
+    return None
+
+
+def verdict(history: Dict[str, Any], league: Optional[str],
+            country: Optional[str]) -> Tuple[bool, str]:
+    """True if the league is on the whitelist and not disabled.
+
+    Reasons returned:
+      - 'reached_whitelist'           : allowed, matched a whitelist row
+      - 'international_competition'   : allowed, matched intl row
+      - 'league_not_on_betway'        : not on whitelist
+      - 'country_not_verified_on_betway' : country unknown + league not intl
+      - 'manually_disabled'           : user removed from admin
+      - 'auto_disabled'               : repeatedly failed on Betway
+      - 'match_not_found_repeatedly'  : would also trigger auto-disable
+    """
+    nk = _key(league)
+    ck = _key(country)
+    if not nk:
         return True, "no_country_info"
-    if (lk, ck) in history["reached"]:
-        return True, "reached_betway_before"
-    if _static_page(league or "", country or ""):
-        return True, "known_betway_page"
-    if ck in _intl_keys():
-        # Confederation competitions (AFC/UEFA/CONCACAF/CONMEBOL/CAF/OFC...)
-        # have no country row; judge them per competition.
-        import betway_automation as ba
-        if ba._intl_confederation(league):
-            if (lk, ck) in history["league_absent"]:
-                return False, "league_not_on_betway"
-            if history["mnf"].get((lk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
-                return False, "match_not_found_repeatedly"
-            return True, "international_competition"
-        return False, "international_not_verified"
-    if ck in history["country_absent"]:
-        return False, "country_not_on_betway"
-    if (lk, ck) in history["league_absent"]:
-        return False, "league_not_on_betway"
-    if history["mnf"].get((lk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
+    row = _lookup(history, league, country)
+    if row is None:
+        if not ck:
+            return False, "international_not_verified"
+        return False, "country_not_verified_on_betway" if (
+            not any(_key(r.get("country")) == ck
+                    for r in history["by_country"].values())
+        ) else "league_not_on_betway"
+    if row.get("manually_disabled"):
+        return False, "manually_disabled"
+    if row.get("auto_disabled"):
+        return False, "auto_disabled"
+    # Still honour the "repeated match-not-found" guard so the bot can
+    # flip auto_disabled next time it saves (the writer below does that).
+    if history["mnf"].get((nk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
         return False, "match_not_found_repeatedly"
-    if ck in history["proven_countries"]:
-        return True, "country_on_betway"
-    return False, "country_not_verified_on_betway"
+    if row.get("is_international"):
+        return True, "international_competition"
+    return True, "reached_whitelist"
+
+
+async def mark_failing(db, league: str, country: Optional[str], *,
+                       reason: str = "match_not_found_repeatedly") -> bool:
+    """Auto-disable a whitelist row that keeps failing.  Called by the
+    settler / autopilot once `MATCH_NOT_FOUND_LIMIT` is hit."""
+    history = await get_history(db)
+    row = _lookup(history, league, country)
+    if row is None:
+        return False
+    now = datetime.now(timezone.utc).isoformat()
+    await db[COLLECTION].update_one(
+        {"betway_name": row["betway_name"],
+         "country": row.get("country")},
+        {"$set": {"auto_disabled": True,
+                  "auto_disabled_reason": reason,
+                  "auto_disabled_at": now,
+                  "updated_at": now}},
+    )
+    _cache.pop("data", None)  # invalidate cache
+    return True
 
 
 async def filter_supported(
@@ -164,12 +228,6 @@ async def filter_supported(
     league_key: str = "league_name",
     country_key: str = "league_country",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Drop items whose league `verdict()` rejects.
-
-    Returns ``(kept, removed_by_reason)``.  Uses the same ``get_history``
-    as the Single autopilot.  If history can't be loaded the list is
-    returned untouched (same fail-open as Single).
-    """
     try:
         history = await get_history(db)
     except Exception as e:
@@ -184,3 +242,100 @@ async def filter_supported(
         else:
             removed[why] = removed.get(why, 0) + 1
     return kept, removed
+
+
+# ─── Seeding + CRUD helpers (used by admin routes) ───────────────────
+
+
+async def seed_if_empty(db) -> Dict[str, int]:
+    """Insert the full seed list idempotently.  Rows already present
+    (matched by betway_name + country) are left untouched so the user's
+    hand-edits survive deploys.
+    """
+    from betway_leagues_seed import all_seed_rows
+    inserted = 0
+    now = datetime.now(timezone.utc).isoformat()
+    for s in all_seed_rows():
+        existing = await db[COLLECTION].find_one(
+            {"betway_name": s["betway_name"], "country": s.get("country")},
+            {"_id": 1},
+        )
+        if existing:
+            continue
+        doc = {
+            **s,
+            "manually_disabled": False,
+            "auto_disabled": False,
+            "auto_disabled_reason": None,
+            "auto_disabled_at": None,
+            "created_at": now,
+            "updated_at": now,
+            "source": "seed",
+        }
+        await db[COLLECTION].insert_one(doc)
+        inserted += 1
+    _cache.pop("data", None)
+    return {"inserted": inserted, "total_in_seed": len(all_seed_rows())}
+
+
+async def list_whitelist(db) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    async for doc in db[COLLECTION].find({}, {"_id": 0}).sort([
+        ("is_international", -1), ("country", 1), ("betway_name", 1),
+    ]):
+        out.append(doc)
+    return out
+
+
+async def add_league(
+    db, *, betway_name: str, country: Optional[str],
+    is_international: bool = False, app_aliases: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    aliases = list({betway_name, *(app_aliases or [])})
+    row = {
+        "betway_name": betway_name.strip(),
+        "country": (country or None),
+        "is_international": bool(is_international),
+        "app_aliases": aliases,
+        "manually_disabled": False,
+        "auto_disabled": False,
+        "auto_disabled_reason": None,
+        "auto_disabled_at": None,
+        "created_at": now,
+        "updated_at": now,
+        "source": "user",
+    }
+    await db[COLLECTION].update_one(
+        {"betway_name": row["betway_name"], "country": row["country"]},
+        {"$set": row}, upsert=True,
+    )
+    _cache.pop("data", None)
+    return row
+
+
+async def set_disabled(db, *, betway_name: str, country: Optional[str],
+                       manually_disabled: Optional[bool] = None,
+                       auto_disabled: Optional[bool] = None) -> int:
+    changes: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+    if manually_disabled is not None:
+        changes["manually_disabled"] = bool(manually_disabled)
+    if auto_disabled is not None:
+        changes["auto_disabled"] = bool(auto_disabled)
+        if not auto_disabled:
+            changes["auto_disabled_reason"] = None
+            changes["auto_disabled_at"] = None
+    res = await db[COLLECTION].update_one(
+        {"betway_name": betway_name, "country": country},
+        {"$set": changes},
+    )
+    _cache.pop("data", None)
+    return res.modified_count
+
+
+async def delete_league(db, *, betway_name: str, country: Optional[str]) -> int:
+    res = await db[COLLECTION].delete_one(
+        {"betway_name": betway_name, "country": country},
+    )
+    _cache.pop("data", None)
+    return res.deleted_count

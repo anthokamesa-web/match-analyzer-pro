@@ -4928,6 +4928,7 @@ from routes.autopilot_routes import build_autopilot_router
 from autopilot_scheduler import start_scheduler as start_autopilot_scheduler
 from routes.x5_rollover_routes import build_x5_rollover_router
 from routes.t20_rollover_routes import build_t20_rollover_router
+from routes.betway_leagues_routes import build_betway_leagues_router
 from x5_rollover_scheduler import start_scheduler as start_x5_rollover_scheduler
 from routes.strategy_routes import build_strategy_router
 from routes.streams_routes import build_streams_router
@@ -4943,6 +4944,7 @@ api_router.include_router(build_auto_parlay_router(db))
 api_router.include_router(build_autopilot_router(db))
 api_router.include_router(build_x5_rollover_router(db))
 api_router.include_router(build_t20_rollover_router(db))
+api_router.include_router(build_betway_leagues_router(db))
 api_router.include_router(build_strategy_router(db))
 api_router.include_router(build_streams_router(db))
 api_router.include_router(build_admin_router(db))
