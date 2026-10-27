@@ -28,6 +28,7 @@ const STATE_BADGE = {
   settled: { label: "Settled", cls: "bg-emerald-600/30 text-emerald-200" },
   rejected: { label: "Rejected", cls: "bg-rose-500/20 text-rose-300" },
   failed: { label: "Failed", cls: "bg-rose-600/30 text-rose-200" },
+  needs_review: { label: "Needs review", cls: "bg-amber-600/30 text-amber-200" },
 };
 
 const VALID_TABS = ["overview", "daily", "x5", "history"];
@@ -42,6 +43,7 @@ export default function AutopilotPage() {
   const [draft, setDraft] = useState(null);
   const [status, setStatus] = useState(null);
   const [candidates, setCandidates] = useState([]);
+  const [candidatesEmptyReason, setCandidatesEmptyReason] = useState(null);
   const [bets, setBets] = useState([]);
   const [pnlBuckets, setPnlBuckets] = useState([]);
   const [balance, setBalance] = useState(null);
@@ -72,6 +74,7 @@ export default function AutopilotPage() {
       setDraft((d) => (background && d ? d : cfg.data));
       setStatus(st.data);
       setCandidates(cands.data.items || []);
+      setCandidatesEmptyReason(cands.data.empty_reason || null);
       setBets(bts.data.items || []);
       setPnlBuckets(pnl.data.buckets || []);
       setBalance(bal.data);
@@ -511,7 +514,9 @@ export default function AutopilotPage() {
                     ))}
                     {!candidates.length && (
                       <tr><td colSpan={9} className="p-6 text-center text-slate-500">
-                        No eligible candidates — lower min_confidence or widen allowed markets.
+                        {candidatesEmptyReason
+                          ? candidatesEmptyReason
+                          : "No eligible candidates — lower min_confidence or widen allowed markets."}
                       </td></tr>
                     )}
                   </tbody>

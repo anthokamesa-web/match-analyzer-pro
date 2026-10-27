@@ -53,6 +53,10 @@ from x5_rollover_engine import (
     sort_by_confidence_desc,
     today_utc_str,
 )
+# Iter 94 — shared with auto_bet_engine.py / auto_bet_routes.py (ticket
+# #288530) so Single/Parlay auto-bet and X5 Rollover use one definition of
+# "Betway may have accepted this bet even though we can't confirm it."
+from auto_bet_engine import bet_may_have_been_placed as _bet_may_have_been_placed
 
 logger = logging.getLogger(__name__)
 
@@ -219,7 +223,7 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     if cycle_id:
         today_doc = await _todays_day_doc(db, user_id, cycle_id, date_str)
     if today_doc and not dry_run and today_doc.get("state") in (
-            "placed", "settled", "expired"
+            "placed", "settled", "expired", "needs_review"
     ):
         envelope["stage"] = "already_handled"
         envelope["message"] = (
@@ -253,11 +257,34 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     filtered = filter_kickoff_window(raw_picks, min_minutes=kickoff_lead)
+    # Ticket 288530 — drop legs from leagues the bot can't reach on Betway
+    # Canada (same filter as the Single autopilot), so one unlisted cup game
+    # no longer sinks the whole all-or-nothing slip.
+    try:
+        from betway_supported_leagues import get_history, verdict
+        history = await get_history(db)
+        kept, removed = [], {}
+        for p in filtered:
+            ok, why = verdict(history, p.get("league_name"), p.get("league_country"))
+            if ok:
+                kept.append(p)
+            else:
+                removed[why] = removed.get(why, 0) + 1
+        if removed:
+            logger.info(
+                f"[x5-rollover] user={user_id[:8]} betway-supported filter removed "
+                f"{len(filtered) - len(kept)} of {len(filtered)} pick(s): {removed}"
+            )
+            envelope["betway_filter_removed"] = removed
+        filtered = kept
+    except Exception as sf_err:
+        logger.warning(f"[x5-rollover] betway-supported filter failed: {sf_err}")
     if len(filtered) < min_legs:
         envelope["stage"] = "not_enough_picks"
         envelope["message"] = (
-            f"Only {len(filtered)} pick(s) left after kickoff-lead filter "
-            f"({kickoff_lead} min); need ≥ {min_legs}."
+            f"Only {len(filtered)} pick(s) left after the kickoff-lead "
+            f"({kickoff_lead} min) and Betway-supported league filters; "
+            f"need ≥ {min_legs}."
         )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
@@ -337,6 +364,7 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     )
 
     placed_result: Optional[Dict[str, Any]] = None
+    uncertain_result: Optional[Dict[str, Any]] = None
     final_legs: List[Dict[str, Any]] = []
     try:
         for idx, subset in enumerate(subsets):
@@ -359,6 +387,9 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             except asyncio.TimeoutError:
                 result = {"success": False, "stage": "timeout",
                           "message": "Playwright run timed out after 300s"}
+            except Exception as _run_err:  # ticket #288530
+                result = {"success": False, "stage": "crash",
+                          "message": f"Betway run crashed: {_run_err}"}
             attempts.append({
                 "idx": idx,
                 "n_legs": len(subset),
@@ -376,6 +407,19 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             if result.get("success"):
                 placed_result = result
                 final_legs = selections
+                break
+
+            # Ticket #288530 - Place Bet may already have been accepted by Betway
+            # (no confirmation seen, timeout, or crash after the click).  Never try
+            # another slip or retry later today: that could place a second real bet.
+            if _bet_may_have_been_placed(result):
+                uncertain_result = result
+                final_legs = selections
+                logger.warning(
+                    f"[x5-rollover] user={user_id[:8]} attempt {idx+1} ended at "
+                    f"stage={result.get('stage')!r} after Place Bet may have been "
+                    f"clicked - stopping for today (needs_review), no retry."
+                )
                 break
 
             stage = result.get("stage") or ""
@@ -446,6 +490,22 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             f"Placed {len(final_legs)}-leg slip for ${stake:.2f} at live combined "
             f"odds {combined_live}."
         )
+    elif uncertain_result is not None:
+        review_doc = {
+            "state": "needs_review",
+            "legs": final_legs,
+            "message": (
+                "Place Bet may have gone through on Betway but no confirmation was "
+                "recorded. X5 stopped for today to avoid a second bet - check My Bets "
+                "on Betway. Last result: "
+                + str(uncertain_result.get("message") or uncertain_result.get("stage"))
+            ),
+            "attempts": attempts,
+            "needs_review_at": _iso_now(),
+        }
+        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": review_doc})
+        envelope["stage"] = "needs_review"
+        envelope["message"] = review_doc["message"]
     else:
         reason = "all_attempts_failed"
         last_stage = (attempts[-1].get("stage") if attempts else "")
@@ -595,8 +655,8 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     stage = env.get("stage") or ""
     # Cache terminal outcomes so we stop ticking.
-    if stage == "placed":
-        _DAY_DONE[user_id] = (local_date, "placed")
+    if stage in ("placed", "needs_review"):
+        _DAY_DONE[user_id] = (local_date, stage)
     # Transient / retriable:
     #   no_picks, not_enough_picks, already_handled (shouldn't happen),
     #   skipped (odds band miss), no_betway_account, disabled, no_config.

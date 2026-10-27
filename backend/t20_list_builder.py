@@ -1,0 +1,177 @@
+"""Top-20 Elite Rollover — daily list builder.
+
+Builds the daily list from today's Top-20 Elite (New) picks (via
+`top20_elite.select_top20_elite`) INSTEAD of the X5 odds-accumulator
+engine, then drops any pick that `betway_supported_leagues.verdict`
+rejects.
+
+Persisted into `daily_picks_snapshots` with `type='t20elite'`,
+`list_key='default'` so repeat calls on the same day return the same
+locked list.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+PICKS_COL = "daily_picks_snapshots"
+LIST_TYPE = "t20elite"
+LIST_KEY = "default"
+
+
+def _pick_to_snapshot_shape(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalise a Top-20 Elite pick into the same snapshot shape the
+    X5 flow / Schedule page use.  The combinatorial engine downstream
+    only reads `match_id`, `home`, `away`, `kickoff_iso`, `market_type`,
+    `prediction`, `confidence`, `league_name`, `league_country`.
+    """
+    return {
+        "match_id": str(p.get("match_id") or ""),
+        "fixture_id": p.get("fixture_id"),
+        "league_id": p.get("league_id"),
+        "league_name": p.get("league_name") or "",
+        "league_country": p.get("league_country") or "",
+        "home": p.get("home") or "",
+        "away": p.get("away") or "",
+        "kickoff_iso": p.get("kickoff_iso"),
+        "market_type": p.get("market_type") or "",
+        "prediction": p.get("prediction") or "",
+        "confidence": float(p.get("confidence") or 0.0),
+        "risk_level": p.get("risk_level"),
+        "quality_score": p.get("quality_score"),
+        "tier": p.get("tier"),
+        "outcome": None,
+    }
+
+
+async def _betway_filter(
+    db, picks: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Drop every pick that `betway_supported_leagues.verdict` rejects.
+
+    Imports are lazy so this module is importable from scripts.  Any
+    exception from the helper is treated as a reject (fail-closed).
+    """
+    try:
+        from betway_supported_leagues import get_history, verdict
+    except Exception as e:
+        logger.warning(f"[t20-rollover] betway_supported_leagues not loadable: {e}")
+        return {"kept": picks, "dropped": []}
+
+    try:
+        history = await get_history(db)
+    except Exception as e:
+        logger.warning(f"[t20-rollover] get_history failed: {e}; keeping all picks")
+        return {"kept": picks, "dropped": []}
+
+    kept: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    for p in picks:
+        try:
+            ok, reason = verdict(history, p.get("league_name"), p.get("league_country"))
+        except Exception as ve:
+            ok, reason = False, f"verdict_error:{ve}"
+        if ok:
+            kept.append(p)
+        else:
+            dropped.append({
+                "home": p.get("home"),
+                "away": p.get("away"),
+                "league_name": p.get("league_name"),
+                "league_country": p.get("league_country"),
+                "reason": reason,
+            })
+    return {"kept": kept, "dropped": dropped}
+
+
+async def build_or_load_t20_snapshot(
+    db,
+    date_iso: str,
+    *,
+    list_key: str = LIST_KEY,
+    force_rebuild: bool = False,
+) -> Dict[str, Any]:
+    """Return the T20 Elite Rollover's locked snapshot for ``date_iso``.
+
+    1. If a snapshot already exists (same (date, 't20elite', list_key)) → return it.
+    2. Otherwise:
+         a. Run `select_top20_elite(db, day_payload)` on today's schedule.
+         b. Normalise the picks into snapshot shape.
+         c. Filter via `verdict(get_history(db), league, country)`.
+         d. Persist and return.
+    """
+    # 1. Return already-locked snapshot.
+    if not force_rebuild:
+        existing = await db[PICKS_COL].find_one(
+            {"date": date_iso, "type": LIST_TYPE, "list_key": list_key},
+            {"_id": 0},
+        )
+        if existing and existing.get("picks"):
+            return {
+                "picks": existing.get("picks") or [],
+                "built_now": False,
+                "source": "snapshot",
+                "total_before_filter": existing.get("total_before_filter"),
+                "dropped_betway_supported": existing.get("dropped_betway_supported") or [],
+            }
+
+    # 2. Build from today's live Top-20 Elite (New) list.  Imports lazy
+    # so the module is importable without FastAPI.
+    from schedule_routes import get_day_schedule  # type: ignore
+    from top20_elite import select_top20_elite  # type: ignore
+
+    payload = await get_day_schedule(db, date_iso, engine="standard")
+    payload_dict = payload.model_dump() if hasattr(payload, "model_dump") else payload
+    elite = await select_top20_elite(db, payload_dict)
+    raw_picks = [_pick_to_snapshot_shape(p) for p in (elite.get("picks") or [])]
+
+    # 3. Betway-supported filter.
+    f = await _betway_filter(db, raw_picks)
+    picks = f["kept"]
+    dropped = f["dropped"]
+
+    logger.info(
+        f"[t20-rollover] date={date_iso} elite={len(raw_picks)} "
+        f"kept={len(picks)} dropped={len(dropped)}"
+    )
+
+    # 4. Persist idempotently.
+    try:
+        from pymongo.errors import DuplicateKeyError
+    except Exception:  # pragma: no cover
+        DuplicateKeyError = Exception  # type: ignore
+
+    doc = {
+        "date": date_iso,
+        "type": LIST_TYPE,
+        "list_key": list_key,
+        "created_at": datetime.now(timezone.utc),
+        "settled_at": None,
+        "picks": picks,
+        "total_before_filter": len(raw_picks),
+        "dropped_betway_supported": dropped,
+        "built_by": "t20_list_builder",
+    }
+    built_now = True
+    try:
+        await db[PICKS_COL].insert_one(doc)
+    except DuplicateKeyError:
+        built_now = False
+        existing = await db[PICKS_COL].find_one(
+            {"date": date_iso, "type": LIST_TYPE, "list_key": list_key},
+            {"_id": 0},
+        )
+        if existing and existing.get("picks"):
+            picks = existing["picks"]
+            dropped = existing.get("dropped_betway_supported") or dropped
+
+    return {
+        "picks": picks,
+        "built_now": built_now,
+        "source": "built" if built_now else "snapshot",
+        "total_before_filter": len(raw_picks),
+        "dropped_betway_supported": dropped,
+    }

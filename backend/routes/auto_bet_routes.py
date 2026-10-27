@@ -34,6 +34,7 @@ from auto_bet_engine import (
     LedgerSnapshot,
     RiskVerdict,
     SingleBetRequest,
+    bet_may_have_been_placed,
     build_canonical_envelope,
     can_transition,
     compute_ledger_snapshot,
@@ -82,6 +83,7 @@ class SingleBetIn(BaseModel):
     is_live: bool = False
     accepted_disclaimer: bool = True
     note: Optional[str] = None
+    country: Optional[str] = None
 
 
 # ────────────────────────────────────────────────────────────
@@ -224,6 +226,7 @@ def build_auto_bet_router(db) -> APIRouter:
             kickoff_utc=_parse_iso(payload.kickoff_utc),
             is_live=payload.is_live,
             note=payload.note,
+            country=payload.country,
         )
         open_pos = await _count_open_positions(db, user["id"])
         daily_loss = await _daily_realised_loss(db, user["id"])
@@ -272,6 +275,7 @@ def build_auto_bet_router(db) -> APIRouter:
             kickoff_utc=_parse_iso(payload.kickoff_utc),
             is_live=payload.is_live,
             note=payload.note,
+            country=payload.country,
         )
 
         open_pos = await _count_open_positions(db, user["id"])
@@ -447,6 +451,7 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
             "home_team": req.get("home_team"),
             "away_team": req.get("away_team"),
             "league": req.get("league"),
+            "country": req.get("country"),
             "market_label": req.get("market_label"),
             "pick": req.get("pick"),
             "odds": req.get("odds"),
@@ -478,8 +483,17 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
                 timeout=180,
             )
         except asyncio.TimeoutError:
-            _transition(doc, AutoBetState.FAILED, note="Betway automation timed out after 3m")
-            doc["message"] = "Betway automation timed out after 3 minutes"
+            # Iter: a hard timeout means we lost visibility mid-click —
+            # Betway may have registered the bet before the browser/CDP
+            # connection died. Treat it the same as the no-confirmation
+            # case below rather than FAILED, so the next tick doesn't
+            # place a duplicate real-money bet on top of it (ticket #288530).
+            doc["message"] = (
+                "Place Bet may have gone through on Betway but the automation "
+                "timed out after 3 minutes before confirming. Stopped to avoid "
+                "a second bet - check My Bets on Betway."
+            )
+            _transition(doc, AutoBetState.NEEDS_REVIEW, note="betway stage=timeout")
             await db.auto_bet_tickets.update_one({"id": bet_id}, {"$set": doc})
             return
         except Exception as e:
@@ -508,6 +522,20 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
         if success:
             doc["placed_at"] = _iso_now()
             _transition(doc, AutoBetState.PLACED, note=f"betway stage={result.get('stage')}")
+        elif bet_may_have_been_placed(result):
+            # Iter 94 (ticket #288530) — mirrors the X5 Rollover fix: Betway
+            # may have accepted this bet even though we saw no confirmation
+            # (no_confirmation / timeout / crash after the click). Marking
+            # it plain FAILED let the next autopilot tick place a different
+            # bet instead, silently leaving a real Betway stake unrecorded
+            # in the user's ledger. NEEDS_REVIEW stops here — no retry —
+            # until the user confirms via My Bets on Betway.
+            doc["message"] = (
+                "Place Bet may have gone through on Betway but no confirmation was "
+                "recorded. Stopped to avoid a second bet - check My Bets on Betway. "
+                "Last result: " + str(result.get("message") or result.get("stage"))
+            )
+            _transition(doc, AutoBetState.NEEDS_REVIEW, note=f"betway stage={result.get('stage')}")
         else:
             _transition(doc, AutoBetState.FAILED, note=f"betway stage={result.get('stage')}")
 
@@ -537,13 +565,17 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
         # Iter 90b — Auto-learn Betway coverage: record success / failure
         # per league so the autopilot can skip leagues that keep failing
         # with proven coverage markers. Only HARD evidence counts:
-        #   • stage == "league_404" — the league URL itself returns 404
+        #   • stage == "league_404" / "league_not_found" — the league URL
+        #     itself returns 404
+        #   • stage == "country_not_found" — the country row is absent
+        #     from Betway's own Soccer menu, a structural coverage gap,
+        #     not a transient UI miss (ticket #288530)
         #   • message contains "Not Found" + "Could not find requested
         #     resource" — Betway's actual error page
-        # Soft "no_selections" alone is NOT enough — that can happen when
-        # the match card finder misses a card that IS on the page
-        # (transient UI issue). Fire-and-forget — never raise out of the
-        # worker.
+        # Soft "no_selections" and "match_not_found" alone are NOT enough —
+        # those can happen when the match card finder misses a card that
+        # IS on the page (transient UI issue), or a fixture just hasn't
+        # been listed yet. Fire-and-forget — never raise out of the worker.
         try:
             from betway_league_blacklist import record_failure, record_success
             req = doc.get("request") or {}
@@ -554,7 +586,7 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
                 if success:
                     await record_success(db, league_name)
                 else:
-                    hard_404_stages = {"league_404", "league_not_found"}
+                    hard_404_stages = {"league_404", "league_not_found", "country_not_found"}
                     hard_404_markers = (
                         "could not find requested resource" in msg_lc
                         or "league page returned 404" in msg_lc

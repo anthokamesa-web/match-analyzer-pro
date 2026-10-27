@@ -527,6 +527,7 @@ async def refresh_once() -> Dict[str, Any]:
         context = page.context
         try:
             # Warm the domain once so cookies are set
+            warmup_err: Optional[Exception] = None
             try:
                 await page.goto(
                     "https://betway.com/g/en-ca/sports",
@@ -534,8 +535,29 @@ async def refresh_once() -> Dict[str, Any]:
                 )
                 await asyncio.sleep(1.2)
                 await _scrub_overlays(page)
-            except Exception:
-                pass
+            except Exception as e:
+                warmup_err = e
+
+            # Iter 93 — If the browser/context died during warm-up (seen in
+            # prod as "Target page, context or browser has been closed"),
+            # every one of the 43 per-league workers below is guaranteed to
+            # fail the same way, but each only discovers that after its own
+            # page.goto timeout — turning what should be a fast failure into
+            # a ~30-minute dead refresh pass that still reports "OK, 0
+                    # fixtures" at the end. Detect a dead context right here and
+            # bail immediately so the next scheduled refresh (5 min later)
+            # gets a fresh browser sooner, instead of the cache sitting
+            # silently empty/stale for 30+ minutes.
+            if warmup_err is not None and (
+                context.pages is None or page.is_closed()
+            ):
+                logger.warning(
+                    "availability refresh: browser/context died during "
+                    f"warm-up ({warmup_err}) — aborting this pass early "
+                    "instead of running 43 doomed per-league scrapes"
+                )
+                _CACHE["last_error"] = f"warmup failed: {warmup_err}"
+                return {"aborted": True, "reason": "browser_died_during_warmup"}
 
             # Discover every league Betway lists right now (auto-extends
             # the seed _LEAGUE_URL_MAP).  Cached implicitly because the
@@ -561,12 +583,34 @@ async def refresh_once() -> Dict[str, Any]:
             # ── Parallel per-league scrape ──────────────────────────
             sem = asyncio.Semaphore(_LEAGUE_SCRAPE_CONCURRENCY)
 
+            # Iter 93 -- Seen in prod: a refresh pass hangs indefinitely
+            # (status endpoint stuck at refreshing=true with no browser
+            # process left), with nothing in the logs past the per-league
+            # "goto failed" warnings -- meaning something *inside* one
+            # league's scrape (most likely page.evaluate against a wedged
+            # remote-CDP page) hung past its nominal timeouts, and
+            # asyncio.gather just waits forever for it. Bound each worker
+            # explicitly so one stuck page can never block the whole pass
+            # -- a worker that times out counts the same as one that
+            # threw, not a reason to hang the refreshing lock forever.
+            _PER_LEAGUE_WORKER_TIMEOUT_S = 45
+
             async def _worker(path, keys):
                 async with sem:
                     primary = keys[0]
-                    return await _scrape_one_league_with_own_page(
-                        context, primary, path
-                    )
+                    try:
+                        return await asyncio.wait_for(
+                            _scrape_one_league_with_own_page(
+                                context, primary, path
+                            ),
+                            timeout=_PER_LEAGUE_WORKER_TIMEOUT_S,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            f"parallel scrape {primary} timed out after "
+                            f"{_PER_LEAGUE_WORKER_TIMEOUT_S}s -- skipping"
+                        )
+                        return primary, []
 
             tasks = [_worker(path, keys) for path, keys in path_to_keys.items()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -660,6 +704,9 @@ async def refresh_once() -> Dict[str, Any]:
     return summary
 
 
+_REFRESH_HARD_BUDGET_S = 225
+
+
 async def _refresh_loop():
     """Background task — runs forever, refreshing every REFRESH_INTERVAL_S.
     Each refresh iteration runs in a separate THREAD with its own
@@ -677,8 +724,16 @@ async def _refresh_loop():
     consecutive_empty = 0
 
     def _thread_body():
+        # Ticket 288530 — hard budget below the 240s watchdog. On timeout the
+        # cancellation runs refresh_once's `finally`, which closes the remote
+        # browser, so an abandoned pass can't keep holding a Browserless slot.
         try:
-            asyncio.run(refresh_once())
+            asyncio.run(asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S))
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"availability refresh exceeded {_REFRESH_HARD_BUDGET_S}s — "
+                "cancelled and remote browser closed"
+            )
         except Exception:
             logger.exception("refresh thread crashed")
 
@@ -689,7 +744,23 @@ async def _refresh_loop():
         while t.is_alive() and time.time() < deadline:
             await asyncio.sleep(1)
         if t.is_alive():
-            logger.warning("refresh thread exceeded 4min — moving on")
+            # Iter 93 — Previously this just logged and moved on, leaving
+            # the orphaned thread's refresh_once() still running with
+            # _CACHE["refreshing"] stuck True forever — every later
+            # refresh (scheduled or manual) then saw the lock held and
+            # silently skipped, so the availability cache (and anything
+            # gated on it, like auto-bet placement) went stale/empty
+            # permanently until the pod restarted. The thread itself
+            # can't be killed cleanly, but the lock it's holding can be
+            # force-released so the NEXT scheduled pass gets a fresh
+            # browser instead of being blocked by a dead one forever.
+            logger.warning(
+                "refresh thread exceeded 4min — force-releasing the "
+                "refreshing lock so future refreshes aren't blocked by "
+                "this orphaned thread"
+            )
+            _CACHE["refreshing"] = False
+            _CACHE["last_error"] = "refresh thread exceeded 4min watchdog — lock force-released"
         # Adaptive backoff after consecutive empty refreshes
         total = sum(len(v) for v in _CACHE.get("leagues", {}).values())
         if total == 0:

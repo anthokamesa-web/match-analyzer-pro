@@ -153,12 +153,20 @@ def build_x5_rollover_router(db) -> APIRouter:
     @router.get("/status")
     async def status(user=Depends(get_current_user)):
         """Current config, active cycle, today's day doc, recent days."""
+        from x5_rollover_scheduler import _user_now_and_date  # type: ignore
         user_id = _uid(user)
         cfg = await _load_cfg(user_id)
         cycle = await db[CYCLES_COL].find_one(
             {"user_id": user_id, "status": "active"}, {"_id": 0},
         )
-        today = today_utc_str()
+        # Iter 94 (ticket #288530) — the scheduler records/looks up each
+        # day under the user's configured LOCAL date (daily_run_timezone,
+        # default America/Toronto), not UTC. Looking this up by UTC date
+        # instead desyncs once local time crosses midnight UTC (e.g. 8pm
+        # Toronto): today's placed/needs_review day goes "missing" here
+        # even though it's correctly recorded, and a user re-checking
+        # around then sees no record for "today" at all.
+        _, _, today = _user_now_and_date(cfg)
         today_doc = None
         if cycle:
             today_doc = await db[DAYS_COL].find_one(
@@ -183,18 +191,34 @@ def build_x5_rollover_router(db) -> APIRouter:
     async def dry_run(user=Depends(get_current_user)):
         """Build the plan the scheduler would execute RIGHT NOW without
         logging in to Betway.  Safe to click repeatedly."""
-        from x5_rollover_scheduler import run_x5_day  # type: ignore
+        from x5_rollover_scheduler import run_x5_day, _user_now_and_date  # type: ignore
         user_id = _uid(user)
-        env = await run_x5_day(db, user_id, trigger="manual_dry", dry_run=True)
+        cfg = await _load_cfg(user_id)
+        # Iter 94 (ticket #288530) — without an explicit date_str this fell
+        # back to today_utc_str() inside run_x5_day, which can be a
+        # different calendar day than the scheduler's own Toronto-based
+        # bookkeeping once local time crosses midnight UTC. Pass the same
+        # local date the automated scheduler uses so manual and automatic
+        # runs always agree on what "today" means.
+        _, _, local_date = _user_now_and_date(cfg)
+        env = await run_x5_day(db, user_id, trigger="manual_dry", dry_run=True, date_str=local_date)
         return env
 
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
         """Manually fire today's X5 rollover slip (ignores the once-per-
         day gate only if today isn't already placed/settled)."""
-        from x5_rollover_scheduler import run_x5_day  # type: ignore
+        from x5_rollover_scheduler import run_x5_day, _user_now_and_date  # type: ignore
         user_id = _uid(user)
-        env = await run_x5_day(db, user_id, trigger="manual_tick", dry_run=False)
+        cfg = await _load_cfg(user_id)
+        # Iter 94 (ticket #288530) — see dry_run() above: must agree with
+        # the scheduler's Toronto-based "today", not the UTC fallback, or
+        # a manual tick near midnight UTC can target a day the scheduler
+        # already placed/needs-reviewed under its own (correct) local date
+        # — producing a second real-money bet for what is still "today"
+        # locally.
+        _, _, local_date = _user_now_and_date(cfg)
+        env = await run_x5_day(db, user_id, trigger="manual_tick", dry_run=False, date_str=local_date)
         return env
 
     @router.get("/days")

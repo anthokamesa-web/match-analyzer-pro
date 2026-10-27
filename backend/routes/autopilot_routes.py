@@ -356,6 +356,21 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 
+    # Iter 94 (ticket #288530) — if today already has a bet whose Betway
+    # confirmation is uncertain, stop the whole tick rather than just
+    # deduping that one match. The real risk isn't re-betting the SAME
+    # match (dedup already blocks that) — it's placing a DIFFERENT real
+    # bet while an unconfirmed one may already be sitting on Betway
+    # unrecorded in the ledger. Mirrors X5 Rollover's needs_review stop.
+    if any(b.get("state") == AutoBetState.NEEDS_REVIEW.value for b in bets):
+        envelope["skip_reason"] = (
+            "needs_review: an earlier bet today may have gone through on "
+            "Betway without confirmation — check My Bets before placing "
+            "anything else today"
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
     today = _today_utc()
     try:
         schedule = await get_day_schedule(db, today, engine="standard")
@@ -398,6 +413,29 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
                 )
     except Exception as bl_err:
         logger.warning(f"[autopilot] blacklist filter failed: {bl_err}")
+
+    # Ticket 288530 — keep only leagues the bot can actually reach on
+    # Betway Canada (proven by its own history or a known Betway page).
+    if cfg.only_betway_eligible_leagues:
+        try:
+            from betway_supported_leagues import get_history, verdict
+            history = await get_history(db)
+            kept, removed = [], {}
+            for c in ranked:
+                ok, why = verdict(history, c.league, c.country)
+                if ok:
+                    kept.append(c)
+                else:
+                    removed[why] = removed.get(why, 0) + 1
+            if removed:
+                logger.info(
+                    f"[autopilot] betway-supported filter removed "
+                    f"{len(ranked) - len(kept)} of {len(ranked)} candidate(s): {removed}"
+                )
+                envelope["betway_filter_removed"] = removed
+            ranked = kept
+        except Exception as sf_err:
+            logger.warning(f"[autopilot] betway-supported filter failed: {sf_err}")
     used = await _existing_dedup_keys(db, user_id, today)
 
     # ─── Iter 242: Parlay mode branch ────────────────────────
@@ -429,6 +467,7 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         home_team=cand.home_team,
         away_team=cand.away_team,
         league=cand.league,
+        country=cand.country or None,
         market_label=cand.market_type,
         pick=cand.pick_label,
         odds=cand.estimated_odds,
@@ -477,6 +516,7 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
             "home_team": req.home_team,
             "away_team": req.away_team,
             "league": req.league,
+            "country": req.country,
             "market_label": req.market_label,
             "pick": req.pick,
             "odds": req.odds,
@@ -629,12 +669,39 @@ def build_autopilot_router(db) -> APIRouter:
             d = c.to_dict()
             d["already_queued"] = c.dedup_key in used
             items.append(d)
+
+        empty_reason = None
+        if not ranked:
+            # Iter 92 — a `min_stake` set too high relative to
+            # `bankroll * kelly_fraction` silently empties this list: every
+            # candidate's Kelly-sized stake falls under min_stake, and
+            # kelly_stake() only rounds UP to min_stake when the raw stake is
+            # already at least half of it (otherwise it treats the edge as
+            # too thin and returns 0, which rank_candidates then drops).
+            # When min_stake can structurally never be reached at ANY edge
+            # under this bankroll/kelly_fraction combo, that -- not
+            # confidence or market selection -- is almost certainly why the
+            # list is empty, so say so instead of the generic hint.
+            # Best case is a near-certain winner with long odds: cap the
+            # growth factor at a generous b=9 (odds 10.0) so the check
+            # stays a structural upper bound, not a per-bet judgement.
+            best_case_f_star = (9.0 * 0.999 - 0.001) / 9.0
+            best_case_raw = cfg.bankroll * best_case_f_star * cfg.kelly_fraction
+            if best_case_raw < (cfg.min_stake * 0.5):
+                empty_reason = (
+                    f"min_stake (${cfg.min_stake:.2f}) is too high for your bankroll "
+                    f"(${cfg.bankroll:.2f}) and kelly_fraction ({cfg.kelly_fraction}): "
+                    "even a near-ideal bet can't size up to it, so every candidate gets "
+                    "silently skipped. Lower min_stake, or raise bankroll/kelly_fraction, "
+                    "to see picks."
+                )
         return {
             "date": preview_date,
             "config": cfg.to_dict(),
             "total_ranked": len(ranked),
             "already_queued": len([c for c in ranked if c.dedup_key in used]),
             "items": items,
+            "empty_reason": empty_reason,
         }
 
     @router.get("/status")

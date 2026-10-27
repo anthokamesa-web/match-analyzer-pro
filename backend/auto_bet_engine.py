@@ -97,22 +97,51 @@ class AutoBetState(str, Enum):
     SETTLED = "settled"
     REJECTED = "rejected"
     FAILED = "failed"
+    # Iter 94 — mirrors X5 Rollover's "needs_review" (ticket #288530): the
+    # Place Bet click may have been accepted by Betway even though the
+    # worker saw no confirmation (no_confirmation / timeout / crash after
+    # the click). Treating that as a plain FAILED let the scheduler retry
+    # with a different candidate next tick, silently leaving a real Betway
+    # stake unrecorded in the user's ledger. NEEDS_REVIEW stops same-day
+    # autopilot placement entirely until a human/user confirms via My Bets.
+    NEEDS_REVIEW = "needs_review"
 
 
 ALLOWED_TRANSITIONS: Dict[AutoBetState, set] = {
     AutoBetState.DRAFT: {AutoBetState.VALIDATED, AutoBetState.REJECTED},
     AutoBetState.VALIDATED: {AutoBetState.QUEUED, AutoBetState.REJECTED},
     AutoBetState.QUEUED: {AutoBetState.PLACING, AutoBetState.REJECTED},
-    AutoBetState.PLACING: {AutoBetState.PLACED, AutoBetState.FAILED},
+    AutoBetState.PLACING: {AutoBetState.PLACED, AutoBetState.FAILED, AutoBetState.NEEDS_REVIEW},
     AutoBetState.PLACED: {AutoBetState.SETTLED, AutoBetState.FAILED},
     AutoBetState.SETTLED: set(),
     AutoBetState.REJECTED: set(),
     AutoBetState.FAILED: set(),
+    AutoBetState.NEEDS_REVIEW: set(),
 }
 
 
 def can_transition(current: AutoBetState, nxt: AutoBetState) -> bool:
     return nxt in ALLOWED_TRANSITIONS.get(current, set())
+
+
+# Iter 94 — shared with x5_rollover_scheduler.py (ticket #288530). A single
+# source of truth for "Betway may have accepted this bet even though we
+# can't confirm it" so Single/Parlay auto-bet and X5 Rollover never drift.
+_NOT_CLICKED_MSGS = ("could not click the place bet button",)
+
+
+def bet_may_have_been_placed(result: Dict[str, Any]) -> bool:
+    """True when Betway may have accepted the bet even though the run did
+    not report success: no confirmation after the click, a timeout (stage
+    unknown), a crash, or any failure at the place_bet stage other than
+    'could not click'."""
+    stage = (result.get("stage") or "").lower()
+    msg = (result.get("message") or "").lower()
+    if stage in ("no_confirmation", "timeout", "crash"):
+        return True
+    if stage == "place_bet":
+        return not any(m in msg for m in _NOT_CLICKED_MSGS)
+    return False
 
 
 # ─────────────────────────────────────────────────────────────
@@ -212,6 +241,7 @@ class SingleBetRequest:
     kickoff_utc: Optional[datetime] = None
     is_live: bool = False
     note: Optional[str] = None
+    country: Optional[str] = None   # disambiguates same-named leagues on Betway
 
 
 # ─────────────────────────────────────────────────────────────
@@ -438,6 +468,7 @@ def build_canonical_envelope(req: SingleBetRequest, verdict: RiskVerdict) -> Dic
         "home_team": req.home_team,
         "away_team": req.away_team,
         "league": req.league,
+        "country": req.country,
         "match_id": req.match_id,
         "kickoff_utc": req.kickoff_utc.isoformat() if req.kickoff_utc else None,
     }

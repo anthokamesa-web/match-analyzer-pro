@@ -489,6 +489,57 @@ def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
             DYNAMIC_LEAGUE_URL_MAP[k] = v
 
 
+# Ticket 288530 — country guard for league URL lookups. When the pick's
+# country is known, a global/dynamic match is only accepted if its Betway URL
+# belongs to that country (or, for international picks, to the matching
+# confederation). Prevents Uganda "Premier League" -> England, Chile
+# "Primera Division" -> Argentina, AFC Champions League -> UEFA Champions
+# League and Armenian "Cup" -> World Cup 2026.
+_INTL_COUNTRY_KEYS = {
+    "world", "international", "europe", "asia", "africa",
+    "southamerica", "northcentralamerica", "northamerica", "oceania",
+}
+_INTL_SEGMENT_TOKENS = (
+    "international", "southamerica", "uefa", "worldcup", "conmebol",
+    "concacaf", "afc", "caf", "fifa", "europe", "asia", "africa",
+    "oceania", "clubfriendlies",
+)
+_CONFED_TOKENS = ("afc", "caf", "concacaf", "conmebol", "ofc", "uefa")
+_COUNTRY_SEGMENT_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "usa": ("usa", "unitedstates"),
+    "unitedstates": ("usa", "unitedstates"),
+    "southkorea": ("southkorea", "korearepublic"),
+    "korearepublic": ("southkorea", "korearepublic"),
+    "turkey": ("turkey", "turkiye"),
+    "turkiye": ("turkey", "turkiye"),
+    "czechrepublic": ("czechrepublic", "czechia"),
+    "czechia": ("czechrepublic", "czechia"),
+}
+
+
+def _alnum_key(value: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]", "", _strip_accents_lc(value or ""))
+
+
+def _league_path_fits_country(path: str, country: str, league_name: str) -> bool:
+    parts = path.strip("/").split("/")
+    if len(parts) < 4 or parts[2] != "soccer":
+        return True  # unknown URL shape — don't block
+    seg = _alnum_key(parts[3])
+    ckey = _alnum_key(country)
+    if not seg or not ckey:
+        return True
+    seg_is_intl = any(t in seg for t in _INTL_SEGMENT_TOKENS)
+    if ckey in _INTL_COUNTRY_KEYS:
+        if not seg_is_intl:
+            return False
+        tokens = set(re.findall(r"[a-z0-9]+", _strip_accents_lc(league_name or "")))
+        return all(t in seg for t in _CONFED_TOKENS if t in tokens)
+    if seg_is_intl:
+        return False
+    return seg in _COUNTRY_SEGMENT_ALIASES.get(ckey, (ckey,))
+
+
 def _league_url_path(
     league_name: Optional[str],
     country: Optional[str] = None,
@@ -534,11 +585,16 @@ def _league_url_path(
             m = _best_substring_match(country_map, norm)
             if m:
                 return m
+    def _fits(path: Optional[str]) -> bool:
+        return bool(path) and (
+            not country or _league_path_fits_country(path, country, league_name)
+        )
+
     # Global exact hit
-    if norm in _LEAGUE_URL_MAP:
+    if norm in _LEAGUE_URL_MAP and _fits(_LEAGUE_URL_MAP[norm]):
         return _LEAGUE_URL_MAP[norm]
     # Dynamic exact hit — catches freshly discovered leagues.
-    if norm in DYNAMIC_LEAGUE_URL_MAP:
+    if norm in DYNAMIC_LEAGUE_URL_MAP and _fits(DYNAMIC_LEAGUE_URL_MAP[norm]):
         return DYNAMIC_LEAGUE_URL_MAP[norm]
     # Country-scoped substring (longest-match) when no country was given.
     # Prefer country maps that contain BOTH words from the query (so a
@@ -550,11 +606,11 @@ def _league_url_path(
                 return m
     # Global substring (longest-match).
     m = _best_substring_match(_LEAGUE_URL_MAP, norm)
-    if m:
+    if _fits(m):
         return m
     # Dynamic substring — last resort.
     m = _best_substring_match(DYNAMIC_LEAGUE_URL_MAP, norm)
-    if m:
+    if _fits(m):
         return m
     return None
 
@@ -2637,6 +2693,20 @@ def _ensure_playwright_browsers(timeout_s: int = 240, force: bool = False) -> No
         )
 
 
+# Ticket 288530 — Browserless keeps a session open for the plan maximum
+# (30 min) unless told otherwise, so any browser we fail to close holds one of
+# the account's concurrency slots for half an hour. Cap sessions at 5 min —
+# well above the longest bet run (~2 min per X5 attempt).
+_BROWSERLESS_SESSION_TIMEOUT_MS = 300000
+
+
+def _with_browserless_timeout(url: Optional[str]) -> Optional[str]:
+    if not url or "browserless" not in url or "timeout=" in url:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}timeout={_BROWSERLESS_SESSION_TIMEOUT_MS}"
+
+
 async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None):
     """Launch Chromium + create the Betway browser context.
 
@@ -2658,7 +2728,7 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     """
     from playwright.async_api import async_playwright
 
-    remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
+    remote_ws = _with_browserless_timeout(os.environ.get("BROWSER_WS_ENDPOINT"))
 
     # Self-heal binaries before launching — pod recycles can wipe them.
     # First attempt is cheap (returns immediately if any chromium-* dir
@@ -2933,6 +3003,28 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
             } else {
                 start();
             }
+        })();
+        """
+    )
+    # Ticket 288530 — Betway CA shows a full-screen "Customise your bet with
+    # the promotions bar" dialog once the slip holds a pick, and re-shows it on
+    # every page load. It swallows the next outcome click, so parlays stalled at
+    # 1 leg. Press its "Got it" and drop that one dialog whenever it appears;
+    # the bet-slip dialog never contains this text, so it is left alone.
+    await ctx.add_init_script(
+        """
+        (() => {
+            const kill = () => {
+                document.querySelectorAll('[role="dialog"]').forEach(d => {
+                    if (!/promotions bar/i.test(d.innerText || '')) return;
+                    const b = [...d.querySelectorAll('button')]
+                        .find(x => /^\s*got it\s*$/i.test(x.textContent || ''));
+                    try { if (b) b.click(); } catch (_) {}
+                    try { d.remove(); } catch (_) {}
+                });
+            };
+            new MutationObserver(kill).observe(document, { childList: true, subtree: true });
+            document.addEventListener('DOMContentLoaded', kill);
         })();
         """
     )
@@ -5444,6 +5536,12 @@ async def _run(
                 f"added={added} skipped={len(skipped)} "
                 f"first_reason={skipped[0].get('reason')!r}"
             )
+            # Ticket #288530 - Betway's slip is saved on the account: clear the
+            # partial slip so its legs cannot ride into a later bet.
+            try:
+                await _clear_betslip(page)
+            except Exception:
+                pass
             result["screenshot_b64"] = await _screenshot_b64(page)
             result["dom_probe"] = await _dom_probe(page)
             return result
@@ -6160,7 +6258,7 @@ async def run_betway_balance_check(
     browser = None
     try:
         pw = await async_playwright().start()
-        remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
+        remote_ws = _with_browserless_timeout(os.environ.get("BROWSER_WS_ENDPOINT"))
         proxy_cfg: Optional[Dict[str, Any]] = None
         if BETWAY_PROXY_SERVER:
             proxy_user, proxy_pass = _build_proxy_credentials()
