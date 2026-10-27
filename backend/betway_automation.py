@@ -90,9 +90,12 @@ def _normalize_team(name: str) -> str:
     n = _BR_STATE_SUFFIX.sub(" ", n)
     # Drop common club suffixes / generic words
     n = _TEAM_SUFFIXES.sub(" ", n)
-    # Collapse non-alphanumeric to single space
-    n = re.sub(r"[^a-z0-9]+", " ", n).strip()
-    return n
+    # Collapse non-alphanumeric to single space ("&" becomes a space)
+    n = re.sub(r"[^a-z0-9]+", " ", n)
+    # "Hampton & Richmond" and "Hampton and Richmond" must normalise alike;
+    # the connector is dropped on both sides, so either spelling matches.
+    n = re.sub(r"\band\b", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
 
 
 def _team_in_text(team: str, text_lc_normalised: str,
@@ -771,6 +774,211 @@ async def _click_back_arrow_and_find(page, team_a: str, team_b: str) -> Dict[str
 
 
 
+# Competitions stored with league_country "World"/"Europe"/"Asia"... are not
+# listed under a country row on Betway's A-Z page; they sit in confederation
+# sections.  Map the confederation (found in the league name) to the section
+# labels Betway may use for its row and to the URL-segment tokens its league
+# links live under.  Labels are tried in order; the first that clicks wins.
+_INTL_CONFED_SECTIONS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "afc":      {"labels": ("AFC", "Asia", "Asian"),
+                 "segs": ("afc", "asia")},
+    "uefa":     {"labels": ("UEFA", "UEFA Club Competitions", "Europe"),
+                 "segs": ("uefa", "europe")},
+    "concacaf": {"labels": ("CONCACAF", "North & Central America", "North America"),
+                 "segs": ("concacaf", "northcentralamerica", "northamerica")},
+    "conmebol": {"labels": ("CONMEBOL", "South America"),
+                 "segs": ("conmebol", "southamerica")},
+    "caf":      {"labels": ("CAF", "Africa"),
+                 "segs": ("caf", "africa")},
+    "ofc":      {"labels": ("OFC", "Oceania"),
+                 "segs": ("ofc", "oceania")},
+}
+# Competition names that don't spell out their confederation.
+_INTL_NAME_HINTS: Tuple[Tuple[str, str], ...] = (
+    ("asian cup", "afc"), ("asian", "afc"),
+    ("champions league", "uefa"), ("europa", "uefa"), ("conference league", "uefa"),
+    ("nations league", "uefa"), ("euro ", "uefa"),
+    ("libertadores", "conmebol"), ("sudamericana", "conmebol"),
+    ("copa america", "conmebol"),
+    ("gold cup", "concacaf"),
+    ("africa cup", "caf"), ("afcon", "caf"),
+)
+_INTL_GENERIC_LABELS: Tuple[str, ...] = ("International", "World")
+_NUM_WORDS = {"two": "2", "three": "3", "one": "1"}
+
+
+def _is_intl_country(country: Optional[str]) -> bool:
+    return _alnum_key(country) in _INTL_COUNTRY_KEYS
+
+
+def _intl_confederation(league_name: Optional[str]) -> Optional[str]:
+    """Confederation key (afc/uefa/...) for an international competition."""
+    lc = " " + re.sub(r"[^a-z0-9]+", " ", _strip_accents_lc(league_name or "")) + " "
+    for tok in _CONFED_TOKENS:
+        if f" {tok} " in lc:
+            return tok
+    for hint, conf in _INTL_NAME_HINTS:
+        if hint in lc:
+            return conf
+    return None
+
+
+def _intl_menu_plan(league_name: Optional[str]) -> Tuple[List[str], Tuple[str, ...]]:
+    """(row labels to try, URL-segment tokens a matching league link may sit
+    under) for an international competition."""
+    conf = _intl_confederation(league_name)
+    sec = _INTL_CONFED_SECTIONS.get(conf or "")
+    labels = list(sec["labels"]) if sec else []
+    segs = tuple(sec["segs"]) if sec else ()
+    labels += [l for l in _INTL_GENERIC_LABELS if l not in labels]
+    all_segs = segs or tuple(t for v in _INTL_CONFED_SECTIONS.values() for t in v["segs"])
+    return labels, all_segs + ("international", "world")
+
+
+def _intl_league_key(name: Optional[str]) -> str:
+    """Comparable key: no confederation word, number words as digits, so
+    'AFC Champions League Two' == 'Champions League 2'."""
+    toks = re.findall(r"[a-z0-9]+", _strip_accents_lc(name or ""))
+    toks = [_NUM_WORDS.get(t, t) for t in toks if t not in _CONFED_TOKENS]
+    return " ".join(toks)
+
+
+def _pick_intl_link(
+    links: List[Dict[str, str]],
+    league_name: str,
+    seg_tokens: Tuple[str, ...],
+) -> Optional[str]:
+    """Choose the Betway league link for an international competition.
+
+    Exact match on the comparable key only - never a substring: "AFC
+    Champions League Two" must not land on the "Champions League Elite"
+    page.  The link must sit under a confederation/international segment.
+    """
+    want = _intl_league_key(league_name)
+    if not want:
+        return None
+    for l in links:
+        href = l.get("href") or ""
+        parts = href.strip("/").split("/")
+        seg = _alnum_key(parts[3]) if len(parts) > 3 and parts[2] == "soccer" else ""
+        if not seg or not any(t in seg for t in seg_tokens):
+            continue
+        if _intl_league_key(l.get("text")) == want:
+            return href
+    return None
+
+
+async def _open_soccer_hub(page, target_url: str) -> bool:
+    """Open Betway's Soccer A-Z hub.  True only when it genuinely loaded;
+    False means a transient failure (timeout / error status / blank page),
+    which callers must NOT report as "country absent"."""
+    try:
+        hub_url = f"{target_url.rstrip('/')}/sports/cat/soccer/all"
+        logger.info(f"Betway menu nav: opening Soccer A-Z hub {hub_url}")
+        resp = await page.goto(hub_url, wait_until="domcontentloaded", timeout=25000)
+        if resp is not None and getattr(resp, "status", 0) >= 400:
+            logger.warning(f"menu nav: hub returned HTTP {resp.status}")
+            return False
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        # Lazy-load every country row.
+        for _ in range(20):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.4)
+        body_len = await page.evaluate(
+            "document.body ? (document.body.innerText || '').length : 0"
+        )
+        if not body_len or int(body_len) < 100:
+            logger.warning(f"menu nav: hub rendered blank ({body_len} chars)")
+            return False
+        return True
+    except Exception as e:
+        logger.warning(f"menu nav: hub load failed: {e}")
+        return False
+
+
+async def _navigate_via_intl_menu(
+    page, target_url: str, league_name: str,
+) -> Tuple[str, Optional[str]]:
+    """Menu navigation for "World"/confederation competitions (AFC, UEFA,
+    CONCACAF, CONMEBOL, CAF, OFC...).  There is no country row called
+    "World", so open the confederation section, find the league link under
+    it and navigate.  Never returns ``country_not_found`` - a missing
+    competition is a ``league_not_found`` for that one league only.
+    """
+    if not await _open_soccer_hub(page, target_url):
+        return ("menu_load_failed", None)
+    labels, seg_tokens = _intl_menu_plan(league_name)
+    for label in labels:
+        try:
+            await page.evaluate(
+                r"""(want) => {
+                    const w = want.toLowerCase();
+                    for (const sel of ['button','[role="button"]','[aria-expanded]','a','div','span']) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            const t = (el.textContent || '').trim();
+                            if (!t || t.length > 60) continue;
+                            const lc = t.toLowerCase();
+                            if (lc === w || lc.startsWith(w + ' ') || lc.startsWith(w + '\n')) {
+                                try { el.scrollIntoView({block:'center'}); el.click(); return true; } catch(e) {}
+                            }
+                        }
+                    }
+                    return false;
+                }""",
+                label,
+            )
+        except Exception:
+            continue
+        await asyncio.sleep(0.8)
+    try:
+        links = await page.evaluate(
+            r"""() => Array.from(document.querySelectorAll("a[href*='/grp/soccer/']"))
+                .map(a => ({href: a.getAttribute('href') || '', text: (a.innerText || '').trim()}))"""
+        )
+    except Exception as e:
+        logger.warning(f"intl menu nav: link scan failed: {e}")
+        return ("menu_load_failed", None)
+    href = _pick_intl_link(links or [], league_name, seg_tokens)
+    if not href:
+        logger.info(f"intl menu nav: {league_name!r} not found in sections {labels}")
+        return ("league_not_found", None)
+    if href.startswith("/"):
+        from urllib.parse import urlparse
+        root = urlparse(target_url)
+        league_url = f"{root.scheme}://{root.netloc}{href}"
+    else:
+        league_url = href
+    try:
+        await page.goto(league_url, wait_until="domcontentloaded", timeout=25000)
+        await asyncio.sleep(1.6)
+        try:
+            await _scrub_overlays(page)
+        except Exception:
+            pass
+        for _ in range(6):
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await asyncio.sleep(0.25)
+    except Exception as e:
+        logger.warning(f"intl menu nav: league page nav failed: {e}")
+        return ("menu_load_failed", None)
+    return ("ok", league_url)
+
+
 async def _navigate_via_country_menu(
     page,
     target_url: str,
@@ -791,6 +999,11 @@ async def _navigate_via_country_menu(
           Soccer menu.
         * ``("league_not_found", None)`` — country row expanded but no
           league link whose text matches ``league_name``.
+        * ``("menu_load_failed", None)`` — transient (timeout, error page,
+          blank render); says nothing about Betway's coverage.
+
+    "World"/confederation countries are routed to the confederation-section
+    navigation (``_navigate_via_intl_menu``).
 
     Does NOT click an event card — callers remain responsible for
     locating the match on the league page and skipping with
@@ -799,30 +1012,14 @@ async def _navigate_via_country_menu(
     if not country or not league_name:
         return ("country_not_found" if not country else "league_not_found", None)
 
-    try:
-        hub_url = f"{target_url.rstrip('/')}/sports/cat/soccer/all"
-        logger.info(f"Betway menu nav: opening Soccer A-Z hub {hub_url}")
-        await page.goto(hub_url, wait_until="domcontentloaded", timeout=25000)
-        await asyncio.sleep(1.6)
-        try:
-            await _scrub_overlays(page)
-        except Exception:
-            pass
-        # Lazy-load every country row.
-        for _ in range(20):
-            try:
-                await page.evaluate("window.scrollBy(0, 1200)")
-            except Exception:
-                pass
-            await asyncio.sleep(0.2)
-        try:
-            await page.evaluate("window.scrollTo(0, 0)")
-        except Exception:
-            pass
-        await asyncio.sleep(0.4)
-    except Exception as e:
-        logger.warning(f"menu nav: hub load failed: {e}")
-        return ("country_not_found", None)
+    # "World"/"Asia"/... competitions live in confederation sections, not
+    # under a country row.
+    if _is_intl_country(country):
+        return await _navigate_via_intl_menu(page, target_url, league_name)
+
+    if not await _open_soccer_hub(page, target_url):
+        # Transient: NOT evidence that the country is missing from Betway.
+        return ("menu_load_failed", None)
 
     # Step 1 — click the country row (exact or prefix match on text).
     country_target = country.strip()
@@ -858,7 +1055,7 @@ async def _navigate_via_country_menu(
         )
     except Exception as e:
         logger.warning(f"menu nav: country click failed: {e}")
-        clicked = None
+        return ("menu_load_failed", None)
     if not clicked:
         logger.info(f"menu nav: country {country_target!r} absent from Soccer menu")
         return ("country_not_found", None)
@@ -901,7 +1098,7 @@ async def _navigate_via_country_menu(
         )
     except Exception as e:
         logger.warning(f"menu nav: league link lookup failed: {e}")
-        link = None
+        return ("menu_load_failed", None)
 
     if not link:
         logger.info(
@@ -933,7 +1130,7 @@ async def _navigate_via_country_menu(
             await asyncio.sleep(0.25)
     except Exception as e:
         logger.warning(f"menu nav: league page nav failed: {e}")
-        return ("league_not_found", None)
+        return ("menu_load_failed", None)
 
     return ("ok", league_url)
 
@@ -3875,6 +4072,17 @@ async def _run(
                     if status == "ok":
                         menu_nav_used = True
                         league_first_hit = True
+                    elif status == "menu_load_failed":
+                        # Transient - skip this leg but with a reason the
+                        # supported-leagues history does not learn from.
+                        skipped.append({
+                            "home_team": team_a, "away_team": team_b,
+                            "market_label": market, "pick": pick,
+                            "reason": "menu_load_failed: Betway menu did not load; "
+                                      "retry later (not a coverage verdict)",
+                        })
+                        last_skip_reason = "menu_load_failed"
+                        continue
                     elif status in ("country_not_found", "league_not_found"):
                         skipped.append({
                             "home_team": team_a, "away_team": team_b,

@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Tuple, Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +127,48 @@ def _build_x5_legs(all_markets: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"legs": legs, "product": product}
 
 
+def _picks_product(picks: List[Dict[str, Any]]) -> float:
+    prod = 1.0
+    for p in picks:
+        prod *= implied_odds(p.get("confidence") or 0.0)
+    return prod
+
+
+def extend_to_target(
+    kept: List[Dict[str, Any]], pool_markets: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Top up ``kept`` snapshot picks from ``pool_markets`` until the
+    combined implied odds reach ``TARGET_PARLAY_ODDS`` (or MAX_LEGS).
+
+    Pure.  Kept legs are never dropped or reordered, and a fixture already
+    on the list is never added twice.  Added legs follow the same selection
+    rules as ``_build_x5_legs`` (best confidence first, one leg per match).
+    """
+    used = {str(p.get("match_id")) for p in kept if p.get("match_id") is not None}
+    product = _picks_product(kept)
+    added: List[Dict[str, Any]] = []
+    if product < TARGET_PARLAY_ODDS and len(kept) < MAX_LEGS:
+        pool = [
+            m for m in pool_markets
+            if m.get("betway_eligible") is not False
+            and m.get("market_type") in X5_MARKETS
+            and m.get("outcome") is not False
+            and m.get("match_id") is not None
+            and str(m.get("match_id")) not in used
+        ]
+        pool.sort(key=lambda m: float(m.get("confidence") or 0.0), reverse=True)
+        for m in pool:
+            if len(kept) + len(added) >= MAX_LEGS or product >= TARGET_PARLAY_ODDS:
+                break
+            mid = str(m.get("match_id"))
+            if mid in used:
+                continue
+            used.add(mid)
+            added.append(_leg_to_snapshot_pick(m))
+            product *= implied_odds(m.get("confidence") or 0.0)
+    return {"picks": list(kept) + added, "added": added, "product": product}
+
+
 def _leg_to_snapshot_pick(leg: Dict[str, Any]) -> Dict[str, Any]:
     """Match the shape ``PickIn`` / Schedule frontend expects."""
     return {
@@ -144,6 +186,50 @@ def _leg_to_snapshot_pick(leg: Dict[str, Any]) -> Dict[str, Any]:
         "risk_level": leg.get("risk_level"),
         "outcome": leg.get("outcome") if leg.get("outcome") is not None else None,
     }
+
+
+async def _rebuild_after_filter(
+    db, date_iso: str, list_key: str, existing: Dict[str, Any],
+    kept: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int]:
+    """The betway-supported filter removed legs from a stored snapshot.
+
+    If what is left still reaches ``TARGET_PARLAY_ODDS`` nothing changes.
+    Otherwise top it up from the live schedule's *supported* games and
+    persist the result (previous list kept in ``previous_picks``).  Any
+    failure leaves the plain filtered list, i.e. the old behaviour.
+    Returns ``(picks, number_added)``.
+    """
+    if _picks_product(kept) >= TARGET_PARLAY_ODDS:
+        return kept, 0
+    try:
+        from schedule_routes import get_day_schedule  # type: ignore
+        from betway_supported_leagues import filter_supported
+        payload = await get_day_schedule(db, date_iso, engine="standard")
+        pool, _ = await filter_supported(db, _flatten_markets(payload))
+        grown = extend_to_target(kept, pool)
+    except Exception as e:
+        logger.warning(f"[x5-list] {date_iso}: rebuild after filter failed: {e}")
+        return kept, 0
+    if not grown["added"]:
+        return kept, 0
+    try:
+        await db[PICKS_COL].update_one(
+            {"date": date_iso, "type": "x5", "list_key": list_key},
+            {"$set": {
+                "picks": grown["picks"],
+                "previous_picks": existing.get("picks") or [],
+                "rebuilt_at": datetime.now(timezone.utc),
+                "rebuilt_reason": "betway_filter_removed_legs",
+            }},
+        )
+    except Exception as e:  # still return the grown list for this run
+        logger.warning(f"[x5-list] {date_iso}: could not persist rebuilt list: {e}")
+    logger.info(
+        f"[x5-list] {date_iso}: filter left {len(kept)} leg(s); added "
+        f"{len(grown['added'])} supported leg(s), product now {grown['product']:.2f}"
+    )
+    return grown["picks"], len(grown["added"])
 
 
 async def build_or_load_x5_snapshot(
@@ -183,17 +269,26 @@ async def build_or_load_x5_snapshot(
         if existing and existing.get("picks"):
             stored = existing.get("picks") or []
             removed: Dict[str, int] = {}
+            rebuilt_added = 0
             if only_betway_supported:
                 from betway_supported_leagues import filter_supported
                 stored, removed = await filter_supported(db, stored)
+                if removed:
+                    # Dropping legs can leave the list below the target
+                    # odds / too thin; top it up from supported games.
+                    stored, rebuilt_added = await _rebuild_after_filter(
+                        db, date_iso, list_key, existing, stored,
+                    )
             return {
                 "picks": stored,
                 "built_now": False,
                 "source": "snapshot",
                 "total_markets_considered": None,
                 "pool_size": None,
-                "product": None,
+                "product": round(_picks_product(stored), 4) if stored else None,
                 "betway_filter_removed": removed,
+                "rebuilt": rebuilt_added > 0,
+                "rebuilt_added": rebuilt_added,
             }
 
     # 2. Build from the live schedule payload.  Imported lazily so this

@@ -12,7 +12,10 @@ Betway page proves it:
 - ALLOW  the (league, country) has an exact, country-correct Betway page
          in the hard-coded maps
 - BLOCK  Betway reported the country or league as missing
-         (country_not_found / league_not_found)
+         (country_not_found / league_not_found; a failed menu load,
+         "menu_load_failed", is never recorded)
+- ALLOW  confederation competitions ("World" country: AFC/UEFA/CONCACAF/
+         CONMEBOL/CAF/OFC) unless that competition itself failed
 - BLOCK  2+ "match not found" results with no success
 - ALLOW  any other league in a country where a bet already reached Betway
 - BLOCK  everything else (country never seen on Betway)
@@ -44,6 +47,11 @@ _cache: Dict[str, object] = {"at": 0.0}
 def _key(value: Optional[str]) -> str:
     from betway_automation import _alnum_key
     return _alnum_key(value)
+
+
+def _intl_keys() -> Set[str]:
+    import betway_automation as ba
+    return set(ba._INTL_COUNTRY_KEYS)
 
 
 def _static_page(league: str, country: str) -> Optional[str]:
@@ -90,7 +98,10 @@ async def _load_history(db) -> dict:
                 or any(r.startswith("couldn't find market") for r in reasons)):
             reached.add(pair)
         elif any(r.startswith("country_not_found") for r in reasons):
-            country_absent.add(pair[1])
+            # "World"/"Europe"/... were never real Betway country rows -
+            # those records are artefacts of the old menu navigation.
+            if pair[1] not in _intl_keys():
+                country_absent.add(pair[1])
         elif any(r.startswith("league_not_found") for r in reasons):
             league_absent.add(pair)
         elif any(r.startswith(_MNF_PREFIXES) for r in reasons):
@@ -124,6 +135,17 @@ def verdict(history: dict, league: Optional[str], country: Optional[str]) -> Tup
         return True, "reached_betway_before"
     if _static_page(league or "", country or ""):
         return True, "known_betway_page"
+    if ck in _intl_keys():
+        # Confederation competitions (AFC/UEFA/CONCACAF/CONMEBOL/CAF/OFC...)
+        # have no country row; judge them per competition.
+        import betway_automation as ba
+        if ba._intl_confederation(league):
+            if (lk, ck) in history["league_absent"]:
+                return False, "league_not_on_betway"
+            if history["mnf"].get((lk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
+                return False, "match_not_found_repeatedly"
+            return True, "international_competition"
+        return False, "international_not_verified"
     if ck in history["country_absent"]:
         return False, "country_not_on_betway"
     if (lk, ck) in history["league_absent"]:

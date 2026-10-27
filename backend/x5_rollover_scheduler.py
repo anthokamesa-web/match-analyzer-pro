@@ -677,10 +677,11 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     stage = env.get("stage") or ""
     # Cache terminal outcomes so we stop ticking.
-    if stage in ("placed", "needs_review", "not_enough_supported_games"):
+    if stage in ("placed", "needs_review"):
         _DAY_DONE[user_id] = (local_date, stage)
     # Transient / retriable:
-    #   no_picks, not_enough_picks, already_handled (shouldn't happen),
+    #   no_picks, not_enough_picks, not_enough_supported_games (the list
+    #   may be rebuilt / topped up on the next tick), already_handled,
     #   skipped (odds band miss), no_betway_account, disabled, no_config.
     # None of these are terminal — the loop keeps retrying every
     # retry_interval_min until "placed" or cutoff.
