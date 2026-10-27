@@ -20,6 +20,7 @@ import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History } from
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
 import X5RolloverPanel from "./X5RolloverPanel";
+import T20RolloverPanel from "./T20RolloverPanel";
 
 const STATE_BADGE = {
   queued: { label: "Queued", cls: "bg-indigo-500/20 text-indigo-300" },
@@ -31,7 +32,7 @@ const STATE_BADGE = {
   needs_review: { label: "Needs review", cls: "bg-amber-600/30 text-amber-200" },
 };
 
-const VALID_TABS = ["overview", "daily", "x5", "history"];
+const VALID_TABS = ["overview", "daily", "x5", "t20", "history"];
 
 export default function AutopilotPage() {
   const { token } = useAuth();
@@ -238,6 +239,13 @@ export default function AutopilotPage() {
                 data-testid="autopilot-tab-x5"
               >
                 <Repeat className="h-4 w-4" /> X5 Rollover
+              </TabsTrigger>
+              <TabsTrigger
+                value="t20"
+                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                data-testid="autopilot-tab-t20"
+              >
+                <Repeat className="h-4 w-4" /> T20 Rollover
               </TabsTrigger>
               <TabsTrigger
                 value="history"
@@ -540,6 +548,27 @@ export default function AutopilotPage() {
               </CardHeader>
               <CardContent className="pt-0">
                 <X5RolloverPanel />
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* ─────────────────────── T20 ROLLOVER ─────────────────────── */}
+          <TabsContent value="t20" className="space-y-6 mt-4">
+            <Card className="bg-slate-900 border-slate-800">
+              <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+                <div>
+                  <CardTitle className="text-white text-lg flex items-center gap-2">
+                    <Repeat className="h-4 w-4 text-amber-300" /> Top 20 Elite Rollover
+                  </CardTitle>
+                  <div className="text-xs text-slate-500 mt-1 max-w-xl">
+                    One parlay a day built from today's Top 20 Elite (New) list, then filtered through
+                    Betway's supported-leagues verdict. Separate config, cycle, days and history from
+                    X5 — turning this on does not affect X5 or Daily Autopilot.
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="pt-0">
+                <T20RolloverPanel />
               </CardContent>
             </Card>
           </TabsContent>
