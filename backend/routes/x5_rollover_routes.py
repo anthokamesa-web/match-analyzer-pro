@@ -243,4 +243,61 @@ def build_x5_rollover_router(db) -> APIRouter:
             out.append(c)
         return {"items": out, "count": len(out)}
 
+    @router.post("/days/{day_id}/resolve-review")
+    async def resolve_review(day_id: str,
+                             payload: Dict[str, Any] = Body(default={}),
+                             user=Depends(get_current_user)):
+        """Resolve a 'needs_review' X5 Rollover day.
+
+        Body: {"outcome": "placed" | "not_placed"}
+          - "placed":     mark the day placed so settlement runs normally.
+          - "not_placed": mark the day skipped and clear scheduler caches
+                          so X5 Rollover can retry the day.
+        """
+        outcome = (payload or {}).get("outcome", "").lower()
+        if outcome not in ("placed", "not_placed"):
+            raise HTTPException(400, "outcome must be 'placed' or 'not_placed'")
+        user_id = _uid(user)
+        doc = await db[DAYS_COL].find_one({
+            "user_id": user_id, "day_id": day_id, "state": "needs_review",
+        })
+        if not doc:
+            raise HTTPException(404, "Needs-review X5 day not found")
+        now = _iso_now()
+        if outcome == "placed":
+            update = {
+                "state": "placed",
+                "placed_at": doc.get("placed_at") or now,
+                "message": "Confirmed placed by user from Needs review.",
+                "user_review_outcome": "placed",
+                "user_reviewed_at": now,
+            }
+        else:
+            update = {
+                "state": "skipped",
+                "skip_reason": "user_marked_not_placed",
+                "message": (
+                    "User confirmed NOT placed from Needs review — day "
+                    "freed; X5 Rollover can retry today."
+                ),
+                "user_review_outcome": "not_placed",
+                "user_reviewed_at": now,
+            }
+        await db[DAYS_COL].update_one({"_id": doc["_id"]}, {"$set": update})
+        if outcome == "not_placed":
+            # Clear in-memory scheduler caches so the retry loop will fire
+            # again today instead of short-circuiting on the terminal
+            # "needs_review" cache.
+            try:
+                from x5_rollover_scheduler import (
+                    _DAY_DONE as _DD, _LAST_ATTEMPT_AT as _LA,
+                    _LAST_TICK_DAY as _LT,
+                )
+                _DD.pop(user_id, None)
+                _LA.pop(user_id, None)
+                _LT.pop(user_id, None)
+            except Exception:
+                pass
+        return {"ok": True, "day_id": day_id, "state": update["state"]}
+
     return router

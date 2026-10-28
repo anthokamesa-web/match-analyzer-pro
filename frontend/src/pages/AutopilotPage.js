@@ -16,6 +16,10 @@ import { Badge } from "../components/ui/badge";
 import { Switch } from "../components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "../components/ui/alert-dialog";
 import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History } from "lucide-react";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
@@ -166,6 +170,39 @@ export default function AutopilotPage() {
     } catch (e) {
       toast.error("Tick failed: " + (e?.response?.data?.detail || e.message));
     } finally { setTicking(false); }
+  };
+
+  // ─── Needs-review resolver (ticket #288530 follow-up) ────────────
+  // Two buttons on every needs_review row: "Bet was placed" /
+  // "No bet was placed". Both pop a confirm reminding the user to
+  // check Betway's My Bets first. "Not placed" marks the ticket
+  // REJECTED (frees dedup + unblocks today's autopilot). "Placed"
+  // marks it PLACED so the normal settler takes over.
+  const [reviewTarget, setReviewTarget] = useState(null); // { bet, outcome }
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+
+  const confirmReview = async () => {
+    if (!reviewTarget) return;
+    const { bet, outcome } = reviewTarget;
+    setReviewSubmitting(true);
+    try {
+      await axios.post(
+        `${API}/autopilot/bets/${bet.id}/resolve-review`,
+        { outcome },
+        { headers: auth },
+      );
+      toast.success(
+        outcome === "placed"
+          ? "Marked as placed — settlement will track it."
+          : "Marked as not placed — autopilot can resume today."
+      );
+      setReviewTarget(null);
+      load();
+    } catch (e) {
+      toast.error("Resolve failed: " + (e?.response?.data?.detail || e.message));
+    } finally {
+      setReviewSubmitting(false);
+    }
   };
 
   if (loading) {
@@ -587,12 +624,14 @@ export default function AutopilotPage() {
                     <tr className="border-b border-slate-800">
                       <th className="p-2">State</th><th>Match</th><th>Pick</th>
                       <th>Stake</th><th>Odds</th><th>Message / stage</th><th>Created</th>
+                      <th className="text-right pr-2">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {bets.map(b => {
                       const req = b.request || {};
                       const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
+                      const isReview = b.state === "needs_review";
                       return (
                         <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
                           <td className="p-2"><Badge className={sb.cls}>{sb.label}</Badge></td>
@@ -602,11 +641,36 @@ export default function AutopilotPage() {
                           <td className="p-2 text-slate-300">{b.odds}</td>
                           <td className="p-2 text-slate-400 max-w-md truncate">{b.message || b.stage || "—"}</td>
                           <td className="p-2 text-slate-500">{(b.created_at || "").slice(11, 19)} UTC</td>
+                          <td className="p-2 text-right whitespace-nowrap">
+                            {isReview ? (
+                              <div className="inline-flex gap-1.5">
+                                <Button
+                                  size="sm"
+                                  className="h-7 px-2 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                                  onClick={() => setReviewTarget({ bet: b, outcome: "placed" })}
+                                  data-testid={`review-placed-btn-${b.id}`}
+                                >
+                                  Bet was placed
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-xs border-rose-500/40 text-rose-300 hover:bg-rose-500/10"
+                                  onClick={() => setReviewTarget({ bet: b, outcome: "not_placed" })}
+                                  data-testid={`review-not-placed-btn-${b.id}`}
+                                >
+                                  No bet was placed
+                                </Button>
+                              </div>
+                            ) : (
+                              <span className="text-slate-700 text-xs">—</span>
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
                     {!bets.length && (
-                      <tr><td colSpan={7} className="p-6 text-center text-slate-500">
+                      <tr><td colSpan={8} className="p-6 text-center text-slate-500">
                         No bets placed by autopilot yet today.
                       </td></tr>
                     )}
@@ -617,6 +681,82 @@ export default function AutopilotPage() {
           </TabsContent>
         </Tabs>
       </div>
+
+      {/* Confirm dialog shared by both "Bet was placed" and "No bet was
+          placed" actions on any Needs-review bet row. Reminds the user
+          to check Betway's My Bets first — the whole point of the
+          Needs-review state is Betway may have accepted the bet without
+          confirming it to the autopilot. */}
+      <AlertDialog
+        open={!!reviewTarget}
+        onOpenChange={(o) => { if (!o && !reviewSubmitting) setReviewTarget(null); }}
+      >
+        <AlertDialogContent
+          className="bg-slate-900 border-slate-800 text-slate-100"
+          data-testid="review-confirm-dialog"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-white">
+              Check Betway My Bets first
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-slate-400 text-sm space-y-2">
+              <div>
+                Open <span className="text-amber-300 font-semibold">My Bets</span> on
+                Betway and confirm whether this slip actually went through before
+                clicking either option — getting it wrong here will either leave a
+                real bet untracked or let autopilot place a second bet on top of it.
+              </div>
+              {reviewTarget && (
+                <div className="pt-2 text-slate-300">
+                  You are marking this bet as{" "}
+                  <span className={
+                    reviewTarget.outcome === "placed"
+                      ? "text-emerald-300 font-semibold"
+                      : "text-rose-300 font-semibold"
+                  }>
+                    {reviewTarget.outcome === "placed" ? "placed on Betway" : "NOT placed"}
+                  </span>.
+                  {reviewTarget.outcome === "not_placed" && (
+                    <div className="text-slate-500 text-xs mt-1">
+                      The match is freed for retry and Daily Autopilot, X5 Rollover
+                      and Top-20 Rollover can carry on today.
+                    </div>
+                  )}
+                  {reviewTarget.outcome === "placed" && (
+                    <div className="text-slate-500 text-xs mt-1">
+                      It will be tracked and settled like any other placed bet.
+                    </div>
+                  )}
+                </div>
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
+              data-testid="review-cancel-btn"
+            >
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={confirmReview}
+              disabled={reviewSubmitting}
+              className={
+                reviewTarget?.outcome === "placed"
+                  ? "bg-emerald-600 hover:bg-emerald-700 text-white"
+                  : "bg-rose-600 hover:bg-rose-700 text-white"
+              }
+              data-testid="review-confirm-btn"
+            >
+              {reviewSubmitting
+                ? "Working…"
+                : reviewTarget?.outcome === "placed"
+                  ? "Yes, it was placed"
+                  : "Yes, it was NOT placed"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

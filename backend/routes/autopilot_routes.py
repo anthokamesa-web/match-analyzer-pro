@@ -729,6 +729,66 @@ def build_autopilot_router(db) -> APIRouter:
     async def manual_tick(user=Depends(get_current_user)):
         return await run_tick(db, user["id"], trigger="manual")
 
+    @router.post("/bets/{bet_id}/resolve-review")
+    async def resolve_review(bet_id: str,
+                             payload: Dict[str, Any] = Body(default={}),
+                             user=Depends(get_current_user)):
+        """Resolve a 'needs_review' autopilot bet.
+
+        Body: {"outcome": "placed" | "not_placed"}
+          - "placed":     mark PLACED so it's tracked / settled normally.
+          - "not_placed": mark REJECTED so dedup is cleared, the match is
+                          free to bet again, and Daily Autopilot's
+                          "any needs_review today" stop clears.
+        """
+        outcome = (payload or {}).get("outcome", "").lower()
+        if outcome not in ("placed", "not_placed"):
+            raise HTTPException(400, "outcome must be 'placed' or 'not_placed'")
+        user_id = user["id"]
+        now = _iso_now()
+        for coll_name in ("auto_bet_tickets", "auto_parlay_slips"):
+            coll = db[coll_name]
+            existing = await coll.find_one({
+                "user_id": user_id,
+                "id": bet_id,
+                "state": AutoBetState.NEEDS_REVIEW.value,
+            })
+            if not existing:
+                continue
+            if outcome == "placed":
+                new_state = AutoBetState.PLACED.value
+                set_fields = {
+                    "state": new_state,
+                    "updated_at": now,
+                    "placed_at": existing.get("placed_at") or now,
+                    "message": "Confirmed placed by user from Needs review.",
+                    "user_review_outcome": "placed",
+                    "user_reviewed_at": now,
+                }
+            else:
+                new_state = AutoBetState.REJECTED.value
+                set_fields = {
+                    "state": new_state,
+                    "updated_at": now,
+                    "message": (
+                        "Confirmed NOT placed by user from Needs review — "
+                        "match freed for retry; autopilot can resume today."
+                    ),
+                    "user_review_outcome": "not_placed",
+                    "user_reviewed_at": now,
+                }
+            tl = list(existing.get("timeline") or [])
+            tl.append({"state": new_state, "note": f"user resolve-review: {outcome}", "at": now})
+            set_fields["timeline"] = tl
+            await coll.update_one({"_id": existing["_id"]}, {"$set": set_fields})
+            return {
+                "ok": True,
+                "bet_id": bet_id,
+                "state": new_state,
+                "source": coll_name,
+            }
+        raise HTTPException(404, "Needs-review bet not found")
+
     @router.get("/blacklist")
     async def get_blacklist(limit: int = 100, user=Depends(get_current_user)):
         """List currently-tracked Betway league failures (plus which are
