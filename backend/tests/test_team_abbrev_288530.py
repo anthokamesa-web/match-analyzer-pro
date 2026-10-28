@@ -50,3 +50,23 @@ def test_listed_team_is_found(team, page):
 ])
 def test_other_team_is_not_matched(team, page):
     assert not _on_page(team, page)
+
+
+# UEFA Youth League had no Betway path, so it fell back to menu clicking and
+# failed with league_not_found (Benfica U19 vs Pafos U19, 2026-10-28).
+def test_uefa_youth_league_resolves():
+    assert ba._league_url_path("UEFA Youth League", "World") == \
+        "/sports/grp/soccer/uefa-club-competitions/uefa-youth-league"
+
+
+def test_discovered_paths_do_not_cross_countries():
+    ba.set_dynamic_league_map({
+        "primera division": "/sports/grp/soccer/argentina/primera-division",
+        "premier league": "/sports/grp/soccer/canada/premier-league",
+    })
+    assert ba._league_url_path("Primera División", "Chile") != \
+        "/sports/grp/soccer/argentina/primera-division"
+    assert ba._league_url_path("Premier League", "Uganda") != \
+        "/sports/grp/soccer/canada/premier-league"
+    assert ba._league_url_path("Premier League", "England") == \
+        "/sports/grp/soccer/england/premier-league"

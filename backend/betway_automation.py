@@ -320,6 +320,7 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "uefa conference league":        "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     "conference league":             "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     "europa conference league":      "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "uefa youth league":             "/sports/grp/soccer/uefa-club-competitions/uefa-youth-league",
     # Americas
     "mls":                 "/sports/grp/soccer/usa/mls",
     "major league soccer": "/sports/grp/soccer/usa/mls",
@@ -505,6 +506,22 @@ def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
     for k, v in mapping.items():
         if k and v:
             DYNAMIC_LEAGUE_URL_MAP[k] = v
+
+
+async def load_dynamic_league_map_from_db(db) -> int:
+    """Fill the dynamic map from leagues already discovered on Betway
+    (`betway_league_extensions`).  The availability refresh is the only
+    other writer and often hits its time budget, so after a restart the
+    map stayed empty and those leagues fell back to menu clicking."""
+    found: Dict[str, str] = {}
+    async for d in db.betway_league_extensions.find(
+        {}, {"_id": 0, "name": 1, "slug": 1, "country_slug": 1},
+    ):
+        key = _normalize_team(d.get("name") or "")
+        if key and d.get("slug") and d.get("country_slug"):
+            found[key] = f"/sports/grp/soccer/{d['country_slug']}/{d['slug']}"
+    set_dynamic_league_map(found)
+    return len(found)
 
 
 # Ticket 288530 — country guard for league URL lookups. When the pick's

@@ -6855,6 +6855,18 @@ async def startup_seed_betway_leagues():
 
 
 @app.on_event("startup")
+async def startup_load_betway_league_paths():
+    """Ticket 288530 — load Betway league paths discovered earlier, so a
+    restart doesn't leave e.g. UEFA Youth League unresolvable
+    (league_not_found) until the availability refresh next succeeds."""
+    async def _run():
+        from betway_automation import load_dynamic_league_map_from_db
+        n = await load_dynamic_league_map_from_db(db)
+        logger.info(f"[startup] loaded {n} discovered Betway league paths")
+    _bg(_run, "load_betway_league_paths")
+
+
+@app.on_event("startup")
 async def startup_repair_matches_int_id():
     """Iter 145az — One-time data repair: stringify any `db.matches.id`
     rows that are stored as int (legacy from the HT-betslip / Daily-
