@@ -97,7 +97,7 @@ SEED_ALIASES: Dict[str, List[str]] = {
     "heidenheim": ["fc heidenheim", "1 fc heidenheim"],
     "hamburg": ["hamburger sv", "hsv"],
     "st pauli": ["fc st pauli"],
-    "nurnberg": ["fc nurnberg", "1 fc nurnberg"],
+    "nurnberg": ["fc nurnberg", "1 fc nurnberg", "nuremberg", "fc nuremberg", "1 fc nuremberg"],
     "schalke": ["schalke 04", "fc schalke 04"],
     "hertha berlin": ["hertha bsc", "hertha"],
     "darmstadt": ["sv darmstadt 98", "darmstadt 98"],

@@ -172,7 +172,22 @@ def _team_in_text(team: str, text_lc_normalised: str,
         # Full phrase (all words in order) with word boundaries at both
         # ends.  Allows arbitrary whitespace between words.
         pattern = r"\b" + r"\s+".join(re.escape(w) for w in words) + r"\b"
-        return re.search(pattern, raw_text_lc) is not None
+        if re.search(pattern, raw_text_lc) is not None:
+            return True
+        # Ticket 288530 — our schedule abbreviates some clubs to an
+        # initial ("U. Catolica", "A. Italiano") while Betway spells the
+        # word out ("Universidad Catolica", "Audax Italiano").  Let each
+        # initial match a word starting with that letter; every other
+        # word must still appear in full and in order.
+        initials = {m for m in re.findall(r"\b([a-z])\.", _strip_accents_lc(team))}
+        if initials and any(len(w) >= 4 for w in words):
+            parts = [
+                re.escape(w) + "[a-z]*" if (len(w) == 1 and w in initials) else re.escape(w)
+                for w in words
+            ]
+            pattern = r"\b" + r"[^a-z0-9]+".join(parts) + r"\b"
+            return re.search(pattern, raw_text_lc) is not None
+        return False
     # Single-word team: require ≥5 chars distinctive length so "Club"
     # or "Fc" can't match.  Must appear as its own word in the body.
     only = words[0]
