@@ -105,18 +105,32 @@ class AutoBetState(str, Enum):
     # stake unrecorded in the user's ledger. NEEDS_REVIEW stops same-day
     # autopilot placement entirely until a human/user confirms via My Bets.
     NEEDS_REVIEW = "needs_review"
+    # Iter 288530-NR — Betway's event-card finder couldn't locate the
+    # fixture.  The ticket captures the full list of games Betway *did*
+    # show on that page so the user can confirm the correct Betway
+    # team names.  After confirmation we save the alias pair in the
+    # shared ``team_name_aliases`` collection and retry the bet once,
+    # as long as kickoff is still further out than the user's
+    # kickoff lead.
+    NAME_REVIEW = "name_review"
 
 
 ALLOWED_TRANSITIONS: Dict[AutoBetState, set] = {
     AutoBetState.DRAFT: {AutoBetState.VALIDATED, AutoBetState.REJECTED},
     AutoBetState.VALIDATED: {AutoBetState.QUEUED, AutoBetState.REJECTED},
     AutoBetState.QUEUED: {AutoBetState.PLACING, AutoBetState.REJECTED},
-    AutoBetState.PLACING: {AutoBetState.PLACED, AutoBetState.FAILED, AutoBetState.NEEDS_REVIEW},
+    AutoBetState.PLACING: {
+        AutoBetState.PLACED, AutoBetState.FAILED,
+        AutoBetState.NEEDS_REVIEW, AutoBetState.NAME_REVIEW,
+    },
     AutoBetState.PLACED: {AutoBetState.SETTLED, AutoBetState.FAILED},
     AutoBetState.SETTLED: set(),
     AutoBetState.REJECTED: set(),
     AutoBetState.FAILED: set(),
     AutoBetState.NEEDS_REVIEW: set(),
+    # NAME_REVIEW can be resolved into a retry (PLACING) or marked
+    # FAILED when kickoff slipped past the lead window.
+    AutoBetState.NAME_REVIEW: {AutoBetState.PLACING, AutoBetState.FAILED},
 }
 
 

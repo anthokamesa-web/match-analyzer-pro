@@ -173,6 +173,51 @@ def _transition(doc: Dict[str, Any], new_state: AutoBetState, note: str = "") ->
     return doc
 
 
+# Ticket 288530-NR — detect the "team-not-found but game still ahead"
+# case so the worker can transition to NAME_REVIEW instead of FAILED.
+def _is_name_review_candidate(result: Dict[str, Any], doc: Dict[str, Any]) -> bool:
+    skipped = result.get("skipped_selections") or []
+    stage = (result.get("stage") or "").lower()
+    msg_lc = (result.get("message") or "").lower()
+
+    # Any skipped leg must report "match_not_found" (hard enum) or the
+    # specific "Couldn't locate … on Betway's live calendar" soft message.
+    hit = False
+    for s in skipped:
+        r = (s.get("reason") or "").lower()
+        if r == "match_not_found" or "couldn't locate" in r:
+            hit = True
+            break
+    if not hit and (stage == "no_selections" or "couldn't locate" in msg_lc):
+        hit = True
+    if not hit:
+        return False
+
+    # Need at least one candidate_game to show the user — otherwise
+    # there's nothing to review and FAILED is more honest.
+    has_games = any((s.get("candidate_games") or []) for s in skipped)
+    if not has_games:
+        return False
+
+    # Kickoff must still be in the future and respect a 2-min cushion
+    # (even if the user hasn't configured a bigger lead) so we don't
+    # park the ticket on a game that's about to kick off.
+    req = doc.get("request") or {}
+    ko_iso = req.get("kickoff_utc") or ""
+    if not ko_iso:
+        return False
+    try:
+        if ko_iso.endswith("Z"):
+            ko_iso = ko_iso.replace("Z", "+00:00")
+        ko = datetime.fromisoformat(ko_iso)
+        if ko.tzinfo is None:
+            ko = ko.replace(tzinfo=timezone.utc)
+    except Exception:
+        return False
+    return ko > datetime.now(timezone.utc) + timedelta(minutes=2)
+
+
+
 # ────────────────────────────────────────────────────────────
 # Router factory
 # ────────────────────────────────────────────────────────────
@@ -536,6 +581,26 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
                 "Last result: " + str(result.get("message") or result.get("stage"))
             )
             _transition(doc, AutoBetState.NEEDS_REVIEW, note=f"betway stage={result.get('stage')}")
+        elif _is_name_review_candidate(result, doc):
+            # Ticket 288530-NR — Betway's event-card finder failed
+            # ("match_not_found" / "Couldn't locate …") AND the fixture
+            # hasn't kicked off yet.  Instead of marking FAILED and
+            # moving on, surface the Betway-side team names from that
+            # league page so the user can confirm the correct aliases
+            # and retry.
+            cg_entry = next(
+                (s for s in (result.get("skipped_selections") or [])
+                 if (s.get("candidate_games") or s.get("candidate_url"))),
+                None,
+            )
+            doc["candidate_games"] = (cg_entry or {}).get("candidate_games") or []
+            doc["candidate_url"] = (cg_entry or {}).get("candidate_url")
+            doc["message"] = (
+                f"Betway couldn't find {doc['request'].get('home_team')} vs "
+                f"{doc['request'].get('away_team')} on its league page — "
+                f"confirm the Betway-side team names to retry."
+            )
+            _transition(doc, AutoBetState.NAME_REVIEW, note=f"betway stage={result.get('stage')}")
         else:
             _transition(doc, AutoBetState.FAILED, note=f"betway stage={result.get('stage')}")
 

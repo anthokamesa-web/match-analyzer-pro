@@ -165,6 +165,32 @@ def _team_in_text(team: str, text_lc_normalised: str,
                     return True
         except Exception:
             pass
+    # Ticket 288530-NR — DB-backed shared Name-review aliases.  If a
+    # human has already confirmed "our team X" ↔ "Betway's Y", accept
+    # Y as a match for team X on every future bet.  We match both the
+    # normalised form (against ``text_lc_normalised``) and the raw
+    # word-boundary form (against ``raw_text_lc``) so single-token
+    # Betway names are still gated by the ≥5-char rule applied below.
+    try:
+        from team_name_aliases import get_betway_alias
+        bw = get_betway_alias(team) or ""
+        if bw:
+            bw_norm = _normalize_team(bw)
+            if bw_norm and bw_norm in text_lc_normalised:
+                return True
+            if raw_text_lc:
+                bw_raw = _strip_accents_lc(bw).strip()
+                bw_raw = re.sub(r"[^a-z0-9]+", " ", bw_raw).strip()
+                bw_words = bw_raw.split()
+                if len(bw_words) >= 2:
+                    pat = r"\b" + r"\s+".join(re.escape(w) for w in bw_words) + r"\b"
+                    if re.search(pat, raw_text_lc) is not None:
+                        return True
+                elif bw_words and len(bw_words[0]) >= 5:
+                    if re.search(r"\b" + re.escape(bw_words[0]) + r"\b", raw_text_lc):
+                        return True
+    except Exception:
+        pass
     # Full-phrase word-boundary fallback against the raw body — the only
     # way to match teams whose normalised form is "" because every word
     # in the name is a club suffix (e.g. "Athletic Club").  Also catches
@@ -4357,6 +4383,22 @@ async def _run(
                                         tokens.append(tok)
                         except Exception:
                             pass
+                        # Ticket 288530-NR — DB-backed shared aliases.
+                        # If a human has already confirmed the Betway
+                        # label for this team, feed it to the JS
+                        # event-card finder exactly like a seed alias.
+                        try:
+                            from team_name_aliases import get_betway_alias
+                            bw_alias = get_betway_alias(t) or ""
+                            if bw_alias:
+                                bw_norm = _basic_norm(bw_alias) or ""
+                                if bw_norm and bw_norm not in alts:
+                                    alts.append(bw_norm)
+                                for tok in (bw_norm.split() if bw_norm else []):
+                                    if len(tok) >= 4 and tok not in tokens:
+                                        tokens.append(tok)
+                        except Exception:
+                            pass
                         return {"full": nt, "alts": alts, "tokens": tokens}
 
                     sides_payload = [
@@ -4635,48 +4677,66 @@ async def _run(
                     # so logs make it obvious whether the issue is a
                     # team-name variant (fuzzy miss), wrong country/league,
                     # or Betway not listing the fixture at all.
+                    candidate_games: List[Dict[str, Any]] = []
+                    candidate_url: Optional[str] = None
                     try:
                         fixtures_on_page = await page.evaluate(
                             r"""() => {
                                 const script = document.querySelector(
                                     "script[data-testid='ldjson-events']"
                                 );
-                                let names = [];
+                                let games = [];
                                 if (script) {
                                     try {
                                         const data = JSON.parse(script.textContent);
                                         const evs = (data['@graph'] || data || [])
                                             .filter(x => x && x['@type'] === 'SportsEvent');
-                                        names = evs.map(e =>
-                                            `${(e.homeTeam||'').trim()} vs ${(e.awayTeam||'').trim()}`
-                                            + (e.startDate ? ` @ ${e.startDate}` : '')
-                                        ).filter(Boolean);
-                                    } catch (e) { names = ['<ldjson_parse_err:'+String(e)+'>']; }
+                                        games = evs.map(e => ({
+                                            home: (e.homeTeam||'').trim(),
+                                            away: (e.awayTeam||'').trim(),
+                                            start: e.startDate || null,
+                                        })).filter(g => g.home && g.away);
+                                    } catch (e) {
+                                        games = [{home:'<ldjson_parse_err>', away:String(e), start:null}];
+                                    }
                                 }
-                                if (!names.length) {
+                                if (!games.length) {
                                     // Fall back to eventBaseCard innerText scan.
                                     for (const c of document.querySelectorAll('[class*="eventBaseCard"]')) {
-                                        const t = (c.innerText || '').trim()
-                                            .split('\n').slice(0, 2).join(' vs ');
-                                        if (t) names.push(t);
+                                        const lines = (c.innerText || '').trim().split('\n');
+                                        if (lines.length >= 2) {
+                                            games.push({
+                                                home: lines[0].trim(),
+                                                away: lines[1].trim(),
+                                                start: null,
+                                            });
+                                        }
                                     }
                                 }
                                 return {
                                     url: location.href,
                                     title: document.title,
-                                    fixtures: names,
+                                    games,
                                 };
                             }"""
                         )
+                        candidate_url = fixtures_on_page.get("url")
+                        for g in (fixtures_on_page.get("games") or []):
+                            h = (g.get("home") or "").strip()
+                            a = (g.get("away") or "").strip()
+                            if h and a and not h.startswith("<"):
+                                candidate_games.append({
+                                    "home": h, "away": a,
+                                    "start": g.get("start"),
+                                })
                         logger.warning(
                             f"Betway match-not-found: {team_a!r} vs {team_b!r} "
-                            f"on {fixtures_on_page.get('url')} "
+                            f"on {candidate_url} "
                             f"(title={fixtures_on_page.get('title')!r}). "
-                            f"Found {len(fixtures_on_page.get('fixtures') or [])} "
-                            f"fixtures on this league page:"
+                            f"Found {len(candidate_games)} fixtures on this league page:"
                         )
-                        for i, name in enumerate(fixtures_on_page.get("fixtures") or []):
-                            logger.warning(f"  [{i:02d}] {name}")
+                        for i, g in enumerate(candidate_games):
+                            logger.warning(f"  [{i:02d}] {g['home']} vs {g['away']}")
                     except Exception as _dump_err:
                         logger.warning(
                             f"Betway match-not-found: {team_a!r} vs {team_b!r} "
@@ -4694,6 +4754,12 @@ async def _run(
                         "home_team": team_a, "away_team": team_b,
                         "market_label": market, "pick": pick,
                         "reason": reason,
+                        # Ticket 288530-NR — carry the full fixture list
+                        # the bot saw on that page so the Name-review
+                        # UI can let the user confirm the Betway-side
+                        # spelling.
+                        "candidate_games": candidate_games,
+                        "candidate_url": candidate_url,
                     })
                     last_skip_reason = reason
                     continue

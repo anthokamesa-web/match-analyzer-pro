@@ -20,6 +20,9 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "../components/ui/alert-dialog";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from "../components/ui/dialog";
 import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History } from "lucide-react";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
@@ -34,6 +37,7 @@ const STATE_BADGE = {
   rejected: { label: "Rejected", cls: "bg-rose-500/20 text-rose-300" },
   failed: { label: "Failed", cls: "bg-rose-600/30 text-rose-200" },
   needs_review: { label: "Needs review", cls: "bg-amber-600/30 text-amber-200" },
+  name_review: { label: "Name review", cls: "bg-sky-500/25 text-sky-200" },
 };
 
 const VALID_TABS = ["overview", "daily", "x5", "t20", "history"];
@@ -180,6 +184,72 @@ export default function AutopilotPage() {
   // marks it PLACED so the normal settler takes over.
   const [reviewTarget, setReviewTarget] = useState(null); // { bet, outcome }
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
+
+  // ─── Name-review resolver (ticket 288530-NR) ─────────────────────
+  // Clicking a "Name review" row opens a dialog asking, per team,
+  // whether our team name matches a Betway name from that page.
+  // The user picks the matching Betway name from a dropdown of the
+  // games the bot saw, or types the exact Betway name in a free
+  // text box.  Confirmed pairs are stored in a shared
+  // team_name_aliases collection, then the bet is retried once if
+  // kickoff is still further out than the user's kickoff lead.
+  const [nameReviewBet, setNameReviewBet] = useState(null);
+  const [nameReviewHome, setNameReviewHome] = useState("");
+  const [nameReviewAway, setNameReviewAway] = useState("");
+  const [nameReviewHomeMode, setNameReviewHomeMode] = useState("dropdown");
+  const [nameReviewAwayMode, setNameReviewAwayMode] = useState("dropdown");
+  const [nameReviewSubmitting, setNameReviewSubmitting] = useState(false);
+
+  const openNameReview = (bet) => {
+    setNameReviewBet(bet);
+    setNameReviewHome("");
+    setNameReviewAway("");
+    setNameReviewHomeMode("dropdown");
+    setNameReviewAwayMode("dropdown");
+  };
+
+  const confirmNameReview = async () => {
+    if (!nameReviewBet) return;
+    const req = nameReviewBet.request || {};
+    const aliases = [];
+    if (nameReviewHome && nameReviewHome !== req.home_team) {
+      aliases.push({ our_name: req.home_team, betway_name: nameReviewHome });
+    }
+    if (nameReviewAway && nameReviewAway !== req.away_team) {
+      aliases.push({ our_name: req.away_team, betway_name: nameReviewAway });
+    }
+    // Even if names already matched, we still send one entry so the
+    // backend knows the user confirmed — otherwise the endpoint rejects.
+    if (!aliases.length) {
+      if (!nameReviewHome && !nameReviewAway) {
+        toast.error("Pick or type the Betway spelling for at least one team.");
+        return;
+      }
+      // The user confirmed the names ARE identical — just retry
+      // without saving a new alias. Send a trivial pair so the
+      // backend proceeds; it strips identical pairs itself.
+      aliases.push({ our_name: req.home_team || "x", betway_name: req.home_team || "x" });
+    }
+    setNameReviewSubmitting(true);
+    try {
+      const { data } = await axios.post(
+        `${API}/autopilot/bets/${nameReviewBet.id}/resolve-name-review`,
+        { aliases },
+        { headers: auth },
+      );
+      if (data.retried) {
+        toast.success(`Saved ${data.aliases_saved?.length || 0} alias(es) — retrying bet.`);
+      } else {
+        toast.info(data.message || "kicked off before review");
+      }
+      setNameReviewBet(null);
+      load();
+    } catch (e) {
+      toast.error("Resolve failed: " + (e?.response?.data?.detail || e.message));
+    } finally {
+      setNameReviewSubmitting(false);
+    }
+  };
 
   const confirmReview = async () => {
     if (!reviewTarget) return;
@@ -632,6 +702,7 @@ export default function AutopilotPage() {
                       const req = b.request || {};
                       const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
                       const isReview = b.state === "needs_review";
+                      const isNameReview = b.state === "name_review";
                       return (
                         <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
                           <td className="p-2"><Badge className={sb.cls}>{sb.label}</Badge></td>
@@ -662,6 +733,15 @@ export default function AutopilotPage() {
                                   No bet was placed
                                 </Button>
                               </div>
+                            ) : isNameReview ? (
+                              <Button
+                                size="sm"
+                                className="h-7 px-2 text-xs bg-sky-600 hover:bg-sky-700 text-white"
+                                onClick={() => openNameReview(b)}
+                                data-testid={`name-review-btn-${b.id}`}
+                              >
+                                Review names
+                              </Button>
                             ) : (
                               <span className="text-slate-700 text-xs">—</span>
                             )}
@@ -757,6 +837,135 @@ export default function AutopilotPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* Name Review dialog — ticket 288530-NR.  Shown when the user
+          clicks "Review names" on a NAME_REVIEW ticket.  Lists every
+          game Betway rendered on the league page the bot searched and
+          asks "Is <our name> the same as <Betway name>?" for each
+          side.  The user may pick from the dropdown or type the
+          exact Betway name in the free-text box. */}
+      <Dialog open={!!nameReviewBet} onOpenChange={(o) => { if (!o && !nameReviewSubmitting) setNameReviewBet(null); }}>
+        <DialogContent
+          className="bg-slate-900 border-slate-800 text-slate-100 max-w-xl"
+          data-testid="name-review-dialog"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-white">Confirm the Betway team names</DialogTitle>
+            <DialogDescription className="text-slate-400 text-sm">
+              Betway couldn't find{" "}
+              <span className="text-sky-300 font-semibold">
+                {nameReviewBet?.request?.home_team}
+              </span>
+              {" vs "}
+              <span className="text-sky-300 font-semibold">
+                {nameReviewBet?.request?.away_team}
+              </span>{". "}
+              Pick the Betway-side spelling for each team from the games the bot
+              saw on that page, or type it in. Confirmed pairs are saved so every
+              future bet (and every account) picks them up.
+            </DialogDescription>
+          </DialogHeader>
+
+          {nameReviewBet && (() => {
+            const req = nameReviewBet.request || {};
+            const games = nameReviewBet.candidate_games || [];
+            const candidates = Array.from(new Set(
+              games.flatMap(g => [g.home, g.away]).filter(Boolean)
+            )).sort();
+            const renderPicker = (sideLabel, ourName, value, setValue, mode, setMode, testPrefix) => (
+              <div className="space-y-2 p-3 rounded-lg bg-slate-800/40 border border-slate-700">
+                <div className="text-xs uppercase tracking-wider text-slate-400">{sideLabel}</div>
+                <div className="text-sm text-slate-200">
+                  Is{" "}
+                  <span className="text-white font-semibold">{ourName}</span>{" "}
+                  the same as…
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    className={`px-2 py-1 rounded ${mode === "dropdown" ? "bg-sky-600 text-white" : "bg-slate-700 text-slate-300"}`}
+                    onClick={() => setMode("dropdown")}
+                    data-testid={`${testPrefix}-mode-dropdown`}
+                  >
+                    Pick from page
+                  </button>
+                  <button
+                    type="button"
+                    className={`px-2 py-1 rounded ${mode === "typed" ? "bg-sky-600 text-white" : "bg-slate-700 text-slate-300"}`}
+                    onClick={() => setMode("typed")}
+                    data-testid={`${testPrefix}-mode-typed`}
+                  >
+                    Type Betway name
+                  </button>
+                </div>
+                {mode === "dropdown" ? (
+                  <select
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    data-testid={`${testPrefix}-dropdown`}
+                    className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-2 text-sm text-slate-100"
+                  >
+                    <option value="">— pick a Betway name —</option>
+                    {candidates.map(n => (<option key={n} value={n}>{n}</option>))}
+                    {!candidates.length && (<option value="" disabled>No games were captured — switch to typed input.</option>)}
+                  </select>
+                ) : (
+                  <Input
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    placeholder="Exact Betway spelling"
+                    data-testid={`${testPrefix}-typed`}
+                    className="bg-slate-900 border-slate-700 text-slate-100 text-sm"
+                  />
+                )}
+              </div>
+            );
+            return (
+              <div className="space-y-3 py-2">
+                {renderPicker(
+                  "Home",
+                  req.home_team,
+                  nameReviewHome, setNameReviewHome,
+                  nameReviewHomeMode, setNameReviewHomeMode,
+                  "name-review-home"
+                )}
+                {renderPicker(
+                  "Away",
+                  req.away_team,
+                  nameReviewAway, setNameReviewAway,
+                  nameReviewAwayMode, setNameReviewAwayMode,
+                  "name-review-away"
+                )}
+                {!!games.length && (
+                  <div className="text-xs text-slate-500 pt-1">
+                    Betway listed {games.length} game{games.length > 1 ? "s" : ""} on that page.
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <DialogFooter>
+            <Button
+              variant="outline"
+              className="bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
+              onClick={() => setNameReviewBet(null)}
+              disabled={nameReviewSubmitting}
+              data-testid="name-review-cancel-btn"
+            >
+              Cancel
+            </Button>
+            <Button
+              className="bg-sky-600 hover:bg-sky-700 text-white"
+              onClick={confirmNameReview}
+              disabled={nameReviewSubmitting}
+              data-testid="name-review-confirm-btn"
+            >
+              {nameReviewSubmitting ? "Saving…" : "Save & retry"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

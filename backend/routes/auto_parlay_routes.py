@@ -51,6 +51,48 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Ticket 288530-NR — mirrors _is_name_review_candidate from the single
+# worker.  Fire when at least one leg's `reason` is match_not_found /
+# "couldn't locate …", carries candidate_games, and the earliest leg's
+# kickoff is still in the future (2-min cushion).
+def _is_parlay_name_review_candidate(result: Dict[str, Any], doc: Dict[str, Any]) -> bool:
+    skipped = result.get("skipped_selections") or []
+    hits = []
+    for s in skipped:
+        r = (s.get("reason") or "").lower()
+        if (r == "match_not_found" or "couldn't locate" in r) and (
+            s.get("candidate_games") or s.get("candidate_url")
+        ):
+            hits.append(s)
+    if not hits:
+        return False
+
+    now = datetime.now(timezone.utc)
+    cushion = now + timedelta(minutes=2)
+    legs = doc.get("legs") or []
+    kos: List[datetime] = []
+    for leg in legs:
+        ko_iso = (leg.get("kickoff_utc") or leg.get("kickoff_iso") or "")
+        if not ko_iso:
+            continue
+        try:
+            if ko_iso.endswith("Z"):
+                ko_iso = ko_iso.replace("Z", "+00:00")
+            ko = datetime.fromisoformat(ko_iso)
+            if ko.tzinfo is None:
+                ko = ko.replace(tzinfo=timezone.utc)
+            kos.append(ko)
+        except Exception:
+            continue
+    if not kos:
+        # No kickoff times at all — be conservative and don't park.
+        return False
+    earliest = min(kos)
+    return earliest > cushion
+
+
+
+
 # ─────────────────────────────────────────────────────────────
 # Pydantic payloads
 # ─────────────────────────────────────────────────────────────
@@ -254,6 +296,37 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
             doc["placed_at"] = _iso_now()
             doc["state"] = AutoBetState.PLACED.value
             doc["timeline"].append({"state": AutoBetState.PLACED.value, "note": f"betway stage={result.get('stage')}", "at": _iso_now()})
+        elif _is_parlay_name_review_candidate(result, doc):
+            # Ticket 288530-NR — at least one leg couldn't be located on
+            # Betway AND the earliest kickoff is still in the future.
+            # Park the slip in NAME_REVIEW instead of FAILED so the user
+            # can confirm the Betway-side names and retry the whole slip
+            # once.
+            cg_entries = [
+                s for s in (result.get("skipped_selections") or [])
+                if (s.get("candidate_games") or s.get("candidate_url"))
+            ]
+            doc["name_review_legs"] = [
+                {
+                    "home_team": s.get("home_team"),
+                    "away_team": s.get("away_team"),
+                    "market_label": s.get("market_label"),
+                    "pick": s.get("pick"),
+                    "candidate_games": s.get("candidate_games") or [],
+                    "candidate_url": s.get("candidate_url"),
+                }
+                for s in cg_entries
+            ]
+            doc["state"] = AutoBetState.NAME_REVIEW.value
+            doc["timeline"].append({
+                "state": AutoBetState.NAME_REVIEW.value,
+                "note": f"betway stage={result.get('stage')} — {len(cg_entries)} leg(s) need name review",
+                "at": _iso_now(),
+            })
+            doc["message"] = (
+                f"Betway couldn't find {len(cg_entries)} leg(s) — confirm the "
+                f"Betway-side team names to retry the slip."
+            )
         else:
             doc["state"] = AutoBetState.FAILED.value
             doc["timeline"].append({"state": AutoBetState.FAILED.value, "note": f"betway stage={result.get('stage')}", "at": _iso_now()})

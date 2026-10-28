@@ -21,7 +21,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import build_auth_deps
@@ -77,6 +77,57 @@ async def _save_config(db, user_id: str, cfg: AutopilotConfig) -> None:
 async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
     doc = await db.auto_bet_config.find_one({"user_id": user_id}, {"_id": 0})
     return AutoBetConfig.from_dict(doc)
+
+
+# Ticket 288530-NR — kickoff lead resolver for Name-review retries.
+# We re-use the X5 Rollover user config value (0-240 min) because
+# that's the "kickoff lead" the user already configures elsewhere.
+# Falls back to the X5 engine's MIN_KICKOFF_LEAD_MIN (30) when the
+# user hasn't set X5 config yet.
+async def _kickoff_lead_min_for_user(db, user_id: str) -> int:
+    try:
+        from x5_rollover_engine import MIN_KICKOFF_LEAD_MIN
+        default_lead = int(MIN_KICKOFF_LEAD_MIN)
+    except Exception:
+        default_lead = 30
+    cfg = await db["x5_rollover_config"].find_one(
+        {"user_id": user_id}, {"_id": 0, "kickoff_lead_min": 1},
+    )
+    try:
+        v = int((cfg or {}).get("kickoff_lead_min") or default_lead)
+        return max(0, min(240, v))
+    except Exception:
+        return default_lead
+
+
+def _parse_ko(ko_iso: Optional[str]) -> Optional[datetime]:
+    if not ko_iso:
+        return None
+    try:
+        if ko_iso.endswith("Z"):
+            ko_iso = ko_iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ko_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _earliest_kickoff_dt(doc: Dict[str, Any], collection_name: str) -> Optional[datetime]:
+    """Return the earliest kickoff on a ticket / slip, or None."""
+    if collection_name == "auto_bet_tickets":
+        req = doc.get("request") or {}
+        return _parse_ko(req.get("kickoff_utc"))
+    # parlay slip
+    kos: List[datetime] = []
+    for leg in (doc.get("legs") or doc.get("selections") or []):
+        ko = _parse_ko(leg.get("kickoff_utc") or leg.get("kickoff_iso"))
+        if ko:
+            kos.append(ko)
+    return min(kos) if kos else None
+
+
 
 
 async def _bets_today(db, user_id: str, date_str: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -788,6 +839,134 @@ def build_autopilot_router(db) -> APIRouter:
                 "source": coll_name,
             }
         raise HTTPException(404, "Needs-review bet not found")
+
+    @router.post("/bets/{bet_id}/resolve-name-review")
+    async def resolve_name_review(bet_id: str,
+                                   bg: BackgroundTasks,
+                                   payload: Dict[str, Any] = Body(default={}),
+                                   user=Depends(get_current_user)):
+        """Resolve a NAME_REVIEW ticket.
+
+        Body: {"aliases": [{"our_name": "...", "betway_name": "..."}, ...]}
+
+        Saves each (our_name, betway_name) pair in the shared
+        ``team_name_aliases`` collection, then retries the bet exactly
+        once — but only if kickoff is still further out than the
+        kickoff lead (see ``_kickoff_lead_min_for_user``).  Otherwise
+        the ticket is marked FAILED with "kicked off before review".
+        """
+        aliases_in = (payload or {}).get("aliases") or []
+        if not isinstance(aliases_in, list) or not aliases_in:
+            raise HTTPException(400, "aliases list required")
+        user_id = user["id"]
+        now = _iso_now()
+
+        # 1) Find the ticket / slip in whichever collection owns it.
+        collection_name = None
+        existing = None
+        for cn in ("auto_bet_tickets", "auto_parlay_slips"):
+            e = await db[cn].find_one({
+                "user_id": user_id, "id": bet_id,
+                "state": AutoBetState.NAME_REVIEW.value,
+            })
+            if e:
+                collection_name = cn
+                existing = e
+                break
+        if not existing:
+            raise HTTPException(404, "Name-review bet not found")
+
+        # 2) Persist the alias pairs (shared across all users).
+        from team_name_aliases import upsert_alias
+        saved: List[Dict[str, Any]] = []
+        for a in aliases_in:
+            on = (a or {}).get("our_name") or ""
+            bn = (a or {}).get("betway_name") or ""
+            if not on.strip() or not bn.strip():
+                continue
+            if on.strip().lower() == bn.strip().lower():
+                # "They match already" → nothing to save, but still
+                # retry (user confirmed the names are the same).
+                continue
+            try:
+                d = await upsert_alias(
+                    db, our_name=on, betway_name=bn,
+                    created_by=user_id, source="name_review",
+                )
+                saved.append(d)
+            except Exception as e:
+                logger.warning(f"resolve_name_review alias upsert failed ({on!r}/{bn!r}): {e}")
+
+        # 3) Check kickoff lead and decide: retry or FAILED.
+        lead_min = await _kickoff_lead_min_for_user(db, user_id)
+        earliest_ko = _earliest_kickoff_dt(existing, collection_name)
+        cushion = datetime.now(timezone.utc) + timedelta(minutes=lead_min)
+        tl = list(existing.get("timeline") or [])
+
+        if earliest_ko is None or earliest_ko <= cushion:
+            # Kicked off before the user got here, OR no kickoff time
+            # could be derived — mark FAILED with the exact reason.
+            new_state = AutoBetState.FAILED.value
+            tl.append({"state": new_state, "note": "kicked off before review", "at": now})
+            await db[collection_name].update_one(
+                {"_id": existing["_id"]},
+                {"$set": {
+                    "state": new_state,
+                    "updated_at": now,
+                    "timeline": tl,
+                    "message": "kicked off before review",
+                    "name_review_outcome": "expired",
+                    "name_review_resolved_at": now,
+                    "name_review_aliases_saved": saved,
+                }},
+            )
+            return {
+                "ok": True,
+                "retried": False,
+                "aliases_saved": saved,
+                "state": new_state,
+                "message": "kicked off before review",
+            }
+
+        # Still enough runway: queue a one-shot retry.  Flip state back
+        # so the worker's PLACING transition is legal (NAME_REVIEW →
+        # PLACING is allowed, but we also want the UI to show the row
+        # as actively queued again).
+        tl.append({
+            "state": AutoBetState.QUEUED.value,
+            "note": f"name review resolved → retry (saved {len(saved)} alias(es))",
+            "at": now,
+        })
+        await db[collection_name].update_one(
+            {"_id": existing["_id"]},
+            {"$set": {
+                "state": AutoBetState.QUEUED.value,
+                "updated_at": now,
+                "timeline": tl,
+                "message": "Name review resolved — retrying on Betway.",
+                "name_review_outcome": "retry",
+                "name_review_resolved_at": now,
+                "name_review_aliases_saved": saved,
+                "name_review_retried": True,
+            }},
+        )
+
+        # Dispatch the matching worker.  Imported locally to avoid a
+        # circular import at module load time.
+        if collection_name == "auto_bet_tickets":
+            from routes.auto_bet_routes import _place_worker
+            cfg_doc = await db.auto_bet_config.find_one({"user_id": user_id}) or {}
+            cfg = AutoBetConfig.from_dict(cfg_doc)
+            bg.add_task(_place_worker, db, bet_id, user_id, cfg.dry_run_first_n)
+        else:
+            from routes.auto_parlay_routes import _parlay_worker
+            bg.add_task(_parlay_worker, db, bet_id, user_id)
+        return {
+            "ok": True,
+            "retried": True,
+            "aliases_saved": saved,
+            "state": AutoBetState.QUEUED.value,
+        }
 
     @router.get("/blacklist")
     async def get_blacklist(limit: int = 100, user=Depends(get_current_user)):

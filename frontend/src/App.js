@@ -8,6 +8,7 @@ import { HelmetProvider } from "react-helmet-async";
 import HomePage from "./pages/HomePage";
 import StyleguidePage from "./pages/StyleguidePage";
 import BetwayLeaguesPage from "./pages/BetwayLeaguesPage";
+import TeamAliasesPage from "./pages/TeamAliasesPage";
 import LandingPage from "./pages/LandingPage";
 import { useAuth } from "./context/AuthContext";
 import MatchDetailsPage from "./pages/MatchDetailsPage";
@@ -122,6 +123,7 @@ function App() {
                   <Route path="/goal-preview" element={<GoalPreviewPage />} />
                   <Route path="/styleguide" element={<StyleguidePage />} />
                   <Route path="/betway-leagues" element={<RequireAuth><BetwayLeaguesPage /></RequireAuth>} />
+                  <Route path="/team-aliases" element={<RequireAuth><TeamAliasesPage /></RequireAuth>} />
                   <Route path="/gold" element={<RequireAuth><GoldOverviewPage /></RequireAuth>} />
                   <Route path="/gold/daily-picks" element={<RequireAuth><GoldDailyPicksPage /></RequireAuth>} />
                   <Route path="/gold/schedule" element={<RequireAuth><GoldSchedulePage /></RequireAuth>} />

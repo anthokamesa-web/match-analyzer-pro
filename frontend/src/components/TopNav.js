@@ -223,6 +223,13 @@ const AccountMenu = ({ user, navigate, logout, t }) => {
         >
           <ShieldCheck className="w-4 h-4 text-emerald-400" /> Betway Leagues
         </DropdownMenuItem>
+        <DropdownMenuItem
+          onSelect={() => navigate("/team-aliases")}
+          data-testid="account-menu-team-aliases"
+          className="cursor-pointer flex items-center gap-2 py-2"
+        >
+          <ShieldCheck className="w-4 h-4 text-sky-400" /> Team Aliases
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={handleLogout}
