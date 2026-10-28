@@ -278,6 +278,21 @@ async def seed_if_empty(db) -> Dict[str, int]:
     return {"inserted": inserted, "total_in_seed": len(all_seed_rows())}
 
 
+async def seed_on_startup(db) -> Dict[str, Any]:
+    """Seed the whitelist on boot, but ONLY into an empty collection.
+
+    A fresh production database has no rows (the `/seed` admin route was
+    only ever called in preview), and an empty whitelist removes every
+    game.  A non-empty collection is left alone so leagues the user
+    deleted from the admin page don't come back on every restart.
+    """
+    if await db[COLLECTION].count_documents({}, limit=1):
+        return {"inserted": 0, "skipped": "not_empty"}
+    res = await seed_if_empty(db)
+    logger.info(f"[betway-supported] seeded empty whitelist on startup: {res}")
+    return res
+
+
 async def list_whitelist(db) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     async for doc in db[COLLECTION].find({}, {"_id": 0}).sort([

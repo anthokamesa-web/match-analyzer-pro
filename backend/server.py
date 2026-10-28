@@ -6846,6 +6846,15 @@ async def startup_schedule_indexes():
 
 
 @app.on_event("startup")
+async def startup_seed_betway_leagues():
+    """Ticket 288530 â€” seed the Betway supported-leagues whitelist when the
+    collection is empty (fresh production DB), so Single / X5 / Top-20
+    don't filter out every game."""
+    from betway_supported_leagues import seed_on_startup
+    _bg(lambda: seed_on_startup(db), "seed_betway_leagues")
+
+
+@app.on_event("startup")
 async def startup_repair_matches_int_id():
     """Iter 145az — One-time data repair: stringify any `db.matches.id`
     rows that are stored as int (legacy from the HT-betslip / Daily-
