@@ -63,6 +63,11 @@ _BR_STATE_SUFFIX = re.compile(
 )
 
 
+# Ticket 288530 — age / gender markers that end youth and women's team
+# names ("MTK U19", "OH Leuven W") and league names.
+_AGE_GENDER_MARKER = re.compile(r"u1[5-9]|u2[0-3]|w|women|youth")
+
+
 def _strip_accents_lc(name: str) -> str:
     """Lowercase + accent-stripped form, WITHOUT dropping any suffix
     words.  Used as the ``raw_text_lc`` fallback in ``_team_in_text``
@@ -191,7 +196,21 @@ def _team_in_text(team: str, text_lc_normalised: str,
                 for w in words
             ]
             pattern = r"\b" + r"[^a-z0-9]+".join(parts) + r"\b"
-            return re.search(pattern, raw_text_lc) is not None
+            if re.search(pattern, raw_text_lc) is not None:
+                return True
+        # Ticket 288530 — youth / women's sides: Betway often adds the city
+        # before the marker ("MTK U19" -> "MTK Budapest U19", "Kairat U19"
+        # -> "Kairat Almaty U19").  Allow up to two extra words on the same
+        # line just before the marker (never "v"/"vs"); the words before
+        # them must still match in full and in order.
+        if _AGE_GENDER_MARKER.fullmatch(words[-1]) and any(len(w) >= 3 for w in words[:-1]):
+            pattern = (
+                r"\b" + r"[ \t]+".join(re.escape(w) for w in words[:-1])
+                + r"(?:[ \t]+(?!vs?\b)[a-z0-9]+){0,2}[^a-z0-9\n]+"
+                + re.escape(words[-1]) + r"\b"
+            )
+            if re.search(pattern, raw_text_lc) is not None:
+                return True
         return False
     # Single-word team: require ≥5 chars distinctive length so "Club"
     # or "Fc" can't match.  Must appear as its own word in the body.
@@ -325,6 +344,8 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "uefa conference league":        "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     "conference league":             "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     "europa conference league":      "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
+    "uefa champions league women":   "/sports/grp/soccer/uefa-club-competitions/uefa-champions-league-women",
+    "uefa europa cup women":         "/sports/grp/soccer/uefa-club-competitions/uefa-europa-cup-women",
     "uefa youth league":             "/sports/grp/soccer/uefa-club-competitions/uefa-youth-league",
     # Americas
     "mls":                 "/sports/grp/soccer/usa/mls",
@@ -608,7 +629,13 @@ def _league_url_path(
         brasil u20' from accidentally matching 'copa do brasil'."""
         best_key = None
         best_len = 0
+        q_markers = {w for w in query.split() if _AGE_GENDER_MARKER.fullmatch(w)}
         for key, _ in mp.items():
+            # Ticket 288530 — "uefa champions league women" contains
+            # "champions league"; never send a women's / youth league to
+            # the senior league's page (or the reverse).
+            if {w for w in key.split() if _AGE_GENDER_MARKER.fullmatch(w)} != q_markers:
+                continue
             if key in query or query in key:
                 if len(key) > best_len:
                     best_key = key
@@ -3341,6 +3368,33 @@ async def _dismiss_promo_dialogs(page) -> None:
         pass
 
 
+async def _dismiss_session_expired(page) -> bool:
+    """Ticket 288530 — when a saved session goes stale Betway shows a
+    "Session Expired / please log in again" modal over the page.  The
+    login button and form sit under it, so the credential fill failed
+    with "Could not find username/password inputs".  Clicks its
+    Continue button; returns True if the modal was there."""
+    try:
+        clicked = await page.evaluate(r"""() => {
+            const re = /session (has )?expired/i;
+            const hit = Array.from(document.querySelectorAll('body *')).find(
+                e => e.childElementCount === 0 && re.test(e.textContent || ''));
+            if (!hit) return false;
+            for (let box = hit.parentElement, i = 0; box && i < 6; box = box.parentElement, i++) {
+                const btn = Array.from(box.querySelectorAll('button')).find(
+                    b => /^\s*continue\s*$/i.test(b.textContent || ''));
+                if (btn) { btn.click(); return true; }
+            }
+            return false;
+        }""")
+    except Exception:
+        return False
+    if clicked:
+        logger.info("Betway: dismissed 'Session Expired' modal")
+        await asyncio.sleep(0.8)
+    return bool(clicked)
+
+
 async def _click_place_bet(page) -> bool:
     """Robust Place Bet click — Betway Canada's button is sometimes
     occluded by phantom layers, has hidden ancestors with pointer-events,
@@ -3697,6 +3751,7 @@ async def _run(
             # Skip the entire login flow and head straight to selections.
             logger.info("Betway: login flow skipped (session_reused=true)")
         else:
+            await _dismiss_session_expired(page)
             result["stage"] = "open_login"
             needs_open = not await _find_first(
                 page, SELECTORS["username_input"], timeout=1500
@@ -3747,6 +3802,12 @@ async def _run(
             result["stage"] = "login"
             ok_user = await _safe_fill(page, SELECTORS["username_input"], username, timeout=8000)
             ok_pass = await _safe_fill(page, SELECTORS["password_input"], password, timeout=8000)
+            if not (ok_user and ok_pass) and await _dismiss_session_expired(page):
+                if not await _find_first(page, SELECTORS["username_input"], timeout=1500):
+                    await _safe_click(page, SELECTORS["login_btn"], timeout=8000)
+                    await asyncio.sleep(0.7)
+                ok_user = await _safe_fill(page, SELECTORS["username_input"], username, timeout=8000)
+                ok_pass = await _safe_fill(page, SELECTORS["password_input"], password, timeout=8000)
             if not (ok_user and ok_pass):
                 result["message"] = "Could not find username/password inputs on Betway login form."
                 result["screenshot_b64"] = await _screenshot_b64(page)
@@ -4270,6 +4331,14 @@ async def _run(
                         # team names like "Remo" (4 chars) still produce
                         # at least one usable token for fuzzy fallback.
                         tokens = [tok for tok in nt.split() if len(tok) >= 4]
+                        # Ticket 288530 — "MTK U19" has no 4+ letter word, so
+                        # only the exact string could match and Betway's
+                        # "MTK Budapest U19" never did.  Use its 3-letter
+                        # words as whole-word tokens (card text is padded
+                        # with spaces in the finder below).
+                        if not tokens:
+                            tokens = [f" {tok} " for tok in nt.split()
+                                      if len(tok) == 3 and not _AGE_GENDER_MARKER.fullmatch(tok)]
                         alts: List[str] = [nt]
                         try:
                             from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
@@ -4332,7 +4401,7 @@ async def _run(
                                             if (!p) break;
                                             const raw = (p.innerText || '').slice(0, 400);
                                             if (raw.length < 10) continue;
-                                            const txt = norm(raw);
+                                            const txt = ' ' + norm(raw) + ' ';
                                             const scores = sides.map(s => sideScore(s, txt));
                                             // Every side must score > 0 —
                                             // we reject cards where only
@@ -4385,7 +4454,7 @@ async def _run(
                                     for (const c of cards) {
                                         const raw = (c.innerText || '').slice(0, 400);
                                         if (raw.length < 10) continue;
-                                        const txt = norm(raw);
+                                        const txt = ' ' + norm(raw) + ' ';
                                         const scores = sides.map(s => sideScore(s, txt));
                                         if (scores.every(s => s > 0)) {
                                             const total = scores.reduce((a,b) => a+b, 0);

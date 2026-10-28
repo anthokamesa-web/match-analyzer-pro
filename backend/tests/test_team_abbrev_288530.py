@@ -84,6 +84,34 @@ def test_prefix_and_transliteration(team, page, expected):
     assert _on_page(team, page) is expected
 
 
+# Oct 28 afternoon: youth / women's sides where Betway adds the city before
+# the marker, and women's leagues that fell back to the senior league page.
+@pytest.mark.parametrize("team,page,expected", [
+    ("MTK U19", "MTK Budapest U19\nKairat Almaty U19", True),
+    ("Kairat U19", "MTK Budapest U19\nKairat Almaty U19", True),
+    ("OH Leuven W", "Servette Chenois (W)\nOH Leuven (W)", True),
+    ("MTK U19", "Ferencvaros U19\nKairat Almaty U19", False),
+    ("Kairat U19", "Kairat Almaty vs MTK Budapest U19", False),
+    ("Bayern Munich W", "Bayern Munich vs Dortmund W", False),
+    ("Real Madrid W", "Real Sociedad W\nBarcelona W", False),
+    # Senior names are not loosened; dropped words still need an alias.
+    ("Union Brescia", "Brescia\nCittadella", False),
+])
+def test_youth_and_women_city_inserted(team, page, expected):
+    body = page.lower()
+    assert ba._team_in_text(team, ba._normalize_team(body), ba._strip_accents_lc(body)) is expected
+
+
+def test_women_and_youth_leagues_never_use_senior_page():
+    ba.DYNAMIC_LEAGUE_URL_MAP.clear()
+    assert ba._league_url_path("UEFA Champions League Women", "World") == \
+        "/sports/grp/soccer/uefa-club-competitions/uefa-champions-league-women"
+    assert ba._league_url_path("UEFA Champions League", "World") == \
+        "/sports/grp/soccer/uefa-club-competitions/champions-league"
+    assert ba._league_url_path("Premier League U21", "England") != \
+        ba._league_url_path("Premier League", "England")
+
+
 def test_unplaceable_legs_are_replaced_not_kept():
     from x5_rollover_engine import build_search_subsets, drop_unplaceable_legs
     picks = [{"home": f"H{i}", "away": f"A{i}"} for i in range(8)]
