@@ -141,6 +141,25 @@ def picks_to_parlay_selections(picks: List[Dict[str, Any]]) -> List[Dict[str, An
     return out
 
 
+def drop_unplaceable_legs(
+    sorted_picks: List[Dict[str, Any]],
+    skipped: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Ticket 288530 — remove the picks Betway couldn't add to the slip
+    (``skipped_selections`` from ``run_betway_parlay``) from the candidate
+    pool, so the next attempt replaces them with the next-best picks
+    instead of shrinking the slip around legs that will fail again."""
+    failed = {
+        (str(s.get("home_team") or ""), str(s.get("away_team") or ""))
+        for s in (skipped or [])
+    }
+    return [
+        p for p in sorted_picks
+        if (str(p.get("home") or p.get("home_team") or ""),
+            str(p.get("away") or p.get("away_team") or "")) not in failed
+    ]
+
+
 def build_search_subsets(sorted_picks: List[Dict[str, Any]], *, max_size: int = 5,
                          min_size: int = 2) -> List[List[Dict[str, Any]]]:
     """Produce the ordered list of candidate subsets to try, STARTING

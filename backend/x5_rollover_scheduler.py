@@ -47,6 +47,7 @@ from x5_rollover_engine import (
     MIN_KICKOFF_LEAD_MIN,
     _parse_kickoff,
     build_search_subsets,
+    drop_unplaceable_legs,
     filter_kickoff_window,
     load_x5_snapshot_picks,
     picks_to_parlay_selections,
@@ -420,6 +421,11 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
                 "message": result.get("message"),
                 "bet_id": result.get("bet_id"),
                 "slip_odds": result.get("slip_odds"),
+                "skipped": [
+                    {"home": s.get("home_team"), "away": s.get("away_team"),
+                     "reason": s.get("reason")}
+                    for s in (result.get("skipped_selections") or [])
+                ],
             })
             # Persist attempts progressively so the UI sees progress
             await db[DAYS_COL].update_one(
@@ -446,6 +452,21 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
 
             stage = result.get("stage") or ""
             msg = (result.get("message") or "").lower()
+            # Ticket 288530 — legs Betway couldn't add will fail again; drop
+            # them and rebuild from the next-best picks (capped at 8 attempts).
+            if stage == "incomplete_slip" and len(attempts) < 8:
+                remaining = drop_unplaceable_legs(
+                    sorted_picks, result.get("skipped_selections"))
+                if len(remaining) < len(sorted_picks):
+                    logger.info(
+                        f"[x5-rollover] user={user_id[:8]} dropping "
+                        f"{len(sorted_picks) - len(remaining)} unplaceable leg(s); "
+                        f"{len(remaining)} candidate(s) left"
+                    )
+                    sorted_picks = remaining
+                    subsets[idx + 1:] = build_search_subsets(
+                        sorted_picks, max_size=max_legs, min_size=min_legs)
+                    continue
             # odds > max → drop lowest conf (next subset is already smaller)
             if stage == "odds_rejected" and ("> max_odds" in msg or "above" in msg):
                 continue

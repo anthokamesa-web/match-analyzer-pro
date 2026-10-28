@@ -70,3 +70,26 @@ def test_discovered_paths_do_not_cross_countries():
         "/sports/grp/soccer/canada/premier-league"
     assert ba._league_url_path("Premier League", "England") == \
         "/sports/grp/soccer/england/premier-league"
+
+
+# Top-20 Rollover 2026-10-28: two legs never got onto the slip because of the
+# "NK" club prefix and an i/y transliteration.
+@pytest.mark.parametrize("team,page,expected", [
+    ("NK Lokomotiva Zagreb", "NK Varazdin vs Lokomotiva Zagreb", True),
+    ("Nestos Chrisoupolis", "Nestos Chrysoupolis vs Kalamata", True),
+    ("NK Lokomotiva Zagreb", "Dinamo Zagreb vs NK Varazdin", False),
+    ("Nestos Chrisoupolis", "Panachaiki vs Kalamata", False),
+])
+def test_prefix_and_transliteration(team, page, expected):
+    assert _on_page(team, page) is expected
+
+
+def test_unplaceable_legs_are_replaced_not_kept():
+    from x5_rollover_engine import build_search_subsets, drop_unplaceable_legs
+    picks = [{"home": f"H{i}", "away": f"A{i}"} for i in range(8)]
+    skipped = [{"home_team": "H2", "away_team": "A2"}, {"home_team": "H3", "away_team": "A3"}]
+    left = drop_unplaceable_legs(picks, skipped)
+    assert [p["home"] for p in left] == ["H0", "H1", "H4", "H5", "H6", "H7"]
+    assert [p["home"] for p in build_search_subsets(left, max_size=5, min_size=2)[0]] == \
+        ["H0", "H1", "H4", "H5", "H6"]
+    assert drop_unplaceable_legs(picks, None) == picks

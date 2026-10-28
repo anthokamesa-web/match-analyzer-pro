@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 # matches Betway's "Besiktas".
 _TEAM_SUFFIXES = re.compile(
     r"\b("
-    r"FC|F\.C\.|CF|C\.F\.|FK|F\.K\.|SC|S\.C\.|AC|A\.C\.|"
+    r"FC|F\.C\.|CF|C\.F\.|FK|F\.K\.|SC|S\.C\.|AC|A\.C\.|NK|HNK|GNK|"
     r"AS|A\.S\.|BC|BB|BK|"
     r"United|Utd|City|Town|Club|Sport(s|ing)?|Athletic|"
     r"Calcio|Society|Borough|Reserves?|II|III"
@@ -128,6 +128,11 @@ def _team_in_text(team: str, text_lc_normalised: str,
     if norm:
         if norm in text_lc_normalised:
             return True
+        # Ticket 288530 — Greek / Slavic names are transliterated with i or
+        # y interchangeably ("Chrisoupolis" vs Betway's "Chrysoupolis").
+        if "y" in norm or "y" in text_lc_normalised:
+            if norm.replace("y", "i") in text_lc_normalised.replace("y", "i"):
+                return True
         # Alias-aware fallback: the source data might say "PSG" while
         # the event page reads "Paris Saint Germain" (or vice-versa).
         try:
