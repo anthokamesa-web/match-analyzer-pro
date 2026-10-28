@@ -188,6 +188,34 @@ def _leg_to_snapshot_pick(leg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+async def top_up_supported(
+    db, date_iso: str, kept: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Top up a filtered x5 list from the day's *supported* games until it
+    reaches ``TARGET_PARLAY_ODDS``.  Used before a new snapshot is stored,
+    so a list the filter thinned out is not locked in thin (ticket 288530:
+    2 legs stored for 2026-10-28).  Any failure returns ``kept``.
+    """
+    if _picks_product(kept) >= TARGET_PARLAY_ODDS:
+        return kept
+    try:
+        from schedule_routes import get_day_schedule  # type: ignore
+        from betway_supported_leagues import filter_supported
+        payload = await get_day_schedule(db, date_iso, engine="standard")
+        pool, _ = await filter_supported(db, _flatten_markets(payload))
+        grown = extend_to_target(kept, pool)
+    except Exception as e:
+        logger.warning(f"[x5-list] {date_iso}: top-up before store failed: {e}")
+        return kept
+    if grown["added"]:
+        logger.info(
+            f"[x5-list] {date_iso}: filter left {len(kept)} leg(s); added "
+            f"{len(grown['added'])} supported leg(s) before store, "
+            f"product now {grown['product']:.2f}"
+        )
+    return grown["picks"]
+
+
 async def _rebuild_after_filter(
     db, date_iso: str, list_key: str, existing: Dict[str, Any],
     kept: List[Dict[str, Any]],

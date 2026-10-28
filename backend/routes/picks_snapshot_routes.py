@@ -128,7 +128,13 @@ def build_picks_router(db) -> APIRouter:
             # The Schedule page builds its own x5 list when none is
             # stored; keep Betway-unsupported leagues out of that write.
             from betway_supported_leagues import filter_supported
-            picks_to_store, _ = await filter_supported(db, picks_to_store)
+            picks_to_store, removed = await filter_supported(db, picks_to_store)
+            if removed:
+                # The page picked its legs before the filter ran, so what
+                # is left can be far below the target odds; top it up from
+                # supported games before the list is locked for the day.
+                from x5_list_builder import top_up_supported
+                picks_to_store = await top_up_supported(db, body.date, picks_to_store)
         doc = {
             "date": body.date,
             "type": body.type,
