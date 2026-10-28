@@ -454,7 +454,7 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             msg = (result.get("message") or "").lower()
             # Ticket 288530 — legs Betway couldn't add will fail again; drop
             # them and rebuild from the next-best picks (capped at 8 attempts).
-            if stage == "incomplete_slip" and len(attempts) < 8:
+            if stage in ("incomplete_slip", "slip_leg_missing") and len(attempts) < 8:
                 remaining = drop_unplaceable_legs(
                     sorted_picks, result.get("skipped_selections"))
                 if len(remaining) < len(sorted_picks):

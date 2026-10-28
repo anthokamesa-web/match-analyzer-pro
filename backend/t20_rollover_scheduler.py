@@ -364,7 +364,7 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
             msg = (result.get("message") or "").lower()
             # Ticket 288530 — legs Betway couldn't add will fail again; drop
             # them and rebuild from the next-best picks (capped at 8 attempts).
-            if stage == "incomplete_slip" and len(attempts) < 8:
+            if stage in ("incomplete_slip", "slip_leg_missing") and len(attempts) < 8:
                 remaining = drop_unplaceable_legs(
                     sorted_picks, result.get("skipped_selections"))
                 if len(remaining) < len(sorted_picks):
@@ -545,8 +545,8 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logger.exception(f"[t20-rollover] run_t20_day crashed user={user_id[:8]}: {e}")
         return {"skip": "crash", "err": str(e)}
-    if env.get("stage") == "placed":
-        _DAY_DONE[user_id] = (local_date, "placed")
+    if env.get("stage") in ("placed", "needs_review"):
+        _DAY_DONE[user_id] = (local_date, env.get("stage"))
     return env
 
 
