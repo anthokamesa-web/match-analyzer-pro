@@ -17,7 +17,7 @@ import { Card, CardContent } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import {
-  ChevronDown, ChevronUp, CalendarDays, TrendingUp, Loader2, Tv,
+  ChevronDown, ChevronUp, ChevronRight, CalendarDays, TrendingUp, Loader2, Tv,
 } from "lucide-react";
 import {
   Popover, PopoverContent, PopoverTrigger,
@@ -247,49 +247,105 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
     <div className={embedded ? "text-foreground" : "min-h-screen bg-background text-foreground"}>
       {!embedded && <TopNav />}
 
-      <div className={embedded ? "" : "max-w-6xl mx-auto px-4 py-6"}>
-        <header className="mb-6">
-          <h1 className="text-3xl font-black tracking-tight" data-testid="schedule-page-title">
-            {embedded ? "GOLD Schedule" : "Schedule"}
+      <div className={embedded ? "" : "max-w-5xl mx-auto px-5 md:px-8 py-10 md:py-14 pb-24"}>
+        <header className="mb-10" data-testid="schedule-header">
+          <div
+            className="text-[11px] uppercase inline-flex items-center gap-2 mb-3"
+            style={{ color: "var(--v3-text-3)", letterSpacing: "0.14em", fontFamily: "var(--v3-font-mono)" }}
+          >
+            <span
+              className="h-1 w-1 rounded-full"
+              style={{ background: "var(--v3-indigo)" }}
+            />
+            Schedule · {date}
+          </div>
+          <h1
+            className="text-4xl md:text-5xl"
+            data-testid="schedule-page-title"
+            style={{ fontWeight: 500, letterSpacing: "-0.045em", lineHeight: 1.05 }}
+          >
+            {embedded ? "GOLD Schedule" : "Every match-day"}<br />
+            <span style={{ color: "var(--v3-text-3)" }}>
+              {embedded ? "" : "prediction we have."}
+            </span>
           </h1>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p
+            className="mt-5 max-w-xl text-[15px] leading-relaxed"
+            style={{ color: "var(--v3-text-2)", letterSpacing: "-0.005em" }}
+          >
             {embedded
               ? "Every fixture across the next 8 days, grouped by league. Click any match to open the 20-layer GOLD Dossier."
-              : "Every match-day prediction we have, grouped by league. Pick any day or jump to a date."}
+              : "Grouped by league. Pick any day in the strip below or jump to a date."}
           </p>
         </header>
 
-        {/* Day strip + calendar */}
-        <div className="flex items-stretch gap-2 mb-6 overflow-x-auto pb-1 -mx-4 px-4">
-          {strip.map((d) => (
-            <button
-              key={d.iso}
-              type="button"
-              data-testid={`day-strip-${d.iso}`}
-              onClick={() => setDate(d.iso)}
-              className={[
-                "flex flex-col items-center justify-center px-3 py-2 rounded-xl border min-w-[68px] transition shrink-0",
-                date === d.iso
-                  ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
-                  : "bg-white/[0.03] border-white/10 hover:bg-white/[0.06] text-foreground/80",
-              ].join(" ")}
-            >
-              <span className="text-[10px] uppercase tracking-[0.14em] font-bold">{d.label}</span>
-              <span className="text-xs mt-0.5">{d.sub}</span>
-            </button>
-          ))}
+        {/* Day strip — v3 flat mono pills, hairline divider underneath */}
+        <div
+          className="flex items-stretch gap-1 mb-6 overflow-x-auto pb-3 -mx-4 px-4"
+          style={{ borderBottom: "1px solid var(--v3-line)" }}
+          data-testid="schedule-daystrip"
+        >
+          {strip.map((d) => {
+            const active = date === d.iso;
+            return (
+              <button
+                key={d.iso}
+                type="button"
+                data-testid={`day-strip-${d.iso}`}
+                onClick={() => setDate(d.iso)}
+                className="relative flex flex-col items-center justify-center px-4 py-2.5 min-w-[72px] shrink-0 transition"
+                style={{
+                  background: "transparent",
+                  color: active ? "var(--v3-text)" : "var(--v3-text-3)",
+                }}
+              >
+                <span
+                  className="text-[10px] uppercase"
+                  style={{
+                    letterSpacing: "0.12em",
+                    fontFamily: "var(--v3-font-mono)",
+                    fontWeight: 500,
+                  }}
+                >
+                  {d.label}
+                </span>
+                <span
+                  className="text-[13px] mt-1"
+                  style={{
+                    fontFamily: "var(--v3-font-mono)",
+                    fontVariantNumeric: "tabular-nums",
+                    letterSpacing: "-0.01em",
+                  }}
+                >
+                  {d.sub}
+                </span>
+                {active && (
+                  <span
+                    className="absolute -bottom-[13px] left-3 right-3 h-px"
+                    style={{ background: "var(--v3-text)" }}
+                  />
+                )}
+              </button>
+            );
+          })}
           <Popover open={calOpen} onOpenChange={setCalOpen}>
             <PopoverTrigger asChild>
               <button
                 type="button"
                 data-testid="schedule-goto-date-btn"
-                className="flex flex-col items-center justify-center px-3 py-2 rounded-xl border bg-white/[0.03] border-white/10 hover:bg-white/[0.06] min-w-[68px] shrink-0"
+                className="flex flex-col items-center justify-center px-4 py-2.5 min-w-[72px] shrink-0 transition"
+                style={{ color: "var(--v3-text-3)" }}
               >
-                <CalendarDays className="w-4 h-4" />
-                <span className="text-[10px] uppercase tracking-[0.14em] font-bold mt-1">Go to</span>
+                <CalendarDays className="w-4 h-4" strokeWidth={1.75} />
+                <span
+                  className="text-[10px] uppercase mt-1"
+                  style={{ letterSpacing: "0.12em", fontFamily: "var(--v3-font-mono)" }}
+                >
+                  Go to
+                </span>
               </button>
             </PopoverTrigger>
-            <PopoverContent className="p-0 bg-[#0c1117] border-white/10 w-auto" align="end">
+            <PopoverContent className="p-0 w-auto" style={{ background: "var(--v3-surface)", border: "1px solid var(--v3-line)" }} align="end">
               <Calendar
                 mode="single"
                 selected={new Date(date + "T00:00:00")}
@@ -303,31 +359,64 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
           </Popover>
         </div>
 
-        {/* Summary */}
+        {/* Summary — v3 subtle, mono numerics */}
         {!loading && data && (
-          <div className="mb-5 flex items-center gap-3 text-sm text-muted-foreground flex-wrap" data-testid="schedule-summary">
-            <span><span className="text-foreground font-bold">{data.total_fixtures}</span> fixtures</span>
-            <span className="opacity-50">·</span>
-            <span><span className="text-foreground font-bold">{data.total_leagues}</span> leagues</span>
-            <span className="opacity-50">·</span>
-            <span><span className="text-emerald-300 font-bold">
-              {data.leagues.reduce((s, lg) => s + lg.fixtures.filter(f => f.has_prediction).length, 0)}
-            </span> with predictions</span>
+          <div
+            className="mb-8 flex items-center gap-x-5 gap-y-1 text-[13px] flex-wrap"
+            data-testid="schedule-summary"
+            style={{ color: "var(--v3-text-3)" }}
+          >
+            <span>
+              <span
+                style={{
+                  color: "var(--v3-text)",
+                  fontFamily: "var(--v3-font-mono)",
+                  fontVariantNumeric: "tabular-nums",
+                  fontWeight: 500,
+                }}
+              >
+                {data.total_fixtures}
+              </span>{" "}
+              fixtures
+            </span>
+            <span>
+              <span
+                style={{
+                  color: "var(--v3-text)",
+                  fontFamily: "var(--v3-font-mono)",
+                  fontVariantNumeric: "tabular-nums",
+                  fontWeight: 500,
+                }}
+              >
+                {data.total_leagues}
+              </span>{" "}
+              leagues
+            </span>
+            <span>
+              <span
+                style={{
+                  color: "var(--v3-indigo-fg)",
+                  fontFamily: "var(--v3-font-mono)",
+                  fontVariantNumeric: "tabular-nums",
+                  fontWeight: 500,
+                }}
+              >
+                {data.leagues.reduce((s, lg) => s + lg.fixtures.filter(f => f.has_prediction).length, 0)}
+              </span>{" "}
+              with predictions
+            </span>
             {liveFixtureCount > 0 && (
-              <>
-                <span className="opacity-50">·</span>
-                <span
-                  className="inline-flex items-center gap-1 text-rose-300 font-bold"
-                  data-testid="schedule-summary-live"
-                  title="Auto-refreshes every 60s"
-                >
-                  <span className="w-1.5 h-1.5 bg-rose-400 rounded-full animate-pulse" />
-                  {liveFixtureCount} LIVE
-                </span>
-              </>
+              <span
+                className="inline-flex items-center gap-1.5"
+                data-testid="schedule-summary-live"
+                title="Auto-refreshes every 60s"
+                style={{ color: "#f43f5e" }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: "#f43f5e" }} />
+                <span style={{ fontFamily: "var(--v3-font-mono)", fontWeight: 500 }}>{liveFixtureCount} live</span>
+              </span>
             )}
             {(() => {
-              // Iter 145g — aggregate day-wide hit count.
               let settled = 0, won = 0;
               for (const lg of data.leagues || []) {
                 for (const f of lg.fixtures || []) {
@@ -336,15 +425,21 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
               }
               if (settled === 0) return null;
               const hr = Math.round(won * 1000 / settled) / 10;
-              const tone = hr >= 65 ? "text-emerald-300" : hr >= 50 ? "text-amber-300" : "text-rose-300";
+              const tone = hr >= 65 ? "#22c55e" : hr >= 50 ? "#eab308" : "#f43f5e";
               return (
-                <>
-                  <span className="opacity-50">·</span>
-                  <span data-testid="schedule-summary-hit">
-                    <span className={`font-bold font-tabular ${tone}`}>{won}/{settled}</span>{" "}
-                    <span className="text-muted-foreground">picks · {hr}%</span>
-                  </span>
-                </>
+                <span data-testid="schedule-summary-hit">
+                  <span
+                    style={{
+                      color: tone,
+                      fontFamily: "var(--v3-font-mono)",
+                      fontVariantNumeric: "tabular-nums",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {won}/{settled}
+                  </span>{" "}
+                  picks · {hr}%
+                </span>
               );
             })()}
           </div>
@@ -389,58 +484,94 @@ const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "stand
           </Card>
         )}
 
-        {/* Iter 231 — Sub-views: All Leagues / Top 20 Picks / x5 Odds */}
+        {/* Iter 231 — Sub-views: All Leagues / Top 20 Picks / x5 Odds — v3 hairline tab rail */}
         {!loading && data && data.total_fixtures > 0 && (
           <Tabs value={subTab} onValueChange={setSubTab} className="w-full">
             <TabsList
-              className="mb-4 bg-white/[0.04] border border-white/10 h-auto p-1 flex flex-wrap gap-1"
+              className="mb-8 bg-transparent border-0 h-auto p-0 flex flex-wrap gap-x-6 gap-y-2 w-full justify-start rounded-none"
+              style={{ borderBottom: "1px solid var(--v3-line)" }}
               data-testid="schedule-subtabs"
             >
               <TabsTrigger
                 value="leagues"
-                className="data-[state=active]:bg-emerald-500/15 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-leagues"
               >
                 All Leagues
               </TabsTrigger>
               <TabsTrigger
                 value="top20"
-                className="data-[state=active]:bg-emerald-500/15 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-top20"
               >
                 Top 20 Picks
               </TabsTrigger>
               <TabsTrigger
                 value="top20elite"
-                className="data-[state=active]:bg-amber-500/20 data-[state=active]:text-amber-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-top20elite"
               >
-                Top 20 Elite <span className="ml-1 text-[10px] uppercase tracking-wide">(new)</span>
+                Top 20 Elite
+                <span
+                  className="ml-1.5 text-[9px] uppercase px-1 py-px rounded"
+                  style={{
+                    background: "rgba(99,102,241,0.1)",
+                    color: "var(--v3-indigo-fg)",
+                    border: "1px solid rgba(99,102,241,0.3)",
+                    letterSpacing: "0.08em",
+                    fontFamily: "var(--v3-font-mono)",
+                  }}
+                >
+                  new
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="top20master"
-                className="data-[state=active]:bg-emerald-500/20 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-top20master"
               >
-                Top 20 Master <span className="ml-1 text-[10px] uppercase tracking-wide">Week</span>
+                Top 20 Master
+                <span
+                  className="ml-1.5 text-[9px] uppercase px-1 py-px rounded"
+                  style={{
+                    color: "var(--v3-text-3)",
+                    border: "1px solid var(--v3-line-2)",
+                    letterSpacing: "0.08em",
+                    fontFamily: "var(--v3-font-mono)",
+                  }}
+                >
+                  week
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="x5"
-                className="data-[state=active]:bg-emerald-500/15 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-x5"
               >
-                x5 Odds (DC + HT)
+                x5 Odds
               </TabsTrigger>
               <TabsTrigger
                 value="x5elite"
-                className="data-[state=active]:bg-amber-500/20 data-[state=active]:text-amber-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-x5elite"
               >
-                x5 Odds (DC + HT) <span className="ml-1 text-[10px] uppercase tracking-wide">(new)</span>
+                x5 Elite
+                <span
+                  className="ml-1.5 text-[9px] uppercase px-1 py-px rounded"
+                  style={{
+                    background: "rgba(99,102,241,0.1)",
+                    color: "var(--v3-indigo-fg)",
+                    border: "1px solid rgba(99,102,241,0.3)",
+                    letterSpacing: "0.08em",
+                    fontFamily: "var(--v3-font-mono)",
+                  }}
+                >
+                  new
+                </span>
               </TabsTrigger>
               <TabsTrigger
                 value="easywin"
-                className="data-[state=active]:bg-emerald-500/15 data-[state=active]:text-emerald-200 data-[state=active]:shadow-none"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] data-[state=active]:text-[color:var(--v3-text)] text-[color:var(--v3-text-3)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="schedule-subtab-easywin"
               >
                 Easy Wins
@@ -498,46 +629,91 @@ const LeagueSection = ({ league, open, onToggle, accuracy, onPickFixture }) => {
   const flag = countryToFlag(league.league_country) || "🌍";
   const bestMarket = accuracy?.best_market;
   return (
-    <Card
-      className="mb-3 border-white/10 overflow-hidden"
+    <div
+      className="relative"
       data-testid={`schedule-league-${league.league_id}`}
+      style={{ borderBottom: "1px solid var(--v3-line)" }}
     >
       <button
         type="button"
         onClick={onToggle}
         data-testid={`schedule-league-toggle-${league.league_id}`}
-        className="w-full flex items-center gap-3 p-4 hover:bg-white/[0.04] transition text-left"
+        className="group w-full flex items-center gap-4 py-4 transition text-left"
       >
-        <span className="text-lg leading-none">{flag}</span>
+        <span className="text-base leading-none">{flag}</span>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="font-bold truncate">{league.league_name}</span>
-            <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground">{league.league_country}</span>
+          <div className="flex items-baseline gap-3 flex-wrap">
+            <span
+              className="truncate text-[15px]"
+              style={{ fontWeight: 500, letterSpacing: "-0.015em" }}
+            >
+              {league.league_name}
+            </span>
+            <span
+              className="text-[10px] uppercase"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.12em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
+              {league.league_country}
+            </span>
           </div>
-          <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground flex-wrap">
-            <span>{league.fixtures.length} fixtures</span>
+          <div
+            className="flex items-center gap-3 mt-1 text-[12px] flex-wrap"
+            style={{ color: "var(--v3-text-3)" }}
+          >
+            <span>
+              <span
+                style={{
+                  color: "var(--v3-text-2)",
+                  fontFamily: "var(--v3-font-mono)",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {league.fixtures.length}
+              </span>{" "}
+              fixtures
+            </span>
             {bestMarket && (
               <span
-                className="inline-flex items-center gap-1 text-emerald-300"
+                className="inline-flex items-center gap-1.5"
                 data-testid={`schedule-best-market-${league.league_id}`}
-                title={`Best-hit market in this league over last 90 days`}
+                title="Best-hit market in this league over last 90 days"
+                style={{ color: "var(--v3-indigo-fg)" }}
               >
-                <TrendingUp className="w-3 h-3" />
-                <strong className="font-bold">{bestMarket.market_type}</strong>
-                <span>· {bestMarket.hit_rate}% ({bestMarket.settled})</span>
+                <TrendingUp className="w-3 h-3" strokeWidth={1.75} />
+                <span style={{ fontWeight: 500 }}>{bestMarket.market_type}</span>
+                <span style={{ color: "var(--v3-text-3)" }}>
+                  · {bestMarket.hit_rate}% ({bestMarket.settled})
+                </span>
               </span>
             )}
           </div>
         </div>
-        {open ? <ChevronUp className="w-4 h-4 text-muted-foreground shrink-0" /> : <ChevronDown className="w-4 h-4 text-muted-foreground shrink-0" />}
+        <span
+          className="transition-transform"
+          style={{
+            color: "var(--v3-text-3)",
+            transform: open ? "rotate(90deg)" : "rotate(0deg)",
+          }}
+        >
+          <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+        </span>
       </button>
 
       {open && (
-        <CardContent className="px-4 pb-4 pt-0 space-y-3">
+        <div className="pb-5 space-y-3">
           {league.league_id && (
             <div
-              className="rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2"
+              className="rounded-md px-3 py-2 text-[12px]"
               data-testid={`schedule-league-trend-${league.league_id}`}
+              style={{
+                background: "var(--v3-surface)",
+                border: "1px solid var(--v3-line)",
+                color: "var(--v3-text-2)",
+              }}
             >
               <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold mb-1.5">
                 30-day confidence trend
@@ -552,9 +728,9 @@ const LeagueSection = ({ league, open, onToggle, accuracy, onPickFixture }) => {
               onClick={() => onPickFixture(f, league.league_id)}
             />
           ))}
-        </CardContent>
+        </div>
       )}
-    </Card>
+    </div>
   );
 };
 
