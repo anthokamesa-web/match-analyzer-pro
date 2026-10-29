@@ -693,6 +693,9 @@ class LiveNextGoalPoller:
                 # been stale for a while (protects against transient
                 # rate-limit / API omissions).
                 last_seen = r.get("updated_at") or r.get("captured_at")
+                # Mongo hands back naive datetimes; stale_cutoff is aware.
+                if last_seen is not None and not last_seen.tzinfo:
+                    last_seen = last_seen.replace(tzinfo=timezone.utc)
                 if last_seen and last_seen >= stale_cutoff:
                     continue
                 stale_ids.append(fid)

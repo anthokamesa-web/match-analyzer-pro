@@ -274,10 +274,13 @@ def _split_market_selection(raw: str) -> tuple:
 
 async def fetch_my_open_bets(
     *, headless: Optional[bool] = None, slowmo_ms: Optional[int] = None,
-    debug: bool = False,
+    debug: bool = False, username: Optional[str] = None,
+    password: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Best-effort scrape of the user's open Betway bet slips.
+
+    ``username`` / ``password`` default to BETWAY_USERNAME / BETWAY_PASSWORD.
 
     Returns ``{"ok": False, "message": "..."}`` on any failure.
     """
@@ -287,8 +290,8 @@ async def fetch_my_open_bets(
         "slips": [],
         "message": "",
     }
-    username = os.environ.get("BETWAY_USERNAME", "").strip()
-    password = os.environ.get("BETWAY_PASSWORD", "").strip()
+    username = (username or os.environ.get("BETWAY_USERNAME", "")).strip()
+    password = (password or os.environ.get("BETWAY_PASSWORD", "")).strip()
     my_bets_url = BETWAY_MY_BETS_URL or BETWAY_LOGIN_URL.rstrip("/") + "/my-bets/open"
     if not (username and password):
         result["message"] = "BETWAY_USERNAME/BETWAY_PASSWORD not configured in backend/.env."

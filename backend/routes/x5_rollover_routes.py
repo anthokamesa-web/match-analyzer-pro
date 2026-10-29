@@ -263,6 +263,13 @@ def build_x5_rollover_router(db) -> APIRouter:
         })
         if not doc:
             raise HTTPException(404, "Needs-review X5 day not found")
+        if outcome == "not_placed":
+            # Never free the day on the user's word alone - a second real
+            # stake is the cost of being wrong.
+            from betway_bet_check import verify_not_placed
+            ok, why = await verify_not_placed(db, user_id, doc)
+            if not ok:
+                raise HTTPException(409, why)
         now = _iso_now()
         if outcome == "placed":
             update = {

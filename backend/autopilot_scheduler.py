@@ -27,33 +27,46 @@ def disable_scheduler_for_tests() -> None:
     _ENABLED = False
 
 
+async def reap_stale_placing(db) -> int:
+    """Iter 90c — Reap `placing` tickets whose Playwright worker died
+    (process restart, proxy timeout, OS kill).  Place Bet may already have
+    been clicked, so they go to `needs_review` (stops autopilot until the
+    user checks My Bets), never `failed`, which would free the dedup slot
+    and allow a second real bet."""
+    try:
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        now = _dt.now(_tz.utc)
+        cutoff = (now - _td(minutes=5)).isoformat()
+        reaped = await db.auto_bet_tickets.update_many(
+            {"state": "placing", "created_at": {"$lt": cutoff}},
+            {"$set": {
+                "state": "needs_review",
+                "message": (
+                    "Worker died or timed out while placing (>5 min). Place Bet "
+                    "may have gone through on Betway - check My Bets before "
+                    "placing anything else."
+                ),
+                "stage": "worker_timeout",
+                "needs_review_at": now.isoformat(),
+            }},
+        )
+        if reaped.modified_count:
+            logger.warning(
+                f"[autopilot-scheduler] moved {reaped.modified_count} stale "
+                f"placing bets to needs_review"
+            )
+        return reaped.modified_count
+    except Exception as reap_err:
+        logger.warning(f"[autopilot-scheduler] reap failed: {reap_err}")
+        return 0
+
+
 async def _scheduler_loop(db) -> None:
     """Infinite loop. Logs errors but never dies."""
     logger.info("[autopilot-scheduler] loop started")
     while _ENABLED:
         try:
-            # Iter 90c — Reap stale `placing` bets whose Playwright
-            # worker died (process restart, proxy timeout, OS kill).
-            # Any bet that's been in `placing` for > 5 min is marked
-            # failed so its dedup slot is freed for retries.
-            try:
-                from datetime import datetime as _dt, timedelta as _td, timezone as _tz
-                cutoff = (_dt.now(_tz.utc) - _td(minutes=5)).isoformat()
-                reaped = await db.auto_bet_tickets.update_many(
-                    {"state": "placing", "created_at": {"$lt": cutoff}},
-                    {"$set": {
-                        "state": "failed",
-                        "message": "watchdog: placing >5 min, worker assumed dead",
-                        "stage": "worker_timeout",
-                    }},
-                )
-                if reaped.modified_count:
-                    logger.warning(
-                        f"[autopilot-scheduler] reaped {reaped.modified_count} "
-                        f"stale placing bets"
-                    )
-            except Exception as reap_err:
-                logger.warning(f"[autopilot-scheduler] reap failed: {reap_err}")
+            await reap_stale_placing(db)
 
             async for cfg_doc in db.autopilot_config.find({"enabled": True}, {"_id": 0}):
                 user_id = cfg_doc.get("user_id")

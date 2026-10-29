@@ -1,9 +1,9 @@
 """Top-20 Elite Rollover — daily list builder.
 
-Builds the daily list from today's Top-20 Elite (New) picks (via
-`top20_elite.select_top20_elite`) INSTEAD of the X5 odds-accumulator
-engine, then drops any pick that `betway_supported_leagues.verdict`
-rejects.
+Reads the Top 20 Elite (New) list the Schedule page saved for the day
+(`daily_picks_snapshots`, type `top20elite`) - it never re-runs
+`top20_elite.select_top20_elite` - then drops any pick that
+`betway_supported_leagues.verdict` rejects.
 
 Persisted into `daily_picks_snapshots` with `type='t20elite'`,
 `list_key='default'` so repeat calls on the same day return the same
@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 PICKS_COL = "daily_picks_snapshots"
 LIST_TYPE = "t20elite"
 LIST_KEY = "default"
+MENU_LIST_TYPE = "top20elite"  # the list shown on the Schedule page
 
 
 def _pick_to_snapshot_shape(p: Dict[str, Any]) -> Dict[str, Any]:
@@ -98,7 +99,7 @@ async def build_or_load_t20_snapshot(
 
     1. If a snapshot already exists (same (date, 't20elite', list_key)) → return it.
     2. Otherwise:
-         a. Run `select_top20_elite(db, day_payload)` on today's schedule.
+         a. Load the Schedule page's saved `top20elite` list (none -> empty).
          b. Normalise the picks into snapshot shape.
          c. Filter via `verdict(get_history(db), league, country)`.
          d. Persist and return.
@@ -118,15 +119,23 @@ async def build_or_load_t20_snapshot(
                 "dropped_betway_supported": existing.get("dropped_betway_supported") or [],
             }
 
-    # 2. Build from today's live Top-20 Elite (New) list.  Imports lazy
-    # so the module is importable without FastAPI.
-    from schedule_routes import get_day_schedule  # type: ignore
-    from top20_elite import select_top20_elite  # type: ignore
-
-    payload = await get_day_schedule(db, date_iso, engine="standard")
-    payload_dict = payload.model_dump() if hasattr(payload, "model_dump") else payload
-    elite = await select_top20_elite(db, payload_dict)
-    raw_picks = [_pick_to_snapshot_shape(p) for p in (elite.get("picks") or [])]
+    # 2. Take the Schedule page's saved Top 20 Elite (New) list as-is, in
+    # its saved order.  No saved list -> nothing to bet; nothing is stored
+    # so the next tick picks it up once the page has saved it.
+    menu = await db[PICKS_COL].find_one(
+        {"date": date_iso, "type": MENU_LIST_TYPE, "list_key": list_key},
+        {"_id": 0, "picks": 1},
+    )
+    raw_picks = [_pick_to_snapshot_shape(p) for p in ((menu or {}).get("picks") or [])]
+    if not raw_picks:
+        logger.info(f"[t20-rollover] date={date_iso} no saved {MENU_LIST_TYPE} list")
+        return {
+            "picks": [],
+            "built_now": False,
+            "source": "no_menu_list",
+            "total_before_filter": 0,
+            "dropped_betway_supported": [],
+        }
 
     # 3. Betway-supported filter.
     f = await _betway_filter(db, raw_picks)

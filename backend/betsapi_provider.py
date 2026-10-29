@@ -9,6 +9,7 @@ can consume it transparently.
 
 from __future__ import annotations
 import os
+import re
 import logging
 import requests
 from typing import Dict, List, Optional
@@ -20,6 +21,18 @@ B365_TOKEN = os.environ.get("B365_TOKEN", "")
 BASE = "https://api.b365api.com/v3"
 
 FOOTBALL_SPORT_ID = 1
+
+
+_TOKEN_PARAM_RE = re.compile(r"(token=)[^&\s'\")]*", re.IGNORECASE)
+
+
+def redact_token(text: object) -> str:
+    """Mask ``token=...`` so the API key never reaches the logs (requests
+    puts the full URL, query string included, in its exception messages)."""
+    out = _TOKEN_PARAM_RE.sub(r"\1***", str(text))
+    if B365_TOKEN:
+        out = out.replace(B365_TOKEN, "***")
+    return out
 
 
 def _token_ok() -> bool:
@@ -41,7 +54,7 @@ def _get(path: str, params: Optional[Dict] = None, timeout: int = 15) -> Optiona
             return None
         return data
     except Exception as e:
-        logger.warning(f"B365 {path} failed: {e}")
+        logger.warning(f"B365 {path} failed: {redact_token(e)}")
         return None
 
 

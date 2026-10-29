@@ -1,6 +1,6 @@
-"""Ticket 288530 follow-up - fix 2: a stored X5 snapshot that loses legs to the
-Betway-supported filter is topped up from supported games, and
-``not_enough_supported_games`` no longer ends the day."""
+"""Ticket 288530 - a stored X5 snapshot that loses legs to the Betway-supported
+filter is NEVER topped up or rewritten (the rollover only bets games from the
+saved list), and ``not_enough_supported_games`` no longer ends the day."""
 from __future__ import annotations
 
 import asyncio
@@ -38,11 +38,12 @@ def _market(mid, league, country, conf, mt="Double Chance"):
 
 
 def _seed_history(db):
-    """England proven on Betway (a bet reached it); Uganda not."""
+    """England (League Two) is on the DB-backed whitelist; Uganda is not."""
     async def go():
-        await db.auto_bet_tickets.insert_one({
-            "state": "placed", "timeline": [],
-            "request": {"league": "League Two", "country": "England"},
+        await db.betway_supported_leagues.insert_one({
+            "betway_name": "League Two", "country": "England",
+            "is_international": False, "app_aliases": ["League Two"],
+            "manually_disabled": False, "auto_disabled": False,
         })
         bsl._cache.clear(); bsl._cache["at"] = 0.0
     _run(go())
@@ -66,96 +67,53 @@ def _install_schedule(monkeypatch, markets):
     monkeypatch.setitem(sys.modules, "schedule_routes", mod)
 
 
-# ── pure top-up ─────────────────────────────────────────────────────
-
-def test_extend_to_target_adds_best_supported_legs_without_duplicates():
-    kept = [_pick("a", "League Two", "England", 50.0)]           # odds 2.0
-    pool = [_market("a", "League Two", "England", 99.0),          # already on list
-            _market("b", "League Two", "England", 70.0),
-            _market("c", "League Two", "England", 50.0),
-            _market("d", "League Two", "England", 40.0)]
-    out = lb.extend_to_target(kept, pool)
-    ids = [p["match_id"] for p in out["picks"]]
-    assert ids[0] == "a" and len(ids) == len(set(ids))
-    assert out["product"] >= lb.TARGET_PARLAY_ODDS
-    assert [p["match_id"] for p in out["added"]][0] == "b"        # best confidence first
-
-
-def test_extend_to_target_noop_when_target_already_met():
-    kept = [_pick("a", "x", "England", 20.0)]                     # odds 5.0
-    out = lb.extend_to_target(kept, [_market("b", "x", "England", 90.0)])
-    assert out["added"] == [] and out["picks"] == kept
-
-
-def test_extend_ignores_markets_outside_x5_set():
-    out = lb.extend_to_target([_pick("a", "x", "England", 50.0)],
-                              [_market("b", "x", "England", 90.0, mt="Over/Under 2.5")])
-    assert out["added"] == []
-
-
-# ── stored snapshot gets rebuilt ────────────────────────────────────
+# ── stored snapshot is never extended or rewritten ──────────────────
 
 def _store(db, picks):
     _run(db.daily_picks_snapshots.insert_one(
         {"date": DATE, "type": "x5", "list_key": "default", "picks": picks}))
 
 
-def test_stored_snapshot_below_target_after_filter_is_rebuilt(monkeypatch):
+def test_no_top_up_helpers_left():
+    assert not hasattr(lb, "top_up_supported")
+    assert not hasattr(lb, "_rebuild_after_filter")
+    assert not hasattr(lb, "extend_to_target")
+
+
+def test_filtered_stored_snapshot_is_not_topped_up_or_rewritten(monkeypatch):
     db = AsyncMongoMockClient()["t"]
     _seed_history(db)
     stored = [_pick("ug", "Premier League", "Uganda", 90.0),      # unsupported
               _pick("e1", "League Two", "England", 50.0)]         # kept, odds 2.0
     _store(db, stored)
+    # A live schedule with plenty of supported games must not be consulted.
     _install_schedule(monkeypatch, [
-        _market("e1", "League Two", "England", 50.0),
         _market("e2", "League Two", "England", 55.0),
-        _market("e3", "League Two", "England", 50.0),
-        _market("ug", "Premier League", "Uganda", 95.0)])
+        _market("e3", "League Two", "England", 50.0)])
 
     info = _run(lb.build_or_load_x5_snapshot(db, DATE))
-    ids = [p["match_id"] for p in info["picks"]]
-    assert "ug" not in ids and "e1" in ids and len(ids) >= 3
-    assert info["rebuilt"] is True and info["rebuilt_added"] >= 1
-    assert info["product"] >= lb.TARGET_PARLAY_ODDS
+    assert [p["match_id"] for p in info["picks"]] == ["e1"]       # only a drop
     assert info["betway_filter_removed"]
+    assert "rebuilt" not in info
 
     doc = _run(db.daily_picks_snapshots.find_one({"date": DATE}))
-    assert [p["match_id"] for p in doc["picks"]] == ids           # persisted
-    assert [p["match_id"] for p in doc["previous_picks"]] == ["ug", "e1"]
-    assert doc["rebuilt_reason"] == "betway_filter_removed_legs"
-
-    # idempotent: a second read changes nothing
-    again = _run(lb.build_or_load_x5_snapshot(db, DATE))
-    assert [p["match_id"] for p in again["picks"]] == ids
-    assert again["rebuilt"] is False
+    assert [p["match_id"] for p in doc["picks"]] == ["ug", "e1"]  # untouched
+    assert "previous_picks" not in doc and "rebuilt_reason" not in doc
 
 
-def test_stored_snapshot_still_at_target_after_filter_is_not_rebuilt(monkeypatch):
+def test_snapshot_post_filters_but_never_adds_games(monkeypatch):
+    from routes.picks_snapshot_routes import build_picks_router, SnapshotIn
     db = AsyncMongoMockClient()["t"]
     _seed_history(db)
-    _store(db, [_pick("ug", "Premier League", "Uganda", 90.0),
-                _pick("e1", "League Two", "England", 20.0)])      # 5.0 on its own
-    _install_schedule(monkeypatch, [_market("e2", "League Two", "England", 60.0)])
-    info = _run(lb.build_or_load_x5_snapshot(db, DATE))
-    assert [p["match_id"] for p in info["picks"]] == ["e1"]
-    assert info["rebuilt"] is False
-    assert "previous_picks" not in _run(db.daily_picks_snapshots.find_one({"date": DATE}))
-
-
-def test_rebuild_failure_falls_back_to_plain_filtered_list(monkeypatch):
-    db = AsyncMongoMockClient()["t"]
-    _seed_history(db)
-    _store(db, [_pick("ug", "Premier League", "Uganda", 90.0),
-                _pick("e1", "League Two", "England", 50.0)])
-    mod = types.ModuleType("schedule_routes")
-
-    async def boom(*a, **k):
-        raise RuntimeError("schedule down")
-    mod.get_day_schedule = boom
-    monkeypatch.setitem(sys.modules, "schedule_routes", mod)
-    info = _run(lb.build_or_load_x5_snapshot(db, DATE))
-    assert [p["match_id"] for p in info["picks"]] == ["e1"]
-    assert info["rebuilt"] is False
+    _install_schedule(monkeypatch, [_market("e9", "League Two", "England", 60.0)])
+    router = build_picks_router(db)
+    post = next(r.endpoint for r in router.routes if r.path.endswith("/snapshot")
+                and "POST" in r.methods)
+    body = SnapshotIn(date=DATE, type="x5", picks=[
+        _pick("ug", "Premier League", "Uganda", 90.0),
+        _pick("e1", "League Two", "England", 50.0)])
+    out = _run(post(body))
+    assert [p["match_id"] for p in out["snapshot"]["picks"]] == ["e1"]
 
 
 def test_filter_off_leaves_stored_snapshot_untouched(monkeypatch):

@@ -452,6 +452,11 @@ SEED_ALIASES: Dict[str, List[str]] = {
     "panathinaikos": ["panathinaikos fc"],
     "olympiakos": ["olympiakos piraeus", "olympiacos"],
     "kairat almaty": ["kairat", "fc kairat almaty", "fc kairat"],
+    # Ticket 288530 - youth / women's sides: Betway adds the city (or
+    # writes "Women") where our feed does not.
+    "kairat almaty u19": ["kairat u19"],
+    "kairat almaty w": ["kairat w", "kairat women", "kairat almaty women"],
+    "universidad catolica": ["u catolica", "u. catolica", "univ catolica"],
     "cska sofia": ["pfc cska sofia"],
     "ludogorets": ["ludogorets razgrad", "pfc ludogorets"],
     "crvena zvezda u18": ["red star u18", "red star belgrade u18"],

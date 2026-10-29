@@ -217,7 +217,7 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
         return envelope
     if not raw_picks:
         envelope["stage"] = "no_picks"
-        envelope["message"] = f"No T20 Elite picks locked for {date_str}."
+        envelope["message"] = f"No Top 20 Elite list saved on the Schedule page for {date_str}."
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 
