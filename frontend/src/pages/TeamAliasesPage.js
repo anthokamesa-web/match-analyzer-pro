@@ -81,41 +81,66 @@ export default function TeamAliasesPage() {
   });
 
   return (
-    <div className="min-h-screen bg-slate-950">
+    <div className="min-h-screen bg-background text-foreground">
       <TopNav />
-      <div className="max-w-5xl mx-auto px-4 pt-6 pb-16" data-testid="team-aliases-page">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
+      <div className="max-w-5xl mx-auto px-5 md:px-8 pt-10 md:pt-14 pb-24" data-testid="team-aliases-page">
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-10">
           <div>
-            <h1 className="text-3xl font-bold text-white tracking-tight">
+            <div
+              className="text-[11px] uppercase inline-flex items-center gap-2 mb-3"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.14em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
+              <span className="h-1 w-1 rounded-full" style={{ background: "var(--v3-indigo)" }} />
+              Admin · Betway
+            </div>
+            <h1
+              className="text-4xl md:text-5xl"
+              style={{ fontWeight: 500, letterSpacing: "-0.045em", lineHeight: 1.05 }}
+            >
               Team Aliases
             </h1>
-            <p className="text-slate-400 text-sm mt-1">
-              Confirmed pairs of (our team name → Betway team name). Shared
-              across all accounts — the Betway bot uses them to match any
-              team whose spelling differs between our data and Betway's
-              event cards.
+            <p
+              className="mt-4 max-w-xl text-[14px] leading-relaxed"
+              style={{ color: "var(--v3-text-2)" }}
+            >
+              Confirmed pairs of our team name mapped to the Betway spelling. Shared across
+              every account — the Betway bot picks them up whenever a team's label differs
+              from our data provider.
             </p>
           </div>
           <Button
             onClick={openNew}
-            className="bg-emerald-600 hover:bg-emerald-700 text-white"
             data-testid="team-aliases-new-btn"
+            className="h-10 rounded-md text-[13px]"
+            style={{
+              background: "var(--v3-indigo)",
+              color: "var(--v3-text)",
+              fontWeight: 500,
+            }}
           >
-            <Plus className="w-4 h-4 mr-1" /> New alias
+            <Plus className="w-4 h-4 mr-1.5" strokeWidth={2} /> New alias
           </Button>
         </div>
 
-        <div className="mb-4">
+        <div className="mb-6">
           <Input
             placeholder="Filter by team name…"
             value={filter}
             onChange={e => setFilter(e.target.value)}
             data-testid="team-aliases-filter"
-            className="bg-slate-900 border-slate-700 text-slate-100 max-w-sm"
+            className="h-10 max-w-sm rounded-md"
+            style={{ background: "var(--v3-surface)", border: "1px solid var(--v3-line)" }}
           />
         </div>
 
-        <div className="rounded-lg border border-slate-800 bg-slate-900/60 overflow-x-auto">
+        <div
+          className="rounded-md overflow-x-auto"
+          style={{ background: "var(--v3-surface)", border: "1px solid var(--v3-line)" }}
+        >
           <table className="w-full text-sm">
             <thead className="text-slate-400 text-left bg-slate-900">
               <tr className="border-b border-slate-800">

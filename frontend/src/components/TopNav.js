@@ -63,14 +63,21 @@ const NavPill = ({ to, icon: Icon, label, testid, active, onClick }) => (
   <button
     onClick={onClick}
     data-testid={testid}
-    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-medium transition-colors ${
+    className={`relative inline-flex items-center gap-1.5 px-2 py-5 text-[13px] transition-colors ${
       active
-        ? "bg-foreground text-background"
-        : "text-muted-foreground hover:text-foreground hover:bg-muted"
+        ? "text-foreground"
+        : "text-muted-foreground hover:text-foreground"
     }`}
+    style={{ fontWeight: active ? 500 : 400, letterSpacing: "-0.005em" }}
   >
-    <Icon className="w-4 h-4" />
+    <Icon className="w-[14px] h-[14px]" strokeWidth={1.75} />
     {label}
+    {active && (
+      <span
+        className="absolute left-0 right-0 bottom-0 h-px"
+        style={{ background: "var(--v3-text)" }}
+      />
+    )}
   </button>
 );
 
@@ -84,11 +91,11 @@ const DropdownRow = ({ item, navigate, pathname, t }) => {
       key={item.to}
       onSelect={() => navigate(item.to)}
       data-testid={item.testid}
-      className={`cursor-pointer flex items-center gap-2 py-2 ${
-        isActive ? "bg-foreground/[0.06] font-semibold" : ""
+      className={`cursor-pointer flex items-center gap-2.5 py-2 text-[13px] ${
+        isActive ? "text-[color:var(--v3-text)] bg-[color:var(--v3-raised)]" : "text-[color:var(--v3-text-2)]"
       }`}
     >
-      <Icon className="w-4 h-4 text-muted-foreground" />
+      <Icon className="w-[14px] h-[14px] text-muted-foreground" strokeWidth={1.75} />
       {resolveLabel(item, t)}
     </DropdownMenuItem>
   );
@@ -98,14 +105,21 @@ const GroupDropdown = ({ label, items, active, testidPrefix, t, navigate, pathna
   <DropdownMenu>
     <DropdownMenuTrigger
       data-testid={`${testidPrefix}-trigger`}
-      className={`inline-flex items-center gap-1 px-3.5 py-2 rounded-full text-sm font-medium transition-colors ${
+      className={`relative inline-flex items-center gap-1 px-2 py-5 text-[13px] transition-colors ${
         active
-          ? "bg-foreground text-background"
-          : "text-muted-foreground hover:text-foreground hover:bg-muted"
+          ? "text-foreground"
+          : "text-muted-foreground hover:text-foreground"
       }`}
+      style={{ fontWeight: active ? 500 : 400, letterSpacing: "-0.005em" }}
     >
       {label}
-      <ChevronDown className="w-3.5 h-3.5 -mr-0.5" />
+      <ChevronDown className="w-[12px] h-[12px] -mr-0.5" strokeWidth={1.75} />
+      {active && (
+        <span
+          className="absolute left-0 right-0 bottom-0 h-px"
+          style={{ background: "var(--v3-text)" }}
+        />
+      )}
     </DropdownMenuTrigger>
     <DropdownMenuContent align="center" className="min-w-[220px]">
       {items.map((l) => (
@@ -261,22 +275,28 @@ export const TopNav = ({ onPlaceParlayClick }) => {
 
   return (
     <header
-      className="sticky top-0 z-40 w-full border-b border-border bg-background/85 backdrop-blur-md pt-safe"
+      className="sticky top-0 z-40 w-full backdrop-blur-md pt-safe"
       data-testid="top-nav"
+      style={{
+        background: "rgba(9,9,11,0.75)",
+        borderBottom: "1px solid var(--v3-line)",
+      }}
     >
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
-        {/* Logo — compact on <sm so the right-side action cluster fits. */}
-        <Link to="/" className="flex items-center gap-2 sm:gap-2.5 shrink-0 min-w-0" data-testid="home-logo-link">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+        {/* Logo — compact, v3-clean (no subtitle). */}
+        <Link to="/" className="flex items-center gap-2.5 shrink-0 min-w-0" data-testid="home-logo-link">
           <img
             src="/ndakubet-logo.jpg"
             alt="NDAKUBET"
-            className="h-8 w-8 sm:h-10 sm:w-10 rounded-lg sm:rounded-xl object-cover shrink-0"
+            className="h-7 w-7 sm:h-8 sm:w-8 rounded-md object-cover shrink-0"
             data-testid="home-logo-img"
           />
-          <div className="leading-tight min-w-0">
-            <div className="font-display font-bold text-base sm:text-lg tracking-tight">NDAKUBET</div>
-            <div className="hidden sm:block text-[10px] uppercase tracking-[0.16em] text-muted-foreground font-medium -mt-0.5">
-              AI Football Intel
+          <div className="leading-none min-w-0">
+            <div
+              className="text-[15px]"
+              style={{ fontWeight: 600, letterSpacing: "-0.025em" }}
+            >
+              Ndakubet
             </div>
           </div>
         </Link>

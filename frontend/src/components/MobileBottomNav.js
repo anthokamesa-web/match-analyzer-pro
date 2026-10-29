@@ -76,16 +76,20 @@ export default function MobileBottomNav() {
         </Link>
       )}
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-50 h-bottomnav pb-safe bg-background/90 backdrop-blur-xl border-t border-border/70"
+        className="md:hidden fixed bottom-0 inset-x-0 z-50 h-bottomnav pb-safe backdrop-blur-xl"
         data-testid="mobile-bottom-nav"
         role="navigation"
         aria-label="Primary"
+        style={{
+          background: "rgba(9,9,11,0.9)",
+          borderTop: "1px solid var(--v3-line)",
+        }}
       >
         <ul className="grid grid-cols-6 h-16">
           {TABS.map(({ kind, to, label, icon: Icon, match }) => {
             const active = match(pathname);
             const testId = `bottom-nav-${label.toLowerCase()}`;
-            const commonCx = `flex-1 flex flex-col items-center justify-center min-touch gap-0.5 transition-colors relative ${
+            const commonCx = `flex-1 flex flex-col items-center justify-center min-touch gap-1 transition-colors relative ${
               active ? "text-foreground" : "text-muted-foreground/70 hover:text-foreground"
             }`;
             if (kind === "sheet") {
@@ -99,13 +103,22 @@ export default function MobileBottomNav() {
                     aria-expanded={marketsOpen}
                     className={commonCx}
                   >
-                    <Icon className={`w-5 h-5 transition-transform ${active ? "scale-110" : ""}`}
-                          strokeWidth={active ? 2.5 : 2} />
-                    <span className={`text-[10px] leading-none tracking-wide font-medium ${active ? "font-semibold" : ""}`}>
+                    <Icon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                    <span
+                      className="text-[10px] leading-none"
+                      style={{
+                        letterSpacing: "-0.005em",
+                        fontWeight: active ? 500 : 400,
+                      }}
+                    >
                       {label}
                     </span>
                     {active && (
-                      <span className="absolute top-1 h-0.5 w-8 rounded-full bg-foreground" aria-hidden />
+                      <span
+                        className="absolute top-0 h-px w-10 rounded-full"
+                        style={{ background: "var(--v3-text)" }}
+                        aria-hidden
+                      />
                     )}
                   </button>
                 </li>
@@ -119,13 +132,22 @@ export default function MobileBottomNav() {
                   className={commonCx}
                   aria-current={active ? "page" : undefined}
                 >
-                  <Icon className={`w-5 h-5 transition-transform ${active ? "scale-110" : ""}`}
-                        strokeWidth={active ? 2.5 : 2} />
-                  <span className={`text-[10px] leading-none tracking-wide font-medium ${active ? "font-semibold" : ""}`}>
+                  <Icon className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                  <span
+                    className="text-[10px] leading-none"
+                    style={{
+                      letterSpacing: "-0.005em",
+                      fontWeight: active ? 500 : 400,
+                    }}
+                  >
                     {label}
                   </span>
                   {active && (
-                    <span className="absolute top-1 h-0.5 w-8 rounded-full bg-foreground" aria-hidden />
+                    <span
+                      className="absolute top-0 h-px w-10 rounded-full"
+                      style={{ background: "var(--v3-text)" }}
+                      aria-hidden
+                    />
                   )}
                 </Link>
               </li>

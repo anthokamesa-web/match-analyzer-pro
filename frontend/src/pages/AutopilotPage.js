@@ -294,23 +294,60 @@ export default function AutopilotPage() {
   const bothOn = dailyOn && x5On;
 
   return (
-    <div className="min-h-screen bg-slate-950">
+    <div className="min-h-screen bg-background text-foreground">
       <TopNav />
-      <div className="max-w-6xl mx-auto px-4 pt-6 pb-24 space-y-6">
-        {/* ── Page header — stays above the tab bar, carries the master switch ── */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="max-w-5xl mx-auto px-5 md:px-8 pt-10 md:pt-14 pb-24 space-y-10">
+        {/* ── Page header — v3 Linear-clean, master switch to the right ── */}
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-bold text-white tracking-tight" data-testid="autopilot-title">
-              Daily Autopilot <span className="text-emerald-400">· {status?.today}</span>
+            <div
+              className="text-[11px] uppercase inline-flex items-center gap-2 mb-3"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.14em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
+              <span
+                className="h-1 w-1 rounded-full"
+                style={{ background: running ? "#22c55e" : "var(--v3-text-4)" }}
+              />
+              Autopilot · {status?.today}
+            </div>
+            <h1
+              className="text-4xl md:text-5xl"
+              data-testid="autopilot-title"
+              style={{ fontWeight: 500, letterSpacing: "-0.045em", lineHeight: 1.05 }}
+            >
+              Daily Autopilot
             </h1>
-            <p className="text-slate-400 text-sm mt-1">
-              Scans today's Schedule every {config?.scan_interval_minutes || 15} min · Kelly-sized stakes · Stops at ${config?.daily_loss_stop} daily loss
+            <p
+              className="mt-4 max-w-xl text-[14px] leading-relaxed"
+              style={{ color: "var(--v3-text-2)" }}
+            >
+              Scans today's schedule every {config?.scan_interval_minutes || 15}&nbsp;min, sizes each
+              stake with Kelly, stops at ${config?.daily_loss_stop} daily loss.
             </p>
           </div>
-          <div className="flex items-center gap-3">
-            <Badge className={running ? "bg-emerald-600 text-white" : "bg-slate-600 text-slate-200"}>
-              {running ? "RUNNING" : "STOPPED"}
-            </Badge>
+          <div className="flex items-center gap-4">
+            <span
+              className="text-[11px] uppercase inline-flex items-center gap-1.5"
+              style={{
+                color: running ? "#22c55e" : "var(--v3-text-3)",
+                letterSpacing: "0.12em",
+                fontFamily: "var(--v3-font-mono)",
+                fontWeight: 500,
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{
+                  background: running ? "#22c55e" : "var(--v3-text-4)",
+                  boxShadow: running ? "0 0 6px #22c55e" : "none",
+                }}
+              />
+              {running ? "Running" : "Stopped"}
+            </span>
             <Switch
               checked={!!config?.enabled}
               onCheckedChange={toggleEnabled}
@@ -319,44 +356,45 @@ export default function AutopilotPage() {
           </div>
         </div>
 
-        {/* ── Tabs ── */}
+        {/* ── Tabs — v3 hairline-underline rail ── */}
         <Tabs value={activeTab} onValueChange={changeTab} className="w-full">
           <div className="-mx-4 px-4 overflow-x-auto scrollbar-hide">
             <TabsList
-              className="h-auto w-full sm:w-auto bg-slate-900/70 border border-slate-800 p-1 inline-flex gap-1"
+              className="h-auto w-full justify-start bg-transparent border-0 p-0 inline-flex gap-8 rounded-none"
+              style={{ borderBottom: "1px solid var(--v3-line)" }}
               data-testid="autopilot-tabs"
             >
               <TabsTrigger
                 value="overview"
-                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="autopilot-tab-overview"
               >
-                <Gauge className="h-4 w-4" /> Overview
+                <Gauge className="h-[14px] w-[14px]" strokeWidth={1.75} /> Overview
               </TabsTrigger>
               <TabsTrigger
                 value="daily"
-                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="autopilot-tab-daily"
               >
-                <Target className="h-4 w-4" /> Daily Autopilot
+                <Target className="h-[14px] w-[14px]" strokeWidth={1.75} /> Daily
               </TabsTrigger>
               <TabsTrigger
                 value="x5"
-                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="autopilot-tab-x5"
               >
-                <Repeat className="h-4 w-4" /> X5 Rollover
+                <Repeat className="h-[14px] w-[14px]" strokeWidth={1.75} /> X5
               </TabsTrigger>
               <TabsTrigger
                 value="t20"
-                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="autopilot-tab-t20"
               >
-                <Repeat className="h-4 w-4" /> T20 Rollover
+                <Repeat className="h-[14px] w-[14px]" strokeWidth={1.75} /> T20
               </TabsTrigger>
               <TabsTrigger
                 value="history"
-                className="text-slate-400 data-[state=active]:bg-slate-800 data-[state=active]:text-white px-4 py-1.5 gap-2"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
                 data-testid="autopilot-tab-history"
               >
                 <History className="h-4 w-4" /> History

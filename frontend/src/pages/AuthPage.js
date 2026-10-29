@@ -58,57 +58,96 @@ const AuthPage = () => {
       <div className="fixed top-4 right-4 z-50">
         <DesignModeToggle />
       </div>
-      <div className="w-full max-w-md nd-card p-8 nd-fade-up">
-        <Link to="/" className="inline-flex items-center gap-2.5 mb-8" data-testid="auth-logo-link">
+      <div
+        className="w-full max-w-md rounded-lg p-10 nd-fade-up"
+        style={{ background: "var(--v3-surface)", border: "1px solid var(--v3-line)" }}
+      >
+        <Link to="/" className="inline-flex items-center gap-2.5 mb-10" data-testid="auth-logo-link">
           <img
             src="/ndakubet-logo.jpg"
             alt="NDAKUBET"
-            className="h-12 w-12 rounded-xl object-cover"
+            className="h-9 w-9 rounded-md object-cover"
           />
-          <div className="leading-tight">
-            <div className="font-display font-bold text-lg tracking-tight">NDAKUBET</div>
-            <div className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground font-medium -mt-0.5">
-              {t("auth.secureSignIn")}
-            </div>
+          <div
+            className="text-[16px]"
+            style={{ fontWeight: 600, letterSpacing: "-0.025em" }}
+          >
+            Ndakubet
           </div>
         </Link>
 
-        <h1 className="font-display text-3xl font-bold tracking-[-0.03em] mb-2">
+        <div
+          className="text-[11px] uppercase inline-flex items-center gap-2 mb-3"
+          style={{
+            color: "var(--v3-text-3)",
+            letterSpacing: "0.14em",
+            fontFamily: "var(--v3-font-mono)",
+          }}
+        >
+          <span className="h-1 w-1 rounded-full" style={{ background: "var(--v3-indigo)" }} />
+          {mode === "login" ? "Sign in" : "Create account"}
+        </div>
+        <h1
+          className="text-3xl md:text-4xl mb-2"
+          style={{ fontWeight: 500, letterSpacing: "-0.04em", lineHeight: 1.05 }}
+        >
           {mode === "login" ? t("auth.welcomeBack") : t("auth.createAnAccount")}
         </h1>
-        <p className="text-sm text-muted-foreground mb-6">
+        <p
+          className="text-[14px] mb-8"
+          style={{ color: "var(--v3-text-2)" }}
+        >
           {mode === "login" ? t("auth.subtitleLogin") : t("auth.subtitleRegister")}
         </p>
 
         <div
-          className="inline-flex items-center gap-1 p-1 rounded-full border border-border bg-card mb-6"
+          className="inline-flex items-stretch gap-6 mb-8 w-full"
           data-testid="auth-tabs"
+          style={{ borderBottom: "1px solid var(--v3-line)" }}
         >
           <button
             type="button"
             onClick={() => setMode("login")}
             data-testid="auth-tab-login"
-            className={`h-8 px-4 rounded-full text-xs font-semibold transition-colors ${
-              mode === "login" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground"
-            }`}
+            className="relative pb-3 pt-0 text-[13px] transition"
+            style={{
+              color: mode === "login" ? "var(--v3-text)" : "var(--v3-text-3)",
+              fontWeight: mode === "login" ? 500 : 400,
+            }}
           >
             {t("common.login")}
+            {mode === "login" && (
+              <span className="absolute left-0 right-0 -bottom-px h-px" style={{ background: "var(--v3-text)" }} />
+            )}
           </button>
           <button
             type="button"
             onClick={() => setMode("register")}
             data-testid="auth-tab-register"
-            className={`h-8 px-4 rounded-full text-xs font-semibold transition-colors ${
-              mode === "register" ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground"
-            }`}
+            className="relative pb-3 pt-0 text-[13px] transition"
+            style={{
+              color: mode === "register" ? "var(--v3-text)" : "var(--v3-text-3)",
+              fontWeight: mode === "register" ? 500 : 400,
+            }}
           >
             {t("common.register")}
+            {mode === "register" && (
+              <span className="absolute left-0 right-0 -bottom-px h-px" style={{ background: "var(--v3-text)" }} />
+            )}
           </button>
         </div>
 
-        <form onSubmit={submit} className="space-y-4" data-testid="auth-form">
+        <form onSubmit={submit} className="space-y-5" data-testid="auth-form">
           <div>
-            <Label htmlFor="email" className="text-muted-foreground text-xs uppercase tracking-[0.12em] font-semibold">
+            <Label
+              htmlFor="email"
+              className="text-[11px] uppercase"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.12em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
               {t("auth.email")}
             </Label>
             <Input
@@ -119,11 +158,20 @@ const AuthPage = () => {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@email.com"
               required
-              className="mt-1.5 bg-subtle border-border h-11 rounded-xl"
+              className="mt-2 h-11 rounded-md"
+              style={{ background: "var(--v3-canvas)", border: "1px solid var(--v3-line)" }}
             />
           </div>
           <div>
-            <Label htmlFor="password" className="text-muted-foreground text-xs uppercase tracking-[0.12em] font-semibold">
+            <Label
+              htmlFor="password"
+              className="text-[11px] uppercase"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.12em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
               {t("auth.password")}
             </Label>
             <Input
@@ -134,22 +182,33 @@ const AuthPage = () => {
               onChange={(e) => setPassword(e.target.value)}
               placeholder={mode === "register" ? "min. 10 chars · letter + digit" : "your password"}
               required
-              className="mt-1.5 bg-subtle border-border h-11 rounded-xl"
+              className="mt-2 h-11 rounded-md"
+              style={{ background: "var(--v3-canvas)", border: "1px solid var(--v3-line)" }}
             />
           </div>
           <Button
             type="submit"
             disabled={busy}
             data-testid="auth-submit"
-            className="w-full h-11 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold"
+            className="w-full h-11 rounded-md text-[14px]"
+            style={{
+              background: "var(--v3-indigo)",
+              color: "var(--v3-text)",
+              fontWeight: 500,
+              letterSpacing: "-0.005em",
+            }}
           >
             {mode === "login" ? <LogIn className="w-4 h-4 mr-2" /> : <UserPlus className="w-4 h-4 mr-2" />}
             {busy ? t("common.loading") : mode === "login" ? t("auth.loginCta") : t("auth.registerCta")}
           </Button>
         </form>
 
-        <p className="text-center text-xs text-muted-foreground mt-6">
-          <Link to="/" className="underline underline-offset-2 hover:text-foreground" data-testid="auth-back-home">
+        <p className="text-center text-[12px] mt-8" style={{ color: "var(--v3-text-3)" }}>
+          <Link
+            to="/"
+            className="underline underline-offset-4 hover:text-foreground"
+            data-testid="auth-back-home"
+          >
             {t("auth.backToPredictions")}
           </Link>
         </p>

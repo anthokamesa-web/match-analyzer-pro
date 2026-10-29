@@ -103,24 +103,48 @@ export default function BetwayLeaguesPage() {
   });
 
   return (
-    <div className="min-h-screen bg-slate-950">
+    <div className="min-h-screen bg-background text-foreground">
       <TopNav />
-      <div className="max-w-6xl mx-auto px-4 pt-6 pb-24 space-y-6">
-        <div className="flex items-start justify-between flex-wrap gap-3">
+      <div className="max-w-5xl mx-auto px-5 md:px-8 pt-10 md:pt-14 pb-24 space-y-10">
+        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-bold text-white tracking-tight" data-testid="bl-title">
-              Betway Supported Leagues
+            <div
+              className="text-[11px] uppercase inline-flex items-center gap-2 mb-3"
+              style={{
+                color: "var(--v3-text-3)",
+                letterSpacing: "0.14em",
+                fontFamily: "var(--v3-font-mono)",
+              }}
+            >
+              <span className="h-1 w-1 rounded-full" style={{ background: "var(--v3-indigo)" }} />
+              Admin · Whitelist
+            </div>
+            <h1
+              className="text-4xl md:text-5xl"
+              data-testid="bl-title"
+              style={{ fontWeight: 500, letterSpacing: "-0.045em", lineHeight: 1.05 }}
+            >
+              Betway Leagues
             </h1>
-            <p className="text-slate-400 text-sm mt-1 max-w-2xl">
-              Whitelist used by Single bets, X5 Rollover and Top-20 Elite Rollover.
-              A league is matched by <strong className="text-slate-300">country + Betway name
-              OR country + any alias</strong>. International competitions match by name only.
-              Leagues that repeatedly fail with "match not found" are automatically marked
-              failing — you can restore them below.
+            <p
+              className="mt-4 max-w-xl text-[14px] leading-relaxed"
+              style={{ color: "var(--v3-text-2)" }}
+            >
+              Whitelist used by Single bets, X5 Rollover and Top-20 Elite Rollover. Matched
+              by <span style={{ color: "var(--v3-text)" }}>country + Betway name or
+              country + any alias</span>. International competitions match by name only.
+              Repeatedly-failing leagues are auto-disabled — restore them below.
             </p>
           </div>
-          <Button size="sm" onClick={load} variant="outline" data-testid="bl-refresh">
-            <RefreshCw className="h-4 w-4 mr-2" /> Refresh
+          <Button
+            size="sm"
+            onClick={load}
+            variant="outline"
+            data-testid="bl-refresh"
+            className="h-9 rounded-md text-[13px]"
+            style={{ background: "transparent", border: "1px solid var(--v3-line)", color: "var(--v3-text-2)" }}
+          >
+            <RefreshCw className="h-[14px] w-[14px] mr-1.5" strokeWidth={1.75} /> Refresh
           </Button>
         </div>
 
