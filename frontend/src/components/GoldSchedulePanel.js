@@ -7,6 +7,7 @@ import {
   Sparkles, CalendarDays, RefreshCw, Filter, Radio, Settings,
   ChevronDown, Trophy, Target, Flame, Zap, X, Check,
 } from "lucide-react";
+import { appTodayIso, addDaysIso, fmtDayKey, fmtKickoffTime } from "../lib/appTime";
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
@@ -54,18 +55,7 @@ const DISABLED_STORAGE_KEY = "gold_schedule_disabled_markets_v1";
    Helpers
    ═══════════════════════════════════════════════════════════════ */
 
-const isoDay = (d) => d.toISOString().slice(0, 10);
-const addDays = (base, n) => {
-  const d = new Date(base);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d;
-};
-const fmtTime = (iso) => {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-  } catch { return ""; }
-};
+const fmtTime = (iso) => fmtKickoffTime(iso);
 
 const CONF_TONE = (c) => {
   if (c === null || c === undefined) return "bg-neutral-500/10 text-neutral-300 border-neutral-500/25";
@@ -80,17 +70,16 @@ const CONF_TONE = (c) => {
    ═══════════════════════════════════════════════════════════════ */
 
 const DayStrip = ({ date, setDate }) => {
-  const today = useMemo(() => new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z"), []);
+  const today = useMemo(() => appTodayIso(), []);
   const days = useMemo(() => {
     const out = [];
     for (let i = -2; i <= 7; i++) {
-      const d = addDays(today, i);
-      const iso = isoDay(d);
-      let label = d.toLocaleDateString(undefined, { weekday: "short" });
+      const iso = addDaysIso(today, i);
+      let label = fmtDayKey(iso, { weekday: "short" });
       if (i === -1) label = "Yest";
       else if (i === 0) label = "Today";
       else if (i === 1) label = "Tom";
-      out.push({ iso, i, label, dayNum: d.getUTCDate(), month: d.toLocaleDateString(undefined, { month: "short" }) });
+      out.push({ iso, i, label, dayNum: Number(iso.slice(8, 10)), month: fmtDayKey(iso, { month: "short" }) });
     }
     return out;
   }, [today]);
@@ -446,7 +435,7 @@ const SettingsPopover = ({ disabled, setDisabled, onClose }) => {
 
 export default function GoldSchedulePanel({ token }) {
   const navigate = useNavigate();
-  const [date, setDate] = useState(isoDay(new Date()));
+  const [date, setDate] = useState(appTodayIso());
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState(null);

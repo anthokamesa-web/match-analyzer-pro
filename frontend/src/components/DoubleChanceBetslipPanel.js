@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import MatchAnalysisModal from "./MatchAnalysisModal";
+import { appTodayIso } from "../lib/appTime";
 
 const fmtDate = (iso) => {
   if (!iso) return "—";
@@ -114,7 +115,7 @@ export default function DoubleChanceBetslipPanel() {
 
   const s = data?.summary || {};
   const picks = data?.picks || [];
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = appTodayIso();
 
   return (
     <div className="space-y-6 mb-8" data-testid="double-chance-panel">

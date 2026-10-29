@@ -6,6 +6,7 @@ import {
   Sparkles, Target, Clock, Layers, RefreshCw, Goal, Timer,
   CheckCircle2, XCircle, MinusCircle, Loader2, Ban, CalendarClock,
 } from "lucide-react";
+import { appTodayIso, addDaysIso } from "../lib/appTime";
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
@@ -143,8 +144,7 @@ const CategoryTable = ({ cat, picks }) => {
 };
 
 const DateSelector = ({ date, setDate }) => {
-  const today = new Date();
-  const todayIso = today.toISOString().slice(0, 10);
+  const todayIso = appTodayIso();
   const opts = [
     { off: -2, label: "-2d" },
     { off: -1, label: "Yesterday" },
@@ -154,9 +154,7 @@ const DateSelector = ({ date, setDate }) => {
   return (
     <div className="flex gap-1 flex-wrap items-center">
       {opts.map((o) => {
-        const d = new Date(today);
-        d.setUTCDate(today.getUTCDate() + o.off);
-        const iso = d.toISOString().slice(0, 10);
+        const iso = addDaysIso(todayIso, o.off);
         const active = iso === date;
         return (
           <button
@@ -176,7 +174,7 @@ const DateSelector = ({ date, setDate }) => {
       <input
         type="date"
         value={date}
-        max={new Date(today.getTime() + 86400000).toISOString().slice(0, 10)}
+        max={addDaysIso(todayIso, 1)}
         onChange={(e) => e.target.value && setDate(e.target.value)}
         className="h-[26px] bg-black/60 border border-amber-500/25 rounded px-2 text-[11px] text-amber-100 focus:outline-none focus:border-amber-400 [color-scheme:dark]"
         data-testid="gold-picks-date-calendar"
@@ -187,7 +185,7 @@ const DateSelector = ({ date, setDate }) => {
 };
 
 export default function GoldDailyPicksPanel({ token, isAdmin }) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = appTodayIso();
   const [date, setDate] = useState(today);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import MatchAnalysisModal from "./MatchAnalysisModal";
+import { appTodayIso, addDaysIso } from "../lib/appTime";
 
 const fmtDate = (iso) => {
   if (!iso) return "—";
@@ -218,9 +219,7 @@ export default function WeekBestPanel({
 
   const shiftWeek = (deltaDays) => {
     if (!data?.week_start) return;
-    const d = new Date(data.week_start + "T12:00:00Z");
-    d.setUTCDate(d.getUTCDate() + deltaDays);
-    setWeekStart(d.toISOString().slice(0, 10));
+    setWeekStart(addDaysIso(data.week_start, deltaDays));
   };
 
   const openAnalysis = useCallback(async (fid) => {
@@ -245,7 +244,7 @@ export default function WeekBestPanel({
     }
   }, []);
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = appTodayIso();
   const s = data?.summary || {};
 
   return (

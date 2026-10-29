@@ -340,15 +340,24 @@ def _build_live_dto(match: Dict[str, Any], actual: Optional[Dict[str, Any]] = No
 
 
 
-async def _build_live_snapshot(db, date_iso: str) -> Dict[str, Any]:
+def _day_bounds(date_iso: str, app_tz: bool) -> tuple:
+    """Unix ``[low, high)`` for ``date_iso``: the app-timezone day, or the UTC day."""
+    if app_tz:
+        try:
+            from app_time import app_day_window
+            return app_day_window(date_iso)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+    day_start = _parse_day(date_iso)
+    return int(day_start.timestamp()), int((day_start + timedelta(days=1)).timestamp())
+
+
+async def _build_live_snapshot(db, date_iso: str, app_tz: bool = False) -> Dict[str, Any]:
     """Iter 145l — Compact live delta payload used by the SSE stream.
     Returns only the fields that change tick-to-tick (score, minute,
     status, hit summary, market outcomes) keyed by fixture_id.  Saves
     ~95% of bandwidth vs re-pushing the full /schedule/day payload."""
-    day_start = datetime.fromisoformat(f"{date_iso}T00:00:00+00:00")
-    day_end = day_start + timedelta(days=1)
-    ts_low = int(day_start.timestamp())
-    ts_high = int(day_end.timestamp())
+    ts_low, ts_high = _day_bounds(date_iso, app_tz)
 
     fixtures: Dict[int, Dict[str, Any]] = {}
     cursor = db.matches.find(
@@ -638,16 +647,18 @@ async def _override_with_gold_markets(db, enriched: List[Dict[str, Any]]) -> Non
             m["_has_pred"] = True
 
 
-async def get_day_schedule(db, date_iso: str, engine: str = "standard") -> ScheduleDayDTO:
-    """Iter 263 — `engine="gold"` swaps in the GOLD full-market ensemble
+async def get_day_schedule(db, date_iso: str, engine: str = "standard",
+                           *, app_tz: bool = False) -> ScheduleDayDTO:
+    """``app_tz=True`` groups fixtures by the app-timezone calendar day (the
+    Schedule page's HTTP routes); the default keeps the UTC day that the
+    rollover / autopilot callers key on.
+
+    Iter 263 — `engine="gold"` swaps in the GOLD full-market ensemble
     predictions per fixture instead of the standard cached predictions.
     Cached per fixture in `gold_schedule_market_cache` with a 6-hour TTL
     so consecutive schedule loads are fast.
     """
-    day_start = _parse_day(date_iso)
-    day_end = day_start + timedelta(days=1)
-    ts_low = int(day_start.timestamp())
-    ts_high = int(day_end.timestamp())
+    ts_low, ts_high = _day_bounds(date_iso, app_tz)
 
     # 1. Fetch all fixtures for the day.
     matches: List[Dict[str, Any]] = []
@@ -1370,9 +1381,18 @@ def build_schedule_router(
 ):
     router = APIRouter()
 
+    @router.get("/schedule/config")
+    async def schedule_config():
+        """App timezone + today/tomorrow in it, for the Schedule page's day strip."""
+        from app_time import app_timezone_name, app_today_iso
+        from datetime import date as _d
+        today = app_today_iso()
+        tomorrow = (_d.fromisoformat(today) + timedelta(days=1)).isoformat()
+        return {"timezone": app_timezone_name(), "today": today, "tomorrow": tomorrow}
+
     @router.get("/schedule/day", response_model=ScheduleDayDTO)
     async def schedule_day(
-        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        date: str = Query(..., description="YYYY-MM-DD (app timezone)"),
         engine: str = Query("standard", regex="^(standard|gold)$",
                              description="'standard' (default) or 'gold' — GOLD ensemble"),
     ):
@@ -1380,7 +1400,7 @@ def build_schedule_router(
         # surfaces as a clean 503 with an explanatory message instead
         # of a generic 500 / blank page on the frontend.
         try:
-            return await get_day_schedule(db, date, engine=engine)
+            return await get_day_schedule(db, date, engine=engine, app_tz=True)
         except HTTPException:
             raise
         except Exception as exc:
@@ -1399,11 +1419,11 @@ def build_schedule_router(
     # doesn't support more.
     @router.get("/schedule/top20-elite")
     async def schedule_top20_elite(
-        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        date: str = Query(..., description="YYYY-MM-DD (app timezone)"),
         engine: str = Query("standard", regex="^(standard|gold)$"),
     ):
         try:
-            payload = await get_day_schedule(db, date, engine=engine)
+            payload = await get_day_schedule(db, date, engine=engine, app_tz=True)
         except HTTPException:
             raise
         except Exception as exc:
@@ -1454,11 +1474,11 @@ def build_schedule_router(
     # implied-odds product ≥ 5.0x.
     @router.get("/schedule/x5-elite")
     async def schedule_x5_elite(
-        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        date: str = Query(..., description="YYYY-MM-DD (app timezone)"),
         engine: str = Query("standard", regex="^(standard|gold)$"),
     ):
         try:
-            payload = await get_day_schedule(db, date, engine=engine)
+            payload = await get_day_schedule(db, date, engine=engine, app_tz=True)
         except HTTPException:
             raise
         except Exception as exc:
@@ -1479,7 +1499,7 @@ def build_schedule_router(
     # /schedule/day payload (which can be 100KB+ on busy days).
     @router.get("/schedule/live-stream")
     async def schedule_live_stream(
-        date: str = Query(..., description="YYYY-MM-DD (UTC)"),
+        date: str = Query(..., description="YYYY-MM-DD (app timezone)"),
         interval: int = Query(15, ge=5, le=60, description="emit cadence in seconds"),
         max_seconds: int = Query(1800, ge=30, le=3600, description="hard timeout for the stream"),
     ):
@@ -1490,7 +1510,7 @@ def build_schedule_router(
             yield b"retry: 5000\n\n"  # tell EventSource to retry every 5s on disconnect
             while elapsed < max_seconds:
                 try:
-                    snapshot = await _build_live_snapshot(db, date)
+                    snapshot = await _build_live_snapshot(db, date, app_tz=True)
                 except Exception as exc:
                     logger.warning("[live-stream] snapshot failed: %s", exc)
                     snapshot = {"error": "snapshot_failed"}

@@ -279,7 +279,8 @@ def build_picks_router(db) -> APIRouter:
 
         # Build a lookup table {(match_id, market_type, prediction) → outcome}
         try:
-            dto = await get_day_schedule(db, date)
+            # Snapshots are saved from the Schedule page, so use its day grouping.
+            dto = await get_day_schedule(db, date, app_tz=True)
             # DTO → dict for uniform access (handles Pydantic v2)
             day_payload = dto.model_dump() if hasattr(dto, "model_dump") else dict(dto)
         except Exception as e:

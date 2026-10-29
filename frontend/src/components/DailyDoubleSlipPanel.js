@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import { countryToFlag } from "../lib/countryFlag";
 import MatchAnalysisModal from "./MatchAnalysisModal";
 import QuantumCompareBadge, { useQuantumComparison } from "./QuantumCompareBadge";
+import { appTodayIso } from "../lib/appTime";
 
 const fmtKick = (iso) => {
   if (!iso) return "—";
@@ -43,13 +44,9 @@ export default function DailyDoubleSlipPanel() {
   const [isManualSlip, setIsManualSlip] = useState(false);
 
   // Iter 145at — Persist user-regenerated slip across page refreshes.
-  // Keyed by today's UTC date so the cached slip auto-expires at
+  // Keyed by today's app-timezone date so the cached slip auto-expires at
   // rollover (we never serve stale yesterday slips on next-day mount).
-  const todayKey = () => {
-    const d = new Date();
-    // ISO date in UTC — matches backend's date_str format.
-    return d.toISOString().slice(0, 10);
-  };
+  const todayKey = () => appTodayIso();
   const STORAGE_KEY = "ndaku_dd_manual";
   // Iter 145au — Per-device track record of user-generated slips
   // (last 30).  Read by /double/history to render a "Your manual

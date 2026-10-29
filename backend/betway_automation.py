@@ -2572,6 +2572,25 @@ BETWAY_MARKET_LABELS: Dict[str, List[str]] = {
 }
 
 
+ASIAN_HANDICAP_NOT_OFFERED = "Asian Handicap not offered on Betway CA"
+
+
+def _is_asian_handicap_market(market: str) -> bool:
+    ml = (market or "").lower()
+    return "handicap" in ml or "asian" in ml
+
+
+def _asian_handicap_skip_reason(market: str, section_found: bool,
+                                team_a: str = "", team_b: str = "") -> Optional[str]:
+    """Skip reason for an Asian Handicap pick whose market section is absent
+    from the Betway event page, else None.  Checked before any leg is added to
+    the slip, so a match without AH never reaches the outcome-click fallbacks."""
+    if section_found or not _is_asian_handicap_market(market):
+        return None
+    where = f" for {team_a} vs {team_b}" if (team_a or team_b) else ""
+    return f"{ASIAN_HANDICAP_NOT_OFFERED}{where} (no Asian Handicap section on the event page)."
+
+
 def _betway_market_labels(our_market: str) -> List[str]:
     """Return Betway's canonical market-section labels for a given internal market name."""
     if not our_market:
@@ -5038,6 +5057,30 @@ async def _run(
                                 break
                         except Exception:
                             continue
+
+                # Asian Handicap is not listed for every match on Betway CA.  No
+                # AH section on the page -> skip this pick now, before any slip
+                # work, instead of falling through to other markets.
+                _ah_reason = _asian_handicap_skip_reason(
+                    market, expanded_section_locator is not None, team_a, team_b)
+                if _ah_reason:
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": _ah_reason,
+                        "asian_handicap_not_offered": True,
+                    })
+                    last_skip_reason = _ah_reason
+                    try:
+                        await page.goto(
+                            f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+                    continue
 
                 # Iter 238 — HT sub-tab requirement.
                 if is_ht_market and expanded_section_locator is not None:

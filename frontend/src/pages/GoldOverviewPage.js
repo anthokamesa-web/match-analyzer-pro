@@ -18,6 +18,7 @@ import {
 import GoldSectionLayout from "../components/GoldSectionLayout";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
+import { appTodayIso } from "../lib/appTime";
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
@@ -539,7 +540,7 @@ const CloserCTA = () => (
 // ── The page ────────────────────────────────────────────────────────
 
 export default function GoldOverviewPage() {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = appTodayIso();
   const { data: accuracy } = useJson("/api/gold/accuracy/overview", []);
   const { data: track } = useJson("/api/accuracy/track_record?days=30", []);
   const { data: schedule } = useJson(`/api/schedule/day?date=${today}`, [today]);

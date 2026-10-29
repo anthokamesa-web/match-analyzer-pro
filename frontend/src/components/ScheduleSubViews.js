@@ -26,6 +26,7 @@ import { Button } from "../components/ui/button";
 import { Calculator, Sparkles, TrendingUp, ExternalLink, Filter, RotateCcw, Trophy } from "lucide-react";
 import { countryToFlag } from "../lib/countryFlag";
 import { LivePickTracker } from "./LivePickTracker";
+import { weekStartIso } from "../lib/appTime";
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -1523,14 +1524,10 @@ const MASTER_TIER_STYLES = {
   "B":  "bg-sky-500/15 text-sky-200 border-sky-500/40",
 };
 
-// Snap the current UTC date back to Monday for the default week param.
+// Snap the date (default: today in the app timezone) back to Monday for the default week param.
 const _weekStartFor = (date) => {
   try {
-    const d = date ? new Date(date + "T00:00:00Z") : new Date();
-    const day = d.getUTCDay();                    // 0=Sun, 1=Mon, …, 6=Sat
-    const back = day === 0 ? 6 : day - 1;         // days since Monday
-    d.setUTCDate(d.getUTCDate() - back);
-    return d.toISOString().slice(0, 10);
+    return weekStartIso(date || undefined);
   } catch { return null; }
 };
 

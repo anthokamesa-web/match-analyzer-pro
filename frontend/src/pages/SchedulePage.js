@@ -29,33 +29,15 @@ import QuantumCompareBadge, { useQuantumComparison } from "../components/Quantum
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs";
 import { Top20PicksList, X5OddsBuilder, EasyWinsList, Top20EliteList, Top20MasterList, X5EliteBuilder } from "../components/ScheduleSubViews";
 import { formatLiveMinute } from "../lib/liveMinute";
+import { appTodayIso, dayStripDates, fmtKickoffTime } from "../lib/appTime";
 
-const TODAY_LOCAL = () => {
-  const d = new Date();
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
-};
 const fmtIsoDate = (dt) => {
-  // Use local components (NOT toISOString which converts to UTC) so the
-  // string we send matches the local-date the user picked.
+  // Calendar-picker dates are local-midnight Dates; read the local components
+  // (NOT toISOString) so the string matches the day the user clicked.
   const y = dt.getFullYear();
   const m = String(dt.getMonth() + 1).padStart(2, "0");
   const d = String(dt.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-};
-
-const dayStripDates = () => {
-  const base = TODAY_LOCAL();
-  const out = [];
-  for (let off = -1; off <= 7; off++) {
-    const d = new Date(base.getTime() + off * 86400000);
-    out.push({
-      iso: fmtIsoDate(d),
-      label: off === -1 ? "Yest" : off === 0 ? "Today" : off === 1 ? "Tom"
-        : d.toLocaleDateString(undefined, { weekday: "short" }),
-      sub: d.toLocaleDateString(undefined, { day: "numeric", month: "short" }),
-    });
-  }
-  return out;
 };
 
 const RISK_COLORS = {
@@ -64,17 +46,12 @@ const RISK_COLORS = {
   High:   "bg-rose-500/10 text-rose-300 border-rose-500/30",
 };
 
-const fmtKickoff = (iso) => {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-  } catch { return ""; }
-};
+const fmtKickoff = (iso) => fmtKickoffTime(iso);
 
 const SchedulePage = ({ embedded = false, onFixtureClick = null, engine = "standard" } = {}) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialDate = searchParams.get("d") || fmtIsoDate(TODAY_LOCAL());
+  const initialDate = searchParams.get("d") || appTodayIso();
 
   const [date, setDate] = useState(initialDate);
   // Iter 231 — sub-view tab.  URL-sticky so deep links open the right view.

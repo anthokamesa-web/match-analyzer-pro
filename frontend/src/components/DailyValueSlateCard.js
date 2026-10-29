@@ -18,6 +18,7 @@ import {
   CheckCircle2, XCircle, MinusCircle,
 } from "lucide-react";
 import { API } from "../App";
+import { appTodayIso } from "../lib/appTime";
 
 // ── Tier styling (theme-token-aware) ─────────────────────────────────────
 
@@ -204,7 +205,7 @@ const fmtKickoff = (iso) => {
 // ── Main component ───────────────────────────────────────────────────────
 
 export default function DailyValueSlateCard({ variant = "ah", testidPrefix }) {
-  const today = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const today = useMemo(() => appTodayIso(), []);
   const [day, setDay] = useState(today);
   const [week, setWeek] = useState([]);
   const [slate, setSlate] = useState(null);
