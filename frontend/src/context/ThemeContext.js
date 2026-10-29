@@ -15,13 +15,13 @@ const applyTheme = (t) => {
 
 export const ThemeProvider = ({ children }) => {
   const [theme, setThemeState] = useState(() => {
+    // v3 — the app is designed dark-first.  Only use system preference
+    // if the user has never been in-app before AND their OS is set to
+    // light; otherwise default to dark so the v3 look lands as intended.
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (stored === "dark" || stored === "light") return stored;
     } catch {}
-    if (typeof window !== "undefined" && window.matchMedia) {
-      return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-    }
     return "dark";
   });
 

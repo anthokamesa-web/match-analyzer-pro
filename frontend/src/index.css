@@ -11,6 +11,38 @@
 
 @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
+/* ─────────────────────────────────────────────────────────────
+   Design v3 — "Quiet Precision".  Loads Geist Sans + Geist Mono
+   and re-paints every surface in the obsidian/indigo palette
+   approved by the user on 2026-10-29.  Everything cascades from
+   this block → no page-level file needs to change for the base
+   look.  Component-level polish is iterated separately.
+   ───────────────────────────────────────────────────────────── */
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700;900&family=Geist+Mono:wght@400;500;600;700&family=Inter+Tight:wght@400;500;600;700&display=swap');
+
+:root {
+  --v3-font-sans: "Geist", "Inter Tight", "Inter", ui-sans-serif,
+                  -apple-system, BlinkMacSystemFont, "Segoe UI",
+                  system-ui, sans-serif;
+  --v3-font-mono: "Geist Mono", "JetBrains Mono", "SF Mono",
+                  ui-monospace, monospace;
+  --v3-canvas:    #09090b;
+  --v3-surface:   #111113;
+  --v3-raised:    #17171a;
+  --v3-line:      #1f1f23;
+  --v3-line-2:    #27272a;
+  --v3-text:      #fafafa;
+  --v3-text-2:    #a1a1aa;
+  --v3-text-3:    #71717a;
+  --v3-text-4:    #52525b;
+  --v3-indigo:    #6366f1;
+  --v3-indigo-fg: #a5b4fc;
+  --v3-emerald:   #22c55e;
+  --v3-rose:      #f43f5e;
+  --v3-amber:     #eab308;
+}
+
+
 :root,
 [data-theme="light"] {
     /* Terminal 2.0 — light variant (premium AI dashboard) */
@@ -213,46 +245,47 @@ html.terminal-mode [class*="bg-primary "] {
 
     [data-theme="dark"],
     .dark {
-        /* deep editorial near-black */
-        --background: 0 0% 6%;
-        --foreground: 0 0% 96%;
-        --card: 0 0% 9%;
-        --card-foreground: 0 0% 96%;
-        --popover: 0 0% 9%;
-        --popover-foreground: 0 0% 96%;
-        --muted: 0 0% 12%;
-        --muted-foreground: 0 0% 62%;
-        --subtle: 0 0% 10%;
+        /* v3 — Quiet Precision palette (obsidian + indigo).
+           Values map to HSL for Tailwind compatibility.  */
+        --background: 240 4% 5%;           /* #09090b */
+        --foreground: 0 0% 98%;            /* #fafafa */
+        --card: 240 5% 7%;                 /* #111113 */
+        --card-foreground: 0 0% 98%;
+        --popover: 240 5% 7%;
+        --popover-foreground: 0 0% 98%;
+        --muted: 240 5% 9%;                /* #17171a */
+        --muted-foreground: 240 5% 55%;    /* #71717a */
+        --subtle: 240 5% 11%;
 
-        --primary: 84 90% 55%;                 /* brighter lime on dark */
-        --primary-foreground: 0 0% 6%;
-        --secondary: 0 0% 13%;
-        --secondary-foreground: 0 0% 96%;
-        --accent: 84 90% 55%;
-        --accent-foreground: 0 0% 6%;
+        --primary: 239 84% 67%;            /* indigo #6366f1 */
+        --primary-foreground: 0 0% 98%;
+        --secondary: 240 5% 11%;
+        --secondary-foreground: 0 0% 98%;
+        --accent: 239 84% 67%;             /* indigo */
+        --accent-foreground: 0 0% 98%;
 
-        --destructive: 0 70% 55%;
-        --destructive-foreground: 0 0% 100%;
-        --success: 145 65% 48%;
-        --success-foreground: 0 0% 6%;
-        --warning: 42 95% 58%;
-        --warning-foreground: 0 0% 6%;
+        --destructive: 350 89% 60%;        /* rose #f43f5e */
+        --destructive-foreground: 0 0% 98%;
+        --success: 142 71% 45%;            /* emerald #22c55e */
+        --success-foreground: 0 0% 98%;
+        --warning: 48 96% 48%;             /* amber #eab308 */
+        --warning-foreground: 0 0% 10%;
 
-        --border: 0 0% 16%;
-        --input: 0 0% 16%;
-        --ring: 84 90% 55%;
+        --border: 240 6% 13%;              /* #1f1f23 */
+        --input: 240 6% 15%;               /* #27272a */
+        --ring: 239 84% 67%;
 
-        --tier-diamond: 190 90% 60%;
-        --tier-platinum: 220 10% 78%;
-        --tier-gold: 42 95% 58%;
-        --tier-silver: 0 0% 78%;
+        --tier-diamond: 199 89% 59%;
+        --tier-platinum: 240 5% 65%;
+        --tier-gold: 48 96% 48%;
+        --tier-silver: 0 0% 85%;
         --tier-bronze: 28 55% 55%;
 
-        --chart-1: 84 90% 55%;
-        --chart-2: 190 90% 60%;
-        --chart-3: 42 95% 58%;
-        --chart-4: 0 70% 55%;
-        --chart-5: 220 10% 78%;
+        --chart-1: 239 84% 67%;
+        --chart-2: 142 71% 45%;
+        --chart-3: 48 96% 48%;
+        --chart-4: 350 89% 60%;
+        --chart-5: 240 5% 55%;
     }
 }
 
@@ -263,15 +296,28 @@ html.terminal-mode [class*="bg-primary "] {
     }
 
     html {
-        font-family: 'Geist', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+        font-family: var(--v3-font-sans);
         -webkit-font-smoothing: antialiased;
         -moz-osx-font-smoothing: grayscale;
         font-feature-settings: 'ss01', 'cv11', 'tnum';
+        letter-spacing: -0.005em;
     }
 
     body {
         @apply bg-background text-foreground;
         margin: 0;
+        font-family: var(--v3-font-sans);
+    }
+
+    .font-mono, .tabular-nums, code, pre, kbd, samp {
+        font-family: var(--v3-font-mono);
+        font-feature-settings: 'tnum' 1, 'zero' 1;
+    }
+
+    /* v3 — tighten display headings so they read Linear-clean. */
+    h1, h2, h3, .font-display, .font-heading {
+        font-family: var(--v3-font-sans);
+        letter-spacing: -0.025em;
     }
 
     ::selection {
@@ -281,24 +327,113 @@ html.terminal-mode [class*="bg-primary "] {
 
     h1, h2, h3, h4, h5, h6,
     .font-display {
-        font-family: 'Bricolage Grotesque', 'Geist', ui-sans-serif, system-ui, sans-serif;
-        letter-spacing: -0.025em;
-        font-variation-settings: "opsz" 48;
+        font-family: var(--v3-font-sans);
+        letter-spacing: -0.03em;
+        font-weight: 500;
     }
 
-    /* Hero/display-XL — pushes Bricolage's optical-size axis to its
-       max for confident, condensed letterforms at 4xl+ sizes. */
+    /* Hero/display headings — pushed tighter for Linear-clean feel. */
     h1.font-display, .font-display-xl {
-        font-variation-settings: "opsz" 96;
-        letter-spacing: -0.035em;
+        letter-spacing: -0.05em;
+        font-weight: 500;
     }
 
     .font-tabular {
-        font-family: 'Geist Mono', ui-monospace, SFMono-Regular, monospace;
+        font-family: var(--v3-font-mono);
         font-variant-numeric: tabular-nums slashed-zero;
         letter-spacing: -0.01em;
     }
 }
+
+/* ────────────────────────────────────────────────────────────
+   v3 global remap — ensures legacy pages that still reference
+   Tailwind's slate/gray scales render with the v3 palette.
+   Scoped to dark-theme so we don't touch the light preview.
+   ──────────────────────────────────────────────────────────── */
+[data-theme="dark"] .bg-slate-950,
+[data-theme="dark"] .bg-gray-950,
+[data-theme="dark"] .bg-neutral-950,
+[data-theme="dark"] .bg-zinc-950 { background-color: var(--v3-canvas) !important; }
+
+[data-theme="dark"] .bg-slate-900,
+[data-theme="dark"] .bg-gray-900,
+[data-theme="dark"] .bg-neutral-900,
+[data-theme="dark"] .bg-zinc-900 { background-color: var(--v3-surface) !important; }
+
+[data-theme="dark"] .bg-slate-800,
+[data-theme="dark"] .bg-gray-800,
+[data-theme="dark"] .bg-neutral-800,
+[data-theme="dark"] .bg-zinc-800 { background-color: var(--v3-raised) !important; }
+
+[data-theme="dark"] .border-slate-800,
+[data-theme="dark"] .border-slate-700,
+[data-theme="dark"] .border-gray-800,
+[data-theme="dark"] .border-zinc-800,
+[data-theme="dark"] .border-neutral-800 { border-color: var(--v3-line) !important; }
+
+[data-theme="dark"] .border-slate-900,
+[data-theme="dark"] .border-gray-900 { border-color: var(--v3-line) !important; }
+
+[data-theme="dark"] .text-slate-100,
+[data-theme="dark"] .text-white { color: var(--v3-text) !important; }
+
+[data-theme="dark"] .text-slate-200,
+[data-theme="dark"] .text-slate-300 { color: var(--v3-text-2) !important; }
+
+[data-theme="dark"] .text-slate-400,
+[data-theme="dark"] .text-slate-500,
+[data-theme="dark"] .text-gray-400,
+[data-theme="dark"] .text-gray-500,
+[data-theme="dark"] .text-zinc-400,
+[data-theme="dark"] .text-neutral-400 { color: var(--v3-text-3) !important; }
+
+/* Preserve the v3 accent whenever a legacy page uses amber/emerald/rose
+   as semantic colour cues (status chips, buttons etc.) — but tame the
+   lime variants that were v1-era "primary". */
+[data-theme="dark"] .text-lime-300,
+[data-theme="dark"] .text-lime-400,
+[data-theme="dark"] .text-lime-500,
+[data-theme="dark"] .text-primary { color: var(--v3-indigo-fg) !important; }
+
+[data-theme="dark"] .bg-lime-500,
+[data-theme="dark"] .bg-primary { background-color: var(--v3-indigo) !important; }
+
+/* ::selection on dark becomes indigo. */
+[data-theme="dark"] ::selection {
+    background: var(--v3-indigo);
+    color: var(--v3-text);
+}
+
+/* v3 — remap bright accent colors that pages hard-coded for the
+   previous (amber/lime/emerald) design to a single indigo signature,
+   so the whole app reads with one accent instead of five.  Keep
+   semantic emerald/rose/amber where they carry meaning (success,
+   failure, warning). */
+[data-theme="dark"] .bg-emerald-600,
+[data-theme="dark"] .bg-emerald-500 {
+    background-color: var(--v3-indigo) !important;
+}
+[data-theme="dark"] .hover\:bg-emerald-700:hover,
+[data-theme="dark"] .hover\:bg-emerald-600:hover {
+    background-color: #4f46e5 !important;      /* indigo-600 */
+}
+[data-theme="dark"] .bg-emerald-500\/10,
+[data-theme="dark"] .bg-emerald-500\/20,
+[data-theme="dark"] .bg-emerald-600\/20 {
+    background-color: rgba(99, 102, 241, 0.12) !important;
+}
+[data-theme="dark"] .border-emerald-500\/40,
+[data-theme="dark"] .border-emerald-600\/40 {
+    border-color: rgba(99, 102, 241, 0.35) !important;
+}
+
+/* v3 — day-strip "today" pill uses indigo instead of lime/emerald. */
+[data-theme="dark"] [data-testid*="day-today"],
+[data-theme="dark"] .nd-today-pill {
+    background-color: var(--v3-indigo) !important;
+    color: var(--v3-text) !important;
+}
+
 
 /* ------- Scrollbar ------- */
 ::-webkit-scrollbar {
