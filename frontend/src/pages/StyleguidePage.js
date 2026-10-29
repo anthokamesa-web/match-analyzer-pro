@@ -142,6 +142,14 @@ export default function StyleguidePage() {
             >
               v2 · Cyan
             </Link>
+            <Link
+              to="/styleguide-v3"
+              className="px-4 py-1.5 rounded-full transition hover:text-slate-200"
+              style={{ color: "#8b96a7" }}
+              data-testid="styleguide-toggle-v3"
+            >
+              v3 · Quiet
+            </Link>
           </div>
         </div>
 

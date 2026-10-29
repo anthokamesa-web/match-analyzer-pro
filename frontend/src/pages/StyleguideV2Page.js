@@ -113,6 +113,14 @@ export default function StyleguideV2Page() {
           >
             v2 · Cyan
           </span>
+          <Link
+            to="/styleguide-v3"
+            className="px-4 py-1.5 rounded-full transition"
+            style={{ color: "#64748b" }}
+            data-testid="styleguide-toggle-v3"
+          >
+            v3 · Quiet
+          </Link>
         </div>
       </div>
 
