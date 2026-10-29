@@ -3,6 +3,7 @@
 // navigation and sample Schedule row at desktop + mobile widths.
 // Route: /styleguide
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Calendar, Target, Repeat, History, Zap, Trophy, TrendingUp, Flame,
   Clock, ChevronRight, Menu, Search, BarChart3,
@@ -115,6 +116,35 @@ export default function StyleguidePage() {
       </nav>
 
       <main className="max-w-6xl mx-auto px-4 md:px-8 py-8 md:py-12 pb-32 md:pb-12 space-y-16">
+        {/* ─────── v1 ↔ v2 toggle ─────── */}
+        <div className="flex justify-center -mt-4" data-testid="styleguide-toggle">
+          <div
+            className="inline-flex items-center rounded-full p-1 text-xs"
+            style={{ background: "#121821", border: "1px solid #232d3f" }}
+          >
+            <span
+              className="px-4 py-1.5 rounded-full font-medium"
+              style={{
+                background: "rgba(245,184,77,0.14)",
+                color: "#f5b84d",
+                border: "1px solid rgba(245,184,77,0.3)",
+                fontFamily: '"JetBrains Mono",monospace',
+              }}
+              data-testid="styleguide-toggle-v1-current"
+            >
+              v1 · Amber
+            </span>
+            <Link
+              to="/styleguide-v2"
+              className="px-4 py-1.5 rounded-full transition hover:text-slate-200"
+              style={{ color: "#8b96a7" }}
+              data-testid="styleguide-toggle-v2"
+            >
+              v2 · Cyan
+            </Link>
+          </div>
+        </div>
+
         {/* ─────── Hero ─────── */}
         <section>
           <div className="text-xs uppercase tracking-[0.2em]"

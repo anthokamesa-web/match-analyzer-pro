@@ -1,163 +1,64 @@
 {
-  "theme": "Dark Luxury (Archetype 5) with Gold/Amber Accents",
-  "typography": {
-    "headings": "Playfair Display or Cormorant Garamond (Premium Serif) combined with Inter for UI.",
-    "body": "Inter or DM Sans",
-    "rules": [
-      "H2 section titles MUST use tracking-tight and Playfair Display.",
-      "Numbers, stats, and badges must use Inter for readability.",
-      "No emojis in titles as per constraints. Use lucide-react icons instead.",
-      "Hierarchy Gap Rule: The jump between a heading and its subheading must not exceed 2 Tailwind steps."
-    ]
+  "theme": "Dark / High-Frequency Tactical Command Desk",
+  "palette": {
+    "background_base": "#06080d",
+    "surface_panel": "#0d121d",
+    "surface_elevated": "#141b2a",
+    "border_hairline": "#1b2738",
+    "border_accent": "#0ea5e9",
+    "text_primary": "#f8fafc",
+    "text_muted": "#64748b",
+    "accent_primary": "#0ea5e9",
+    "accent_mint": "#10b981",
+    "accent_crimson": "#ff3b30",
+    "accent_warning": "#f59e0b"
   },
-  "colors": {
-    "background": "#0A0A0A (Obsidian Dark)",
-    "surface": "#171717 (Dark Grey Card)",
-    "primary": "#F59E0B (Amber/Gold)",
-    "primary_hover": "#D97706",
-    "text_primary": "#F9FAFB",
-    "text_secondary": "#9CA3AF",
-    "border": "#262626",
-    "success": "#10B981",
-    "danger": "#EF4444"
+  "typography": {
+    "headings": {
+      "family": "Outfit, sans-serif",
+      "weights": [600, 700, 900],
+      "tracking": "tracking-tight"
+    },
+    "body": {
+      "family": "Plus Jakarta Sans, sans-serif",
+      "weights": [400, 500, 600]
+    },
+    "numeric": {
+      "family": "IBM Plex Mono, monospace",
+      "weights": [400, 500, 600]
+    }
   },
   "visual_enhancers": {
-    "surface_strategy": "Use Grid Borders (The 'Technical' Look) for Data-heavy sections and Flat Solid cards with 1px subtle borders for Slate cards.",
-    "glassmorphism": "Use sparingly. For Sticky Headers, use bg-black/60 with backdrop-blur-xl and border-white/10.",
-    "textures": "Incorporate subtle grain textures or subtle gold glowing gradients behind key sections to prevent 'digital flatness'."
+    "glassmorphism": "backdrop-blur-xl bg-[#0d121d]/80 border border-[#1b2738]",
+    "card_personality": "Tactical sharp-cornered precision panels with 1px hairline border, subtle top glowing edge highlight, and monospace confidence badges.",
+    "glow_effects": "drop-shadow-[0_0_12px_rgba(14,165,233,0.2)]"
   },
-  "layouts": {
-    "page": "Section-driven vertical scroll, dense but highly structured. Maximum width for content 1200px (max-w-7xl), centered.",
-    "section_spacing": "py-16 md:py-24 or py-32 for generous breathing room.",
-    "card_grid": "Use grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 to match Tipmaster card density."
+  "layout_and_grids": {
+    "mode": "High Density Tactical Grid (Mode B)",
+    "container_padding": "p-4 md:p-8",
+    "gap": "gap-4 md:gap-6"
   },
-  "grids": "MODE B: High Density Grid (For Dashboards/Analytics). Tight gaps (gap-4/gap-6). Every pixel utilized. h-full on children.",
+  "components": {
+    "navigation": "Top fixed glass header with glowing active cyan underline indicators and live system status badge",
+    "match_pick_card": "Dense 3-column layout: Left kickoff & league badge, Center matchup + market pick pill, Right quantum confidence percentage meter + bookmaker odds delta",
+    "data_table": "Compact, high-contrast monospace table with alternating subtle dark zebra rows, crisp border separators, and click-to-copy odd chips",
+    "stat_tile": "Tactical metric tile with laser cyan border accent, mini trend sparkline indicator, and bold monospaced value display"
+  },
   "motion": {
-    "rules": [
-      "Use framer-motion for simple fade-in-up (y: 20, opacity: 0 to 1) on scroll using viewport={{ once: true }}.",
-      "Hover states on cards: slight lift (-translate-y-1) and subtle shadow with border color shift to amber.",
-      "Do NOT use universal transition 'all'. Specify properties."
-    ]
+    "hover": "transition-all duration-200 ease-out hover:-translate-y-0.5 hover:border-[#0ea5e9]/50",
+    "click": "active:scale-[0.99]",
+    "reduced_motion": "respects prefers-reduced-motion"
   },
   "accessibility": {
-    "contrast": "Ensure text meets APCA standards. Light text on dark backgrounds must have sufficient contrast.",
-    "interactive": "All interactive and key informational elements MUST include a data-testid attribute (e.g. data-testid='gold-hub-slate-card').",
-    "focus": "Focus states must have higher contrast than default state."
+    "apca_contrast": "Exceeds 4.5:1 ratio across all text levels",
+    "data_testid": "Mandatory on all interactive elements"
   },
-  "sections_mapping": [
-    {
-      "id": "hero",
-      "purpose": "Value proposition and main CTA",
-      "tipmaster_equivalent": "Hero ('Unlock the Institutional Edge')",
-      "gold_equivalent": "Gold Hub Hero",
-      "content": "Headline: 'Institutional-Grade Football Intelligence'. Subtext: 'Access our 20-layer prediction ensemble.' Background: Abstract gold data network.",
-      "data_strategy": "Static layout + CTA to scroll to picks."
-    },
-    {
-      "id": "daily_picks",
-      "purpose": "Showcase today's top curated picks (Halftime, Double Chance, BTTS)",
-      "tipmaster_equivalent": "Best Performing Tipsters",
-      "gold_equivalent": "Best Performing Slates",
-      "content": "Card grid of daily slates. Card pattern: lucide-react icon, Slate Name, Hit Rate %, W-streak chips (e.g., '3W Streak'), 'VIEW SLATE' button.",
-      "data_strategy": "GET /api/gold/daily-picks/today -> extract hits, misses, hit_rate"
-    },
-    {
-      "id": "accuracy",
-      "purpose": "Prove trustworthiness with live hit-rate",
-      "tipmaster_equivalent": "Hot Streaks",
-      "gold_equivalent": "Live Accuracy Tracker",
-      "content": "Grid of key metrics or horizontal list showing hit rate by league/market.",
-      "data_strategy": "GET /api/gold/accuracy/overview"
-    },
-    {
-      "id": "dossier",
-      "purpose": "Showcase the deep analytical tools available",
-      "tipmaster_equivalent": "Tip Finder AI",
-      "gold_equivalent": "AI-Powered Match Dossier",
-      "content": "Feature grid/highlight displaying the 20-layer AI model capabilities (Expert Mode).",
-      "data_strategy": "Static feature layout, optionally fetch POST /api/gold/expert/run for demo data."
-    },
-    {
-      "id": "schedule",
-      "purpose": "Show upcoming opportunities",
-      "tipmaster_equivalent": "Hot Matches Today",
-      "gold_equivalent": "7-Day Ensemble Schedule",
-      "content": "List of upcoming fixtures with ensemble top markets.",
-      "data_strategy": "GET /api/schedule/day?date=YYYY-MM-DD"
-    },
-    {
-      "id": "transparency",
-      "purpose": "Post-mortem analysis to build trust",
-      "tipmaster_equivalent": "Trusted Platform / Testimonials",
-      "gold_equivalent": "Trust & Transparency",
-      "content": "Metrics showing total platform W/L over 30 days, emphasizing the Miss Analyzer and self-learning.",
-      "data_strategy": "GET /api/track-record?days=30"
-    }
-  ],
-  "components_to_create": [
-    {
-      "name": "GoldHubHero",
-      "path": "/app/frontend/src/components/gold/GoldHubHero.jsx",
-      "description": "Hero section with animated amber glow and primary CTA."
-    },
-    {
-      "name": "SlateCard",
-      "path": "/app/frontend/src/components/gold/SlateCard.jsx",
-      "description": "Matches Tipmaster card pattern. Includes slate name, win rate, streak chips, and View button."
-    },
-    {
-      "name": "AccuracyTracker",
-      "path": "/app/frontend/src/components/gold/AccuracyTracker.jsx",
-      "description": "Metric grid showing rolling hit-rate."
-    },
-    {
-      "name": "DossierFeature",
-      "path": "/app/frontend/src/components/gold/DossierFeature.jsx",
-      "description": "Feature section detailing the 20-layer AI model."
-    },
-    {
-      "name": "ScheduleList",
-      "path": "/app/frontend/src/components/gold/ScheduleList.jsx",
-      "description": "Upcoming fixtures with ensemble top markets."
-    }
-  ],
-  "media": {
-    "image_urls": {
-      "hero_background": {
-        "url": "https://images.pexels.com/photos/10325707/pexels-photo-10325707.png?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
-        "description": "Vibrant orange lines network for AI/data visual"
-      },
-      "stadium_feature": {
-        "url": "https://images.pexels.com/photos/30651230/pexels-photo-30651230.jpeg",
-        "description": "Crowded stadium at night for football aesthetic"
-      },
-      "data_particles": {
-        "url": "https://images.pexels.com/photos/7248774/pexels-photo-7248774.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
-        "description": "Gold particles for luxury AI data vibes"
-      }
-    }
-  },
-  "3d_libraries": "Framer Motion for 2D transitions and scroll animations. No heavy 3D rendering needed to maintain fast data load.",
-  "instructions_to_main_agent": [
-    "Implement the /gold landing page by mapping to the detailed sections.",
-    "Use the dark luxury theme with amber/gold accents as specified.",
-    "Implement data fetching with standard React hooks (useEffect, useState) hitting the provided API endpoints.",
-    "Do NOT modify GoldSectionLayout as it acts as the gating shell.",
-    "Ensure the output components are all standard JavaScript (.jsx) files.",
-    "Do not use generic placeholder text; use the data-strategy to populate real data.",
-    "Design visually striking Slate Cards with hit rates and streaks imitating tipmaster density."
-  ],
-  "UNIVERSAL GUIDELINES FOR MAIN AGENT": [
-    "You tend to converge toward generic, 'on distribution' outputs. Avoid this.",
-    "Create depth through layered design elements with z-index hierarchy.",
-    "Use glass-morphism effects with backdrop filters (12-24px blur) where appropriate.",
-    "You MUST NOT apply universal transition 'all'.",
-    "You MUST NOT center align the app container (.App { text-align: center; } is banned).",
-    "Always use modern button styles with interaction animations & color relevant to the app style.",
-    "NEVER use AI assistant Emoji characters like 🤖🧠💭💡🔮🎯 etc for icons. Use lucide-react.",
-    "Every interaction needs micro-animations - hover states, transitions, parallax effects, and entrance animations.",
-    "Use 2-3x more spacing than feels comfortable. Cramped designs look cheap.",
-    "Prioritize using pre-existing components from src/components/ui when applicable.",
-    "All interactive and key informational elements MUST include a data-testid attribute."
+  "image_urls": [],
+  "instructions_to_main_agent": "Implement Design Proposal v2 on route `/styleguide-v2` in frontend/src/pages/StyleguideV2Page.js. Ensure v1 at `/styleguide` remains untouched. Add a clear top toggle/link on both `/styleguide` and `/styleguide-v2` allowing the user to seamlessly switch between v1 and v2 for direct side-by-side comparison.",
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "Do not use default Inter for headings - use Outfit for display and headings, Plus Jakarta Sans for body, IBM Plex Mono for numbers.",
+    "Use generous spacing but high-density tactical layout.",
+    "Ensure all interactive elements have data-testid attributes.",
+    "Never use generic centered layouts or plain gradients without purpose."
   ]
 }
