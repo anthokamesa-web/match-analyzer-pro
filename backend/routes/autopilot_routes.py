@@ -774,6 +774,10 @@ def build_autopilot_router(db) -> APIRouter:
         bets = await _bets_today(db, user["id"])
         for b in bets:
             b.pop("screenshot_b64", None)
+        # Display-only enrichment: tag each parlay leg + the slip with
+        # hit tracker fields (hit/miss/live/pending/void + live score).
+        from parlay_tracker import enrich_slips
+        bets = await enrich_slips(db, bets)
         return {"date": _today_utc(), "count": len(bets), "items": bets[:limit]}
 
     @router.post("/tick")

@@ -4,7 +4,7 @@
 // Every data-testid, every handler, every API call and the 30-second
 // background refresh (`load(true)`) stay exactly as they were — the settings
 // draft is kept in the parent so switching tabs preserves unsaved edits.
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback } from "react";
 import axios from "axios";
 import { useSearchParams } from "react-router-dom";
 import { API } from "../App";
@@ -29,6 +29,7 @@ import TopNav from "../components/TopNav";
 import X5RolloverPanel from "./X5RolloverPanel";
 import T20RolloverPanel from "./T20RolloverPanel";
 import HitTrackerBadge from "../components/HitTrackerBadge";
+import { LegRow } from "../components/ParlayLegRow";
 
 const STATE_BADGE = {
   queued: { label: "Queued", cls: "bg-indigo-500/20 text-indigo-300" },
@@ -44,166 +45,11 @@ const STATE_BADGE = {
 const VALID_TABS = ["overview", "daily", "x5", "t20", "history"];
 
 // ─────────────────────────────────────────────────────────────
-// Live score + hit-tracker helpers for parlay legs (display only)
+// All leg hit-tracker + live-score fields come from the backend's
+// `parlay_tracker.enrich_slip`. The <LegRow /> and <LegScoreChip />
+// components live in `components/ParlayLegRow.js` so X5 / T20 /
+// Autopilot History share one implementation.
 // ─────────────────────────────────────────────────────────────
-// Mirrors the server-side `prediction_outcomes._judge` + the Schedule
-// page's inline live-score chip so each parlay leg on the History tab
-// shows the same badge language (hit / miss / live / pending / void).
-// Pure display — no betting / slip logic touched.
-const LIVE_STATUSES = new Set(["1H", "2H", "HT", "ET", "LIVE", "P", "BT"]);
-const FINISHED_STATUSES = new Set(["FT", "AET", "PEN", "FINISHED"]);
-
-function judgeLegClient(status, hg, ag, marketLabel, pick) {
-  const m = (marketLabel || "").toLowerCase();
-  const p = (pick || "").toUpperCase().trim();
-  if (hg == null || ag == null) return null;
-  const total = hg + ag;
-  const btts = hg > 0 && ag > 0;
-  // 1X2 / Match Result
-  if (m.includes("1x2") || m.includes("match result") || m.includes("winner")) {
-    const winner = hg > ag ? "1" : (ag > hg ? "2" : "X");
-    if (["1", "2", "X"].includes(p)) return p === winner;
-    if (p === "HOME") return winner === "1";
-    if (p === "AWAY") return winner === "2";
-    if (p === "DRAW") return winner === "X";
-  }
-  // Draw No Bet
-  if (m.includes("dnb") || m.includes("draw no bet")) {
-    if (hg === ag) return null;
-    if (p === "1" || p === "HOME") return hg > ag;
-    if (p === "2" || p === "AWAY") return ag > hg;
-  }
-  // BTTS
-  if (m.includes("btts") || m.includes("both teams")) {
-    if (["YES", "Y"].includes(p)) return btts;
-    if (["NO", "N"].includes(p)) return !btts;
-  }
-  // Over / Under
-  if (m.includes("over") || m.includes("under") || m.includes("goals")) {
-    const cleaned = p.replace(",", ".").replace("_", " ");
-    const num = parseFloat((cleaned.match(/\d+(\.\d+)?/) || [])[0]);
-    if (!isNaN(num)) {
-      if (cleaned.includes("OVER")) return total > num;
-      if (cleaned.includes("UNDER")) return total < num;
-    }
-  }
-  return null;
-}
-
-function trackerForLeg(matchDoc, leg) {
-  if (!matchDoc) return "pending";
-  const status = String(matchDoc.status || "").toUpperCase();
-  const hg = matchDoc.goals_home ?? matchDoc.score?.home ?? null;
-  const ag = matchDoc.goals_away ?? matchDoc.score?.away ?? null;
-  if (FINISHED_STATUSES.has(status)) {
-    const judged = judgeLegClient(status, hg, ag, leg.market_label, leg.pick);
-    if (judged === true) return "hit";
-    if (judged === false) return "miss";
-    return "void";
-  }
-  if (LIVE_STATUSES.has(status)) return "live";
-  return "pending";
-}
-
-function slipVerdict(trackers) {
-  if (!trackers.length) return "pending";
-  if (trackers.some(t => t === "miss")) return "miss";
-  if (trackers.every(t => t === "hit")) return "hit";
-  if (trackers.some(t => t === "live")) return "live";
-  return "pending";
-}
-
-// Fetch each unique leg match_id once; also pull the live snapshot once
-// (keyed by fixture_id) so we can surface the running minute next to the
-// score chip, exactly like the Schedule page's FixtureRow.
-function useLegMatchData(bets, auth) {
-  const [matchById, setMatchById] = useState({});
-  const [liveSnap, setLiveSnap] = useState({});
-  const fetchedRef = useRef(new Set());
-
-  // Build a stable key of unique leg match_ids so this effect doesn't
-  // re-fire on unrelated `bets` reference changes (every 30s poll
-  // returns a fresh array even when data is identical).
-  const legIdsKey = (bets || [])
-    .flatMap(b => (b.legs || []).map(l => l.match_id))
-    .filter(Boolean)
-    .sort()
-    .join(",");
-
-  useEffect(() => {
-    const ids = legIdsKey ? legIdsKey.split(",") : [];
-    const toFetch = ids.filter(id => !fetchedRef.current.has(id));
-    if (!toFetch.length) return;
-    toFetch.forEach(id => fetchedRef.current.add(id));
-    let cancelled = false;
-    (async () => {
-      const results = await Promise.allSettled(
-        toFetch.map(id => axios.get(`${API}/matches/${id}`, { headers: auth }))
-      );
-      if (cancelled) return;
-      const next = {};
-      results.forEach((r, i) => {
-        next[toFetch[i]] = r.status === "fulfilled" ? r.value.data : null;
-      });
-      setMatchById(prev => ({ ...prev, ...next }));
-    })();
-    return () => { cancelled = true; };
-  }, [legIdsKey, auth]);
-
-  // Live snapshot — refreshes with the parent's 30s poll via `bets`.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const { data } = await axios.get(`${API}/live/snapshot`, { headers: auth });
-        if (!cancelled) setLiveSnap(data?.fixtures || {});
-      } catch { /* best-effort */ }
-    })();
-    return () => { cancelled = true; };
-  }, [bets, auth]);
-
-  return { matchById, liveSnap };
-}
-
-// Compact live-score + status chip reused from the Schedule page's
-// FixtureRow styling. Shown inline next to each parlay leg.
-const LegScoreChip = ({ match, liveFx }) => {
-  if (!match) return null;
-  const status = String(match.status || "").toUpperCase();
-  const isLive = LIVE_STATUSES.has(status);
-  const isFinished = FINISHED_STATUSES.has(status);
-  const hg = match.goals_home ?? match.score?.home;
-  const ag = match.goals_away ?? match.score?.away;
-  const hasScore = hg != null && ag != null;
-  const minute = liveFx?.minute;
-  return (
-    <span className="inline-flex items-center gap-1 ml-1 align-middle">
-      {isLive && (
-        <span
-          className="inline-flex items-center gap-1 text-[9px] uppercase tracking-[0.14em] font-bold text-rose-200 bg-rose-500/20 border border-rose-500/40 rounded-full px-1.5 py-0.5"
-          data-testid="leg-live-pill"
-        >
-          <span className="w-1 h-1 bg-rose-400 rounded-full animate-pulse" />
-          LIVE
-          {status === "HT" ? " · HT" : (minute != null ? ` · ${minute}'` : "")}
-        </span>
-      )}
-      {hasScore && (
-        <span
-          className="font-bold font-tabular tabular-nums bg-white/5 border border-white/10 rounded px-1 py-0.5 text-[10px] text-slate-100"
-          data-testid="leg-live-score"
-        >
-          {hg}-{ag}
-        </span>
-      )}
-      {isFinished && !isLive && (
-        <span className="text-[9px] uppercase tracking-[0.14em] text-slate-400 font-bold">
-          {status === "FT" ? "FT" : status}
-        </span>
-      )}
-    </span>
-  );
-};
 
 export default function AutopilotPage() {
   const { token } = useAuth();
@@ -226,12 +72,6 @@ export default function AutopilotPage() {
   const [ticking, setTicking] = useState(false);
 
   const auth = token ? { Authorization: `Bearer ${token}` } : {};
-
-  // Live score + per-leg hit tracker data for the History tab. Pure
-  // display — fetches match docs by match_id + a single /live/snapshot
-  // to merge the running minute, same visual language as the Schedule
-  // page's FixtureRow.
-  const { matchById, liveSnap } = useLegMatchData(bets, auth);
 
   // Ticket #288530 - background=true is the 30s poll: keep the page on screen
   // (no "Loading autopilot..." swap), do not overwrite settings the user is
@@ -915,124 +755,123 @@ export default function AutopilotPage() {
           </TabsContent>
 
           {/* ─────────────────────── HISTORY ─────────────────────── */}
-          <TabsContent value="history" className="space-y-6 mt-4">
+          <TabsContent value="history" className="space-y-4 mt-4">
             <Card className="bg-slate-900 border-slate-800">
               <CardHeader>
                 <CardTitle className="text-white text-lg">
                   Bets placed by autopilot today ({bets.length})
                 </CardTitle>
               </CardHeader>
-              <CardContent className="p-0 overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="text-slate-400 text-left">
-                    <tr className="border-b border-slate-800">
-                      <th className="p-2">State</th><th>Match</th><th>Pick</th>
-                      <th>Stake</th><th>Odds</th><th>Message / stage</th><th>Created</th>
-                      <th className="text-right pr-2">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {bets.map(b => {
-                      const req = b.request || {};
-                      const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
-                      const isReview = b.state === "needs_review";
-                      const isNameReview = b.state === "name_review";
-                      // Parlay slips come in without a top-level `request`;
-                      // their per-match detail lives on `legs[]`. Show one
-                      // "Home vs Away · market / pick" line per leg so the
-                      // row isn't blank.
-                      const hasRequest = !!(req && (req.home_team || req.market_label));
-                      const legs = Array.isArray(b.legs) ? b.legs : [];
-                      const isParlay = !hasRequest && legs.length > 0;
-                      // Per-leg trackers + overall slip verdict (display only).
-                      const legTrackers = isParlay
-                        ? legs.map(l => trackerForLeg(matchById[l.match_id], l))
-                        : [];
-                      const overallVerdict = isParlay ? slipVerdict(legTrackers) : null;
-                      return (
-                        <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
-                          <td className="p-2 align-top"><Badge className={sb.cls}>{sb.label}</Badge></td>
-                          <td className="p-2 text-white align-top">
-                            {isParlay ? (
-                              <div className="space-y-0.5" data-testid={`autopilot-bet-legs-${b.id}`}>
-                                {legs.map((l, i) => {
-                                  const match = matchById[l.match_id];
-                                  const liveFx = match?.fixture_id ? liveSnap[String(match.fixture_id)] : null;
-                                  return (
-                                    <div key={i} className="text-xs leading-snug flex items-center flex-wrap gap-1">
-                                      <span className="text-white">{l.home_team} vs {l.away_team}</span>
-                                      <LegScoreChip match={match} liveFx={liveFx} />
-                                      <span className="text-slate-500"> · </span>
-                                      <span className="text-emerald-300">{l.market_label} / {l.pick}</span>
-                                      <HitTrackerBadge tracker={legTrackers[i]} />
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            ) : (
-                              <>{req.home_team} vs {req.away_team}</>
-                            )}
-                          </td>
-                          <td className="p-2 text-emerald-300 align-top">
-                            {isParlay ? (
-                              <div className="flex flex-col gap-1">
-                                <span className="text-xs text-slate-400">
-                                  {legs.length}-leg parlay
-                                </span>
-                                <HitTrackerBadge tracker={overallVerdict} />
-                              </div>
-                            ) : (
-                              <>{req.market_label} / {req.pick}</>
-                            )}
-                          </td>
-                          <td className="p-2 text-amber-300 align-top">${b.stake}</td>
-                          <td className="p-2 text-slate-300 align-top">{isParlay ? (b.combined_odds ?? b.odds) : b.odds}</td>
-                          <td className="p-2 text-slate-400 max-w-md truncate align-top">{b.message || b.stage || "—"}</td>
-                          <td className="p-2 text-slate-500 align-top">{(b.created_at || "").slice(11, 19)} UTC</td>
-                          <td className="p-2 text-right whitespace-nowrap align-top">
-                            {isReview ? (
-                              <div className="inline-flex gap-1.5">
+              <CardContent className="space-y-3">
+                {!bets.length && (
+                  <div className="p-6 text-center text-slate-500 text-sm">
+                    No bets placed by autopilot yet today.
+                  </div>
+                )}
+                {bets.map(b => {
+                  const req = b.request || {};
+                  const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
+                  const isReview = b.state === "needs_review";
+                  const isNameReview = b.state === "name_review";
+                  const hasRequest = !!(req && (req.home_team || req.market_label));
+                  const legs = Array.isArray(b.legs) ? b.legs : [];
+                  const isParlay = !hasRequest && legs.length > 0;
+                  // Trackers come from backend (parlay_tracker.enrich_slips).
+                  // Fallback to pending if the backend didn't tag it.
+                  const slipTracker = b.slip_tracker || (isParlay ? "pending" : null);
+                  const createdTime = (b.created_at || "").slice(11, 19);
+                  const oddsDisplay = isParlay ? (b.combined_odds ?? b.odds) : b.odds;
+                  return (
+                    <div
+                      key={b.id}
+                      className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden"
+                      data-testid={`autopilot-bet-card-${b.id}`}
+                    >
+                      {/* Header strip */}
+                      <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-900/80 border-b border-slate-800 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Badge className={sb.cls}>{sb.label}</Badge>
+                          {isParlay ? (
+                            <>
+                              <span className="text-slate-400 text-xs uppercase tracking-wider">
+                                {legs.length}-leg parlay
+                              </span>
+                              {slipTracker && <HitTrackerBadge tracker={slipTracker} />}
+                            </>
+                          ) : hasRequest ? (
+                            <span className="text-white text-sm font-medium">
+                              {req.home_team} <span className="text-slate-500">vs</span> {req.away_team}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center gap-4 text-xs text-slate-400">
+                          <div><span className="text-slate-500">Stake</span> <span className="text-amber-300 font-semibold">${b.stake}</span></div>
+                          <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold">{oddsDisplay ?? "—"}</span></div>
+                          <div className="text-slate-500 font-mono">{createdTime} UTC</div>
+                          {(isReview || isNameReview) && (
+                            <div className="inline-flex gap-1.5">
+                              {isReview && (
+                                <>
+                                  <Button
+                                    size="sm"
+                                    className="h-7 px-2 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                                    onClick={() => setReviewTarget({ bet: b, outcome: "placed" })}
+                                    data-testid={`review-placed-btn-${b.id}`}
+                                  >
+                                    Bet was placed
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-xs border-rose-500/40 text-rose-300 hover:bg-rose-500/10"
+                                    onClick={() => setReviewTarget({ bet: b, outcome: "not_placed" })}
+                                    data-testid={`review-not-placed-btn-${b.id}`}
+                                  >
+                                    No bet was placed
+                                  </Button>
+                                </>
+                              )}
+                              {isNameReview && (
                                 <Button
                                   size="sm"
-                                  className="h-7 px-2 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-                                  onClick={() => setReviewTarget({ bet: b, outcome: "placed" })}
-                                  data-testid={`review-placed-btn-${b.id}`}
+                                  className="h-7 px-2 text-xs bg-sky-600 hover:bg-sky-700 text-white"
+                                  onClick={() => openNameReview(b)}
+                                  data-testid={`name-review-btn-${b.id}`}
                                 >
-                                  Bet was placed
+                                  Review names
                                 </Button>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 px-2 text-xs border-rose-500/40 text-rose-300 hover:bg-rose-500/10"
-                                  onClick={() => setReviewTarget({ bet: b, outcome: "not_placed" })}
-                                  data-testid={`review-not-placed-btn-${b.id}`}
-                                >
-                                  No bet was placed
-                                </Button>
-                              </div>
-                            ) : isNameReview ? (
-                              <Button
-                                size="sm"
-                                className="h-7 px-2 text-xs bg-sky-600 hover:bg-sky-700 text-white"
-                                onClick={() => openNameReview(b)}
-                                data-testid={`name-review-btn-${b.id}`}
-                              >
-                                Review names
-                              </Button>
-                            ) : (
-                              <span className="text-slate-700 text-xs">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    {!bets.length && (
-                      <tr><td colSpan={8} className="p-6 text-center text-slate-500">
-                        No bets placed by autopilot yet today.
-                      </td></tr>
-                    )}
-                  </tbody>
-                </table>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Body */}
+                      <div className="px-4 py-3">
+                        {isParlay ? (
+                          <ul className="divide-y divide-slate-800/70" data-testid={`autopilot-bet-legs-${b.id}`}>
+                            {legs.map((l, i) => (
+                              <LegRow key={i} leg={l} />
+                            ))}
+                          </ul>
+                        ) : hasRequest ? (
+                          <div className="flex items-center justify-between gap-3 text-sm">
+                            <div className="text-emerald-300">
+                              {req.market_label} <span className="text-slate-500">/</span> {req.pick}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-slate-500 text-xs">No match detail on this bet.</div>
+                        )}
+                        {(b.message || b.stage) && (
+                          <div className="text-slate-500 text-xs mt-2 pt-2 border-t border-slate-800/70">
+                            {b.message || b.stage}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </CardContent>
             </Card>
           </TabsContent>

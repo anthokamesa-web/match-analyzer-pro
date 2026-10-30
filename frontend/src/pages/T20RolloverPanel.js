@@ -11,6 +11,8 @@ import { Label } from "../components/ui/label";
 import { Badge } from "../components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { toast } from "sonner";
+import HitTrackerBadge from "../components/HitTrackerBadge";
+import { LegRow } from "../components/ParlayLegRow";
 
 const STATE_BADGE = {
   planning: "bg-slate-700 text-slate-200",
@@ -343,22 +345,21 @@ export default function T20RolloverPanel() {
             Today ({status?.today})
           </div>
           {td ? (
-            <div className="space-y-1 text-sm">
-              <div className="flex items-center gap-2">
+            <div className="space-y-2 text-sm">
+              <div className="flex items-center gap-2 flex-wrap">
                 <Badge className={STATE_BADGE[td.state] || "bg-slate-700 text-slate-200"}>
                   {td.state}
                 </Badge>
+                {td.slip_tracker ? <HitTrackerBadge tracker={td.slip_tracker} /> : null}
                 <span className="text-slate-300">
                   stake {fmtMoney(td.stake)} · live odds {fmtOdds(td.combined_live_odds)}
                 </span>
               </div>
               {td.message ? <div className="text-slate-400 text-xs">{td.message}</div> : null}
               {td.legs?.length ? (
-                <ul className="text-xs text-slate-300 pl-5 list-disc">
+                <ul className="divide-y divide-slate-800/70" data-testid="t20-today-legs">
                   {td.legs.map((l, i) => (
-                    <li key={i}>
-                      {l.home_team} vs {l.away_team} · {l.market_label} / {l.pick}
-                    </li>
+                    <LegRow key={i} leg={l} />
                   ))}
                 </ul>
               ) : null}
@@ -432,6 +433,7 @@ export default function T20RolloverPanel() {
               <tr className="border-b border-slate-800">
                 <th className="p-1.5">Date</th>
                 <th>State</th>
+                <th>Tracker</th>
                 <th>Legs</th>
                 <th>Stake</th>
                 <th>Live odds</th>
@@ -448,6 +450,9 @@ export default function T20RolloverPanel() {
                       {d.state}
                     </Badge>
                   </td>
+                  <td>
+                    {d.slip_tracker ? <HitTrackerBadge tracker={d.slip_tracker} /> : <span className="text-slate-600">—</span>}
+                  </td>
                   <td className="text-slate-300">{d.legs?.length ?? 0}</td>
                   <td className="text-amber-300">{fmtMoney(d.stake)}</td>
                   <td className="text-slate-300">{fmtOdds(d.combined_live_odds)}</td>
@@ -457,7 +462,7 @@ export default function T20RolloverPanel() {
               ))}
               {!recent.length ? (
                 <tr>
-                  <td colSpan={7} className="p-4 text-center text-slate-500">
+                  <td colSpan={8} className="p-4 text-center text-slate-500">
                     No Top 20 Elite Rollover days yet. Press <span className="text-emerald-300">Start cycle</span>{" "}
                     then save your stake caps to begin.
                   </td>

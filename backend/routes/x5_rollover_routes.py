@@ -183,6 +183,12 @@ def build_x5_rollover_router(db) -> APIRouter:
             {"user_id": user_id}, {"_id": 0},
         ).sort("date", -1).limit(20):
             recent.append(d)
+        # Display-only enrichment: tag each leg + rollover day with
+        # hit tracker fields (hit/miss/live/pending/void + live score).
+        from parlay_tracker import enrich_slip, enrich_slips
+        if today_doc:
+            today_doc = await enrich_slip(db, today_doc)
+        recent = await enrich_slips(db, recent)
         return {
             "config": cfg,
             "cycle": cycle,
