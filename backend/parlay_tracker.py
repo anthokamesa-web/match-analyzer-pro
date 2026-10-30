@@ -31,7 +31,11 @@ def _slip_tracker(leg_trackers: List[str]) -> str:
         return "hit"
     if any(t == "live" for t in leg_trackers):
         return "live"
-    return "pending"
+    # No miss, no live, not all hit → mix of hit + void or all void.
+    if any(t == "pending" for t in leg_trackers):
+        return "pending"
+    # All settled (hit / void) but not all hit → treat as void.
+    return "void"
 
 
 def _match_result_row(rows: List[Dict[str, Any]],
@@ -101,6 +105,97 @@ async def _load_outcome(db, match_id: Optional[str],
     return row.get("outcome") if row else None
 
 
+def _judge_from_score(hg: Optional[int], ag: Optional[int],
+                      market_label: str, pick: str) -> Optional[bool]:
+    """Last-resort grader when ``prediction_results`` has no matching row.
+
+    Mirrors ``prediction_outcomes._judge`` for the markets the autopilot
+    actually places (1X2, Double Chance, DNB, BTTS, Over/Under N.5 at
+    full-time and HT, Correct Score variants ignored).  Returns
+    True / False / None (void).
+    """
+    if hg is None or ag is None:
+        return None
+    ml = (market_label or "").strip().lower()
+    pk_raw = (pick or "").strip().lower()
+    pk = pk_raw.replace(",", ".")
+    total = hg + ag
+    btts = hg > 0 and ag > 0
+    winner = "home" if hg > ag else ("away" if ag > hg else "draw")
+
+    # ── 1X2 / Match Result / Winner ───────────────────────────
+    if any(k in ml for k in ("1x2", "match result", "match winner",
+                             "full time result", "ft result", "winner")):
+        if pk in ("1", "home"):
+            return winner == "home"
+        if pk in ("2", "away"):
+            return winner == "away"
+        if pk in ("x", "draw"):
+            return winner == "draw"
+
+    # ── Double Chance ─────────────────────────────────────────
+    if "double chance" in ml or ml == "dc":
+        norm = pk.replace(" ", "").replace("/", "")
+        if norm in ("1x", "homedraw"):
+            return winner in ("home", "draw")
+        if norm in ("x2", "drawaway"):
+            return winner in ("draw", "away")
+        if norm in ("12", "homeaway"):
+            return winner in ("home", "away")
+
+    # ── Draw No Bet ───────────────────────────────────────────
+    if "dnb" in ml or "draw no bet" in ml:
+        if hg == ag:
+            return None
+        if pk in ("1", "home"):
+            return hg > ag
+        if pk in ("2", "away"):
+            return ag > hg
+
+    # ── Both Teams to Score ──────────────────────────────────
+    if "btts" in ml or "both teams" in ml:
+        if pk in ("yes", "y", "both"):
+            return btts
+        if pk in ("no", "n"):
+            return not btts
+
+    # ── Over / Under (FT or HT) ──────────────────────────────
+    if "over" in ml or "under" in ml or "goals" in ml or "o/u" in ml:
+        # Parse the line number from either the market label or the pick.
+        import re
+        line = None
+        for src in (pk, ml):
+            m = re.search(r"\d+(?:\.\d+)?", src or "")
+            if m:
+                try:
+                    line = float(m.group())
+                    break
+                except ValueError:
+                    continue
+        if line is None:
+            return None
+        # HT variant uses only first-half goals; if we don't have HT
+        # scores we skip (return None → void) to avoid a wrong verdict.
+        if "ht" in ml or "half" in ml or "ht" in pk or "1st half" in ml:
+            return None
+        is_over = "over" in pk or pk.startswith("o")
+        is_under = "under" in pk or pk.startswith("u")
+        if is_over:
+            if total > line:
+                return True
+            if total < line:
+                return False
+            return None  # push on a .0 line
+        if is_under:
+            if total < line:
+                return True
+            if total > line:
+                return False
+            return None
+
+    return None
+
+
 async def enrich_leg(db, leg: Dict[str, Any]) -> Dict[str, Any]:
     """Return a copy of ``leg`` with tracker + live-score fields."""
     out = dict(leg)
@@ -125,6 +220,16 @@ async def enrich_leg(db, leg: Dict[str, Any]) -> Dict[str, Any]:
         leg.get("market_label") or "",
         leg.get("pick") or "",
     )
+    # Fallback: when prediction_results has no matching row (common for
+    # autopilot markets that aren't on the dashboard's "accuracy" rail
+    # like Over/Under 1.5 or exotic DC combos), grade the leg directly
+    # from the final score.  Only used when the match is finished.
+    if outcome is None and status_up in FINISHED_STATUSES:
+        outcome = _judge_from_score(
+            hg, ag,
+            leg.get("market_label") or "",
+            leg.get("pick") or "",
+        )
     if outcome is True:
         tracker = "hit"
     elif outcome is False:
