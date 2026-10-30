@@ -48,5 +48,13 @@ def default_config(user_id: str) -> Dict[str, Any]:
         "cutoff_before_last_kickoff_min": 60,
         "max_legs": 5,
         "min_legs": 2,
+        # 2026-02 — "Pick from" source:
+        #   "saved_list"    → read the Schedule-saved Top 20 Elite (New) list
+        #                     (default; unchanged behaviour).
+        #   "live_schedule" → recompute `select_top20_elite` on today's live
+        #                     schedule, freeze the chosen legs, no snapshot
+        #                     write, no substitution from outside the frozen
+        #                     slip on failures.
+        "pick_from": "saved_list",
         "updated_at": None,
     }

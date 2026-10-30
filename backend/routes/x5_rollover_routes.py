@@ -48,6 +48,10 @@ class X5ConfigIn(BaseModel):
     )
     retry_interval_min: Optional[int] = Field(default=None, ge=1, le=120)
     cutoff_before_last_kickoff_min: Optional[int] = Field(default=None, ge=0, le=360)
+    # 2026-02 — "Pick from" source: "saved_list" (default) or "live_schedule"
+    pick_from: Optional[str] = Field(
+        default=None, pattern=r"^(saved_list|live_schedule)$",
+    )
 
 
 class X5ToggleIn(BaseModel):

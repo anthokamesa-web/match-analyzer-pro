@@ -65,6 +65,7 @@ export default function X5RolloverPanel() {
         max_combined_odds: Number(draft.max_combined_odds),
         max_legs: Number(draft.max_legs),
         min_legs: Number(draft.min_legs),
+        pick_from: draft.pick_from || "saved_list",
       };
       await axios.post(`${API}/x5-rollover/config`, payload, { headers: auth });
       toast.success("X5 Rollover config saved");
@@ -189,6 +190,43 @@ export default function X5RolloverPanel() {
             tone={(cycle?.net_pnl ?? 0) >= 0 ? "pos" : "neg"}
             testid="x5-kpi-pnl"
           />
+        </div>
+
+        {/* Pick from (saved list vs live schedule) */}
+        <div className="bg-slate-950/40 border border-slate-800 rounded p-3" data-testid="x5-pick-from-row">
+          <Label className="text-slate-400 text-xs mb-2 block uppercase tracking-wider">
+            Pick from
+          </Label>
+          <div className="flex flex-wrap gap-2">
+            {[
+              { k: "saved_list", lbl: "Saved list", hint: "The Schedule page's saved X5 Odds (DC + HT) list" },
+              { k: "live_schedule", lbl: "Live schedule", hint: "Recompute X5 Odds from today's live schedule; freeze the slip; no substitution" },
+            ].map((o) => {
+              const active = (draft?.pick_from || "saved_list") === o.k;
+              return (
+                <button
+                  key={o.k}
+                  type="button"
+                  onClick={() => setDraft({ ...draft, pick_from: o.k })}
+                  data-testid={`x5-pick-from-${o.k}`}
+                  className={
+                    "px-3 py-1.5 rounded text-xs font-medium border transition-colors " +
+                    (active
+                      ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
+                      : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500")
+                  }
+                  title={o.hint}
+                >
+                  {o.lbl}
+                </button>
+              );
+            })}
+            <div className="text-[11px] text-slate-500 self-center ml-1">
+              {(draft?.pick_from || "saved_list") === "live_schedule"
+                ? "Freezes legs from live schedule using the same X5 Odds (DC + HT) rules. Failed legs are dropped (no substitution); day skips if too few remain."
+                : "Uses the list the Schedule page saved for the day."}
+            </div>
+          </div>
         </div>
 
         {/* Config form */}
@@ -342,8 +380,30 @@ export default function X5RolloverPanel() {
             className="bg-slate-950/50 border border-indigo-500/30 rounded p-3 text-xs text-slate-300 overflow-x-auto"
             data-testid="x5-dry-run-out"
           >
-            <div className="text-indigo-300 mb-1">Dry-run · {dryOut.stage}</div>
+            <div className="text-indigo-300 mb-1">
+              Dry-run · {dryOut.stage}
+              {dryOut.pick_from ? (
+                <span className="ml-2 text-slate-400">
+                  (pick from: <span className="text-indigo-200">{dryOut.pick_from}</span>)
+                </span>
+              ) : null}
+            </div>
             <div className="text-slate-400 mb-2">{dryOut.message}</div>
+            {dryOut.frozen_legs?.length ? (
+              <div className="mb-2" data-testid="x5-dry-run-frozen">
+                <div className="text-slate-300 mb-1">
+                  Frozen slip · {dryOut.frozen_legs.length} leg(s):
+                </div>
+                <ul className="list-disc pl-5">
+                  {dryOut.frozen_legs.map((p, i) => (
+                    <li key={i}>
+                      {p.home} vs {p.away} · {p.market_type} / {p.prediction} · conf{" "}
+                      {p.confidence?.toFixed?.(1)}%
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             {dryOut.plan?.subsets?.length ? (
               <div>
                 First subset would try {dryOut.plan.subsets[0].length} leg(s) at{" "}

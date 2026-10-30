@@ -245,22 +245,35 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     ) or {}
     only_supported = bool(ap_cfg.get("only_betway_eligible_leagues", True))
     envelope["only_betway_supported"] = only_supported
+    # 2026-02 — "Pick from" source: saved_list (default, Schedule snapshot)
+    # or live_schedule (recompute X5 Odds list from today's live schedule
+    # and freeze the chosen slip; no substitution from outside on retry).
+    pick_from = str(cfg_doc.get("pick_from") or "saved_list").lower()
+    if pick_from not in ("saved_list", "live_schedule"):
+        pick_from = "saved_list"
+    envelope["pick_from"] = pick_from
     try:
-        from x5_list_builder import build_or_load_x5_snapshot
-        snap_info = await build_or_load_x5_snapshot(
-            db, date_str, only_betway_supported=only_supported,
-        )
+        if pick_from == "live_schedule":
+            from x5_list_builder import build_x5_from_live_schedule
+            snap_info = await build_x5_from_live_schedule(
+                db, date_str, only_betway_supported=only_supported,
+            )
+        else:
+            from x5_list_builder import build_or_load_x5_snapshot
+            snap_info = await build_or_load_x5_snapshot(
+                db, date_str, only_betway_supported=only_supported,
+            )
         raw_picks = snap_info.get("picks") or []
         if snap_info.get("betway_filter_removed"):
             envelope["betway_filter_removed"] = snap_info["betway_filter_removed"]
         if raw_picks:
             logger.info(
-                f"[x5-rollover] user={user_id[:8]} snapshot source="
+                f"[x5-rollover] user={user_id[:8]} pick_from={pick_from} source="
                 f"{snap_info.get('source')} picks={len(raw_picks)} "
                 f"product={snap_info.get('product')}"
             )
     except Exception as be:
-        logger.warning(f"[x5-rollover] server-side build failed: {be}; "
+        logger.warning(f"[x5-rollover] list build failed ({pick_from}): {be}; "
                        f"falling back to existing snapshot")
         raw_picks = await load_x5_snapshot_picks(db, date_str)
     if not raw_picks and not envelope.get("betway_filter_removed"):
@@ -312,9 +325,28 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     sorted_picks = sort_by_confidence_desc(filtered)
+    # 2026-02 — Live-schedule mode freezes the slip to top-`max_legs` of the
+    # pool.  Shrinks the candidate universe to exactly those legs so that
+    # when a leg can't be placed we only ever drop legs from the frozen set
+    # — we never substitute in the next-best pick from outside the slip.
+    if pick_from == "live_schedule":
+        sorted_picks = sorted_picks[:max_legs]
     subsets = build_search_subsets(sorted_picks, max_size=max_legs, min_size=min_legs)
     envelope["candidates_considered"] = len(sorted_picks)
     envelope["subsets_to_try"] = len(subsets)
+    # Freeze the chosen legs so the UI can display them before placement.
+    frozen_legs = [
+        {"match_id": p.get("match_id"),
+         "home": p.get("home"), "away": p.get("away"),
+         "league_name": p.get("league_name"),
+         "league_country": p.get("league_country"),
+         "kickoff_iso": p.get("kickoff_iso"),
+         "market_type": p.get("market_type"),
+         "prediction": p.get("prediction"),
+         "confidence": p.get("confidence")}
+        for p in sorted_picks
+    ]
+    envelope["frozen_legs"] = frozen_legs
 
     # Dry-run — stop here with a plan + the subset the scheduler WOULD try first.
     if dry_run:
@@ -362,6 +394,8 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         "min_odds": min_odds,
         "max_odds": max_odds,
         "legs": [],
+        "frozen_legs": frozen_legs,
+        "pick_from": pick_from,
         "bet_id": None,
         "combined_live_odds": None,
         "attempts": attempts,

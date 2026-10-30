@@ -261,3 +261,53 @@ async def build_or_load_x5_snapshot(
         "product": round(float(built["product"]), 4),
         "betway_filter_removed": removed,
     }
+
+
+async def build_x5_from_live_schedule(
+    db,
+    date_iso: str,
+    *,
+    only_betway_supported: bool = True,
+) -> Dict[str, Any]:
+    """2026-02 — "Pick from: Live schedule" source.
+
+    Recomputes the X5 Odds (DC + HT) list from today's live schedule
+    using the **same** selection rules as ``build_or_load_x5_snapshot``
+    (same `X5_MARKETS`, same confidence sort, same TARGET_PARLAY_ODDS,
+    same MAX_LEGS cap).  Difference:
+
+      * NEVER reads or writes ``daily_picks_snapshots``.  The caller
+        (scheduler) freezes the chosen slip into the per-day doc; the
+        shared Schedule snapshot stays untouched.
+      * No idempotency / dedup against saved lists.  Each call is a
+        fresh view of the schedule at ``date_iso``.
+
+    Returns the same envelope shape as ``build_or_load_x5_snapshot``
+    (``picks``, ``source="live_schedule"``, ``pool_size``, ``product``,
+    ``betway_filter_removed``) so the scheduler can treat both sources
+    uniformly.
+    """
+    from schedule_routes import get_day_schedule  # type: ignore
+    payload = await get_day_schedule(db, date_iso, engine="standard")
+    all_markets = _flatten_markets(payload)
+    removed: Dict[str, int] = {}
+    pool_markets = all_markets
+    if only_betway_supported:
+        from betway_supported_leagues import filter_supported
+        pool_markets, removed = await filter_supported(db, all_markets)
+        if removed:
+            logger.info(
+                f"[x5-live] {date_iso}: betway-supported filter removed {removed}"
+            )
+    built = _build_x5_legs(pool_markets)
+    legs = built["legs"]
+    picks = [_leg_to_snapshot_pick(l) for l in legs]
+    return {
+        "picks": picks,
+        "built_now": True,
+        "source": "live_schedule",
+        "total_markets_considered": len(all_markets),
+        "pool_size": len(legs),
+        "product": round(float(built["product"]), 4),
+        "betway_filter_removed": removed,
+    }

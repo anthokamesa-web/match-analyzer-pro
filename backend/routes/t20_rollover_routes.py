@@ -36,6 +36,10 @@ class T20ConfigIn(BaseModel):
     daily_run_timezone: Optional[str] = Field(default=None, min_length=3, max_length=48)
     retry_interval_min: Optional[int] = Field(default=None, ge=1, le=120)
     cutoff_before_last_kickoff_min: Optional[int] = Field(default=None, ge=0, le=360)
+    # 2026-02 — "Pick from" source: "saved_list" (default) or "live_schedule"
+    pick_from: Optional[str] = Field(
+        default=None, pattern=r"^(saved_list|live_schedule)$",
+    )
 
 
 class T20ToggleIn(BaseModel):

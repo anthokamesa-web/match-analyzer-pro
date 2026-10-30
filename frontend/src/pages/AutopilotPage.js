@@ -194,41 +194,68 @@ export default function AutopilotPage() {
   // team_name_aliases collection, then the bet is retried once if
   // kickoff is still further out than the user's kickoff lead.
   const [nameReviewBet, setNameReviewBet] = useState(null);
-  const [nameReviewHome, setNameReviewHome] = useState("");
-  const [nameReviewAway, setNameReviewAway] = useState("");
-  const [nameReviewHomeMode, setNameReviewHomeMode] = useState("dropdown");
-  const [nameReviewAwayMode, setNameReviewAwayMode] = useState("dropdown");
+  // Per-leg selections. For single-leg bets we still populate a 1-item array
+  // using the top-level `request` + `candidate_games` so the UI code paths
+  // merge. Each item: { home, away, homeMode, awayMode }.
+  const [nameReviewLegSel, setNameReviewLegSel] = useState([]);
   const [nameReviewSubmitting, setNameReviewSubmitting] = useState(false);
+
+  // Derive the list of review legs for a bet. Parlays expose
+  // `name_review_legs[]` (each with home_team/away_team/market_label/pick/
+  // candidate_games). Single-match bets expose a top-level `request` +
+  // `candidate_games` — we wrap that into a 1-item array so one render path
+  // handles both shapes.
+  const getNameReviewLegs = (bet) => {
+    if (!bet) return [];
+    if (Array.isArray(bet.name_review_legs) && bet.name_review_legs.length) {
+      return bet.name_review_legs;
+    }
+    const req = bet.request || {};
+    return [{
+      home_team: req.home_team,
+      away_team: req.away_team,
+      market_label: req.market_label,
+      pick: req.pick,
+      candidate_games: bet.candidate_games || [],
+    }];
+  };
 
   const openNameReview = (bet) => {
     setNameReviewBet(bet);
-    setNameReviewHome("");
-    setNameReviewAway("");
-    setNameReviewHomeMode("dropdown");
-    setNameReviewAwayMode("dropdown");
+    const legs = getNameReviewLegs(bet);
+    setNameReviewLegSel(legs.map(() => ({
+      home: "", away: "", homeMode: "dropdown", awayMode: "dropdown",
+    })));
+  };
+
+  const updateLegSel = (idx, patch) => {
+    setNameReviewLegSel(prev => prev.map((s, i) => i === idx ? { ...s, ...patch } : s));
   };
 
   const confirmNameReview = async () => {
     if (!nameReviewBet) return;
-    const req = nameReviewBet.request || {};
+    const legs = getNameReviewLegs(nameReviewBet);
     const aliases = [];
-    if (nameReviewHome && nameReviewHome !== req.home_team) {
-      aliases.push({ our_name: req.home_team, betway_name: nameReviewHome });
-    }
-    if (nameReviewAway && nameReviewAway !== req.away_team) {
-      aliases.push({ our_name: req.away_team, betway_name: nameReviewAway });
-    }
-    // Even if names already matched, we still send one entry so the
-    // backend knows the user confirmed — otherwise the endpoint rejects.
+    legs.forEach((leg, i) => {
+      const sel = nameReviewLegSel[i] || {};
+      if (sel.home && sel.home !== leg.home_team) {
+        aliases.push({ our_name: leg.home_team, betway_name: sel.home });
+      }
+      if (sel.away && sel.away !== leg.away_team) {
+        aliases.push({ our_name: leg.away_team, betway_name: sel.away });
+      }
+    });
     if (!aliases.length) {
-      if (!nameReviewHome && !nameReviewAway) {
+      const anyFilled = nameReviewLegSel.some(s => s.home || s.away);
+      if (!anyFilled) {
         toast.error("Pick or type the Betway spelling for at least one team.");
         return;
       }
-      // The user confirmed the names ARE identical — just retry
-      // without saving a new alias. Send a trivial pair so the
-      // backend proceeds; it strips identical pairs itself.
-      aliases.push({ our_name: req.home_team || "x", betway_name: req.home_team || "x" });
+      // The user confirmed every name they filled already matches — just
+      // retry without a new alias. Send a trivial pair so the backend
+      // proceeds; it strips identical pairs itself.
+      const firstLeg = legs[0] || {};
+      aliases.push({ our_name: firstLeg.home_team || "x", betway_name: firstLeg.home_team || "x" });
     }
     setNameReviewSubmitting(true);
     try {
@@ -741,16 +768,45 @@ export default function AutopilotPage() {
                       const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
                       const isReview = b.state === "needs_review";
                       const isNameReview = b.state === "name_review";
+                      // Parlay slips come in without a top-level `request`;
+                      // their per-match detail lives on `legs[]`. Show one
+                      // "Home vs Away · market / pick" line per leg so the
+                      // row isn't blank.
+                      const hasRequest = !!(req && (req.home_team || req.market_label));
+                      const legs = Array.isArray(b.legs) ? b.legs : [];
+                      const isParlay = !hasRequest && legs.length > 0;
                       return (
                         <tr key={b.id} className="border-b border-slate-800/50 hover:bg-slate-800/40" data-testid={`autopilot-bet-row-${b.id}`}>
-                          <td className="p-2"><Badge className={sb.cls}>{sb.label}</Badge></td>
-                          <td className="p-2 text-white">{req.home_team} vs {req.away_team}</td>
-                          <td className="p-2 text-emerald-300">{req.market_label} / {req.pick}</td>
-                          <td className="p-2 text-amber-300">${b.stake}</td>
-                          <td className="p-2 text-slate-300">{b.odds}</td>
-                          <td className="p-2 text-slate-400 max-w-md truncate">{b.message || b.stage || "—"}</td>
-                          <td className="p-2 text-slate-500">{(b.created_at || "").slice(11, 19)} UTC</td>
-                          <td className="p-2 text-right whitespace-nowrap">
+                          <td className="p-2 align-top"><Badge className={sb.cls}>{sb.label}</Badge></td>
+                          <td className="p-2 text-white align-top">
+                            {isParlay ? (
+                              <div className="space-y-0.5" data-testid={`autopilot-bet-legs-${b.id}`}>
+                                {legs.map((l, i) => (
+                                  <div key={i} className="text-xs leading-snug">
+                                    <span className="text-white">{l.home_team} vs {l.away_team}</span>
+                                    <span className="text-slate-500"> · </span>
+                                    <span className="text-emerald-300">{l.market_label} / {l.pick}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <>{req.home_team} vs {req.away_team}</>
+                            )}
+                          </td>
+                          <td className="p-2 text-emerald-300 align-top">
+                            {isParlay ? (
+                              <span className="text-xs text-slate-400">
+                                {legs.length}-leg parlay
+                              </span>
+                            ) : (
+                              <>{req.market_label} / {req.pick}</>
+                            )}
+                          </td>
+                          <td className="p-2 text-amber-300 align-top">${b.stake}</td>
+                          <td className="p-2 text-slate-300 align-top">{isParlay ? (b.combined_odds ?? b.odds) : b.odds}</td>
+                          <td className="p-2 text-slate-400 max-w-md truncate align-top">{b.message || b.stage || "—"}</td>
+                          <td className="p-2 text-slate-500 align-top">{(b.created_at || "").slice(11, 19)} UTC</td>
+                          <td className="p-2 text-right whitespace-nowrap align-top">
                             {isReview ? (
                               <div className="inline-flex gap-1.5">
                                 <Button
@@ -890,27 +946,17 @@ export default function AutopilotPage() {
           <DialogHeader>
             <DialogTitle className="text-white">Confirm the Betway team names</DialogTitle>
             <DialogDescription className="text-slate-400 text-sm">
-              Betway couldn't find{" "}
-              <span className="text-sky-300 font-semibold">
-                {nameReviewBet?.request?.home_team}
-              </span>
-              {" vs "}
-              <span className="text-sky-300 font-semibold">
-                {nameReviewBet?.request?.away_team}
-              </span>{". "}
-              Pick the Betway-side spelling for each team from the games the bot
-              saw on that page, or type it in. Confirmed pairs are saved so every
-              future bet (and every account) picks them up.
+              Betway couldn't find one or more teams on the pages the bot
+              searched. For each match below, pick the Betway-side spelling
+              from the games Betway showed on that league page, or type it
+              in. Confirmed pairs are saved so every future bet (and every
+              account) picks them up.
             </DialogDescription>
           </DialogHeader>
 
           {nameReviewBet && (() => {
-            const req = nameReviewBet.request || {};
-            const games = nameReviewBet.candidate_games || [];
-            const candidates = Array.from(new Set(
-              games.flatMap(g => [g.home, g.away]).filter(Boolean)
-            )).sort();
-            const renderPicker = (sideLabel, ourName, value, setValue, mode, setMode, testPrefix) => (
+            const legs = getNameReviewLegs(nameReviewBet);
+            const renderPicker = (sideLabel, ourName, candidates, value, setValue, mode, setMode, testPrefix) => (
               <div className="space-y-2 p-3 rounded-lg bg-slate-800/40 border border-slate-700">
                 <div className="text-xs uppercase tracking-wider text-slate-400">{sideLabel}</div>
                 <div className="text-sm text-slate-200">
@@ -959,26 +1005,55 @@ export default function AutopilotPage() {
               </div>
             );
             return (
-              <div className="space-y-3 py-2">
-                {renderPicker(
-                  "Home",
-                  req.home_team,
-                  nameReviewHome, setNameReviewHome,
-                  nameReviewHomeMode, setNameReviewHomeMode,
-                  "name-review-home"
-                )}
-                {renderPicker(
-                  "Away",
-                  req.away_team,
-                  nameReviewAway, setNameReviewAway,
-                  nameReviewAwayMode, setNameReviewAwayMode,
-                  "name-review-away"
-                )}
-                {!!games.length && (
-                  <div className="text-xs text-slate-500 pt-1">
-                    Betway listed {games.length} game{games.length > 1 ? "s" : ""} on that page.
-                  </div>
-                )}
+              <div className="space-y-4 py-2 max-h-[60vh] overflow-y-auto pr-1">
+                {legs.map((leg, i) => {
+                  const games = leg.candidate_games || [];
+                  const candidates = Array.from(new Set(
+                    games.flatMap(g => [g.home, g.away]).filter(Boolean)
+                  )).sort();
+                  const sel = nameReviewLegSel[i] || { home: "", away: "", homeMode: "dropdown", awayMode: "dropdown" };
+                  return (
+                    <div key={i} className="space-y-2" data-testid={`name-review-leg-${i}`}>
+                      {legs.length > 1 && (
+                        <div className="flex items-center justify-between text-xs text-slate-300">
+                          <span className="font-semibold text-sky-300">
+                            Leg {i + 1}: {leg.home_team} vs {leg.away_team}
+                          </span>
+                          {leg.market_label && (
+                            <span className="text-emerald-300">
+                              {leg.market_label}{leg.pick ? ` / ${leg.pick}` : ""}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {renderPicker(
+                        "Home",
+                        leg.home_team,
+                        candidates,
+                        sel.home,
+                        (v) => updateLegSel(i, { home: v }),
+                        sel.homeMode,
+                        (m) => updateLegSel(i, { homeMode: m }),
+                        `name-review-home-${i}`
+                      )}
+                      {renderPicker(
+                        "Away",
+                        leg.away_team,
+                        candidates,
+                        sel.away,
+                        (v) => updateLegSel(i, { away: v }),
+                        sel.awayMode,
+                        (m) => updateLegSel(i, { awayMode: m }),
+                        `name-review-away-${i}`
+                      )}
+                      {!!games.length && (
+                        <div className="text-xs text-slate-500 pt-1">
+                          Betway listed {games.length} game{games.length > 1 ? "s" : ""} on that page.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             );
           })()}

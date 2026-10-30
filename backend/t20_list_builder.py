@@ -184,3 +184,40 @@ async def build_or_load_t20_snapshot(
         "total_before_filter": len(raw_picks),
         "dropped_betway_supported": dropped,
     }
+
+
+async def build_t20_from_live_schedule(db, date_iso: str) -> Dict[str, Any]:
+    """2026-02 — "Pick from: Live schedule" source for Top-20 Elite Rollover.
+
+    Recomputes the Top 20 Elite (New) list from today's live schedule
+    using the **same** selection rules
+    (`top20_elite.select_top20_elite`), applies the Betway-supported
+    league filter, and returns the picks WITHOUT persisting to
+    ``daily_picks_snapshots``.  Mirrors the saved-list builder's return
+    shape so the scheduler can treat both sources uniformly.
+    """
+    from schedule_routes import get_day_schedule  # type: ignore
+    from top20_elite import select_top20_elite
+
+    payload = await get_day_schedule(db, date_iso, engine="standard")
+    payload_dict = payload.model_dump() if hasattr(payload, "model_dump") else (payload or {})
+    elite = await select_top20_elite(db, payload_dict)
+    raw_picks = [_pick_to_snapshot_shape(p) for p in (elite.get("picks") or [])]
+
+    # Betway-supported filter (same gate as the saved-list path).
+    f = await _betway_filter(db, raw_picks)
+    picks = f["kept"]
+    dropped = f["dropped"]
+
+    logger.info(
+        f"[t20-live] date={date_iso} elite={len(raw_picks)} "
+        f"kept={len(picks)} dropped={len(dropped)}"
+    )
+
+    return {
+        "picks": picks,
+        "built_now": True,
+        "source": "live_schedule",
+        "total_before_filter": len(raw_picks),
+        "dropped_betway_supported": dropped,
+    }

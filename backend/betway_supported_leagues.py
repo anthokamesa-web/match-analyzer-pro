@@ -66,6 +66,22 @@ def _key(value: Optional[str]) -> str:
     return _NON_ALNUM_RE.sub("", _norm(value))
 
 
+# Ticket 288530 — the live-schedule provider (API-Sports) and the
+# whitelist's hand-entered `country` values don't always agree on a
+# country's name (e.g. provider sends "USA", whitelist rows use
+# "United States"). Map the provider's key onto the whitelist's key so
+# a correctly-whitelisted league isn't dropped as "country not
+# verified" purely over a naming mismatch.
+_COUNTRY_KEY_ALIASES = {
+    "usa": "unitedstates",
+}
+
+
+def _country_key(value: Optional[str]) -> str:
+    ck = _key(value)
+    return _COUNTRY_KEY_ALIASES.get(ck, ck)
+
+
 def _intl_keys() -> Set[str]:
     try:
         import betway_automation as ba
@@ -93,7 +109,7 @@ async def _load_whitelist(db) -> Dict[str, Any]:
     intl: Dict[str, Dict[str, Any]] = {}
     cursor = db[COLLECTION].find({}, {"_id": 0})
     async for row in cursor:
-        country_key = _key(row.get("country"))
+        country_key = _country_key(row.get("country"))
         for name in [row.get("betway_name"), *(row.get("app_aliases") or [])]:
             if not name:
                 continue
@@ -151,7 +167,7 @@ async def get_history(db) -> Dict[str, Any]:
 def _lookup(history: Dict[str, Any], league: Optional[str],
             country: Optional[str]) -> Optional[Dict[str, Any]]:
     nk = _key(league)
-    ck = _key(country)
+    ck = _country_key(country)
     if not nk:
         return None
     # International competitions ignore country.
@@ -176,7 +192,7 @@ def verdict(history: Dict[str, Any], league: Optional[str],
       - 'match_not_found_repeatedly'  : would also trigger auto-disable
     """
     nk = _key(league)
-    ck = _key(country)
+    ck = _country_key(country)
     if not nk:
         return True, "no_country_info"
     row = _lookup(history, league, country)
@@ -184,7 +200,7 @@ def verdict(history: Dict[str, Any], league: Optional[str],
         if not ck:
             return False, "international_not_verified"
         return False, "country_not_verified_on_betway" if (
-            not any(_key(r.get("country")) == ck
+            not any(_country_key(r.get("country")) == ck
                     for r in history["by_country"].values())
         ) else "league_not_on_betway"
     if row.get("manually_disabled"):

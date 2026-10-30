@@ -196,28 +196,42 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
         return envelope
 
     # ── Load today's T20 Elite list ───────────────────────────────────
+    # 2026-02 — "Pick from" source: saved_list (default, Schedule-saved
+    # Top 20 Elite New list) or live_schedule (recompute via
+    # select_top20_elite on today's live schedule and freeze the slip).
+    pick_from = str(cfg_doc.get("pick_from") or "saved_list").lower()
+    if pick_from not in ("saved_list", "live_schedule"):
+        pick_from = "saved_list"
+    envelope["pick_from"] = pick_from
     try:
-        from t20_list_builder import build_or_load_t20_snapshot
-        snap_info = await build_or_load_t20_snapshot(db, date_str)
+        if pick_from == "live_schedule":
+            from t20_list_builder import build_t20_from_live_schedule
+            snap_info = await build_t20_from_live_schedule(db, date_str)
+        else:
+            from t20_list_builder import build_or_load_t20_snapshot
+            snap_info = await build_or_load_t20_snapshot(db, date_str)
         raw_picks = snap_info.get("picks") or []
         envelope["elite_source"] = snap_info.get("source")
         envelope["elite_total_before_filter"] = snap_info.get("total_before_filter")
         envelope["elite_dropped_betway_supported"] = snap_info.get("dropped_betway_supported") or []
         if raw_picks:
             logger.info(
-                f"[t20-rollover] user={user_id[:8]} snapshot={snap_info.get('source')} "
-                f"picks={len(raw_picks)} dropped="
+                f"[t20-rollover] user={user_id[:8]} pick_from={pick_from} "
+                f"source={snap_info.get('source')} picks={len(raw_picks)} dropped="
                 f"{len(snap_info.get('dropped_betway_supported') or [])}"
             )
     except Exception as be:
-        logger.exception(f"[t20-rollover] list build failed: {be}")
+        logger.exception(f"[t20-rollover] list build failed ({pick_from}): {be}")
         envelope["stage"] = "list_build_error"
         envelope["message"] = f"Failed to build T20 snapshot: {be}"
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     if not raw_picks:
         envelope["stage"] = "no_picks"
-        envelope["message"] = f"No Top 20 Elite list saved on the Schedule page for {date_str}."
+        envelope["message"] = (
+            f"No Top 20 Elite picks for {date_str} "
+            f"(pick_from={pick_from})."
+        )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 
@@ -233,9 +247,25 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
         return envelope
 
     sorted_picks = sort_by_confidence_desc(filtered)
+    # 2026-02 — Live-schedule mode freezes the slip to top-`max_legs` of
+    # the pool so failed legs are only ever dropped, never substituted.
+    if pick_from == "live_schedule":
+        sorted_picks = sorted_picks[:max_legs]
     subsets = build_search_subsets(sorted_picks, max_size=max_legs, min_size=min_legs)
     envelope["candidates_considered"] = len(sorted_picks)
     envelope["subsets_to_try"] = len(subsets)
+    frozen_legs = [
+        {"match_id": p.get("match_id"),
+         "home": p.get("home"), "away": p.get("away"),
+         "league_name": p.get("league_name"),
+         "league_country": p.get("league_country"),
+         "kickoff_iso": p.get("kickoff_iso"),
+         "market_type": p.get("market_type"),
+         "prediction": p.get("prediction"),
+         "confidence": p.get("confidence")}
+        for p in sorted_picks
+    ]
+    envelope["frozen_legs"] = frozen_legs
 
     # ── Dry-run stops here with the plan ──────────────────────────────
     if dry_run:
@@ -285,6 +315,8 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
         "min_odds": min_odds,
         "max_odds": max_odds,
         "legs": [],
+        "frozen_legs": frozen_legs,
+        "pick_from": pick_from,
         "bet_id": None,
         "combined_live_odds": None,
         "attempts": attempts,
