@@ -1,18 +1,21 @@
+// My Teams (v3 teardown).
+//
+// Every starred team + their next 7 days of fixtures (live / upcoming /
+// recent settled). Flat hairline rows under v3 chrome.
+
 import { useEffect, useState } from "react";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
+import { Star, Calendar, Activity, Trophy } from "lucide-react";
 import { API } from "../App";
 import { useAuth } from "../context/AuthContext";
 import TopNav from "../components/TopNav";
 import FollowTeamButton from "../components/FollowTeamButton";
-import { Star, Calendar, Activity, Trophy } from "lucide-react";
+import {
+  V3Page, V3Container, V3Header, V3Eyebrow, V3Section,
+  V3Tag, V3Num, V3Button,
+} from "../components/v3";
 
-/**
- * Iter 102 — "My Teams" page.
- *
- * Lists all teams the user has starred + their next 7 days of fixtures
- * (live, upcoming, recent settled). One-stop calendar view.
- */
 const formatKickoff = (iso) => {
   if (!iso) return "TBD";
   try {
@@ -32,32 +35,46 @@ const FixtureRow = ({ f, onClick, kind }) => {
   return (
     <li
       onClick={() => f?.fixture_id && onClick(f.fixture_id)}
-      className={`px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
-        isLive
-          ? "border-rose-500/40 bg-rose-500/5 hover:bg-rose-500/10"
-          : "border-border/30 bg-background/40 hover:border-amber-500/40"
-      }`}
+      className="px-3 py-2.5 cursor-pointer transition-colors"
+      style={{
+        borderTop: "1px solid var(--v3-line)",
+        background: "var(--v3-surface)",
+      }}
       data-testid={`my-teams-fixture-${f.fixture_id}`}
     >
       <div className="flex items-center justify-between gap-3">
-        <div className="text-sm font-bold leading-tight truncate">
-          {f.home_team?.name} <span className="text-muted-foreground">vs</span> {f.away_team?.name}
+        <div className="text-[13px] leading-tight truncate" style={{ fontWeight: 500 }}>
+          {f.home_team?.name}
+          <span className="mx-1" style={{ color: "var(--v3-text-4)" }}>vs</span>
+          {f.away_team?.name}
         </div>
         {isSettled ? (
-          <div className="text-sm font-display font-bold tabular-nums shrink-0">
-            {f.goals_home}–{f.goals_away}
-          </div>
+          <V3Num className="text-[14px] shrink-0">{f.goals_home}–{f.goals_away}</V3Num>
         ) : isLive ? (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-rose-500/20 text-rose-600 border border-rose-500/40 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" /> {f.status}
-          </span>
+          <V3Tag tone="rose">
+            <span
+              className="w-1.5 h-1.5 rounded-full animate-pulse"
+              style={{ background: "var(--v3-rose, #f43f5e)" }}
+            />
+            {f.status}
+          </V3Tag>
         ) : (
-          <span className="text-[10px] font-bold tracking-wider text-muted-foreground uppercase shrink-0">
+          <span
+            className="text-[10px] uppercase shrink-0"
+            style={{
+              color: "var(--v3-text-3)",
+              fontFamily: "var(--v3-font-mono)",
+              letterSpacing: "0.12em",
+            }}
+          >
             {formatKickoff(f.date)}
           </span>
         )}
       </div>
-      <div className="text-[11px] text-muted-foreground mt-0.5">
+      <div
+        className="text-[11px] mt-1"
+        style={{ color: "var(--v3-text-3)", fontFamily: "var(--v3-font-mono)" }}
+      >
         {f.league?.name} · {f.league?.country}
       </div>
     </li>
@@ -87,113 +104,151 @@ const MyTeamsPage = () => {
   }, [token]);
 
   return (
-    <>
+    <V3Page testid="my-teams-page">
       <TopNav />
-      <div className="container mx-auto max-w-6xl px-4 sm:px-6 lg:px-8 py-8">
-        <div className="mb-8">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-[0.12em] uppercase bg-amber-500/15 text-amber-600 border border-amber-500/30 mb-3">
-            <Star className="w-3 h-3" /> Iter 102 · My Teams
-          </span>
-          <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-semibold tracking-tight leading-[1.05] mb-3">
-            My <span className="text-amber-500">Teams</span>
-          </h1>
-          <p className="text-sm text-muted-foreground max-w-xl">
-            Every team you've starred, plus their next 7 days of fixtures.
-            Tap any fixture to dive into the model's pre-match breakdown.
-          </p>
-        </div>
+      <V3Container>
+        <V3Header
+          testid="my-teams-header"
+          eyebrow={<V3Eyebrow icon={Star}>Starred teams</V3Eyebrow>}
+          title="My teams."
+          titleAccent="Next 7 days, every starred side."
+          subtitle="Every team you've starred plus their live, upcoming and recent fixtures. Tap any fixture to dive into the model's pre-match breakdown."
+        />
 
         {loading ? (
-          <div className="space-y-4">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-40 rounded-xl bg-muted/40 animate-pulse" />
-            ))}
+          <div
+            className="py-16 text-[13px]"
+            style={{ color: "var(--v3-text-3)", fontFamily: "var(--v3-font-mono)" }}
+          >
+            Loading starred teams…
           </div>
         ) : !data || !data.teams?.length ? (
-          <div className="rounded-2xl border border-border/40 bg-card p-8 text-center" data-testid="my-teams-empty">
-            <Star className="w-10 h-10 text-muted-foreground mx-auto mb-3" />
-            <h3 className="font-display text-xl font-semibold mb-2">No teams starred yet</h3>
-            <p className="text-sm text-muted-foreground max-w-md mx-auto mb-4">
-              Tap the ⭐ next to any team name on the homepage, Now Playing
-              cards, or match details page. They'll show up here with their
-              fixture calendar and live alerts.
-            </p>
-            <button
-              onClick={() => navigate("/")}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-foreground text-background text-sm font-bold tracking-[0.04em] uppercase"
+          <V3Section testid="my-teams-empty">
+            <div
+              className="p-10 text-center"
+              style={{ border: "1px solid var(--v3-line)", background: "var(--v3-surface)" }}
             >
-              Go to homepage
-            </button>
-          </div>
-        ) : (
-          <div className="grid lg:grid-cols-2 gap-6" data-testid="my-teams-grid">
-            {data.teams.map((t) => (
-              <div
-                key={t.team_id}
-                className="rounded-2xl border border-border/40 bg-card p-5"
-                data-testid={`my-teams-team-${t.team_id}`}
+              <Star className="w-8 h-8 mx-auto mb-3" style={{ color: "var(--v3-text-4)" }} />
+              <p className="text-base" style={{ fontWeight: 500 }}>No teams starred yet</p>
+              <p
+                className="mt-2 text-[13px] max-w-md mx-auto"
+                style={{ color: "var(--v3-text-3)" }}
               >
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <h3 className="font-display text-xl font-semibold tracking-tight inline-flex items-center gap-2">
-                    {t.team_name}
-                    <FollowTeamButton teamId={t.team_id} teamName={t.team_name} size="md" />
-                  </h3>
-                  <span className="text-[10px] font-bold tracking-[0.12em] uppercase text-muted-foreground">
-                    {t.fixtures_total} fixture{t.fixtures_total === 1 ? "" : "s"}
-                  </span>
+                Tap the ⭐ next to any team name on the homepage, Now Playing
+                cards, or match details page. They'll show up here with their
+                fixture calendar and live alerts.
+              </p>
+              <V3Button
+                className="mt-6"
+                onClick={() => navigate("/")}
+                data-testid="my-teams-cta-home"
+              >
+                Go to homepage
+              </V3Button>
+            </div>
+          </V3Section>
+        ) : (
+          <V3Section label="Starred teams" testid="my-teams-list">
+            <div
+              className="grid grid-cols-1 md:grid-cols-2 gap-0"
+              style={{ borderTop: "1px solid var(--v3-line)" }}
+              data-testid="my-teams-grid"
+            >
+              {data.teams.map((t, i) => (
+                <div
+                  key={t.team_id}
+                  className="p-5"
+                  style={{
+                    borderBottom: "1px solid var(--v3-line)",
+                    borderRight: i % 2 === 0 ? "1px solid var(--v3-line)" : "none",
+                    background: "var(--v3-surface)",
+                  }}
+                  data-testid={`my-teams-team-${t.team_id}`}
+                >
+                  <div className="flex items-center justify-between gap-3 mb-5">
+                    <div className="inline-flex items-center gap-2">
+                      <span className="text-[15px]" style={{ fontWeight: 500, letterSpacing: "-0.015em" }}>
+                        {t.team_name}
+                      </span>
+                      <FollowTeamButton teamId={t.team_id} teamName={t.team_name} size="md" />
+                    </div>
+                    <span
+                      className="text-[10px] uppercase shrink-0"
+                      style={{
+                        color: "var(--v3-text-3)",
+                        fontFamily: "var(--v3-font-mono)",
+                        letterSpacing: "0.14em",
+                      }}
+                    >
+                      {t.fixtures_total} fixture{t.fixtures_total === 1 ? "" : "s"}
+                    </span>
+                  </div>
+
+                  {t.live.length > 0 && (
+                    <GroupBlock icon={Activity} label="Live now" tone="rose">
+                      <ul>
+                        {t.live.map((f) => (
+                          <FixtureRow key={f.fixture_id} f={f} kind="live" onClick={(id) => navigate(`/match/${id}`)} />
+                        ))}
+                      </ul>
+                    </GroupBlock>
+                  )}
+
+                  {t.upcoming.length > 0 && (
+                    <GroupBlock icon={Calendar} label="Next 7 days">
+                      <ul>
+                        {t.upcoming.slice(0, 5).map((f) => (
+                          <FixtureRow key={f.fixture_id} f={f} kind="upcoming" onClick={(id) => navigate(`/match/${id}`)} />
+                        ))}
+                      </ul>
+                    </GroupBlock>
+                  )}
+
+                  {t.recent_settled.length > 0 && (
+                    <GroupBlock icon={Trophy} label="Last results">
+                      <ul>
+                        {t.recent_settled.slice(0, 3).map((f) => (
+                          <FixtureRow key={f.fixture_id} f={f} kind="settled" onClick={(id) => navigate(`/match/${id}`)} />
+                        ))}
+                      </ul>
+                    </GroupBlock>
+                  )}
+
+                  {t.fixtures_total === 0 && (
+                    <p className="text-[13px]" style={{ color: "var(--v3-text-3)" }}>
+                      No fixtures in the next 7 days.
+                    </p>
+                  )}
                 </div>
-
-                {t.live.length > 0 && (
-                  <div className="mb-4">
-                    <h4 className="text-[11px] font-bold tracking-[0.1em] uppercase text-rose-500 mb-2 inline-flex items-center gap-1.5">
-                      <Activity className="w-3 h-3" /> Live now
-                    </h4>
-                    <ul className="space-y-2">
-                      {t.live.map((f) => (
-                        <FixtureRow key={f.fixture_id} f={f} kind="live" onClick={(id) => navigate(`/match/${id}`)} />
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {t.upcoming.length > 0 && (
-                  <div className="mb-4">
-                    <h4 className="text-[11px] font-bold tracking-[0.1em] uppercase text-amber-600 mb-2 inline-flex items-center gap-1.5">
-                      <Calendar className="w-3 h-3" /> Next 7 days
-                    </h4>
-                    <ul className="space-y-2">
-                      {t.upcoming.slice(0, 5).map((f) => (
-                        <FixtureRow key={f.fixture_id} f={f} kind="upcoming" onClick={(id) => navigate(`/match/${id}`)} />
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {t.recent_settled.length > 0 && (
-                  <div>
-                    <h4 className="text-[11px] font-bold tracking-[0.1em] uppercase text-muted-foreground mb-2 inline-flex items-center gap-1.5">
-                      <Trophy className="w-3 h-3" /> Last results
-                    </h4>
-                    <ul className="space-y-2">
-                      {t.recent_settled.slice(0, 3).map((f) => (
-                        <FixtureRow key={f.fixture_id} f={f} kind="settled" onClick={(id) => navigate(`/match/${id}`)} />
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {t.fixtures_total === 0 && (
-                  <p className="text-sm text-muted-foreground italic">
-                    No fixtures in the next 7 days.
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          </V3Section>
         )}
-      </div>
-    </>
+      </V3Container>
+    </V3Page>
   );
 };
+
+function GroupBlock({ icon: Icon, label, tone, children }) {
+  const toneColor =
+    tone === "rose" ? "var(--v3-rose, #fda4af)" : "var(--v3-text-3)";
+  return (
+    <div className="mb-4 last:mb-0">
+      <div
+        className="inline-flex items-center gap-1.5 mb-1 text-[10px] uppercase"
+        style={{
+          color: toneColor,
+          fontFamily: "var(--v3-font-mono)",
+          letterSpacing: "0.14em",
+          fontWeight: 500,
+        }}
+      >
+        <Icon className="w-3 h-3" strokeWidth={1.75} />
+        {label}
+      </div>
+      {children}
+    </div>
+  );
+}
 
 export default MyTeamsPage;

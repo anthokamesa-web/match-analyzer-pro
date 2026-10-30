@@ -7464,3 +7464,24 @@ Scope guard honoured: `parlay_engine.py` and the parlay/slip code inside `betway
 - Chosen combo: 5 legs @ **combined 1.9259** (Lazio-Parma DC, Atletico-Depor DC, Samsunspor-Amed DC, Arsenal-Everton DC, Dortmund-Frankfurt DC) — total confidence 496.0. No bet placed, script stopped as requested.
 
 Scope guard honoured: `parlay_engine.py`, Schedule page UI, slip construction in `betway_automation.py`, and single-bet autopilot were NOT edited.
+
+---
+
+## Iter 278 — Feb 2026 — V3 redesign full teardown (Markets + Compete remainder) — COMPLETE
+
+**Scope** (per user: "Full teardown. No screenshots — you'll check in preview yourself."):
+Applied the V3 Quiet Precision design system (via `/app/frontend/src/components/v3.js` primitives — `V3Page`, `V3Container`, `V3Hero`, hairline borders, Geist/monospace accents, indigo active states) to the 7 remaining pages:
+
+- Markets: `HalftimePage.js`, `AsianHandicapPage.js`, `GoalTimingPage.js`
+- Compete: `WorldCupPage.js`, `TournamentHubPage.js`, `MyTeamsPage.js`, `SearchPage.js`
+
+`data-testid` attributes preserved on all interactive elements for Playwright compatibility. No backend or routing changes. User verifies visuals in preview; no screenshot/testing-agent run (per explicit instruction).
+
+**Open items (unchanged)**:
+- P1 Schedule timezone (America/Toronto vs UTC) — on hold pending user architectural decision (client-shift vs DB-key migration).
+- P2 Empty corners/cards/referee returns from API-Sports for lower leagues — not started.
+
+**Next up**:
+- P0 Phase H: live monitoring + auto cash-out logic.
+- P1 SSE for live fixtures (replace 20s polling).
+- P1 Walk-forward backtesting harness.
