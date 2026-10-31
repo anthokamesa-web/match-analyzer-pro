@@ -20,6 +20,10 @@ from typing import Any, Dict, List, Optional
 
 LIVE_STATUSES = {"1H", "2H", "HT", "ET", "LIVE", "P", "BT"}
 FINISHED_STATUSES = {"FT", "AET", "PEN", "FINISHED"}
+# Statuses from which the first-half score is known (half-time reached
+# or match completed).  Used to settle HT markets early so a leg
+# doesn't sit pending through the whole second half.
+HT_SETTLED_STATUSES = {"HT", "2H", "ET", "P", "BT", "FT", "AET", "PEN", "FINISHED"}
 
 
 def _slip_tracker(leg_trackers: List[str]) -> str:
@@ -106,26 +110,44 @@ async def _load_outcome(db, match_id: Optional[str],
 
 
 def _judge_from_score(hg: Optional[int], ag: Optional[int],
-                      market_label: str, pick: str) -> Optional[bool]:
+                      market_label: str, pick: str,
+                      ht_hg: Optional[int] = None,
+                      ht_ag: Optional[int] = None) -> Optional[bool]:
     """Last-resort grader when ``prediction_results`` has no matching row.
 
     Mirrors ``prediction_outcomes._judge`` for the markets the autopilot
     actually places (1X2, Double Chance, DNB, BTTS, Over/Under N.5 at
     full-time and HT, Correct Score variants ignored).  Returns
     True / False / None (void).
+
+    HT markets grade from ``ht_hg`` / ``ht_ag`` as soon as those are
+    known (match reached half-time or beyond).  Double Chance never
+    returns None — the three valid picks (1X, X2, 12) always resolve
+    once the final result is in.
     """
-    if hg is None or ag is None:
-        return None
     ml = (market_label or "").strip().lower()
     pk_raw = (pick or "").strip().lower()
     pk = pk_raw.replace(",", ".")
-    total = hg + ag
-    btts = hg > 0 and ag > 0
-    winner = "home" if hg > ag else ("away" if ag > hg else "draw")
+    is_ht_market = ("ht" in ml or "half" in ml or "1st half" in ml
+                    or "halftime" in ml or "1h" in ml.split())
+    # For HT markets use the HT score when available; otherwise bail
+    # (match hasn't reached HT yet).
+    if is_ht_market:
+        if ht_hg is None or ht_ag is None:
+            return None
+        shg, sag = ht_hg, ht_ag
+    else:
+        if hg is None or ag is None:
+            return None
+        shg, sag = hg, ag
+    total = shg + sag
+    btts = shg > 0 and sag > 0
+    winner = "home" if shg > sag else ("away" if sag > shg else "draw")
 
     # ── 1X2 / Match Result / Winner ───────────────────────────
     if any(k in ml for k in ("1x2", "match result", "match winner",
-                             "full time result", "ft result", "winner")):
+                             "full time result", "ft result", "winner",
+                             "ht result", "halftime result")):
         if pk in ("1", "home"):
             return winner == "home"
         if pk in ("2", "away"):
@@ -134,25 +156,39 @@ def _judge_from_score(hg: Optional[int], ag: Optional[int],
             return winner == "draw"
 
     # ── Double Chance ─────────────────────────────────────────
-    if "double chance" in ml or ml == "dc":
-        norm = pk.replace(" ", "").replace("/", "")
-        if norm in ("1x", "homedraw"):
+    # Always resolves to hit/miss — never a void.  Covers typing
+    # variations like "1 X", "home/draw", "DC 1X", "home or draw", etc.
+    if ("double chance" in ml or ml == "dc" or ml.startswith("dc ")
+        or " dc " in f" {ml} "):
+        norm = (pk_raw.replace(" ", "").replace("/", "")
+                       .replace("-", "").replace("or", ""))
+        home_covers = any(k in norm for k in ("1x", "x1", "homedraw", "drawhome"))
+        away_covers = any(k in norm for k in ("x2", "2x", "awaydraw", "drawaway"))
+        both_wins = any(k in norm for k in ("12", "21", "homeaway", "awayhome", "nodraw"))
+        if home_covers:
             return winner in ("home", "draw")
-        if norm in ("x2", "drawaway"):
+        if away_covers:
             return winner in ("draw", "away")
-        if norm in ("12", "homeaway"):
+        if both_wins:
+            return winner in ("home", "away")
+        # Unrecognised DC pick spelling → fall back to common tokens
+        if "1" in norm and "x" in norm:
+            return winner in ("home", "draw")
+        if "2" in norm and "x" in norm:
+            return winner in ("draw", "away")
+        if "1" in norm and "2" in norm:
             return winner in ("home", "away")
 
     # ── Draw No Bet ───────────────────────────────────────────
     if "dnb" in ml or "draw no bet" in ml:
-        if hg == ag:
+        if shg == sag:
             return None
         if pk in ("1", "home"):
-            return hg > ag
+            return shg > sag
         if pk in ("2", "away"):
-            return ag > hg
+            return sag > shg
 
-    # ── Both Teams to Score ──────────────────────────────────
+    # ── Both Teams to Score (incl. HT BTTS) ──────────────────
     if "btts" in ml or "both teams" in ml:
         if pk in ("yes", "y", "both"):
             return btts
@@ -161,7 +197,6 @@ def _judge_from_score(hg: Optional[int], ag: Optional[int],
 
     # ── Over / Under (FT or HT) ──────────────────────────────
     if "over" in ml or "under" in ml or "goals" in ml or "o/u" in ml:
-        # Parse the line number from either the market label or the pick.
         import re
         line = None
         for src in (pk, ml):
@@ -173,10 +208,6 @@ def _judge_from_score(hg: Optional[int], ag: Optional[int],
                 except ValueError:
                     continue
         if line is None:
-            return None
-        # HT variant uses only first-half goals; if we don't have HT
-        # scores we skip (return None → void) to avoid a wrong verdict.
-        if "ht" in ml or "half" in ml or "ht" in pk or "1st half" in ml:
             return None
         is_over = "over" in pk or pk.startswith("o")
         is_under = "under" in pk or pk.startswith("u")
@@ -206,35 +237,41 @@ async def enrich_leg(db, leg: Dict[str, Any]) -> Dict[str, Any]:
     status_up = str(status).upper()
     hg = (match or {}).get("goals_home")
     ag = (match or {}).get("goals_away")
+    ht_hg = (match or {}).get("ht_home")
+    ht_ag = (match or {}).get("ht_away")
     minute = (match or {}).get("minute")
     out["score_home"] = hg
     out["score_away"] = ag
+    out["ht_score_home"] = ht_hg
+    out["ht_score_away"] = ht_ag
     out["status"] = status_up or None
     out["minute"] = minute
     if match and match.get("fixture_id") and "fixture_id" not in out:
         out["fixture_id"] = match.get("fixture_id")
 
+    market_label = leg.get("market_label") or ""
+    pick = leg.get("pick") or ""
+    ml_lower = market_label.lower()
+    is_ht_market = ("ht" in ml_lower or "half" in ml_lower
+                    or "1st half" in ml_lower or "halftime" in ml_lower)
+
     # Tracker: prefer the authoritative prediction_results outcome.
-    outcome = await _load_outcome(
-        db, match_id, fixture_id,
-        leg.get("market_label") or "",
-        leg.get("pick") or "",
-    )
-    # Fallback: when prediction_results has no matching row (common for
-    # autopilot markets that aren't on the dashboard's "accuracy" rail
-    # like Over/Under 1.5 or exotic DC combos), grade the leg directly
-    # from the final score.  Only used when the match is finished.
-    if outcome is None and status_up in FINISHED_STATUSES:
-        outcome = _judge_from_score(
-            hg, ag,
-            leg.get("market_label") or "",
-            leg.get("pick") or "",
-        )
+    outcome = await _load_outcome(db, match_id, fixture_id, market_label, pick)
+
+    # Fallback: grade directly from the final (or half-time) score.
+    # HT markets settle as soon as HT is reached (status == HT, 2H, ET,
+    # FT, …) so the leg doesn't sit pending through the whole 2nd half.
+    settled_by_ht = is_ht_market and status_up in HT_SETTLED_STATUSES
+    settled_by_ft = status_up in FINISHED_STATUSES
+    if outcome is None and (settled_by_ht or settled_by_ft):
+        outcome = _judge_from_score(hg, ag, market_label, pick,
+                                    ht_hg=ht_hg, ht_ag=ht_ag)
+
     if outcome is True:
         tracker = "hit"
     elif outcome is False:
         tracker = "miss"
-    elif status_up in FINISHED_STATUSES:
+    elif settled_by_ft or (settled_by_ht and is_ht_market):
         # Finished with no graded row → void (not modelled / refunded).
         tracker = "void"
     elif status_up in LIVE_STATUSES:
