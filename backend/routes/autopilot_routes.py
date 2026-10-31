@@ -780,6 +780,65 @@ def build_autopilot_router(db) -> APIRouter:
         bets = await enrich_slips(db, bets)
         return {"date": _today_utc(), "count": len(bets), "items": bets[:limit]}
 
+    @router.get("/history")
+    async def bets_history(days: int = 90, user=Depends(get_current_user)):
+        """All-time autopilot history grouped by UTC date.
+
+        Returns ``{"days": [{"date", "placed":[], "failed":[], "counts":{}}, ...]}``.
+        Classification: a bet counts as *placed* when its state is in
+        ``PLACED_STATES`` (bet successfully reached Betway, settled or
+        still open), otherwise *failed* (rejected, timeout, name_review,
+        needs_review, etc).  Legs are enriched the same way as /bets so
+        the hit tracker renders identically.
+        """
+        from parlay_tracker import enrich_slips
+
+        PLACED_STATES = {"placed", "settled", "won", "lost", "pushed", "void",
+                         "cashed_out", "awaiting_settlement"}
+        user_id = user["id"]
+        # Hard cap days to avoid unbounded scans.
+        days = max(1, min(int(days or 90), 365))
+
+        all_bets: List[Dict[str, Any]] = []
+        async for d in db.auto_bet_tickets.find(
+            {"user_id": user_id, "source": "autopilot"},
+            {"_id": 0, "screenshot_b64": 0},
+        ).sort("created_at", -1).limit(2000):
+            all_bets.append(d)
+        async for d in db.auto_parlay_slips.find(
+            {"user_id": user_id, "source": "autopilot"},
+            {"_id": 0, "screenshot_b64": 0},
+        ).sort("created_at", -1).limit(2000):
+            d.setdefault("odds", d.get("combined_odds"))
+            all_bets.append(d)
+
+        # Group by UTC yyyy-mm-dd of created_at
+        groups: Dict[str, Dict[str, Any]] = {}
+        for b in all_bets:
+            ts = str(b.get("created_at") or "")
+            date_key = ts[:10] if len(ts) >= 10 else "unknown"
+            g = groups.setdefault(date_key, {
+                "date": date_key, "placed": [], "failed": [],
+            })
+            if str(b.get("state") or "").lower() in PLACED_STATES:
+                g["placed"].append(b)
+            else:
+                g["failed"].append(b)
+
+        # Sort dates desc, trim to `days`, enrich legs.
+        ordered = sorted(groups.values(), key=lambda g: g["date"], reverse=True)[:days]
+        for g in ordered:
+            g["placed"] = await enrich_slips(db, g["placed"])
+            g["failed"] = await enrich_slips(db, g["failed"])
+            g["counts"] = {"placed": len(g["placed"]),
+                           "failed": len(g["failed"]),
+                           "total": len(g["placed"]) + len(g["failed"])}
+        return {
+            "days": ordered,
+            "total_days": len(ordered),
+            "total_bets": sum(g["counts"]["total"] for g in ordered),
+        }
+
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
         return await run_tick(db, user["id"], trigger="manual")

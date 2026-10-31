@@ -51,6 +51,166 @@ const VALID_TABS = ["overview", "daily", "x5", "t20", "history"];
 // Autopilot History share one implementation.
 // ─────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────
+// History grouped by date → classified by Placed vs Failed.
+// Backend ships `/api/autopilot/history` as a list of day buckets
+// each containing `placed[]` + `failed[]`.  Today's live bets
+// (from `/api/autopilot/bets`) are merged into today's bucket so
+// in-flight entries show up immediately without waiting on the
+// enrichment pass.
+// ─────────────────────────────────────────────────────────────
+const _todayUTCKey = () => new Date().toISOString().slice(0, 10);
+const _PLACED_STATES = new Set([
+  "placed", "settled", "won", "lost", "pushed", "void",
+  "cashed_out", "awaiting_settlement",
+]);
+
+const HistoryByDate = ({ days, todayBets, renderBet }) => {
+  // Merge today's live bets into the matching day bucket (replace
+  // any identical ids coming from the enriched history endpoint).
+  const todayKey = _todayUTCKey();
+  const merged = [...(days || [])];
+  const idx = merged.findIndex(d => d.date === todayKey);
+  const todayPlaced = (todayBets || []).filter(b => _PLACED_STATES.has(String(b.state || "").toLowerCase()));
+  const todayFailed = (todayBets || []).filter(b => !_PLACED_STATES.has(String(b.state || "").toLowerCase()));
+  if (idx >= 0) {
+    const existingIds = new Set((todayBets || []).map(b => b.id));
+    const keep = (arr) => arr.filter(b => !existingIds.has(b.id));
+    merged[idx] = {
+      ...merged[idx],
+      placed: [...todayPlaced, ...keep(merged[idx].placed || [])],
+      failed: [...todayFailed, ...keep(merged[idx].failed || [])],
+    };
+    merged[idx].counts = {
+      placed: merged[idx].placed.length,
+      failed: merged[idx].failed.length,
+      total: merged[idx].placed.length + merged[idx].failed.length,
+    };
+  } else if (todayBets && todayBets.length) {
+    merged.unshift({
+      date: todayKey,
+      placed: todayPlaced,
+      failed: todayFailed,
+      counts: {
+        placed: todayPlaced.length,
+        failed: todayFailed.length,
+        total: todayBets.length,
+      },
+    });
+  }
+
+  const totalBets = merged.reduce((s, g) => s + (g.counts?.total || 0), 0);
+  const totalDays = merged.length;
+
+  if (!totalBets) {
+    return (
+      <Card className="bg-slate-900 border-slate-800">
+        <CardContent className="p-10 text-center text-slate-500 text-sm">
+          No autopilot history yet. Once bets are placed they'll be
+          archived here, grouped by date and classified as Placed or Failed.
+        </CardContent>
+      </Card>
+    );
+  }
+
+  return (
+    <div className="space-y-4" data-testid="autopilot-history-all-time">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="text-white text-lg font-semibold">All-time autopilot history</h2>
+          <div className="text-slate-500 text-xs">
+            {totalBets} bet{totalBets === 1 ? "" : "s"} across {totalDays} day{totalDays === 1 ? "" : "s"}
+          </div>
+        </div>
+      </div>
+
+      {merged.map(day => (
+        <HistoryDayCard key={day.date} day={day} renderBet={renderBet} isToday={day.date === todayKey} />
+      ))}
+    </div>
+  );
+};
+
+const HistoryDayCard = ({ day, renderBet, isToday }) => {
+  const [open, setOpen] = useState(isToday);
+  const pretty = (() => {
+    try {
+      const d = new Date(`${day.date}T12:00:00Z`);
+      return d.toLocaleDateString(undefined, {
+        weekday: "long", year: "numeric", month: "short", day: "numeric",
+      });
+    } catch { return day.date; }
+  })();
+  const placed = day.placed || [];
+  const failed = day.failed || [];
+  const total = (day.counts?.total ?? (placed.length + failed.length));
+  return (
+    <Card className="bg-slate-900 border-slate-800 overflow-hidden" data-testid={`history-day-${day.date}`}>
+      <button
+        type="button"
+        onClick={() => setOpen(o => !o)}
+        className="w-full text-left px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-800/40 transition-colors"
+        data-testid={`history-day-toggle-${day.date}`}
+      >
+        <div className="flex items-center gap-3 flex-wrap">
+          <span className="text-white font-semibold">{pretty}</span>
+          {isToday && (
+            <span className="text-[10px] uppercase tracking-wider font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 rounded-full px-2 py-0.5">
+              Today
+            </span>
+          )}
+          <span className="text-slate-500 text-xs font-mono">{day.date}</span>
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          <Badge className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+            {placed.length} Placed
+          </Badge>
+          <Badge className="bg-rose-500/15 text-rose-300 border border-rose-500/30">
+            {failed.length} Failed
+          </Badge>
+          <span className="text-slate-500 ml-2 font-mono">
+            {total} total · {open ? "▲" : "▼"}
+          </span>
+        </div>
+      </button>
+
+      {open && (
+        <div className="border-t border-slate-800 px-4 py-4 space-y-5">
+          <HistorySection
+            title="Placed"
+            toneClass="text-emerald-300"
+            bets={placed}
+            emptyMsg="No bets reached Betway on this day."
+            renderBet={renderBet}
+            idPrefix={`placed-${day.date}`}
+          />
+          <HistorySection
+            title="Failed"
+            toneClass="text-rose-300"
+            bets={failed}
+            emptyMsg="Nothing failed on this day."
+            renderBet={renderBet}
+            idPrefix={`failed-${day.date}`}
+          />
+        </div>
+      )}
+    </Card>
+  );
+};
+
+const HistorySection = ({ title, toneClass, bets, emptyMsg, renderBet, idPrefix }) => (
+  <div data-testid={`history-section-${idPrefix}`}>
+    <div className={`text-xs uppercase tracking-wider font-bold ${toneClass} mb-2`}>
+      {title} ({bets.length})
+    </div>
+    {bets.length === 0 ? (
+      <div className="text-slate-600 text-xs py-2">{emptyMsg}</div>
+    ) : (
+      <div className="space-y-3">{bets.map(renderBet)}</div>
+    )}
+  </div>
+);
+
 export default function AutopilotPage() {
   const { token } = useAuth();
   const [params, setParams] = useSearchParams();
@@ -63,6 +223,7 @@ export default function AutopilotPage() {
   const [candidates, setCandidates] = useState([]);
   const [candidatesEmptyReason, setCandidatesEmptyReason] = useState(null);
   const [bets, setBets] = useState([]);
+  const [historyDays, setHistoryDays] = useState([]);
   const [pnlBuckets, setPnlBuckets] = useState([]);
   const [balance, setBalance] = useState(null);
   const [x5Status, setX5Status] = useState(null); // for Overview mode cards + conflict banner
@@ -79,7 +240,7 @@ export default function AutopilotPage() {
   const load = useCallback(async (background = false) => {
     if (!background) setLoading(true);
     try {
-      const [cfg, st, cands, bts, pnl, bal, x5] = await Promise.all([
+      const [cfg, st, cands, bts, pnl, bal, x5, hist] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth }),
         axios.get(`${API}/autopilot/status`, { headers: auth }),
         axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth }),
@@ -87,6 +248,7 @@ export default function AutopilotPage() {
         axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
         axios.get(`${API}/autopilot/balance`, { headers: auth }).catch(() => ({ data: null })),
         axios.get(`${API}/x5-rollover/status`, { headers: auth }).catch(() => ({ data: null })),
+        axios.get(`${API}/autopilot/history?days=90`, { headers: auth }).catch(() => ({ data: { days: [] } })),
       ]);
       setConfig(cfg.data);
       setDraft((d) => (background && d ? d : cfg.data));
@@ -97,6 +259,7 @@ export default function AutopilotPage() {
       setPnlBuckets(pnl.data.buckets || []);
       setBalance(bal.data);
       setX5Status(x5.data);
+      setHistoryDays(hist.data?.days || []);
     } catch (e) {
       if (!background) toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
       else console.warn("[autopilot] background refresh failed:", e?.message);
@@ -328,6 +491,109 @@ export default function AutopilotPage() {
   const x5Today = x5Status?.today || null;
   const x5On = !!x5Cfg.enabled;
   const bothOn = dailyOn && x5On;
+
+  // Shared bet-card renderer used by every day bucket on the
+  // History tab.  Hoisted here so needs_review / name_review handlers
+  // (which live on the component) are in scope.
+  const renderBetCard = (b) => {
+    const req = b.request || {};
+    const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
+    const isReview = b.state === "needs_review";
+    const isNameReview = b.state === "name_review";
+    const hasRequest = !!(req && (req.home_team || req.market_label));
+    const legs = Array.isArray(b.legs) ? b.legs : [];
+    const isParlay = !hasRequest && legs.length > 0;
+    const slipTracker = b.slip_tracker || (isParlay ? "pending" : null);
+    const createdTime = (b.created_at || "").slice(11, 19);
+    const oddsDisplay = isParlay ? (b.combined_odds ?? b.odds) : b.odds;
+    return (
+      <div
+        key={b.id}
+        className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden"
+        data-testid={`autopilot-bet-card-${b.id}`}
+      >
+        <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-900/80 border-b border-slate-800 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Badge className={sb.cls}>{sb.label}</Badge>
+            {isParlay ? (
+              <>
+                <span className="text-slate-400 text-xs uppercase tracking-wider">
+                  {legs.length}-leg parlay
+                </span>
+                {slipTracker && <HitTrackerBadge tracker={slipTracker} />}
+              </>
+            ) : hasRequest ? (
+              <span className="text-white text-sm font-medium">
+                {req.home_team} <span className="text-slate-500">vs</span> {req.away_team}
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-4 text-xs text-slate-400">
+            <div><span className="text-slate-500">Stake</span> <span className="text-amber-300 font-semibold">${b.stake}</span></div>
+            <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold">{oddsDisplay ?? "—"}</span></div>
+            <div className="text-slate-500 font-mono">{createdTime} UTC</div>
+            {(isReview || isNameReview) && (
+              <div className="inline-flex gap-1.5">
+                {isReview && (
+                  <>
+                    <Button
+                      size="sm"
+                      className="h-7 px-2 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                      onClick={() => setReviewTarget({ bet: b, outcome: "placed" })}
+                      data-testid={`review-placed-btn-${b.id}`}
+                    >
+                      Bet was placed
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 px-2 text-xs border-rose-500/40 text-rose-300 hover:bg-rose-500/10"
+                      onClick={() => setReviewTarget({ bet: b, outcome: "not_placed" })}
+                      data-testid={`review-not-placed-btn-${b.id}`}
+                    >
+                      No bet was placed
+                    </Button>
+                  </>
+                )}
+                {isNameReview && (
+                  <Button
+                    size="sm"
+                    className="h-7 px-2 text-xs bg-sky-600 hover:bg-sky-700 text-white"
+                    onClick={() => openNameReview(b)}
+                    data-testid={`name-review-btn-${b.id}`}
+                  >
+                    Review names
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="px-4 py-3">
+          {isParlay ? (
+            <ul className="divide-y divide-slate-800/70" data-testid={`autopilot-bet-legs-${b.id}`}>
+              {legs.map((l, i) => (
+                <LegRow key={i} leg={l} />
+              ))}
+            </ul>
+          ) : hasRequest ? (
+            <div className="flex items-center justify-between gap-3 text-sm">
+              <div className="text-emerald-300">
+                {req.market_label} <span className="text-slate-500">/</span> {req.pick}
+              </div>
+            </div>
+          ) : (
+            <div className="text-slate-500 text-xs">No match detail on this bet.</div>
+          )}
+          {(b.message || b.stage) && (
+            <div className="text-slate-500 text-xs mt-2 pt-2 border-t border-slate-800/70">
+              {b.message || b.stage}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -756,124 +1022,11 @@ export default function AutopilotPage() {
 
           {/* ─────────────────────── HISTORY ─────────────────────── */}
           <TabsContent value="history" className="space-y-4 mt-4">
-            <Card className="bg-slate-900 border-slate-800">
-              <CardHeader>
-                <CardTitle className="text-white text-lg">
-                  Bets placed by autopilot today ({bets.length})
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                {!bets.length && (
-                  <div className="p-6 text-center text-slate-500 text-sm">
-                    No bets placed by autopilot yet today.
-                  </div>
-                )}
-                {bets.map(b => {
-                  const req = b.request || {};
-                  const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
-                  const isReview = b.state === "needs_review";
-                  const isNameReview = b.state === "name_review";
-                  const hasRequest = !!(req && (req.home_team || req.market_label));
-                  const legs = Array.isArray(b.legs) ? b.legs : [];
-                  const isParlay = !hasRequest && legs.length > 0;
-                  // Trackers come from backend (parlay_tracker.enrich_slips).
-                  // Fallback to pending if the backend didn't tag it.
-                  const slipTracker = b.slip_tracker || (isParlay ? "pending" : null);
-                  const createdTime = (b.created_at || "").slice(11, 19);
-                  const oddsDisplay = isParlay ? (b.combined_odds ?? b.odds) : b.odds;
-                  return (
-                    <div
-                      key={b.id}
-                      className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden"
-                      data-testid={`autopilot-bet-card-${b.id}`}
-                    >
-                      {/* Header strip */}
-                      <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-900/80 border-b border-slate-800 flex-wrap">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Badge className={sb.cls}>{sb.label}</Badge>
-                          {isParlay ? (
-                            <>
-                              <span className="text-slate-400 text-xs uppercase tracking-wider">
-                                {legs.length}-leg parlay
-                              </span>
-                              {slipTracker && <HitTrackerBadge tracker={slipTracker} />}
-                            </>
-                          ) : hasRequest ? (
-                            <span className="text-white text-sm font-medium">
-                              {req.home_team} <span className="text-slate-500">vs</span> {req.away_team}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="flex items-center gap-4 text-xs text-slate-400">
-                          <div><span className="text-slate-500">Stake</span> <span className="text-amber-300 font-semibold">${b.stake}</span></div>
-                          <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold">{oddsDisplay ?? "—"}</span></div>
-                          <div className="text-slate-500 font-mono">{createdTime} UTC</div>
-                          {(isReview || isNameReview) && (
-                            <div className="inline-flex gap-1.5">
-                              {isReview && (
-                                <>
-                                  <Button
-                                    size="sm"
-                                    className="h-7 px-2 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-                                    onClick={() => setReviewTarget({ bet: b, outcome: "placed" })}
-                                    data-testid={`review-placed-btn-${b.id}`}
-                                  >
-                                    Bet was placed
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 px-2 text-xs border-rose-500/40 text-rose-300 hover:bg-rose-500/10"
-                                    onClick={() => setReviewTarget({ bet: b, outcome: "not_placed" })}
-                                    data-testid={`review-not-placed-btn-${b.id}`}
-                                  >
-                                    No bet was placed
-                                  </Button>
-                                </>
-                              )}
-                              {isNameReview && (
-                                <Button
-                                  size="sm"
-                                  className="h-7 px-2 text-xs bg-sky-600 hover:bg-sky-700 text-white"
-                                  onClick={() => openNameReview(b)}
-                                  data-testid={`name-review-btn-${b.id}`}
-                                >
-                                  Review names
-                                </Button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Body */}
-                      <div className="px-4 py-3">
-                        {isParlay ? (
-                          <ul className="divide-y divide-slate-800/70" data-testid={`autopilot-bet-legs-${b.id}`}>
-                            {legs.map((l, i) => (
-                              <LegRow key={i} leg={l} />
-                            ))}
-                          </ul>
-                        ) : hasRequest ? (
-                          <div className="flex items-center justify-between gap-3 text-sm">
-                            <div className="text-emerald-300">
-                              {req.market_label} <span className="text-slate-500">/</span> {req.pick}
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="text-slate-500 text-xs">No match detail on this bet.</div>
-                        )}
-                        {(b.message || b.stage) && (
-                          <div className="text-slate-500 text-xs mt-2 pt-2 border-t border-slate-800/70">
-                            {b.message || b.stage}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </CardContent>
-            </Card>
+            <HistoryByDate
+              days={historyDays}
+              todayBets={bets}
+              renderBet={renderBetCard}
+            />
           </TabsContent>
         </Tabs>
       </div>
