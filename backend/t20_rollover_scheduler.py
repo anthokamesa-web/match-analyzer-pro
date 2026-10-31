@@ -427,6 +427,19 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
 
     duration_ms = int((time.time() - started) * 1000)
 
+    # Capture live Betway balance so the Autopilot widget updates in
+    # real time after every T20 placement attempt that reached Betway —
+    # mirrors the single-bet, parlay-mode and X5 paths.
+    try:
+        from balance_capture import capture_balance_from_result
+        if placed_result or uncertain_result:
+            await capture_balance_from_result(
+                db, user_id, placed_result or uncertain_result,
+                source="t20_rollover_placement", last_bet_id=day_id,
+            )
+    except Exception as bal_err:
+        logger.warning(f"[t20-rollover] balance capture failed: {bal_err}")
+
     if placed_result and placed_result.get("success"):
         combined_live = None
         try:

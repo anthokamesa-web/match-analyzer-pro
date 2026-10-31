@@ -292,6 +292,17 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         # (<home> vs <away>, market=<..>, pick=<..>) failed with
         # <reason>".
         doc["skipped_selections"] = result.get("skipped_selections") or []
+        # Capture live Betway balance so the Autopilot widget updates
+        # in real time after a parlay slip is placed — mirrors the
+        # single-bet path in auto_bet_routes.
+        try:
+            from balance_capture import capture_balance_from_result
+            await capture_balance_from_result(
+                db, user_id, result,
+                source="auto_parlay_placement", last_bet_id=slip_id,
+            )
+        except Exception as bal_err:
+            logger.warning(f"parlay worker: balance capture failed: {bal_err}")
         if success:
             doc["placed_at"] = _iso_now()
             doc["state"] = AutoBetState.PLACED.value
