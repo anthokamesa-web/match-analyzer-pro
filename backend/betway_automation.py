@@ -44,11 +44,48 @@ _TEAM_SUFFIXES = re.compile(
     r"\b("
     r"FC|F\.C\.|CF|C\.F\.|FK|F\.K\.|SC|S\.C\.|AC|A\.C\.|NK|HNK|GNK|"
     r"AS|A\.S\.|BC|BB|BK|"
+    # 2026-11 reliability — Spanish / Nordic / Argentine club prefixes
+    # and suffixes we were missing: Platense → "CA Platense", Jönköping
+    # → "Jonkopings AIF", Mjallby → "Mjallby AIF", Degerfors IF, Elfsborg
+    # FF, Brage IF, Hammarby IF, Djurgardens IF, Lyngby BK, Silkeborg IF,
+    # Kalmar FF, GAIS, SV Darmstadt, SK Rapid, etc.  Keep order loose so
+    # the suffix regex still matches "CD Castellon" and "Castellon CD".
+    r"CA|C\.A\.|CD|C\.D\.|CS|C\.S\.|UD|U\.D\.|SD|S\.D\.|"
+    r"AIF|BIF|DIF|FF|HIF|IF|IFK|SK|SV|TSV|VfB|VfL|KV|KSV|OGC|OL|"
     r"United|Utd|City|Town|Club|Sport(s|ing)?|Athletic|"
     r"Calcio|Society|Borough|Reserves?|II|III"
     r")\b\.?",
     flags=re.IGNORECASE,
 )
+
+# 2026-11 reliability — Trailing founding-year numbers like "Rapid 93",
+# "FC '93", "SG 09", "Fenix 04".  Stripped so the plain club name
+# matches Betway's render that often omits them.
+_TRAILING_YEAR = re.compile(r"\b[\'`]?\d{2,4}\b\.?$")
+
+# 2026-11 reliability — Iberian / Luso particles that pad club names
+# ("Central Cordoba de Santiago", "Vitoria de Guimaraes", "River do
+# Prata").  Dropped so our shorter form matches Betway's shorter form.
+_IBERIAN_PARTICLES = re.compile(r"\b(de|del|do|da|dos|das)\b", flags=re.IGNORECASE)
+
+# 2026-11 reliability — Dutch "Jong X" (reserve side) ⇄ "X II".
+# Normalises in BOTH directions so a schedule saying "Jong Ajax" matches
+# a Betway card reading "Ajax II" or "Ajax Amsterdam II".
+_JONG_PREFIX = re.compile(r"^jong\s+", flags=re.IGNORECASE)
+
+
+# Generic single-word tokens that must NEVER be accepted as a sole
+# distinctive match on their own.  Shared tokens that collide across
+# clubs — "Real" matches Real Madrid AND Real Sociedad, "Atletico"
+# matches Atletico Madrid AND Atletico MG, "Central" matches Central
+# Cordoba AND Central Coast, etc.  Kept as a hardcoded blocklist so
+# a bug in `_normalize_team` can't accidentally let one through.
+_GENERIC_SINGLE_WORDS = frozenset({
+    "real", "atletico", "athletico", "atletica", "central", "red",
+    "star", "united", "city", "sporting", "sport", "club", "racing",
+    "deportivo", "rapid", "royal", "borussia", "dynamo", "fc", "cf",
+    "national", "international",
+})
 
 # Hyphen-attached Brazilian state codes commonly used to disambiguate
 # clubs sharing the same name (e.g. "Operario-PR" = Paraná, "Atletico-MG"
@@ -83,24 +120,98 @@ def _strip_accents_lc(name: str) -> str:
 def _normalize_team(name: str) -> str:
     """Lowercase, strip diacritics, drop common club suffixes/prefixes,
     collapse whitespace.  Used purely for fuzzy matching against
-    Betway's listing text — never displayed to the user."""
+    Betway's listing text — never displayed to the user.
+    """
     if not name:
         return ""
     # Strip accents: "Beşiktaş" → "Besiktas", "São Paulo" → "Sao Paulo"
     n = unicodedata.normalize("NFKD", name)
     n = "".join(c for c in n if not unicodedata.combining(c))
-    n = n.lower()
+    n = n.lower().strip()
+    # 2026-11 — Dutch reserve-side convention "Jong Ajax" ⇄ "Ajax II".
+    # Normalise both to the same canonical form by rewriting "Jong X"
+    # to "X II".  Applied here (before suffix stripping) so the "II"
+    # we just added is itself removed by _TEAM_SUFFIXES below — leaving
+    # the plain club root ("ajax") that matches either side's render.
+    if _JONG_PREFIX.match(n):
+        n = _JONG_PREFIX.sub("", n) + " ii"
     # Drop hyphen-attached Brazilian state codes BEFORE the generic
     # suffix pass so "Operario-PR" → "operario" (not "operario pr").
     n = _BR_STATE_SUFFIX.sub(" ", n)
+    # Drop founding-year suffixes ("Rapid 93" → "rapid")
+    n = _TRAILING_YEAR.sub("", n).strip()
     # Drop common club suffixes / generic words
     n = _TEAM_SUFFIXES.sub(" ", n)
+    # Drop Iberian / Luso particles ("Central Cordoba de Santiago" →
+    # "central cordoba").
+    n = _IBERIAN_PARTICLES.sub(" ", n)
     # Collapse non-alphanumeric to single space ("&" becomes a space)
     n = re.sub(r"[^a-z0-9]+", " ", n)
     # "Hampton & Richmond" and "Hampton and Richmond" must normalise alike;
     # the connector is dropped on both sides, so either spelling matches.
     n = re.sub(r"\band\b", " ", n)
     return re.sub(r"\s+", " ", n).strip()
+
+
+def _distinctive_tokens(normalised: str) -> set:
+    """Return the set of ≥5-char tokens in the normalised name that are
+    NOT in the generic single-word blocklist.  These are the only words
+    allowed to carry a one-sided match on a game-page card.
+    """
+    if not normalised:
+        return set()
+    return {t for t in normalised.split()
+            if len(t) >= 5 and t not in _GENERIC_SINGLE_WORDS}
+
+
+def is_shortened_or_extended_match(
+    our_team: str,
+    betway_team: str,
+    minutes_apart: Optional[float] = None,
+    one_candidate_on_page: bool = False,
+) -> bool:
+    """2026-11 reliability — Accept a game-page team when Betway's name
+    is a strictly shorter OR strictly longer version of ours and the
+    two share at least one distinctive ≥5-char word that is not in
+    :data:`_GENERIC_SINGLE_WORDS`.
+
+    Also require:
+
+    * ``minutes_apart`` ≤ 90 (the game on the league page kicks off
+      within 90 min of ours).  ``None`` means caller already filtered.
+    * ``one_candidate_on_page`` — exactly ONE game on the fetched
+      league page passes the preceding checks.  Prevents a loose match
+      from grabbing the wrong fixture when two Real-whatevers or two
+      Atletico-whatevers share the page.
+    * At least one DISTINCTIVE token in common; a single generic word
+      ("Real", "Atletico", "Central", "Red", "Star", …) is never
+      enough on its own.
+    * The two normalised forms share a prefix / suffix relationship —
+      one is a strict word-prefix of the other OR a strict suffix.
+      Rules out "Real Madrid" vs "Real Sociedad" (same first word but
+      different suffixes).
+    """
+    if not our_team or not betway_team:
+        return False
+    a = _normalize_team(our_team).split()
+    b = _normalize_team(betway_team).split()
+    if not a or not b:
+        return False
+    if minutes_apart is not None and minutes_apart > 90:
+        return False
+    if not one_candidate_on_page:
+        return False
+    shared = _distinctive_tokens(" ".join(a)) & _distinctive_tokens(" ".join(b))
+    if not shared:
+        return False
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    # Strict word-prefix OR strict word-suffix.  Any other shuffle
+    # (different first AND last word) is rejected — Real Madrid vs
+    # Real Sociedad both share "real" but neither is a prefix of the
+    # other, so this guard rules them out.
+    is_prefix = longer[: len(shorter)] == shorter
+    is_suffix = longer[-len(shorter):] == shorter
+    return is_prefix or is_suffix
 
 
 def _team_in_text(team: str, text_lc_normalised: str,
