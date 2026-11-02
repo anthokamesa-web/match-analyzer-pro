@@ -256,7 +256,11 @@ async def enrich_leg(db, leg: Dict[str, Any]) -> Dict[str, Any]:
                     or "1st half" in ml_lower or "halftime" in ml_lower)
 
     # Tracker: prefer the authoritative prediction_results outcome.
-    outcome = await _load_outcome(db, match_id, fixture_id, market_label, pick)
+    # Ticket #288530 - parlay legs often carry only match_id. Fall back to the
+    # fixture_id on the matched doc so the indexed fixture_id lookup is used
+    # instead of a match_id scan over prediction_results.
+    outcome_fid = fixture_id if fixture_id is not None else (match or {}).get("fixture_id")
+    outcome = await _load_outcome(db, match_id, outcome_fid, market_label, pick)
 
     # Fallback: grade directly from the final (or half-time) score.
     # HT markets settle as soon as HT is reached (status == HT, 2H, ET,

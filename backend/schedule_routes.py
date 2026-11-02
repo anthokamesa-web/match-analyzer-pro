@@ -485,6 +485,9 @@ async def ensure_indexes(db) -> None:
         (db.predictions,         [("fixture_id", 1), ("generated_at", -1)],
                                  "predictions_fixture_id_generated_at_-1"),
         (db.prediction_results,  [("fixture_id", 1)],  "prediction_results_fixture_id_1"),
+        # Ticket #288530 - parlay_tracker looks legs up by match_id / id.
+        (db.matches,             [("id", 1)],          "matches_id_1"),
+        (db.prediction_results,  [("match_id", 1)],    "prediction_results_match_id_1"),
         (db.live_match_state,    [("fixture_id", 1)],  "live_match_state_fixture_id_1"),
     ):
         try:

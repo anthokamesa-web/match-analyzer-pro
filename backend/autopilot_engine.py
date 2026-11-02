@@ -410,22 +410,42 @@ def rank_candidates(
     return out
 
 
+def _match_fingerprint(c: "Candidate") -> Tuple[str, str, str]:
+    """Case-folded (home, away, kickoff) tuple used to dedupe candidates
+    across providers / id mismatches.  Two picks with the same teams and
+    kickoff are the same fixture even if their ``match_id`` differs.
+    """
+    h = (c.home_team or "").strip().lower()
+    a = (c.away_team or "").strip().lower()
+    k = (c.kickoff_iso or "").strip()
+    return (h, a, k)
+
+
 def select_next(
     ranked: List[Candidate],
     already_used_dedup_keys: set,
     one_market_per_fixture: bool = True,
+    already_used_fingerprints: Optional[set] = None,
 ) -> Optional[Candidate]:
     """Return the highest-ranked candidate not yet used.
 
     When `one_market_per_fixture` is True (default) we also skip candidates
     whose fixture already has a non-rejected bet queued for TODAY — reduces
     correlated exposure.
+
+    ``already_used_fingerprints`` optionally receives a set of
+    ``(home, away, kickoff)`` tuples (lower-cased) that must also be
+    skipped, so one physical game can't be picked twice even when two
+    providers emit different ``match_id`` strings for it.
     """
     used_matches = {k.split("|", 1)[0] for k in already_used_dedup_keys}
+    fps = set(already_used_fingerprints or ())
     for c in ranked:
         if c.dedup_key in already_used_dedup_keys:
             continue
         if one_market_per_fixture and c.match_id in used_matches:
+            continue
+        if _match_fingerprint(c) in fps:
             continue
         return c
     return None
@@ -435,25 +455,36 @@ def select_top_n(
     ranked: List[Candidate],
     already_used_dedup_keys: set,
     n: int,
+    already_used_fingerprints: Optional[set] = None,
 ) -> List[Candidate]:
     """Iter 242 — Pick the top ``n`` ranked candidates, each from a
     DIFFERENT match, that haven't already been queued today.  Returns an
     empty list when fewer than ``n`` eligible candidates exist (the
     autopilot parlay path must then skip the whole slip rather than
     submit a shorter one than requested).
+
+    Two candidates are considered the same fixture when either their
+    ``match_id`` matches OR their ``(home, away, kickoff)`` fingerprint
+    matches — guards against the same physical game being picked twice
+    because a second provider gave it a different id.
     """
     if n <= 0:
         return []
     used_matches = {k.split("|", 1)[0] for k in already_used_dedup_keys}
     picked: List[Candidate] = []
     seen_match_ids: set = set(used_matches)
+    seen_fps: set = set(already_used_fingerprints or ())
     for c in ranked:
         if c.dedup_key in already_used_dedup_keys:
             continue
         if c.match_id in seen_match_ids:
             continue
+        fp = _match_fingerprint(c)
+        if fp in seen_fps:
+            continue
         picked.append(c)
         seen_match_ids.add(c.match_id)
+        seen_fps.add(fp)
         if len(picked) >= n:
             break
     return picked if len(picked) >= n else []

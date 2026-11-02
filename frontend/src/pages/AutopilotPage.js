@@ -241,14 +241,14 @@ export default function AutopilotPage() {
     if (!background) setLoading(true);
     try {
       const [cfg, st, cands, bts, pnl, bal, x5, hist] = await Promise.all([
-        axios.get(`${API}/autopilot/config`, { headers: auth }),
-        axios.get(`${API}/autopilot/status`, { headers: auth }),
-        axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth }),
-        axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth }),
-        axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth }),
-        axios.get(`${API}/autopilot/balance`, { headers: auth }).catch(() => ({ data: null })),
-        axios.get(`${API}/x5-rollover/status`, { headers: auth }).catch(() => ({ data: null })),
-        axios.get(`${API}/autopilot/history?days=90`, { headers: auth }).catch(() => ({ data: { days: [] } })),
+        axios.get(`${API}/autopilot/config`, { headers: auth, timeout: 30000 }),
+        axios.get(`${API}/autopilot/status`, { headers: auth, timeout: 30000 }),
+        axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth, timeout: 30000 }),
+        axios.get(`${API}/autopilot/bets?limit=50`, { headers: auth, timeout: 30000 }),
+        axios.get(`${API}/autopilot/pnl-hourly`, { headers: auth, timeout: 30000 }),
+        axios.get(`${API}/autopilot/balance`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
+        axios.get(`${API}/x5-rollover/status`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
+        axios.get(`${API}/autopilot/history?days=90`, { headers: auth, timeout: 30000 }).catch(() => ({ data: { days: [] } })),
       ]);
       setConfig(cfg.data);
       setDraft((d) => (background && d ? d : cfg.data));

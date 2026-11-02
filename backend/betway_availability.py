@@ -593,7 +593,11 @@ async def refresh_once() -> Dict[str, Any]:
             # explicitly so one stuck page can never block the whole pass
             # -- a worker that times out counts the same as one that
             # threw, not a reason to hang the refreshing lock forever.
-            _PER_LEAGUE_WORKER_TIMEOUT_S = 45
+            #
+            # 2026-11 reliability — Tightened to 25 s so the sum of
+            # stuck leagues can't blow the 180 s overall refresh budget
+            # even on a slow Browserless pod.
+            _PER_LEAGUE_WORKER_TIMEOUT_S = 25
 
             async def _worker(path, keys):
                 async with sem:
@@ -704,7 +708,7 @@ async def refresh_once() -> Dict[str, Any]:
     return summary
 
 
-_REFRESH_HARD_BUDGET_S = 225
+_REFRESH_HARD_BUDGET_S = 180  # tightened from 225s to leave slack under the 240s thread watchdog
 
 
 async def _refresh_loop():
@@ -718,8 +722,13 @@ async def _refresh_loop():
     betway.com), the next refresh is delayed to 60 min instead of 5
     min.  Eliminates log spam in environments where Betway is firewall-
     blocked.  Resets the counter as soon as a refresh succeeds.
+
+    2026-11 reliability — skips the pass entirely while a betslip
+    placement is in progress so we never double-book the single
+    Browserless slot.
     """
     import threading
+    from placement_lock import is_placement_in_progress
 
     consecutive_empty = 0
 
@@ -738,9 +747,22 @@ async def _refresh_loop():
             logger.exception("refresh thread crashed")
 
     while True:
+        # Never run a refresh while a bet is being placed — the refresh
+        # would fight the placement for the single Browserless slot and
+        # blow its 225 s budget while waiting on `page.goto`.  Try again
+        # in 30 s; the next placement call will release the lock long
+        # before the normal 5-min cadence kicks in.
+        if is_placement_in_progress():
+            logger.info(
+                "availability refresh skipped — a betslip placement is in "
+                "progress; retrying in 30 s"
+            )
+            await asyncio.sleep(30)
+            continue
+
         t = threading.Thread(target=_thread_body, daemon=True, name="betway-refresh")
         t.start()
-        deadline = time.time() + 240  # 4-min ceiling per refresh
+        deadline = time.time() + 195  # ceiling tightened; _REFRESH_HARD_BUDGET_S + 15s grace
         while t.is_alive() and time.time() < deadline:
             await asyncio.sleep(1)
         if t.is_alive():

@@ -59,6 +59,12 @@ export const LegRow = ({ leg }) => {
             <span className="text-slate-500 ml-2">@ {Number(leg.odds).toFixed(2)}</span>
           )}
         </div>
+        {leg.failure_reason && (
+          <div className="text-rose-300 text-[11px] mt-1 flex items-center gap-1" data-testid="leg-failure-reason">
+            <span className="font-semibold">Failed:</span>
+            <span className="text-rose-200/80">{leg.failure_reason}</span>
+          </div>
+        )}
       </div>
       <div className="shrink-0 pt-0.5">
         <HitTrackerBadge tracker={leg.tracker || "pending"} />

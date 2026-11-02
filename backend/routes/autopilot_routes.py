@@ -180,8 +180,14 @@ async def _existing_dedup_keys(db, user_id: str, date_str: Optional[str] = None)
 
 async def _parlay_leg_dedup_keys_today(db, user_id: str, date_str: Optional[str] = None) -> set:
     """Iter 242 — Match-level dedup for the parlay path. We don't want a
-    tick to re-use a match whose leg already lives inside a non-rejected
-    parlay slip earlier the same day."""
+    tick to re-use a match whose leg already lives inside a *placed* /
+    pending-settlement / under-name-review parlay slip earlier the same
+    day.  Items (3) + (4) of the 2026-11 parlay-reliability spec:
+
+    * FAILED and REJECTED slips are excluded — nothing was placed, so
+      their legs are free to be re-picked (possibly after dropping the
+      specific legs Betway couldn't resolve) on the next tick / retry.
+    """
     date_str = date_str or _today_utc()
     start_of_day = f"{date_str}T00:00:00+00:00"
     cursor = db.auto_parlay_slips.find(
@@ -189,7 +195,7 @@ async def _parlay_leg_dedup_keys_today(db, user_id: str, date_str: Optional[str]
             "user_id": user_id,
             "source": "autopilot",
             "created_at": {"$gte": start_of_day},
-            "state": {"$nin": [AutoBetState.REJECTED.value]},
+            "state": {"$nin": [AutoBetState.REJECTED.value, AutoBetState.FAILED.value]},
         },
         {"_id": 0, "legs": 1},
     )
@@ -199,6 +205,35 @@ async def _parlay_leg_dedup_keys_today(db, user_id: str, date_str: Optional[str]
             mid = leg.get("match_id")
             if mid:
                 out.add(f"{mid}|*|*")
+    return out
+
+
+async def _parlay_leg_fingerprints_today(db, user_id: str,
+                                         date_str: Optional[str] = None) -> set:
+    """Companion to :func:`_parlay_leg_dedup_keys_today` — returns a set
+    of lower-cased ``(home, away, kickoff)`` tuples drawn from today's
+    non-REJECTED / non-FAILED autopilot slips so the ranker also skips
+    duplicate fixtures when a second provider gave them a different
+    match_id."""
+    date_str = date_str or _today_utc()
+    start_of_day = f"{date_str}T00:00:00+00:00"
+    cursor = db.auto_parlay_slips.find(
+        {
+            "user_id": user_id,
+            "source": "autopilot",
+            "created_at": {"$gte": start_of_day},
+            "state": {"$nin": [AutoBetState.REJECTED.value, AutoBetState.FAILED.value]},
+        },
+        {"_id": 0, "legs": 1},
+    )
+    out: set = set()
+    async for doc in cursor:
+        for leg in doc.get("legs") or []:
+            h = (leg.get("home_team") or "").strip().lower()
+            a = (leg.get("away_team") or "").strip().lower()
+            ko = leg.get("kickoff_utc") or leg.get("kickoff_iso") or ""
+            if h and a:
+                out.add((h, a, str(ko)))
     return out
 
 
@@ -228,13 +263,58 @@ async def _run_parlay_tick(
     # Combine single-bet dedup keys with per-match keys from existing
     # autopilot slips so we don't rebuild the same slip tick-over-tick.
     parlay_match_keys = await _parlay_leg_dedup_keys_today(db, user_id, today)
+    parlay_fps = await _parlay_leg_fingerprints_today(db, user_id, today)
     combined_used = set(used) | parlay_match_keys
 
-    picks = select_top_n(ranked, combined_used, n)
+    # ── Item (2) — Pre-filter by Betway availability ──
+    # Candidates where ``is_match_available`` returns False are dropped.
+    # True-availability candidates are ranked above Unknown so the slip
+    # prefers games Betway has already confirmed on its cached league
+    # pages, falling back to Unknown only when we don't have enough
+    # confirmed picks.  If fewer than ``n`` candidates are *confirmed*
+    # available after that split, the whole tick is skipped — we never
+    # submit a slip with unverified legs if we have the choice.
+    try:
+        from betway_availability import is_match_available
+    except Exception:
+        is_match_available = None  # type: ignore
+
+    available_true: List[Candidate] = []
+    available_unknown: List[Candidate] = []
+    dropped_unavailable = 0
+    for c in ranked:
+        verdict_: Optional[bool] = None
+        if is_match_available is not None:
+            try:
+                verdict_ = is_match_available(c.home_team, c.away_team,
+                                              c.league, c.country)
+            except Exception:
+                verdict_ = None
+        if verdict_ is False:
+            dropped_unavailable += 1
+            continue
+        (available_true if verdict_ is True else available_unknown).append(c)
+    # True first, then Unknown — select_top_n will walk in order.
+    ranked_for_pick = available_true + available_unknown
+
+    picks = select_top_n(ranked_for_pick, combined_used, n,
+                         already_used_fingerprints=parlay_fps)
+    confirmed_true_count = sum(1 for c in picks if c in available_true)
     if len(picks) < n:
         envelope["skip_reason"] = (
             f"parlay_mode: only {len(picks)}/{n} eligible candidates from "
-            f"different matches (ranked={len(ranked)}, used={len(used)})"
+            f"different matches (ranked={len(ranked)}, used={len(used)}, "
+            f"dropped_unavailable_on_betway={dropped_unavailable})"
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    # If none of the picks are Betway-confirmed, skip this tick entirely —
+    # we'd be gambling the whole slip on unverified listings.
+    if confirmed_true_count < n and confirmed_true_count == 0 and dropped_unavailable:
+        envelope["skip_reason"] = (
+            f"parlay_mode: 0/{n} picks confirmed available on Betway "
+            f"(dropped_unavailable_on_betway={dropped_unavailable}); "
+            f"waiting for availability refresh"
         )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
@@ -344,9 +424,254 @@ async def _run_parlay_tick(
     envelope["placed_bet_id"] = slip_id
     envelope["duration_ms"] = int((time.time() - started) * 1000)
 
-    from routes.auto_parlay_routes import _parlay_worker
-    asyncio.create_task(_parlay_worker(db, slip_id, user_id))
+    # ── Item (3) — Run with up to 3 attempts per tick ──
+    # On ``incomplete_slip`` / ``slip_leg_missing`` the retry replaces
+    # ONLY the failed legs with the next-best candidates from a
+    # DIFFERENT match (via ``select_next``) and reruns from a clean
+    # betslip, mirroring the X5 / Top-20 schedulers.  Never retries
+    # when the bet may already have been placed (that path drops to
+    # ``needs_review`` via the slip's own state machine).
+    asyncio.create_task(_autopilot_parlay_run_with_retry(
+        db, slip_id, user_id,
+        ranked_for_pick=ranked_for_pick,
+        already_used=combined_used,
+        already_used_fps=parlay_fps,
+        n=n,
+    ))
     return envelope
+
+
+async def _autopilot_parlay_run_with_retry(
+    db,
+    slip_id: str,
+    user_id: str,
+    *,
+    ranked_for_pick: List["Candidate"],
+    already_used: set,
+    already_used_fps: set,
+    n: int,
+    max_attempts: int = 3,
+) -> None:
+    """Autopilot-only parlay runner with substitution retries.
+
+    Flow per attempt:
+      1. Await ``_parlay_worker`` on the current slip (synchronous,
+         not fire-and-forget).
+      2. Reload the slip; stop if PLACED / NAME_REVIEW / NEEDS_REVIEW
+         / UNCERTAIN — only ``incomplete_slip`` or ``slip_leg_missing``
+         with no placement risk re-enters the loop.
+      3. Build a new candidate pool that excludes the failed legs AND
+         every match_id/fingerprint that's already been tried this
+         tick.  Call ``select_top_n`` to assemble a brand-new leg set
+         (different matches from the failed ones).
+      4. Persist a fresh slip row with the new legs, append it to the
+         slip's ``retry_chain`` for the UI, and loop.
+    """
+    from routes.auto_parlay_routes import _parlay_worker
+    from auto_bet_engine import bet_may_have_been_placed
+    from parlay_engine import (
+        ParlayLeg, ParlayRequest, ParlayConfig, evaluate_parlay,
+        new_slip_id, parlay_dedup_key, to_betway_selections,
+    )
+
+    tried_match_ids: set = {k.split("|", 1)[0] for k in already_used}
+    tried_fps: set = set(already_used_fps)
+    current_slip_id = slip_id
+    retry_chain: List[str] = []
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await _parlay_worker(db, current_slip_id, user_id)
+        except Exception:
+            logger.exception(
+                f"[autopilot_parlay] attempt {attempt} crashed slip={current_slip_id}"
+            )
+            return
+
+        slip = await db.auto_parlay_slips.find_one(
+            {"id": current_slip_id}, {"_id": 0}
+        )
+        if not slip:
+            return
+
+        # Record the failed-leg reasons on this attempt so the History
+        # card can surface them (item 5).
+        for leg in (slip.get("legs") or []):
+            for sk in (slip.get("skipped_selections") or []):
+                if (sk.get("home_team") == leg.get("home_team") and
+                    sk.get("away_team") == leg.get("away_team")):
+                    leg["failure_reason"] = sk.get("reason")
+        await db.auto_parlay_slips.update_one(
+            {"id": current_slip_id},
+            {"$set": {"legs": slip.get("legs") or []}},
+        )
+
+        state = slip.get("state")
+        stage = slip.get("stage") or ""
+        # Terminal states — stop.
+        if state in (AutoBetState.PLACED.value, AutoBetState.SETTLED.value,
+                     AutoBetState.NAME_REVIEW.value,
+                     AutoBetState.NEEDS_REVIEW.value):
+            return
+        if state == AutoBetState.FAILED.value and bet_may_have_been_placed(
+            {"stage": stage, "message": slip.get("message")}
+        ):
+            # Never retry when the bet may have been placed — park for
+            # manual review via the existing needs_review flow.
+            await db.auto_parlay_slips.update_one(
+                {"id": current_slip_id},
+                {"$set": {
+                    "state": AutoBetState.NEEDS_REVIEW.value,
+                    "message": (
+                        slip.get("message") or ""
+                    ) + " · parked for manual review (place-bet may have been clicked)",
+                }},
+            )
+            return
+        if stage not in ("incomplete_slip", "slip_leg_missing"):
+            # Any other failure (odds band, timeout, crash, …) — don't
+            # retry on a different fixture, the problem isn't the legs.
+            return
+        if attempt >= max_attempts:
+            return
+
+        # ── Substitute the failed leg(s) with next-best from
+        # different matches, mirroring X5/T20's drop-and-replace. ──
+        failed_matches = {
+            (sk.get("home_team"), sk.get("away_team"))
+            for sk in (slip.get("skipped_selections") or [])
+        }
+        kept_legs = [
+            lg for lg in (slip.get("legs") or [])
+            if (lg.get("home_team"), lg.get("away_team")) not in failed_matches
+        ]
+        # Block every match_id/fingerprint we've already tried this tick
+        # so retries never substitute in the same losing fixture.
+        for lg in (slip.get("legs") or []):
+            if lg.get("match_id"):
+                tried_match_ids.add(lg["match_id"])
+            h = (lg.get("home_team") or "").strip().lower()
+            a = (lg.get("away_team") or "").strip().lower()
+            ko = lg.get("kickoff_utc") or lg.get("kickoff_iso") or ""
+            if h and a:
+                tried_fps.add((h, a, str(ko)))
+
+        slots_to_fill = n - len(kept_legs)
+        if slots_to_fill <= 0:
+            return
+
+        used_keys_this_retry = (
+            already_used
+            | {f"{mid}|*|*" for mid in tried_match_ids}
+        )
+        replacement = select_top_n(
+            [c for c in ranked_for_pick if c.match_id not in tried_match_ids],
+            used_keys_this_retry,
+            slots_to_fill,
+            already_used_fingerprints=tried_fps,
+        )
+        if len(replacement) < slots_to_fill:
+            # Not enough fresh candidates — stop retrying.
+            await db.auto_parlay_slips.update_one(
+                {"id": current_slip_id},
+                {"$set": {
+                    "message": (slip.get("message") or "") +
+                    f" · no replacement legs available for retry {attempt + 1}",
+                }},
+            )
+            return
+
+        # Build the next slip from kept + replacement.
+        from pydantic import BaseModel  # noqa: F401 (kept for parity)
+        now2 = _iso_now()
+        new_legs: List[ParlayLeg] = []
+        for lg in kept_legs:
+            new_legs.append(ParlayLeg(
+                match_id=lg.get("match_id"),
+                home_team=lg.get("home_team"),
+                away_team=lg.get("away_team"),
+                league=lg.get("league"),
+                country=lg.get("country"),
+                market_label=lg.get("market_label"),
+                pick=lg.get("pick"),
+                odds=lg.get("odds"),
+                quantum_confidence=lg.get("quantum_confidence") or 0.0,
+                event_match_confidence=lg.get("event_match_confidence") or 0.95,
+                kickoff_utc=_parse_iso(lg.get("kickoff_utc") or lg.get("kickoff_iso")),
+                is_live=bool(lg.get("is_live")),
+                note=f"autopilot parlay retry {attempt + 1} (kept)",
+            ))
+        for c in replacement:
+            new_legs.append(ParlayLeg(
+                match_id=c.match_id, home_team=c.home_team, away_team=c.away_team,
+                league=c.league, country=c.country,
+                market_label=c.market_type, pick=c.pick_label,
+                odds=c.estimated_odds,
+                quantum_confidence=c.confidence,
+                event_match_confidence=0.95,
+                kickoff_utc=_parse_iso(c.kickoff_iso),
+                is_live=c.is_live,
+                note=f"autopilot parlay retry {attempt + 1} (sub)",
+            ))
+
+        req = ParlayRequest(legs=new_legs, stake=float(slip.get("stake") or 0),
+                            note=f"autopilot_parlay_retry_{attempt + 1}")
+        pcfg = ParlayConfig(
+            enabled=True, min_legs=n, max_legs=n,
+            min_combined_odds=1.0001, max_combined_odds=100000.0,
+            min_leg_confidence=0.0, min_slip_confidence=0.0,
+            max_stake_per_slip=max(float(slip.get("stake") or 0), 1.0),
+            daily_slip_loss_stop=1_000_000.0,
+            duplicate_window_hours=24, allow_same_fixture_legs=False,
+        )
+        autobet_cfg = await _load_autobet_config(db, user_id)
+        verdict2 = evaluate_parlay(req, pcfg, autobet_cfg,
+                                   daily_slip_loss=0.0, duplicate_slip_exists=False)
+        new_id = new_slip_id()
+        new_doc = {
+            "id": new_id,
+            "user_id": user_id,
+            "source": "autopilot",
+            "state": AutoBetState.QUEUED.value,
+            "timeline": [
+                {"state": AutoBetState.DRAFT.value, "at": now2,
+                 "note": f"autopilot parlay retry {attempt + 1} of {max_attempts}"},
+                {"state": AutoBetState.QUEUED.value, "at": now2,
+                 "note": "autopilot parlay retry enqueue"},
+            ],
+            "legs": [leg.to_dict() for leg in req.legs],
+            "leg_verdicts": [
+                {"ok": lv.ok, "reasons": lv.reasons,
+                 "canonical_market_key": lv.canonical_market_key,
+                 "canonical_side": lv.canonical_side}
+                for lv in verdict2.leg_verdicts
+            ],
+            "selections": to_betway_selections(req),
+            "dedup_key": parlay_dedup_key(req.legs, verdict2.leg_verdicts),
+            "stake": req.stake,
+            "combined_odds": verdict2.combined_odds,
+            "slip_confidence_pct": verdict2.slip_confidence_pct,
+            "guard_reasons": verdict2.reasons,
+            "betway_bet_id": None,
+            "settlement": None,
+            "created_at": now2,
+            "updated_at": now2,
+            "placed_at": None,
+            "note": f"autopilot_parlay_retry_{attempt + 1}",
+            "require_all_legs": True,
+            # Link back to the original slip so the History card can
+            # show the retry chain.
+            "parent_slip_id": slip_id,
+            "retry_attempt": attempt + 1,
+        }
+        await db.auto_parlay_slips.insert_one(new_doc)
+        retry_chain.append(new_id)
+        await db.auto_parlay_slips.update_one(
+            {"id": slip_id},
+            {"$set": {"retry_chain": retry_chain}},
+        )
+        current_slip_id = new_id
+        # Loop and run the new slip.
 
 
 # ─────────────────────────────────────────────────────────────
