@@ -366,6 +366,9 @@ export default function AutopilotPage() {
   // team_name_aliases collection, then the bet is retried once if
   // kickoff is still further out than the user's kickoff lead.
   const [nameReviewBet, setNameReviewBet] = useState(null);
+  // Re-run with new rules: holds { bet, preview, loading, confirming }
+  // while the dialog is open.
+  const [rerunTarget, setRerunTarget] = useState(null);
   // Per-leg selections. For single-leg bets we still populate a 1-item array
   // using the top-level `request` + `candidate_games` so the UI code paths
   // merge. Each item: { home, away, homeMode, awayMode }.
@@ -390,6 +393,41 @@ export default function AutopilotPage() {
       pick: req.pick,
       candidate_games: bet.candidate_games || [],
     }];
+  };
+
+  const openRerunPreview = async (bet) => {
+    setRerunTarget({ bet, preview: null, loading: true, confirming: false });
+    try {
+      const { data } = await axios.post(
+        `${API}/autopilot/parlay/${bet.id}/rerun-preview`,
+        {},
+        { headers: auth },
+      );
+      setRerunTarget({ bet, preview: data, loading: false, confirming: false });
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Preview failed");
+      setRerunTarget(null);
+    }
+  };
+
+  const confirmRerun = async () => {
+    if (!rerunTarget) return;
+    setRerunTarget({ ...rerunTarget, confirming: true });
+    try {
+      const { data } = await axios.post(
+        `${API}/autopilot/parlay/${rerunTarget.bet.id}/rerun-confirm`,
+        {},
+        { headers: auth },
+      );
+      toast.success(
+        `New slip queued · ${data.legs?.length || 0} legs · odds ${(data.combined_odds || 0).toFixed(2)}`,
+      );
+      setRerunTarget(null);
+      await fetchAll({ background: true });
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Re-run failed");
+      setRerunTarget({ ...rerunTarget, confirming: false });
+    }
   };
 
   const openNameReview = (bet) => {
@@ -506,6 +544,23 @@ export default function AutopilotPage() {
     const slipTracker = b.slip_tracker || (isParlay ? "pending" : null);
     const createdTime = (b.created_at || "").slice(11, 19);
     const oddsDisplay = isParlay ? (b.combined_odds ?? b.odds) : b.odds;
+    // Re-run eligibility — mirrors _RERUN_ELIGIBLE_STAGES on the backend
+    // so the button is only painted when the backend would accept it.
+    const RERUN_STAGES = new Set([
+      "incomplete_slip", "slip_leg_missing", "name_review",
+      "open_login", "timeout",
+    ]);
+    const stageLower = (b.stage || "").toLowerCase();
+    const messageLower = (b.message || "").toLowerCase();
+    const stageIsTimeout = stageLower.includes("timeout") || messageLower.includes("timed out");
+    const alreadyRerun = !!b.manual_rerun_slip_id;
+    const canRerun = (
+      isParlay &&
+      b.state === "failed" &&
+      !isReview && !isNameReview &&
+      (RERUN_STAGES.has(stageLower) || stageIsTimeout) &&
+      !alreadyRerun
+    );
     return (
       <div
         key={b.id}
@@ -532,7 +587,7 @@ export default function AutopilotPage() {
             <div><span className="text-slate-500">Stake</span> <span className="text-amber-300 font-semibold">${b.stake}</span></div>
             <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold">{oddsDisplay ?? "—"}</span></div>
             <div className="text-slate-500 font-mono">{createdTime} UTC</div>
-            {(isReview || isNameReview) && (
+            {(isReview || isNameReview || canRerun) && (
               <div className="inline-flex gap-1.5">
                 {isReview && (
                   <>
@@ -563,6 +618,16 @@ export default function AutopilotPage() {
                     data-testid={`name-review-btn-${b.id}`}
                   >
                     Review names
+                  </Button>
+                )}
+                {canRerun && (
+                  <Button
+                    size="sm"
+                    className="h-7 px-2 text-xs bg-amber-600 hover:bg-amber-700 text-white"
+                    onClick={() => openRerunPreview(b)}
+                    data-testid={`rerun-btn-${b.id}`}
+                  >
+                    Re-run with new rules
                   </Button>
                 )}
               </div>
@@ -1106,6 +1171,157 @@ export default function AutopilotPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* Re-run dialog — previews the rebuilt slip (kept + refill
+          legs, combined odds, stake) and asks for explicit
+          confirmation before placing exactly one new slip linked
+          back to the original.  All retry logic is manual; no
+          automatic re-tries fire from here. */}
+      <Dialog open={!!rerunTarget} onOpenChange={(o) => { if (!o && !(rerunTarget?.confirming)) setRerunTarget(null); }}>
+        <DialogContent
+          className="bg-slate-900 border-slate-800 text-slate-100 max-w-2xl"
+          data-testid="rerun-dialog"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-white">Re-run with new rules</DialogTitle>
+            <DialogDescription className="text-slate-400 text-sm">
+              Keeps the legs that were already added to Betway, drops the
+              failed ones, and refills from the next-best games (different
+              matches, Betway-available, kickoff lead respected). No bet
+              is placed until you confirm.
+            </DialogDescription>
+          </DialogHeader>
+
+          {rerunTarget?.loading && (
+            <div className="text-slate-400 text-sm py-6 text-center">Building rebuild preview…</div>
+          )}
+
+          {rerunTarget?.preview && (() => {
+            const p = rerunTarget.preview;
+            const kept = p.kept_legs || [];
+            const refill = p.refill_candidates || [];
+            const total = kept.length + refill.length;
+            const stake = p.stake ?? p.original?.stake;
+            const odds = p.combined_odds;
+            const statusTone =
+              p.status === "ready"
+                ? "text-emerald-300"
+                : p.status === "may_have_placed"
+                ? "text-amber-300"
+                : "text-rose-300";
+            const statusLabel = {
+              ready: `Ready — ${total} legs · odds ${(odds || 0).toFixed(2)} · stake $${stake}`,
+              may_have_placed: "Blocked — Check Betway My Bets first",
+              already_rerun: "Blocked — slip has already been re-run once",
+              not_enough_candidates: "Blocked — not enough eligible refill games",
+              ineligible: "Blocked — slip is not re-runnable",
+              not_found: "Blocked — slip not found",
+            }[p.status] || p.status;
+
+            return (
+              <div className="space-y-4 py-2 max-h-[60vh] overflow-y-auto pr-1">
+                <div className={`text-sm font-semibold ${statusTone}`} data-testid="rerun-status">
+                  {statusLabel}
+                </div>
+                {p.reason && (
+                  <div className="text-slate-400 text-xs bg-slate-800/40 border border-slate-700 rounded px-3 py-2">
+                    {p.reason}
+                  </div>
+                )}
+
+                {kept.length > 0 && (
+                  <div data-testid="rerun-kept-section">
+                    <div className="text-xs uppercase tracking-wider font-bold text-emerald-300 mb-1">
+                      Kept legs ({kept.length})
+                    </div>
+                    <ul className="divide-y divide-slate-800/70">
+                      {kept.map((lg, i) => (
+                        <li key={`k-${i}`} className="py-2 text-sm">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-white">{lg.home_team} <span className="text-slate-500">vs</span> {lg.away_team}</span>
+                            <span className="text-slate-500 text-xs">{lg.odds != null ? `@ ${Number(lg.odds).toFixed(2)}` : ""}</span>
+                          </div>
+                          <div className="text-emerald-300 text-xs mt-0.5">{lg.market_label} <span className="text-slate-500">/</span> {lg.pick}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {refill.length > 0 && (
+                  <div data-testid="rerun-refill-section">
+                    <div className="text-xs uppercase tracking-wider font-bold text-amber-300 mb-1">
+                      Refill legs ({refill.length})
+                    </div>
+                    <ul className="divide-y divide-slate-800/70">
+                      {refill.map((lg, i) => (
+                        <li key={`r-${i}`} className="py-2 text-sm">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-white">{lg.home_team} <span className="text-slate-500">vs</span> {lg.away_team}</span>
+                            <span className="text-slate-500 text-xs">
+                              {lg.odds != null ? `@ ${Number(lg.odds).toFixed(2)}` : ""}
+                              {lg.availability === true && <span className="text-emerald-400 ml-2">· Betway ✓</span>}
+                              {lg.availability === null && <span className="text-slate-500 ml-2">· Betway ?</span>}
+                            </span>
+                          </div>
+                          <div className="text-amber-300 text-xs mt-0.5">{lg.market_label} <span className="text-slate-500">/</span> {lg.pick}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {Array.isArray(p.failed_matches) && p.failed_matches.length > 0 && (
+                  <div className="text-xs text-rose-300" data-testid="rerun-failed-matches">
+                    <span className="font-semibold">Dropped failed legs: </span>
+                    {p.failed_matches.map(([h, a], i) => (
+                      <span key={i} className="mr-2">{h} vs {a}</span>
+                    ))}
+                  </div>
+                )}
+
+                {p.status === "ready" && (
+                  <div className="rounded-lg bg-slate-800/60 border border-slate-700 p-3 flex items-center justify-between">
+                    <div className="text-sm text-slate-200">
+                      <span className="text-slate-500 mr-2">Combined odds</span>
+                      <span className="text-white font-semibold">{(odds || 0).toFixed(2)}</span>
+                      <span className="text-slate-500 mx-2">·</span>
+                      <span className="text-slate-500 mr-2">Stake</span>
+                      <span className="text-amber-300 font-semibold">${stake}</span>
+                      <span className="text-slate-500 mx-2">·</span>
+                      <span className="text-slate-500 mr-2">Potential return</span>
+                      <span className="text-emerald-300 font-semibold">${((odds || 0) * (stake || 0)).toFixed(2)}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <DialogFooter className="gap-2">
+            <Button
+              variant="outline"
+              className="text-slate-300 border-slate-700 hover:bg-slate-800"
+              onClick={() => setRerunTarget(null)}
+              disabled={rerunTarget?.confirming}
+              data-testid="rerun-cancel-btn"
+            >
+              Cancel
+            </Button>
+            {rerunTarget?.preview?.status === "ready" && (
+              <Button
+                className="bg-amber-600 hover:bg-amber-700 text-white"
+                onClick={confirmRerun}
+                disabled={rerunTarget?.confirming}
+                data-testid="rerun-confirm-btn"
+              >
+                {rerunTarget?.confirming ? "Placing…" : "Confirm & place slip"}
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
 
       {/* Name Review dialog — ticket 288530-NR.  Shown when the user
           clicks "Review names" on a NAME_REVIEW ticket.  Lists every

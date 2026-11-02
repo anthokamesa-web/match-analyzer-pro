@@ -1356,6 +1356,331 @@ def build_autopilot_router(db) -> APIRouter:
             "state": AutoBetState.QUEUED.value,
         }
 
+    # ─────────────────────────────────────────────────────────────
+    # Re-run with new rules — manual, one-shot rebuild for FAILED
+    # parlay slips.  No automatic retry; the user confirms the rebuild
+    # in two steps (preview → confirm).  Lives entirely inside the
+    # autopilot namespace so scheduling / rollover / single-bet code
+    # paths are untouched.
+    # ─────────────────────────────────────────────────────────────
+    _RERUN_ELIGIBLE_STAGES = {
+        "incomplete_slip", "slip_leg_missing",
+        "name_review", "open_login", "timeout",
+    }
+
+    async def _build_rerun_proposal(db, slip_id: str, user_id: str) -> Dict[str, Any]:
+        """Shared core for preview + confirm. Returns a dict with:
+
+        * ``status`` — one of ``not_found``, ``ineligible``, ``may_have_placed``,
+          ``already_rerun``, ``not_enough_candidates``, ``ready``.
+        * ``slip``   — the loaded source slip (minus binary fields).
+        * ``kept_legs`` / ``refill_candidates`` — only on ``ready``.
+        * ``combined_odds`` / ``stake`` / ``reason`` — context fields.
+        """
+        from auto_bet_engine import bet_may_have_been_placed
+        from x5_rollover_engine import drop_unplaceable_legs
+        try:
+            from betway_availability import is_match_available
+        except Exception:
+            is_match_available = None  # type: ignore
+
+        slip = await db.auto_parlay_slips.find_one(
+            {"id": slip_id, "user_id": user_id},
+            {"_id": 0, "screenshot_b64": 0},
+        )
+        if not slip:
+            return {"status": "not_found", "slip_id": slip_id}
+
+        state = (slip.get("state") or "").lower()
+        stage = (slip.get("stage") or "").lower()
+        # Item (1) — only FAILED slips in the whitelisted stages; also
+        # match the colloquial "timeout" case where stage is missing but
+        # the message indicates it.
+        if state != AutoBetState.FAILED.value:
+            return {"status": "ineligible", "slip": slip,
+                    "reason": f"slip state is {state!r}, re-run only applies to failed slips."}
+        is_timeout = ("timeout" in stage) or ("timed out" in (slip.get("message") or "").lower())
+        if stage not in _RERUN_ELIGIBLE_STAGES and not is_timeout:
+            return {"status": "ineligible", "slip": slip,
+                    "reason": f"stage {stage!r} is not re-runnable."}
+
+        # Item (6) — one re-run per failed slip.
+        if slip.get("manual_rerun_slip_id"):
+            return {"status": "already_rerun", "slip": slip,
+                    "reason": "This slip has already been re-run once.",
+                    "existing_rerun_slip_id": slip["manual_rerun_slip_id"]}
+
+        # Item (2) — abort if the bet may already have been placed.
+        placement_signal = {"stage": slip.get("stage"),
+                            "message": slip.get("message") or "",
+                            "booking_code": slip.get("booking_code")}
+        if bet_may_have_been_placed(placement_signal):
+            return {"status": "may_have_placed", "slip": slip,
+                    "reason": "Check Betway My Bets first — this slip may have been placed."}
+
+        # Keep legs that were NOT in skipped_selections (same helper the
+        # X5/T20 schedulers use).
+        all_legs = slip.get("legs") or []
+        skipped = slip.get("skipped_selections") or []
+        kept_legs = drop_unplaceable_legs(all_legs, skipped)
+        failed_matches = [(lg.get("home_team"), lg.get("away_team"))
+                          for lg in all_legs
+                          if lg not in kept_legs]
+        legs_wanted = len(all_legs)
+        slots_to_fill = max(0, legs_wanted - len(kept_legs))
+
+        # Load the autopilot config so refill respects the user's
+        # kickoff lead time + confidence floor.
+        cfg = await _load_config(db, user_id)
+        today = _today_utc()
+
+        # Build the candidate pool: today's schedule → rank_candidates
+        # → blacklist filter → betway-supported-leagues filter (same as
+        # a normal tick).  Fingerprint + match_id dedup against the
+        # kept legs is applied afterwards.
+        try:
+            schedule = await get_day_schedule(db, today, engine="standard")
+            payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+        except Exception as e:
+            return {"status": "not_enough_candidates", "slip": slip,
+                    "reason": f"schedule fetch failed: {e}",
+                    "kept_legs": kept_legs, "refill_candidates": []}
+
+        ranked = rank_candidates(payload, cfg)
+        # Blacklist + supported leagues (mirror main tick).
+        try:
+            from betway_league_blacklist import all_blacklisted_leagues
+            bl = await all_blacklisted_leagues(db)
+            if bl:
+                ranked = [c for c in ranked
+                          if (c.league or "").strip().lower() not in bl]
+        except Exception:
+            pass
+        if cfg.only_betway_eligible_leagues:
+            try:
+                from betway_supported_leagues import get_history, verdict
+                history = await get_history(db)
+                ranked = [c for c in ranked
+                          if verdict(history, c.league, c.country)[0]]
+            except Exception:
+                pass
+
+        # Build fingerprint + match_id blocklist from the kept legs AND
+        # the failed matches (so a dropped Hull City leg can't be
+        # re-picked under a different market).
+        blocked_match_ids: set = set()
+        blocked_fps: set = set()
+        for lg in all_legs:
+            if lg.get("match_id"):
+                blocked_match_ids.add(lg["match_id"])
+            h = (lg.get("home_team") or "").strip().lower()
+            a = (lg.get("away_team") or "").strip().lower()
+            ko = lg.get("kickoff_utc") or lg.get("kickoff_iso") or ""
+            if h and a:
+                blocked_fps.add((h, a, str(ko)))
+
+        # Walk ranked candidates, picking only those that are Betway-
+        # available (True) OR Unknown — never False — and that pass
+        # fingerprint/match_id dedup.  kickoff lead is already enforced
+        # inside rank_candidates via cfg.kickoff_min_minutes_ahead.
+        refill: List[Dict[str, Any]] = []
+        availability_dropped = 0
+        for c in ranked:
+            if len(refill) >= slots_to_fill:
+                break
+            if c.match_id in blocked_match_ids:
+                continue
+            h = (c.home_team or "").strip().lower()
+            a = (c.away_team or "").strip().lower()
+            fp = (h, a, c.kickoff_iso or "")
+            if fp in blocked_fps:
+                continue
+            if is_match_available is not None:
+                try:
+                    v = is_match_available(c.home_team, c.away_team,
+                                           c.league, c.country)
+                except Exception:
+                    v = None
+                if v is False:
+                    availability_dropped += 1
+                    continue
+            refill.append({
+                "match_id": c.match_id,
+                "home_team": c.home_team,
+                "away_team": c.away_team,
+                "league": c.league,
+                "country": c.country,
+                "market_label": c.market_type,
+                "pick": c.pick_label,
+                "odds": c.estimated_odds,
+                "kickoff_utc": c.kickoff_iso,
+                "quantum_confidence": c.confidence,
+                "is_live": c.is_live,
+                "availability": v if is_match_available is not None else None,
+                "note": "manual rerun refill",
+            })
+            blocked_match_ids.add(c.match_id)
+            blocked_fps.add(fp)
+
+        if len(refill) < slots_to_fill:
+            return {"status": "not_enough_candidates", "slip": slip,
+                    "reason": (
+                        f"only {len(kept_legs) + len(refill)}/{legs_wanted} eligible "
+                        f"legs available after dedup, kickoff-lead and "
+                        f"Betway-availability filters (availability_dropped="
+                        f"{availability_dropped}, failed_matches="
+                        f"{failed_matches})"),
+                    "kept_legs": kept_legs,
+                    "refill_candidates": refill,
+                    "failed_matches": failed_matches}
+
+        combined_odds = 1.0
+        for lg in kept_legs:
+            combined_odds *= float(lg.get("odds") or 1.0)
+        for lg in refill:
+            combined_odds *= float(lg.get("odds") or 1.0)
+
+        return {
+            "status": "ready",
+            "slip": slip,
+            "kept_legs": kept_legs,
+            "refill_candidates": refill,
+            "combined_odds": round(combined_odds, 4),
+            "stake": slip.get("stake"),
+            "failed_matches": failed_matches,
+            "legs_wanted": legs_wanted,
+            "availability_dropped": availability_dropped,
+        }
+
+    @router.post("/parlay/{slip_id}/rerun-preview")
+    async def rerun_preview(slip_id: str, user=Depends(get_current_user)):
+        """Verify-only preview — returns the proposed rebuilt slip
+        without placing anything.  Used by the History card's
+        'Re-run with new rules' button."""
+        proposal = await _build_rerun_proposal(db, slip_id, user["id"])
+        slip = proposal.pop("slip", None)
+        if slip is not None:
+            # Trim down to what the UI needs
+            proposal["original"] = {
+                "id": slip.get("id"),
+                "state": slip.get("state"),
+                "stage": slip.get("stage"),
+                "stake": slip.get("stake"),
+                "legs": slip.get("legs") or [],
+                "skipped_selections": slip.get("skipped_selections") or [],
+                "message": slip.get("message"),
+                "created_at": slip.get("created_at"),
+            }
+        return proposal
+
+    @router.post("/parlay/{slip_id}/rerun-confirm")
+    async def rerun_confirm(slip_id: str, user=Depends(get_current_user)):
+        """Create a new slip from the proposal and run it exactly once
+        via the shared :func:`_parlay_worker`.  Linked back to the
+        original via ``parent_slip_id`` + ``manual_rerun=True``.
+        """
+        proposal = await _build_rerun_proposal(db, slip_id, user["id"])
+        if proposal.get("status") != "ready":
+            raise HTTPException(400, proposal.get("reason") or proposal.get("status"))
+        slip = proposal.pop("slip")
+        from parlay_engine import (
+            ParlayLeg, ParlayRequest, ParlayConfig, evaluate_parlay,
+            new_slip_id, parlay_dedup_key, to_betway_selections,
+        )
+        user_id = user["id"]
+
+        all_new_legs = (proposal["kept_legs"] or []) + (proposal["refill_candidates"] or [])
+        new_legs = []
+        for lg in all_new_legs:
+            new_legs.append(ParlayLeg(
+                match_id=lg.get("match_id"),
+                home_team=lg.get("home_team"),
+                away_team=lg.get("away_team"),
+                league=lg.get("league"),
+                country=lg.get("country"),
+                market_label=lg.get("market_label"),
+                pick=lg.get("pick"),
+                odds=lg.get("odds") or 1.0,
+                quantum_confidence=lg.get("quantum_confidence") or 0.0,
+                event_match_confidence=lg.get("event_match_confidence") or 0.95,
+                kickoff_utc=_parse_iso(lg.get("kickoff_utc") or lg.get("kickoff_iso")),
+                is_live=bool(lg.get("is_live")),
+                note=lg.get("note") or "manual rerun",
+            ))
+        n = len(new_legs)
+        stake = float(slip.get("stake") or 0)
+        req = ParlayRequest(legs=new_legs, stake=stake,
+                            note=f"manual_rerun_{slip_id}")
+        pcfg = ParlayConfig(
+            enabled=True, min_legs=n, max_legs=n,
+            min_combined_odds=1.0001, max_combined_odds=100000.0,
+            min_leg_confidence=0.0, min_slip_confidence=0.0,
+            max_stake_per_slip=max(stake, 1.0),
+            daily_slip_loss_stop=1_000_000.0,
+            duplicate_window_hours=0,  # no cross-day dedup — this IS the dedup
+            allow_same_fixture_legs=False,
+        )
+        autobet_cfg = await _load_autobet_config(db, user_id)
+        verdict_ = evaluate_parlay(req, pcfg, autobet_cfg,
+                                   daily_slip_loss=0.0,
+                                   duplicate_slip_exists=False)
+        if not verdict_.ok:
+            raise HTTPException(400,
+                                f"rebuilt slip failed risk gates: {'; '.join(verdict_.reasons)}")
+
+        new_id = new_slip_id()
+        now = _iso_now()
+        new_doc = {
+            "id": new_id,
+            "user_id": user_id,
+            "source": "autopilot",
+            "state": AutoBetState.QUEUED.value,
+            "timeline": [
+                {"state": AutoBetState.DRAFT.value, "at": now,
+                 "note": f"manual re-run of failed slip {slip_id}"},
+                {"state": AutoBetState.QUEUED.value, "at": now,
+                 "note": "manual re-run enqueued"},
+            ],
+            "legs": [leg.to_dict() for leg in req.legs],
+            "leg_verdicts": [
+                {"ok": lv.ok, "reasons": lv.reasons,
+                 "canonical_market_key": lv.canonical_market_key,
+                 "canonical_side": lv.canonical_side}
+                for lv in verdict_.leg_verdicts
+            ],
+            "selections": to_betway_selections(req),
+            "dedup_key": parlay_dedup_key(req.legs, verdict_.leg_verdicts),
+            "stake": req.stake,
+            "combined_odds": verdict_.combined_odds,
+            "slip_confidence_pct": verdict_.slip_confidence_pct,
+            "guard_reasons": verdict_.reasons,
+            "betway_bet_id": None,
+            "settlement": None,
+            "created_at": now,
+            "updated_at": now,
+            "placed_at": None,
+            "note": "manual_rerun",
+            "require_all_legs": True,  # item (5) — preserved
+            "parent_slip_id": slip_id,
+            "manual_rerun": True,
+        }
+        await db.auto_parlay_slips.insert_one(new_doc)
+        # Link the original slip to the new attempt so (6) 'one re-run
+        # per failed slip' is enforced going forward.
+        await db.auto_parlay_slips.update_one(
+            {"id": slip_id, "user_id": user_id},
+            {"$set": {"manual_rerun_slip_id": new_id,
+                      "manual_rerun_at": now}},
+        )
+        # Fire the shared worker exactly once — no auto-retry.
+        from routes.auto_parlay_routes import _parlay_worker
+        asyncio.create_task(_parlay_worker(db, new_id, user_id))
+        return {"status": "placed_queued", "new_slip_id": new_id,
+                "parent_slip_id": slip_id,
+                "combined_odds": verdict_.combined_odds,
+                "stake": req.stake,
+                "legs": [leg.to_dict() for leg in req.legs]}
+
     @router.get("/blacklist")
     async def get_blacklist(limit: int = 100, user=Depends(get_current_user)):
         """List currently-tracked Betway league failures (plus which are
