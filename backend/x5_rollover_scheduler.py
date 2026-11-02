@@ -761,8 +761,19 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 async def _loop(db) -> None:
     logger.info("[x5-rollover] scheduler loop started (retry-window mode)")
+    # 2026-11 — leader-gated so a 2-replica deployment doesn't fire
+    # X5 slips twice.  Settlement + reaping also run only on the leader
+    # to avoid double balance captures.
+    try:
+        from leader_lease import is_leader_sync
+    except Exception:  # pragma: no cover
+        def is_leader_sync() -> bool:  # type: ignore
+            return True
     while _ENABLED:
         try:
+            if not is_leader_sync():
+                await asyncio.sleep(30)
+                continue
             # 1) Settle any already-placed day whose fixtures finished.
             await _settle_safely(db)
 

@@ -6799,6 +6799,14 @@ def _bg(coro_fn, name: str):
 @app.on_event("startup")
 async def startup_tv_indexes():
     """Iter 136 — make sure the TV broadcast cache has its TTL index."""
+    # 2026-11 — Capture the main event loop so sync helpers in the
+    # Betway refresher thread can schedule coroutines on it (e.g. the
+    # cached lock-peek used by `placement_lock.is_placement_in_progress`).
+    try:
+        import asyncio as _asyncio
+        globals()["_MAIN_LOOP"] = _asyncio.get_running_loop()
+    except Exception:  # pragma: no cover
+        pass
     _bg(lambda: _tv_ensure_indexes(db), "tv_broadcast_indexes")
 
 
@@ -6917,6 +6925,20 @@ async def startup_prime_quantum():
             logger.warning("[quantum-prime] failed: %s", e)
     _bg(_run, "quantum_startup_prime")
 
+
+# 2026-11 — Multi-replica safety: wire the shared Mongo lock + leader
+# lease BEFORE any scheduler loop so the loops can short-circuit on
+# `is_leader_sync()` from the very first tick.  Both call `attach_db`
+# synchronously (no I/O) and start their background tasks via FastAPI
+# startup hooks, so this is cheap and safe to run inline here.
+try:
+    from distributed_lock import attach_db as _attach_lock_db
+    from leader_lease import attach_db as _attach_lease_db, start_lease
+    _attach_lock_db(db)
+    _attach_lease_db(db)
+    start_lease(app)
+except Exception as _lock_wire_err:  # pragma: no cover
+    logger.warning(f"[startup] distributed lock wiring failed: {_lock_wire_err}")
 
 # Iter 89 — Autopilot scheduler: spawns a background task on startup that
 # ticks every eligible user's autopilot config every `scan_interval_minutes`.

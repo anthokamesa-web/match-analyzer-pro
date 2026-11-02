@@ -729,6 +729,11 @@ async def _refresh_loop():
     """
     import threading
     from placement_lock import is_placement_in_progress
+    try:
+        from leader_lease import is_leader_sync
+    except Exception:  # pragma: no cover
+        def is_leader_sync() -> bool:  # type: ignore
+            return True
 
     consecutive_empty = 0
 
@@ -747,6 +752,13 @@ async def _refresh_loop():
             logger.exception("refresh thread crashed")
 
     while True:
+        # 2026-11 — only the leader runs the refresh.  Follower replicas
+        # read the persisted cache from Mongo; running the refresh from
+        # both replicas doubles the Betway outbound rate and can trip
+        # their anti-bot defences.
+        if not is_leader_sync():
+            await asyncio.sleep(60)
+            continue
         # Never run a refresh while a bet is being placed — the refresh
         # would fight the placement for the single Browserless slot and
         # blow its 225 s budget while waiting on `page.goto`.  Try again
@@ -1065,6 +1077,102 @@ def is_match_available(
     # League is mapped — match the specific fixture against the cards.
     href = get_match_href(home_team, away_team, league_name, country=country)
     return href is not None
+
+
+def _find_card(home_team: str, away_team: str,
+               league_name: str, country: Optional[str] = None):
+    """Internal — return the matched fixture card dict (home, away,
+    home_odds_decimal, draw_odds_decimal, away_odds_decimal, href) or
+    ``None`` if no fresh entry exists."""
+    if _CACHE["updated_at"] == 0:
+        return None
+    age = time.time() - _CACHE["updated_at"]
+    if age > STALENESS_UNKNOWN_S:
+        return None
+    norm_league = None
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+    if not norm_league:
+        norm_league = _normalize_team(league_name)
+    cards = _CACHE["leagues"].get(norm_league)
+    if cards is None:
+        for k, v in _CACHE["leagues"].items():
+            if norm_league in k or k in norm_league:
+                cards = v
+                break
+        if cards is None:
+            cards = _token_overlap_lookup(norm_league)
+    if not cards:
+        return None
+    nh, na = _normalize_team(home_team), _normalize_team(away_team)
+    for c in cards:
+        if _normalize_team(c.get("home") or "") == nh \
+                and _normalize_team(c.get("away") or "") == na:
+            return c
+    return None
+
+
+# 2026-11 reliability — exact market-line pre-check.
+#
+# The autopilot engine should not just confirm "the fixture is on
+# Betway" (``is_match_available``) but also "the exact market *line*
+# we plan to pick is listed".  The scraped cache carries the home /
+# draw / away odds for every fixture card, so for 1X2-family picks we
+# can verify the exact outcome has a quoted price before the slip is
+# built; for other markets (OU goals, BTTS, DC, Asian handicap…) the
+# cache has no per-line data, so we fall back to the game-level check
+# and lean on :mod:`daily_leg_blacklist` to prevent re-picks after a
+# first failure.
+_1X2_PICK_FIELDS = {
+    "home": "home_odds_decimal",
+    "1": "home_odds_decimal",
+    "home win": "home_odds_decimal",
+    "draw": "draw_odds_decimal",
+    "x": "draw_odds_decimal",
+    "away": "away_odds_decimal",
+    "2": "away_odds_decimal",
+    "away win": "away_odds_decimal",
+}
+
+
+def is_market_line_available(
+    home_team: str, away_team: str, league_name: Optional[str],
+    *, market_type: str, pick: str,
+    country: Optional[str] = None,
+) -> Optional[bool]:
+    """Fine-grained Betway listing check.
+
+    * Returns True when the specific market/pick has a quoted price in
+      the fresh cache.
+    * Returns False when the match card exists but the pick is
+      explicitly missing (e.g. a 1X2 outcome's odds slot is blank).
+    * Returns None when we can't verify at cache granularity (stale
+      cache, league not mapped, or non-1X2 market line we don't
+      explicitly store).  Callers should treat None as "unknown";
+      the engine's existing availability fallback still gates it.
+    """
+    if not (home_team and away_team and league_name and market_type and pick):
+        return None
+    mt = (market_type or "").lower().strip()
+    p = (pick or "").lower().strip()
+    is_1x2 = (
+        "1x2" in mt
+        or "match winner" in mt
+        or "match result" in mt
+        or "full time result" in mt
+    )
+    card = _find_card(home_team, away_team, league_name, country=country)
+    if card is None:
+        return None
+    if is_1x2:
+        field = _1X2_PICK_FIELDS.get(p)
+        if field is None:
+            # Pick label we don't recognise (e.g. "Home or Draw" DC) —
+            # we fall back to game-level truth from the card presence.
+            return True
+        return bool(card.get(field))
+    # Non-1X2 market — card exists, exact line unknown at cache level.
+    return None
 
 
 def get_match_href(

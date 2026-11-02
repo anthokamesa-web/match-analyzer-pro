@@ -617,8 +617,18 @@ async def _settle_safely(db) -> None:
 
 async def _loop(db) -> None:
     logger.info("[t20-rollover] scheduler loop started (retry-window mode)")
+    # 2026-11 — leader-gated so a 2-replica deployment doesn't fire
+    # T20 slips twice.
+    try:
+        from leader_lease import is_leader_sync
+    except Exception:  # pragma: no cover
+        def is_leader_sync() -> bool:  # type: ignore
+            return True
     while _ENABLED:
         try:
+            if not is_leader_sync():
+                await asyncio.sleep(30)
+                continue
             async for cfg in db[CONFIG_COL].find({"enabled": True}, {"_id": 0}):
                 try:
                     res = await _tick_user(db, cfg)

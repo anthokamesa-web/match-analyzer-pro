@@ -64,8 +64,19 @@ async def reap_stale_placing(db) -> int:
 async def _scheduler_loop(db) -> None:
     """Infinite loop. Logs errors but never dies."""
     logger.info("[autopilot-scheduler] loop started")
+    # 2026-11 — leader-gated: in a 2-replica deployment both pods run
+    # this loop, but only the one holding the `scheduler_leader` lease
+    # actually ticks user configs so we never place a slip twice.
+    try:
+        from leader_lease import is_leader_sync
+    except Exception:  # pragma: no cover
+        def is_leader_sync() -> bool:  # type: ignore
+            return True
     while _ENABLED:
         try:
+            if not is_leader_sync():
+                await asyncio.sleep(30)
+                continue
             await reap_stale_placing(db)
 
             async for cfg_doc in db.autopilot_config.find({"enabled": True}, {"_id": 0}):

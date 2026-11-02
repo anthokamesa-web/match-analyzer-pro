@@ -266,6 +266,20 @@ async def _run_parlay_tick(
     parlay_fps = await _parlay_leg_fingerprints_today(db, user_id, today)
     combined_used = set(used) | parlay_match_keys
 
+    # 2026-11 reliability — load today's (game, market, pick) failures
+    # so Betway rejections / Name-Review-pending legs aren't re-picked
+    # in the next 15-min cycle.  Match-level dedup already blocks
+    # fixtures that are PLACED/NEEDS_REVIEW/NAME_REVIEW; this ledger
+    # covers the trickier case of a FAILED slip whose match was fine
+    # but the specific market line wasn't on Betway (match stays
+    # eligible, but the exact line is skipped).
+    try:
+        from daily_leg_blacklist import load_today_keys as _bl_load, is_blacklisted as _bl_hit
+        blacklist_keys = await _bl_load(db, user_id)
+    except Exception:
+        blacklist_keys = set()
+        def _bl_hit(*_a, **_k): return False  # type: ignore
+
     # ── Item (2) — Pre-filter by Betway availability ──
     # Candidates where ``is_match_available`` returns False are dropped.
     # True-availability candidates are ranked above Unknown so the slip
@@ -275,14 +289,25 @@ async def _run_parlay_tick(
     # available after that split, the whole tick is skipped — we never
     # submit a slip with unverified legs if we have the choice.
     try:
-        from betway_availability import is_match_available
+        from betway_availability import is_match_available, is_market_line_available
     except Exception:
         is_match_available = None  # type: ignore
+        is_market_line_available = None  # type: ignore
 
     available_true: List[Candidate] = []
     available_unknown: List[Candidate] = []
     dropped_unavailable = 0
+    dropped_blacklisted = 0
+    dropped_market_line = 0
     for c in ranked:
+        # 2026-11 — skip legs blacklisted today (match + market + pick)
+        if blacklist_keys and _bl_hit(
+            blacklist_keys,
+            home=c.home_team, away=c.away_team,
+            market=c.market_type, pick=c.pick_label,
+        ):
+            dropped_blacklisted += 1
+            continue
         verdict_: Optional[bool] = None
         if is_match_available is not None:
             try:
@@ -293,6 +318,24 @@ async def _run_parlay_tick(
         if verdict_ is False:
             dropped_unavailable += 1
             continue
+        # 2026-11 — stricter check: when we can resolve the exact
+        # market line in the cache (currently 1X2 outcomes), require
+        # it to be listed with odds.  Returns None for markets we
+        # can't verify at cache granularity (OU, BTTS, DC, AH) — we
+        # keep those with the game-level verdict since the daily
+        # blacklist takes over once Betway rejects such a leg.
+        if is_market_line_available is not None:
+            try:
+                line_v = is_market_line_available(
+                    c.home_team, c.away_team, c.league,
+                    market_type=c.market_type, pick=c.pick_label,
+                    country=c.country,
+                )
+            except Exception:
+                line_v = None
+            if line_v is False:
+                dropped_market_line += 1
+                continue
         (available_true if verdict_ is True else available_unknown).append(c)
     # True first, then Unknown — select_top_n will walk in order.
     ranked_for_pick = available_true + available_unknown
@@ -304,6 +347,8 @@ async def _run_parlay_tick(
         envelope["skip_reason"] = (
             f"parlay_mode: only {len(picks)}/{n} eligible candidates from "
             f"different matches (ranked={len(ranked)}, used={len(used)}, "
+            f"dropped_blacklisted={dropped_blacklisted}, "
+            f"dropped_market_line={dropped_market_line}, "
             f"dropped_unavailable_on_betway={dropped_unavailable})"
         )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
@@ -1579,6 +1624,23 @@ def build_autopilot_router(db) -> APIRouter:
         via the shared :func:`_parlay_worker`.  Linked back to the
         original via ``parent_slip_id`` + ``manual_rerun=True``.
         """
+        # 2026-11 reliability — if another placement is in flight we
+        # surface it as 409 so the user retries once the slot frees
+        # instead of silently queueing a second parallel attempt.
+        try:
+            from placement_lock import is_placement_in_progress_async
+            if await is_placement_in_progress_async():
+                raise HTTPException(
+                    status_code=409,
+                    detail="placement in progress — another Betway slip is "
+                           "being placed right now, please retry in a moment",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            # Peek failure is non-fatal — proceed; the worker's own
+            # lock acquisition will still serialise safely.
+            pass
         proposal = await _build_rerun_proposal(db, slip_id, user["id"])
         if proposal.get("status") != "ready":
             raise HTTPException(400, proposal.get("reason") or proposal.get("status"))

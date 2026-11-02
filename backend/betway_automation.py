@@ -6892,13 +6892,14 @@ async def run_betway_parlay(
     expected_event_url: Optional[str] = None,
     require_all_legs: bool = False,
 ) -> Dict[str, Any]:
-    # 2026-11 reliability — serialise every placement + verify run
-    # against the module-level placement lock so the availability
-    # refresher can see one is in flight and skip itself.  verify_only
-    # runs ("verify_only"/"probe_only") don't hold the lock to avoid
-    # starving the refresher when the autopilot is just reading odds.
+    # 2026-11 reliability — serialise every Betway Playwright run
+    # against the Mongo-backed placement lock so a 2-replica deployment
+    # never has two pods fighting for the single Browserless CDP slot.
+    # ``verify_only`` runs now also hold the lock (they still open a
+    # browser session and clobber a parallel placement).  ``probe_only``
+    # — pure HTTP, no browser — stays lock-free.
     from placement_lock import placement_lock
-    hold_lock = not (probe_only or action == "verify_only")
+    hold_lock = not probe_only
     if hold_lock:
         async with placement_lock(label=f"run_betway_parlay:{action}"):
             return await _run(

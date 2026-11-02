@@ -28,6 +28,7 @@ from auth import build_auth_deps
 from auto_bet_engine import (
     AutoBetConfig,
     AutoBetState,
+    bet_may_have_been_placed,
     can_transition,
     new_bet_id,
 )
@@ -262,32 +263,89 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
         from betway_automation import run_betway_parlay
+        from placement_lock import placement_lock
         selections = doc.get("selections") or []
         require_all_legs = bool(doc.get("require_all_legs", False))
+        # 2026-11 reliability — the 240 s placement budget starts AFTER
+        # we hold the Mongo lock, not before: waiting on the lock does
+        # not consume the slip's Betway budget, so a long queue on a
+        # busy day no longer prematurely times out the next slip.
+        timed_out = False
+        crashed_exc: Optional[Exception] = None
         try:
-            result = await asyncio.wait_for(
-                run_betway_parlay(
-                    username=username,
-                    password=password,
-                    stake=float(doc["stake"]),
-                    selections=selections,
-                    betway_url=account.get("betway_url"),
-                    action="place",
-                    require_all_legs=require_all_legs,
-                ),
-                timeout=240,
-            )
-        except asyncio.TimeoutError:
+            async with placement_lock(
+                label=f"auto_parlay:{slip_id}",
+                wait=True,
+                wait_timeout_s=600.0,   # queue up to 10 min for the slot
+            ):
+                try:
+                    result = await asyncio.wait_for(
+                        run_betway_parlay(
+                            username=username,
+                            password=password,
+                            stake=float(doc["stake"]),
+                            selections=selections,
+                            betway_url=account.get("betway_url"),
+                            action="place",
+                            require_all_legs=require_all_legs,
+                        ),
+                        timeout=240,
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    result = {
+                        "success": False,
+                        "stage": "timeout",
+                        "message": "Betway automation timed out after 4 minutes",
+                    }
+                except Exception as e:
+                    crashed_exc = e
+                    result = {
+                        "success": False,
+                        "stage": "crash",
+                        "message": str(e),
+                    }
+        except Exception as lock_err:
+            # Lock queue timed out or Mongo error — plain FAILED, no
+            # chance a bet was placed because we never got the slot.
+            logger.warning(f"parlay worker lock error slip={slip_id}: {lock_err}")
             doc["state"] = AutoBetState.FAILED.value
-            doc["timeline"].append({"state": AutoBetState.FAILED.value, "note": "Betway timed out after 4m", "at": _iso_now()})
-            doc["message"] = "Betway automation timed out after 4 minutes"
+            doc["timeline"].append({"state": AutoBetState.FAILED.value,
+                                    "note": f"placement lock: {lock_err}",
+                                    "at": _iso_now()})
+            doc["message"] = f"Could not acquire Betway placement lock: {lock_err}"
             await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
             return
-        except Exception as e:
-            logger.exception("parlay placement crashed")
-            doc["state"] = AutoBetState.FAILED.value
-            doc["timeline"].append({"state": AutoBetState.FAILED.value, "note": f"crash: {e}", "at": _iso_now()})
-            doc["message"] = str(e)
+
+        if timed_out or crashed_exc is not None:
+            # Mirror the single-bet worker: when Betway may have accepted
+            # the slip but we lost the confirmation (timeout / crash
+            # after the place-bet click) park in NEEDS_REVIEW so a
+            # retry can't double-stake the user.
+            logger.exception("parlay placement %s", "timed out" if timed_out else "crashed")
+            if bet_may_have_been_placed(result):
+                doc["state"] = AutoBetState.NEEDS_REVIEW.value
+                doc["timeline"].append({
+                    "state": AutoBetState.NEEDS_REVIEW.value,
+                    "note": f"betway stage={result.get('stage')} — "
+                            f"may have placed; stopped to avoid double-stake",
+                    "at": _iso_now(),
+                })
+                doc["message"] = (
+                    "Place Bet may have gone through on Betway but no "
+                    "confirmation was recorded (stage=" + str(result.get("stage")) +
+                    "). Check My Bets before retrying. Last message: "
+                    + str(result.get("message") or "")
+                )
+            else:
+                doc["state"] = AutoBetState.FAILED.value
+                doc["timeline"].append({
+                    "state": AutoBetState.FAILED.value,
+                    "note": f"betway stage={result.get('stage')}",
+                    "at": _iso_now(),
+                })
+                doc["message"] = result.get("message") or "placement failed"
+            doc["stage"] = result.get("stage")
             await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
             return
 
@@ -317,6 +375,24 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
             doc["placed_at"] = _iso_now()
             doc["state"] = AutoBetState.PLACED.value
             doc["timeline"].append({"state": AutoBetState.PLACED.value, "note": f"betway stage={result.get('stage')}", "at": _iso_now()})
+        elif bet_may_have_been_placed(result):
+            # 2026-11 safety: run returned success=False but Betway may
+            # have accepted the slip (no_confirmation / place_bet after
+            # click / unknown).  Park in NEEDS_REVIEW so an auto-retry
+            # cannot double-stake the user.
+            doc["state"] = AutoBetState.NEEDS_REVIEW.value
+            doc["timeline"].append({
+                "state": AutoBetState.NEEDS_REVIEW.value,
+                "note": f"betway stage={result.get('stage')} — "
+                        f"may have placed; stopped to avoid double-stake",
+                "at": _iso_now(),
+            })
+            doc["message"] = (
+                "Place Bet may have gone through on Betway but no "
+                "confirmation was recorded (stage=" + str(result.get("stage")) +
+                "). Check My Bets before retrying. Last message: "
+                + str(result.get("message") or "")
+            )
         elif _is_parlay_name_review_candidate(result, doc):
             # Ticket 288530-NR — at least one leg couldn't be located on
             # Betway AND the earliest kickoff is still in the future.
@@ -360,6 +436,21 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                     f"market={s.get('market_label')!r} pick={s.get('pick')!r} "
                     f"reason={s.get('reason')!r}"
                 )
+        # 2026-11 — persist failed (game, market, pick, line) tuples so
+        # the next autopilot tick doesn't pick them again today.  Fires
+        # on FAILED and NAME_REVIEW alike — a leg Betway can't find is
+        # just as unselectable in the next hour as one that got slip-
+        # rejected on price.
+        try:
+            from daily_leg_blacklist import record_from_result
+            n = await record_from_result(db, user_id, result)
+            if n:
+                logger.info(
+                    f"parlay slip {slip_id}: blacklisted {n} leg(s) "
+                    f"for the rest of today"
+                )
+        except Exception as bl_err:
+            logger.warning(f"parlay worker: daily blacklist write failed: {bl_err}")
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
     except Exception as e:
