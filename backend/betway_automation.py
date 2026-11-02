@@ -4163,6 +4163,16 @@ async def _run(
             pick = sel_item.get("pick") or sel_item.get("selection") or ""
             league_name = sel_item.get("league") or sel_item.get("league_name") or ""
             country = sel_item.get("country") or sel_item.get("league_country") or ""
+            # 2026-11 reliability — kickoff is used to pick similar-time
+            # games on the league page when the team-name check fails on
+            # the event page.  Falls back to None when the caller didn't
+            # supply one; in that case we accept any game on the page.
+            leg_kickoff_iso = (
+                sel_item.get("kickoff")
+                or sel_item.get("kickoff_iso")
+                or sel_item.get("kickoff_utc")
+                or ""
+            )
 
             # Ticket #288530 - clicked_* values are only written by some click branches
             # (e.g. Double Chance).  Reset them per leg so a leg never inherits the previous
@@ -4775,7 +4785,156 @@ async def _run(
                                 "trusting fixture despite team-name drift."
                             )
                     if not matched:
-                        if menu_nav_used:
+                        # 2026-11 reliability — Before failing the leg,
+                        # capture (a) the team names shown on this
+                        # event page and (b) the fixture list from the
+                        # referring league page.  Any game within
+                        # ±90 min of our kickoff becomes a Name Review
+                        # candidate so the parlay flips to NAME_REVIEW
+                        # instead of being quietly dropped.  Only when
+                        # NO similar game exists do we fall back to the
+                        # old "doesn't currently list / markets open
+                        # 18-24h" message.
+                        candidate_games: List[Dict[str, Any]] = []
+                        candidate_url: Optional[str] = None
+                        try:
+                            name_review_dump = await page.evaluate(
+                                r"""() => {
+                                    const read = (sel) => {
+                                        const el = document.querySelector(sel);
+                                        return (el && el.innerText || '').trim();
+                                    };
+                                    // Scoreboard header on Betway's event page.
+                                    const teamNodes = Array.from(document.querySelectorAll(
+                                        '[class*="teamName"], [class*="participant"], '
+                                        + '[data-testid*="team"], [class*="EventHeader"] '
+                                        + '[class*="team"]'
+                                    )).map(n => (n.innerText || '').trim())
+                                     .filter(t => t && t.length < 60);
+                                    return {
+                                        url: location.href,
+                                        referrer: document.referrer || '',
+                                        title: document.title || '',
+                                        shown_teams: Array.from(new Set(teamNodes)).slice(0, 4),
+                                    };
+                                }"""
+                            )
+                            # Record the event page itself as a candidate
+                            # (its two teams are what Betway actually
+                            # shows under the slug we hit).
+                            shown = name_review_dump.get("shown_teams") or []
+                            if len(shown) >= 2:
+                                candidate_games.append({
+                                    "home": shown[0], "away": shown[1],
+                                    "start": None,
+                                    "source": "event_page",
+                                })
+                            candidate_url = (
+                                name_review_dump.get("referrer")
+                                or name_review_dump.get("url")
+                            )
+                            # Walk back to the referring league page so
+                            # we can list its fixtures.  Fall back to the
+                            # calendar when there is no referer.
+                            back_url = (
+                                name_review_dump.get("referrer")
+                                or f"{target_url.rstrip('/')}/sports/cat/soccer/calendar"
+                            )
+                            try:
+                                await page.goto(back_url, wait_until="domcontentloaded", timeout=20000)
+                                await asyncio.sleep(0.8)
+                                league_dump = await page.evaluate(
+                                    r"""() => {
+                                        const script = document.querySelector(
+                                            "script[data-testid='ldjson-events']"
+                                        );
+                                        let games = [];
+                                        if (script) {
+                                            try {
+                                                const data = JSON.parse(script.textContent);
+                                                const evs = (data['@graph'] || data || [])
+                                                    .filter(x => x && x['@type'] === 'SportsEvent');
+                                                games = evs.map(e => ({
+                                                    home: (e.homeTeam||'').trim(),
+                                                    away: (e.awayTeam||'').trim(),
+                                                    start: e.startDate || null,
+                                                })).filter(g => g.home && g.away);
+                                            } catch (e) {}
+                                        }
+                                        if (!games.length) {
+                                            for (const c of document.querySelectorAll('[class*="eventBaseCard"]')) {
+                                                const lines = (c.innerText || '').trim().split('\n');
+                                                if (lines.length >= 2) {
+                                                    games.push({
+                                                        home: lines[0].trim(),
+                                                        away: lines[1].trim(),
+                                                        start: null,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        return { url: location.href, games };
+                                    }"""
+                                )
+                                candidate_url = league_dump.get("url") or candidate_url
+                                for g in (league_dump.get("games") or []):
+                                    h = (g.get("home") or "").strip()
+                                    a = (g.get("away") or "").strip()
+                                    if h and a:
+                                        candidate_games.append({
+                                            "home": h, "away": a,
+                                            "start": g.get("start"),
+                                            "source": "league_page",
+                                        })
+                            except Exception as _dump_err:
+                                logger.warning(
+                                    f"name-review league-page dump failed for "
+                                    f"{team_a!r} vs {team_b!r}: {_dump_err}"
+                                )
+                        except Exception as _event_dump_err:
+                            logger.warning(
+                                f"name-review event-page scrape failed for "
+                                f"{team_a!r} vs {team_b!r}: {_event_dump_err}"
+                            )
+
+                        # Does any candidate sit within ±90 min of our
+                        # requested kickoff?  If yes → route to Name
+                        # Review.  If no → fall back to the old message.
+                        from datetime import datetime, timedelta, timezone
+                        def _parse_iso(ts: Optional[str]):
+                            if not ts:
+                                return None
+                            try:
+                                s = ts.replace("Z", "+00:00")
+                                dt = datetime.fromisoformat(s)
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=timezone.utc)
+                                return dt
+                            except Exception:
+                                return None
+                        our_ko = _parse_iso(leg_kickoff_iso)
+                        similar_game = False
+                        if our_ko:
+                            for g in candidate_games:
+                                other = _parse_iso(g.get("start"))
+                                if not other:
+                                    continue
+                                if abs((other - our_ko).total_seconds()) <= 90 * 60:
+                                    similar_game = True
+                                    break
+                        # If our kickoff is unknown but we found teams
+                        # on the event page, still treat as a Name
+                        # Review opportunity — the user confirms the
+                        # pair in the dialog.
+                        if not similar_game and not our_ko and candidate_games:
+                            similar_game = True
+
+                        if similar_game and candidate_games:
+                            reason = (
+                                f"Betway is showing a different team pair on this page. "
+                                f"Confirm {team_a!r} vs {team_b!r} in Name Review."
+                            )
+                        elif menu_nav_used:
                             reason = "match_not_found"
                         else:
                             reason = (
@@ -4787,6 +4946,8 @@ async def _run(
                             "home_team": team_a, "away_team": team_b,
                             "market_label": market, "pick": pick,
                             "reason": reason,
+                            "candidate_games": candidate_games,
+                            "candidate_url": candidate_url,
                         })
                         last_skip_reason = reason
                         # Navigate back to the calendar so the next leg's

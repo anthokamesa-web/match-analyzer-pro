@@ -423,7 +423,7 @@ export default function AutopilotPage() {
         `New slip queued · ${data.legs?.length || 0} legs · odds ${(data.combined_odds || 0).toFixed(2)}`,
       );
       setRerunTarget(null);
-      await fetchAll({ background: true });
+      await load(true);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Re-run failed");
       setRerunTarget({ ...rerunTarget, confirming: false });

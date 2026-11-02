@@ -60,7 +60,17 @@ def _is_parlay_name_review_candidate(result: Dict[str, Any], doc: Dict[str, Any]
     hits = []
     for s in skipped:
         r = (s.get("reason") or "").lower()
-        if (r == "match_not_found" or "couldn't locate" in r) and (
+        # 2026-11 reliability — also route to Name Review when the team
+        # check failed INSIDE the event page (reason contains "different
+        # team pair" / "confirm … in name review").  The old branch only
+        # covered league-page misses.
+        looks_like_name_miss = (
+            r == "match_not_found"
+            or "couldn't locate" in r
+            or "name review" in r
+            or "different team pair" in r
+        )
+        if looks_like_name_miss and (
             s.get("candidate_games") or s.get("candidate_url")
         ):
             hits.append(s)
