@@ -1970,17 +1970,42 @@ def build_autopilot_router(db) -> APIRouter:
     @router.get("/pnl-hourly")
     async def pnl_hourly(user=Depends(get_current_user)):
         """Hourly aggregate of today's autopilot bets. 24 buckets 00..23 UTC.
-        Used by the Autopilot page sparkline + hourly breakdown table."""
+        Used by the Autopilot page sparkline + hourly breakdown table.
+
+        Fields per bucket:
+          placed       — count of placed-and-not-rejected bets this hour
+          settled_won  — count of settled winners
+          settled_lost — count of settled losers
+          settled_void — count of settled voids
+          staked       — $ staked (every placed bet counts, settled or not)
+          returned     — $ paid out by Betway on settled winners/voids
+          pnl          — $ realised (returned − staked, settled only)
+          cum_pnl      — $ running cumulative realised P&L across the day
+        """
         today = _today_utc()
         start_of_day = f"{today}T00:00:00+00:00"
         end_of_day = f"{today}T23:59:59+00:00"
-        cursor = db.auto_bet_tickets.find(
+        singles_cursor = db.auto_bet_tickets.find(
             {
                 "user_id": user["id"],
                 "source": "autopilot",
                 "created_at": {"$gte": start_of_day, "$lte": end_of_day},
             },
-            {"_id": 0, "created_at": 1, "state": 1, "stake": 1, "odds": 1, "settlement": 1},
+            {"_id": 0, "created_at": 1, "state": 1, "stake": 1, "odds": 1,
+             "settlement": 1},
+        )
+        # 2026-11 fix — also include autopilot parlay slips.  Each slip
+        # has the same stake + settlement.payout shape as singles, so a
+        # fully-staked day shows up (previously parlay slips were
+        # silently missing from the hourly breakdown).
+        slips_cursor = db.auto_parlay_slips.find(
+            {
+                "user_id": user["id"],
+                "source": "autopilot",
+                "created_at": {"$gte": start_of_day, "$lte": end_of_day},
+            },
+            {"_id": 0, "created_at": 1, "state": 1, "stake": 1,
+             "combined_odds": 1, "settlement": 1},
         )
         buckets = [
             {"hour": h, "placed": 0, "settled_won": 0, "settled_lost": 0,
@@ -1988,24 +2013,31 @@ def build_autopilot_router(db) -> APIRouter:
              "pnl": 0.0, "cum_pnl": 0.0}
             for h in range(24)
         ]
-        async for b in cursor:
-            ts = b.get("created_at") or ""
+
+        def _ingest(doc):
+            ts = doc.get("created_at") or ""
             try:
                 hr = int(ts[11:13])
             except Exception:
-                continue
+                return
             if not (0 <= hr <= 23):
-                continue
+                return
             bk = buckets[hr]
-            state = (b.get("state") or "").lower()
-            stake = float(b.get("stake") or 0)
+            state = (doc.get("state") or "").lower()
+            stake = float(doc.get("stake") or 0)
+            # Stake is committed the moment the bet reaches Betway.
+            # Anything beyond "draft/queued/running/rejected" has had
+            # money go out, so it belongs in `staked` for the hour —
+            # not just the fraction that's already settled.
+            if state in ("placed", "settled", "needs_review", "name_review",
+                         "void", "cashed_out", "awaiting_settlement"):
+                bk["staked"] += stake
             if state == "placed":
                 bk["placed"] += 1
             if state == "settled":
-                settlement = b.get("settlement") or {}
+                settlement = doc.get("settlement") or {}
                 v = (settlement.get("verdict") or "").lower()
                 payout = float(settlement.get("payout") or 0)
-                bk["staked"] += stake
                 bk["returned"] += payout
                 if v == "won":
                     bk["settled_won"] += 1
@@ -2015,6 +2047,13 @@ def build_autopilot_router(db) -> APIRouter:
                     bk["pnl"] -= stake
                 elif v == "void":
                     bk["settled_void"] += 1
+                    # Void: stake refunded ⇒ returned=stake, pnl=0.
+
+        async for d in singles_cursor:
+            _ingest(d)
+        async for d in slips_cursor:
+            _ingest(d)
+
         # cumulative
         running = 0.0
         for bk in buckets:

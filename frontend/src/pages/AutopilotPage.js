@@ -1530,6 +1530,8 @@ const PnlChart = ({ buckets }) => {
   const finalPnl = vals[vals.length - 1] || 0;
   const totalPnl = buckets.reduce((a, b) => a + (b.pnl || 0), 0);
   const totalStaked = buckets.reduce((a, b) => a + (b.staked || 0), 0);
+  const totalReturned = buckets.reduce((a, b) => a + (b.returned || 0), 0);
+  const fx = (n) => (Number(n) || 0).toFixed(2);
   return (
     <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-pnl-chart">
       <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
@@ -1537,10 +1539,19 @@ const PnlChart = ({ buckets }) => {
           <BarChart3 className="h-4 w-4 text-emerald-300" />
           Daily P&amp;L <span className="text-slate-400 text-sm font-normal">(cum. by UTC hour)</span>
         </CardTitle>
-        <div className="flex items-center gap-5 text-sm">
-          <div className="text-slate-400">Realised <span className={totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"} data-testid="pnl-chart-total">${totalPnl.toFixed(2)}</span></div>
-          <div className="text-slate-400">Staked <span className="text-amber-300">${totalStaked.toFixed(2)}</span></div>
-          <div className="text-slate-400">Final cum. <span className={finalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}>${finalPnl.toFixed(2)}</span></div>
+        <div className="flex items-center gap-5 text-sm flex-wrap">
+          <div className="text-slate-400">
+            Staked <span className="text-amber-300 font-tabular" data-testid="pnl-chart-staked">${fx(totalStaked)}</span>
+          </div>
+          <div className="text-slate-400">
+            Returned <span className="text-sky-300 font-tabular" data-testid="pnl-chart-returned">${fx(totalReturned)}</span>
+          </div>
+          <div className="text-slate-400">
+            Realised <span className={`font-tabular ${totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`} data-testid="pnl-chart-realised">${fx(totalPnl)}</span>
+          </div>
+          <div className="text-slate-400">
+            Final cum. <span className={`font-tabular ${finalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`} data-testid="pnl-chart-final-cum">${fx(finalPnl)}</span>
+          </div>
         </div>
       </CardHeader>
       <CardContent>
@@ -1563,26 +1574,40 @@ const PnlChart = ({ buckets }) => {
             <thead className="text-slate-400">
               <tr className="border-b border-slate-800 text-left">
                 <th className="p-1.5">Hr (UTC)</th>
-                <th>Placed</th><th>W</th><th>L</th><th>Staked</th><th>Returned</th><th>P&amp;L</th><th>Cum.</th>
+                <th>Placed</th><th>W</th><th>L</th><th>Staked</th><th>Returned</th><th>Realised</th><th>Cum.</th>
               </tr>
             </thead>
             <tbody>
               {buckets.filter(b => b.placed || b.settled_won || b.settled_lost || b.settled_void || b.staked).map(b => (
-                <tr key={b.hour} className="border-b border-slate-800/40">
+                <tr key={b.hour} className="border-b border-slate-800/40" data-testid={`pnl-row-${b.hour}`}>
                   <td className="p-1.5 text-slate-400">{String(b.hour).padStart(2, "0")}:00</td>
                   <td className="text-slate-300">{b.placed}</td>
                   <td className="text-emerald-300">{b.settled_won}</td>
                   <td className="text-rose-300">{b.settled_lost}</td>
-                  <td className="text-amber-300">${b.staked}</td>
-                  <td className="text-slate-300">${b.returned}</td>
-                  <td className={(b.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.pnl}</td>
-                  <td className={(b.cum_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>${b.cum_pnl}</td>
+                  <td className="text-amber-300 font-tabular">${fx(b.staked)}</td>
+                  <td className="text-sky-300 font-tabular">${fx(b.returned)}</td>
+                  <td className={`font-tabular ${(b.pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}>${fx(b.pnl)}</td>
+                  <td className={`font-tabular ${(b.cum_pnl || 0) >= 0 ? "text-emerald-300" : "text-rose-300"}`}>${fx(b.cum_pnl)}</td>
                 </tr>
               ))}
               {!buckets.some(b => b.placed || b.staked) && (
                 <tr><td colSpan={8} className="p-4 text-center text-slate-500">No activity yet today.</td></tr>
               )}
             </tbody>
+            {buckets.some(b => b.placed || b.staked) && (
+              <tfoot className="text-slate-300 font-semibold">
+                <tr className="border-t border-slate-700">
+                  <td className="p-1.5">Total</td>
+                  <td>{buckets.reduce((a, b) => a + (b.placed || 0), 0)}</td>
+                  <td className="text-emerald-300">{buckets.reduce((a, b) => a + (b.settled_won || 0), 0)}</td>
+                  <td className="text-rose-300">{buckets.reduce((a, b) => a + (b.settled_lost || 0), 0)}</td>
+                  <td className="text-amber-300 font-tabular">${fx(totalStaked)}</td>
+                  <td className="text-sky-300 font-tabular">${fx(totalReturned)}</td>
+                  <td className={`font-tabular ${totalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>${fx(totalPnl)}</td>
+                  <td className={`font-tabular ${finalPnl >= 0 ? "text-emerald-300" : "text-rose-300"}`}>${fx(finalPnl)}</td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </CardContent>
