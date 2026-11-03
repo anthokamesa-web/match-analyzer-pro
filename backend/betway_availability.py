@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any, Tuple
 
 from betway_automation import (
@@ -96,6 +97,7 @@ PER_LEAGUE_TIMEOUT_S = 60        # per-league wait_for budget (30 s was shorter 
 # gets a longer cap; refresh_once's finally still closes the browser.
 _AVAIL_SESSION_TIMEOUT_MS = 480000
 PASS_SOFT_BUDGET_S = 240         # asyncio.wait soft deadline
+DEAD_PATH_STRIKES = 2            # consecutive 'Page not found' before parking
 DEAD_PATH_TTL_S = 6 * 3600       # park 'Page not found' league URLs this long
 LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
 EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
@@ -207,17 +209,37 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
     # Give odds buttons time to lazy-render before scraping.  Betway
     # paints team names quickly but odds populate ~3-4s later.
     await asyncio.sleep(3.0)
-    # Betway removes off-season / delisted league pages ("Page not found").
-    # Remember the path so rotation stops spending a scrape slot on it.
+    # "Page not found" can be a stale path OR a proxy-exit error page, so
+    # don't park on a single hit: park only after 2 consecutive misses,
+    # then re-check once the TTL expires.  Any real page resets the count.
+    nf_now = False
     try:
-        if await asyncio.wait_for(
+        nf_now = bool(await asyncio.wait_for(
             page.evaluate("document.body.innerText.includes('Sorry, Page not found')"), 8
-        ):
-            _CACHE.setdefault("dead_paths", {})[path] = time.time()
-            logger.info(f"availability: {league_name}: Betway page not found — parking {path} for {DEAD_PATH_TTL_S // 3600}h")
-            return []
+        ))
     except Exception:
         pass
+    _nf = _CACHE.setdefault("nf_counts", {})
+    if nf_now:
+        _nf[path] = _nf.get(path, 0) + 1
+        if _nf[path] >= DEAD_PATH_STRIKES:
+            _CACHE.setdefault("dead_paths", {})[path] = time.time()
+            resume = datetime.fromtimestamp(
+                time.time() + DEAD_PATH_TTL_S, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M UTC")
+            logger.warning(
+                f"[avail] PARKED league {league_name!r} url={url} — Betway "
+                f"'Page not found' {_nf[path]}x in a row; skipping until {resume} "
+                f"(re-checked after {DEAD_PATH_TTL_S // 3600}h)"
+            )
+        else:
+            logger.info(
+                f"[avail] {league_name!r} url={url}: 'Page not found' "
+                f"({_nf[path]}/{DEAD_PATH_STRIKES}) — will retry before parking"
+            )
+        return []
+    _nf.pop(path, None)
+    _CACHE.get("dead_paths", {}).pop(path, None)
     await _scrub_overlays(page)
     # League pages are usually short — one scroll pass reveals everything
     for _ in range(5):

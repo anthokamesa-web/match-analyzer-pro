@@ -463,7 +463,7 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "belgian pro league":  "/sports/grp/soccer/belgium/pro-league",
     "scottish premiership": "/sports/grp/soccer/scotland/premiership",
     "premiership":         "/sports/grp/soccer/scotland/premiership",
-    "2 bundesliga":        "/sports/grp/soccer/germany/2-bundesliga",
+    "2 bundesliga":        "/sports/grp/soccer/germany/2--bundesliga",
     "serie b":             "/sports/grp/soccer/italy/serie-b",
     "la liga 2":           "/sports/grp/soccer/spain/la-liga-2",
     "ligue 2":             "/sports/grp/soccer/france/ligue-2",
@@ -532,9 +532,9 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "k league":            "/sports/grp/soccer/south-korea/k-league",
     "k league 1":          "/sports/grp/soccer/south-korea/k-league",
     "k-league":            "/sports/grp/soccer/south-korea/k-league",
-    "j league":            "/sports/grp/soccer/japan/j-league",          # Betway CA: pre-season gap — URL kept
-    "j1 league":           "/sports/grp/soccer/japan/j-league",
-    "meiji yasuda j1 league": "/sports/grp/soccer/japan/j-league",
+    "j league":            "/sports/grp/soccer/japan/j1-league",         # verified from Betway hub 2026-11-03
+    "j1 league":           "/sports/grp/soccer/japan/j1-league",
+    "meiji yasuda j1 league": "/sports/grp/soccer/japan/j1-league",
     "a league":            "/sports/grp/soccer/australia/a-league",
     # Australian state leagues — Betway lists them seasonally
     # (Mar–Sept Australian season).  Paths kept here so the moment they
@@ -545,9 +545,9 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "new south wales npl": "/sports/grp/soccer/australia/npl-nsw",
     "nsw npl":             "/sports/grp/soccer/australia/npl-nsw",
     "northern nsw npl":    "/sports/grp/soccer/australia/npl-northern-nsw",
-    "saudi pro league":    "/sports/grp/soccer/saudi-arabia/professional-league",
-    "saudi professional league": "/sports/grp/soccer/saudi-arabia/professional-league",
-    "roshn saudi league":  "/sports/grp/soccer/saudi-arabia/professional-league",
+    "saudi pro league":    "/sports/grp/soccer/saudi-arabia/pro-league",
+    "saudi professional league": "/sports/grp/soccer/saudi-arabia/pro-league",
+    "roshn saudi league":  "/sports/grp/soccer/saudi-arabia/pro-league",
 }
 
 
@@ -596,8 +596,8 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
     },
     "germany": {
         "bundesliga":   "/sports/grp/soccer/germany/bundesliga",
-        "2 bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
-        "2. bundesliga": "/sports/grp/soccer/germany/2-bundesliga",
+        "2 bundesliga": "/sports/grp/soccer/germany/2--bundesliga",
+        "2. bundesliga": "/sports/grp/soccer/germany/2--bundesliga",
     },
     "france": {
         "ligue 1": "/sports/grp/soccer/france/ligue-1",
