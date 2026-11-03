@@ -451,6 +451,54 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                 )
         except Exception as bl_err:
             logger.warning(f"parlay worker: daily blacklist write failed: {bl_err}")
+
+        # 2026-11 (EFL Trophy fix) — when the Betway run complains
+        # about `league_not_found` or `country_not_found`, bump the
+        # per-league failure counter: 2 consecutive failures within
+        # 24 h flip the league into `betway_league_blacklist` for 24 h,
+        # so the autopilot stops offering legs from it until it's
+        # confirmed back on Betway's menu.
+        try:
+            from betway_league_blacklist import record_failure as _lbl_fail
+            # Build a (home,away) → league lookup from the slip legs so
+            # we can resolve the league even when `skipped_selections`
+            # entries don't carry it (the Playwright worker only
+            # populates team names + market + reason).
+            leg_lookup: Dict[tuple, str] = {}
+            for lg in (doc.get("legs") or []):
+                h = (lg.get("home_team") or "").strip().lower()
+                a = (lg.get("away_team") or "").strip().lower()
+                lgn = (lg.get("league") or "").strip()
+                if h and a and lgn:
+                    leg_lookup[(h, a)] = lgn
+            seen_leagues: set = set()
+            for s in (result.get("skipped_selections") or []):
+                reason = (s.get("reason") or "").strip().lower()
+                if not reason:
+                    continue
+                if not any(k in reason for k in
+                           ("league_not_found", "country_not_found",
+                            "league_404")):
+                    continue
+                h = (s.get("home_team") or "").strip().lower()
+                a = (s.get("away_team") or "").strip().lower()
+                lg = (s.get("league") or leg_lookup.get((h, a)) or "").strip()
+                if not lg or lg.lower() in seen_leagues:
+                    continue
+                seen_leagues.add(lg.lower())
+                await _lbl_fail(
+                    db, lg, stage=reason,
+                    home_team=s.get("home_team"),
+                    away_team=s.get("away_team"),
+                )
+                logger.info(
+                    f"parlay slip {slip_id}: recorded league failure "
+                    f"{lg!r} (reason={reason}) — may auto-blacklist 24 h"
+                )
+        except Exception as lb_err:
+            logger.warning(
+                f"parlay worker: league blacklist write failed: {lb_err}"
+            )
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
     except Exception as e:

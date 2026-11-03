@@ -43,6 +43,20 @@ BLACKLIST_REASONS = (
     "no_odds",
 )
 
+# 2026-11 (EFL Trophy fix) — reasons that mean the WHOLE match is
+# unusable today, not just the specific market line.  When Betway
+# tells us the country or the league itself can't be located, every
+# market on that fixture will fail the same way, so we blacklist by
+# (home, away, "*", "*") so the next tick can't re-pick a different
+# market on the same game.
+MATCH_LEVEL_REASONS = (
+    "league_not_found",
+    "country_not_found",
+    "league_404",
+)
+
+MATCH_WILDCARD = "*"
+
 
 def _today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -128,11 +142,28 @@ async def record_failed_leg(
 async def record_from_result(db, user_id: str, result: Dict[str, Any]) -> int:
     """Scan ``run_betway_parlay`` result's ``skipped_selections`` and
     blacklist every leg whose reason is in :data:`BLACKLIST_REASONS`.
-    Returns the number of rows added."""
+    Returns the number of rows added.
+
+    2026-11 (EFL Trophy fix) — reasons in :data:`MATCH_LEVEL_REASONS`
+    (``league_not_found`` / ``country_not_found``) are recorded with
+    ``market=pick="*"`` so EVERY market on that match is suppressed
+    for the rest of the day, not just the specific line.
+    """
     rows = (result or {}).get("skipped_selections") or []
     n = 0
     for sel in rows:
         reason = _norm(sel.get("reason") or sel.get("message") or "")
+        if any(frag in reason for frag in MATCH_LEVEL_REASONS):
+            ok = await record_failed_leg(
+                db, user_id,
+                home_team=sel.get("home_team") or "",
+                away_team=sel.get("away_team") or "",
+                market=MATCH_WILDCARD, pick=MATCH_WILDCARD,
+                line=None, reason=reason,
+            )
+            if ok:
+                n += 1
+            continue
         if not any(frag in reason for frag in BLACKLIST_REASONS):
             continue
         ok = await record_failed_leg(
@@ -172,5 +203,17 @@ async def load_today_keys(db, user_id: str) -> Set[str]:
 def is_blacklisted(blacklist: Set[str], *, home: str, away: str,
                    market: str, pick: str,
                    line: Optional[str] = None) -> bool:
-    """Pure helper — safe to call from the engine without I/O."""
-    return _key(home, away, market, pick, line) in blacklist
+    """Pure helper — safe to call from the engine without I/O.
+
+    Match-level entries (``market==pick==MATCH_WILDCARD``) suppress
+    ALL markets on the fixture: e.g. a `league_not_found` failure
+    stored as ``(home, away, "*", "*")`` blocks the next pick on the
+    same game even if the engine would pick a different market.
+    """
+    # Specific-leg hit
+    if _key(home, away, market, pick, line) in blacklist:
+        return True
+    # Match-level wildcard — any market on this fixture is blocked.
+    if _key(home, away, MATCH_WILDCARD, MATCH_WILDCARD, None) in blacklist:
+        return True
+    return False

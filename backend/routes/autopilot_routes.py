@@ -289,16 +289,43 @@ async def _run_parlay_tick(
     # available after that split, the whole tick is skipped — we never
     # submit a slip with unverified legs if we have the choice.
     try:
-        from betway_availability import is_match_available, is_market_line_available
+        from betway_availability import (
+            is_match_available, is_market_line_available, cache_status,
+        )
     except Exception:
         is_match_available = None  # type: ignore
         is_market_line_available = None  # type: ignore
+        cache_status = None  # type: ignore
+
+    # 2026-11 (EFL Trophy fix) — if the availability cache is empty
+    # or stale, SKIP THE TICK ENTIRELY.  Treating 'unknown' as
+    # 'available' here is what let league_not_found legs flow into
+    # the slip and burn placements.  Only build on verified data.
+    cache_ok = False
+    if cache_status is not None:
+        try:
+            cs = cache_status() or {}
+            if (
+                cs.get("updated_at")
+                and (cs.get("age_s") is None or cs.get("age_s") <= 3600)
+                and sum(cs.get("leagues", {}).values()) > 0
+            ):
+                cache_ok = True
+        except Exception:
+            cache_ok = False
+    if not cache_ok:
+        envelope["skip_reason"] = (
+            "parlay_mode: Betway availability cache is empty or stale "
+            "(>60 min) — refusing to build a slip from unverified games"
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
 
     available_true: List[Candidate] = []
-    available_unknown: List[Candidate] = []
     dropped_unavailable = 0
     dropped_blacklisted = 0
     dropped_market_line = 0
+    dropped_unknown_league = 0
     for c in ranked:
         # 2026-11 — skip legs blacklisted today (match + market + pick)
         if blacklist_keys and _bl_hit(
@@ -318,6 +345,13 @@ async def _run_parlay_tick(
         if verdict_ is False:
             dropped_unavailable += 1
             continue
+        # 2026-11 (EFL Trophy fix) — cache is fresh (verified above),
+        # so a None verdict means Betway doesn't list this league at
+        # all.  Reject rather than keep as 'unknown' — this is exactly
+        # the bucket that produced the EFL-Trophy failures.
+        if verdict_ is None:
+            dropped_unknown_league += 1
+            continue
         # 2026-11 — stricter check: when we can resolve the exact
         # market line in the cache (currently 1X2 outcomes), require
         # it to be listed with odds.  Returns None for markets we
@@ -336,9 +370,9 @@ async def _run_parlay_tick(
             if line_v is False:
                 dropped_market_line += 1
                 continue
-        (available_true if verdict_ is True else available_unknown).append(c)
-    # True first, then Unknown — select_top_n will walk in order.
-    ranked_for_pick = available_true + available_unknown
+        available_true.append(c)
+    # Only confirmed-available picks reach selection now.
+    ranked_for_pick = available_true
 
     picks = select_top_n(ranked_for_pick, combined_used, n,
                          already_used_fingerprints=parlay_fps)
@@ -349,6 +383,7 @@ async def _run_parlay_tick(
             f"different matches (ranked={len(ranked)}, used={len(used)}, "
             f"dropped_blacklisted={dropped_blacklisted}, "
             f"dropped_market_line={dropped_market_line}, "
+            f"dropped_unknown_league={dropped_unknown_league}, "
             f"dropped_unavailable_on_betway={dropped_unavailable})"
         )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
@@ -1524,10 +1559,32 @@ def build_autopilot_router(db) -> APIRouter:
             if h and a:
                 blocked_fps.add((h, a, str(ko)))
 
+        # 2026-11 (EFL Trophy fix) — if the availability cache is empty
+        # or stale, refuse to refill from unverified data.  Mirror the
+        # main-tick guard: treat 'unknown' as 'not available' and bail.
+        try:
+            from betway_availability import cache_status as _cs
+            cs = _cs() or {}
+            refill_cache_ok = bool(
+                cs.get("updated_at")
+                and (cs.get("age_s") is None or cs.get("age_s") <= 3600)
+                and sum(cs.get("leagues", {}).values()) > 0
+            )
+        except Exception:
+            refill_cache_ok = False
+        if not refill_cache_ok:
+            return {"status": "not_enough_candidates", "slip": slip,
+                    "reason": (
+                        "Betway availability cache is empty or stale "
+                        "(>60 min) — refusing to refill from unverified "
+                        "games"),
+                    "kept_legs": kept_legs, "refill_candidates": [],
+                    "failed_matches": failed_matches}
+
         # Walk ranked candidates, picking only those that are Betway-
-        # available (True) OR Unknown — never False — and that pass
-        # fingerprint/match_id dedup.  kickoff lead is already enforced
-        # inside rank_candidates via cfg.kickoff_min_minutes_ahead.
+        # available (True) — never Unknown, never False.  kickoff lead
+        # is already enforced inside rank_candidates via
+        # cfg.kickoff_min_minutes_ahead.
         refill: List[Dict[str, Any]] = []
         availability_dropped = 0
         for c in ranked:
@@ -1546,7 +1603,9 @@ def build_autopilot_router(db) -> APIRouter:
                                            c.league, c.country)
                 except Exception:
                     v = None
-                if v is False:
+                # EFL Trophy fix — unknown (None) is also "not available"
+                # now that we've verified the cache is fresh.
+                if v is not True:
                     availability_dropped += 1
                     continue
             refill.append({
@@ -1803,6 +1862,110 @@ def build_autopilot_router(db) -> APIRouter:
                                  home_team=(b.get("request") or {}).get("home_team"),
                                  away_team=(b.get("request") or {}).get("away_team"))
         return {"processed": len(failures_by_league), "by_league": failures_by_league}
+
+    @router.get("/league-review")
+    async def league_review(hours: int = 24, user=Depends(get_current_user)):
+        """2026-11 (EFL Trophy fix) — list legs that failed with
+        ``league_not_found`` / ``country_not_found`` in the last ``hours``
+        and, for each, what leagues Betway currently menus for that
+        country.  Lets the operator either (a) map the league to its
+        real Betway name, or (b) turn it off in the whitelist.
+        """
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        hours = max(1, min(int(hours or 24), 168))
+        cutoff = (_dt.now(_tz.utc) - _td(hours=hours)).isoformat()
+
+        # Scan BOTH parlay slips and single-bet tickets so the review
+        # card picks up every failure path.
+        failures: Dict[tuple, Dict[str, Any]] = {}
+
+        async def _collect(cursor, source: str):
+            async for d in cursor:
+                skipped = d.get("skipped_selections") or []
+                # Build (home,away) → league lookup for parlay slips
+                leg_lookup: Dict[tuple, str] = {}
+                for lg in (d.get("legs") or []):
+                    h = (lg.get("home_team") or "").strip().lower()
+                    a = (lg.get("away_team") or "").strip().lower()
+                    name = (lg.get("league") or "").strip()
+                    country = (lg.get("league_country") or lg.get("country") or "").strip()
+                    if h and a and name:
+                        leg_lookup[(h, a)] = (name, country)
+                req = d.get("request") or {}
+                req_h = (req.get("home_team") or "").strip().lower()
+                req_a = (req.get("away_team") or "").strip().lower()
+                if req_h and req_a:
+                    leg_lookup[(req_h, req_a)] = (
+                        req.get("league") or "",
+                        req.get("country") or req.get("league_country") or "",
+                    )
+                for s in skipped:
+                    reason = (s.get("reason") or "").strip().lower()
+                    if not any(k in reason for k in
+                               ("league_not_found", "country_not_found",
+                                "league_404")):
+                        continue
+                    h = (s.get("home_team") or "").strip().lower()
+                    a = (s.get("away_team") or "").strip().lower()
+                    name, country = leg_lookup.get((h, a), ("", ""))
+                    name = (s.get("league") or name or "").strip()
+                    country = (s.get("country") or country or "").strip()
+                    key = (name.lower(), country.lower(), reason)
+                    row = failures.setdefault(key, {
+                        "league": name,
+                        "country": country,
+                        "reason": reason,
+                        "count": 0,
+                        "fixtures": [],
+                        "last_at": "",
+                        "source": source,
+                    })
+                    row["count"] += 1
+                    at = d.get("updated_at") or d.get("created_at") or ""
+                    if at > (row["last_at"] or ""):
+                        row["last_at"] = at
+                    fx = f"{s.get('home_team')} vs {s.get('away_team')}"
+                    if fx not in row["fixtures"]:
+                        row["fixtures"].append(fx)
+
+        try:
+            await _collect(db.auto_parlay_slips.find(
+                {"created_at": {"$gte": cutoff},
+                 "skipped_selections": {"$exists": True, "$ne": []}},
+                {"_id": 0, "skipped_selections": 1, "legs": 1,
+                 "created_at": 1, "updated_at": 1},
+            ), "parlay")
+            await _collect(db.auto_bet_tickets.find(
+                {"created_at": {"$gte": cutoff},
+                 "skipped_selections": {"$exists": True, "$ne": []}},
+                {"_id": 0, "skipped_selections": 1, "request": 1,
+                 "created_at": 1, "updated_at": 1},
+            ), "single")
+        except Exception as e:
+            logger.warning(f"league-review scan failed: {e}")
+
+        # For every unique country, fetch the leagues Betway currently
+        # menus so the operator can map/switch off.
+        try:
+            from betway_league_last_seen import leagues_seen_for_country
+            country_leagues: Dict[str, List[Dict[str, Any]]] = {}
+            for key in failures.keys():
+                ctry = key[1]
+                if not ctry or ctry in country_leagues:
+                    continue
+                country_leagues[ctry] = await leagues_seen_for_country(db, ctry)
+        except Exception as e:
+            logger.warning(f"league-review countries lookup failed: {e}")
+            country_leagues = {}
+
+        items = sorted(failures.values(), key=lambda r: r["count"], reverse=True)
+        return {
+            "hours": hours,
+            "cutoff": cutoff,
+            "count": len(items),
+            "items": items,
+            "betway_leagues_by_country": country_leagues,
+        }
 
     @router.get("/pnl-hourly")
     async def pnl_hourly(user=Depends(get_current_user)):

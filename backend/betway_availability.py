@@ -657,14 +657,24 @@ async def refresh_once() -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # Only overwrite the cache if this pass matched or beat the
-        # previous snapshot's coverage.  A half-broken refresh (e.g.
-        # proxy rate-limited mid-run leaving EPL/La Liga out) should
-        # NOT evict a healthy cache — users keep seeing ✓ badges for
-        # the matches we already verified.
+        # 2026-11 reliability (EFL Trophy fix): a refresh that found 0
+        # fixtures across every league is almost certainly a proxy
+        # block, bot-check, or site-wide DOM drift — NOT real data.
+        # Saving/timestamping it would advertise a "fresh cache" of
+        # zero availability and trip the autopilot's "unknown → skip"
+        # guard into the wrong branch (empty cache looks the same as
+        # "we checked, everything's gone").  Keep the previous snapshot
+        # and `updated_at` untouched so callers correctly see the data
+        # as stale rather than freshly-empty.
         prev_count = sum(len(v) for v in _CACHE["leagues"].values())
         new_count = sum(len(v) for v in new_leagues.values())
-        if _CACHE["updated_at"] > 0 and new_count < 0.5 * prev_count:
+        if new_count == 0:
+            logger.warning(
+                f"availability refresh produced 0 fixtures across all "
+                f"leagues — NOT updating cache timestamp (previous "
+                f"snapshot preserved, {prev_count} fixtures)"
+            )
+        elif _CACHE["updated_at"] > 0 and new_count < 0.5 * prev_count:
             logger.warning(
                 f"availability refresh partial ({new_count} fixtures vs "
                 f"{prev_count} previously) — preserving previous snapshot"
@@ -675,6 +685,74 @@ async def refresh_once() -> Dict[str, Any]:
             # Persist for next reload so the OLD snapshot serves
             # badges while the in-process cache rebuilds.
             await _persist_cache()
+
+        # 2026-11 — stamp `last_seen_at` for every league Betway's menu
+        # discovery returned, regardless of whether we also scraped
+        # fixtures for it.  This feeds the 48h-seen guard in
+        # `betway_supported_leagues.verdict` + the autopilot pre-filter
+        # so legs for leagues Betway no longer menus (EFL Trophy,
+        # dropped youth cups, etc.) get rejected before slip build.
+        try:
+            if discovered and _db is not None:
+                import re as _re
+                import betway_league_last_seen as _lls
+                pairs = []
+                for key, path in discovered.items():
+                    m = _re.search(r"/grp/soccer/([^/?#]+)/([^/?#]+)", path or "")
+                    if not m:
+                        continue
+                    country_slug, _league_slug = m.group(1), m.group(2)
+                    pairs.append((country_slug, key))
+                if pairs:
+                    import asyncio as _asyncio
+                    try:
+                        _loop = _asyncio.get_event_loop()
+                        if _loop.is_running():
+                            _asyncio.ensure_future(_lls.touch_many(
+                                _db, pairs, source="availability_refresh"))
+                        else:
+                            await _lls.touch_many(
+                                _db, pairs, source="availability_refresh")
+                    except RuntimeError:
+                        # Threaded refresher — no loop yet; punt the
+                        # upsert via a sync pymongo client.
+                        import os as _os
+                        from pymongo import MongoClient as _MC
+                        _url = _os.environ.get("MONGO_URL")
+                        _dbn = _os.environ.get("DB_NAME")
+                        if _url and _dbn:
+                            _c = _MC(_url, serverSelectionTimeoutMS=5000)
+                            try:
+                                _coll = _c[_dbn][_lls.COLLECTION]
+                                _now = time.time()
+                                from datetime import datetime as _dt, timezone as _tz
+                                _now_dt = _dt.now(_tz.utc)
+                                for country, name in pairs:
+                                    nk = _lls._norm(name)
+                                    if not nk:
+                                        continue
+                                    ck = _lls._norm(country)
+                                    _coll.update_one(
+                                        {"country_normalized": ck,
+                                         "normalized": nk},
+                                        {"$set": {
+                                            "last_seen_at": _now_dt,
+                                            "display_country": country or "",
+                                            "display_name": name or "",
+                                            "source": "availability_refresh",
+                                        },
+                                         "$setOnInsert": {
+                                            "country_normalized": ck,
+                                            "normalized": nk,
+                                            "first_seen_at": _now_dt,
+                                        }},
+                                        upsert=True,
+                                    )
+                            finally:
+                                _c.close()
+        except Exception as _lls_err:
+            logger.warning(f"availability: last_seen stamping failed: {_lls_err}")
+
         _CACHE["last_error"] = None
         dt = time.monotonic() - t0
         total = sum(summary.values())

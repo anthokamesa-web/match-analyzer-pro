@@ -3,7 +3,7 @@ import axios from "axios";
 import { API } from "../App";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { CheckCircle2, XCircle, Clock, MinusCircle, Archive, RefreshCw, Calendar, ChevronDown, Share2 } from "lucide-react";
+import { CheckCircle2, XCircle, Clock, MinusCircle, Archive, RefreshCw, Calendar, ChevronDown, Share2, AlertTriangle } from "lucide-react";
 import { countryToFlag } from "../lib/countryFlag";
 import { relativeDayLabel } from "../lib/dateFormat";
 import { toast } from "sonner";
@@ -75,6 +75,12 @@ const HistoryPage = () => {
   // engine fully reloads the archive for that engine.
   const [engine, setEngine] = useState("classic");
 
+  // 2026-11 (EFL Trophy fix) — League-review card data.  Pulls the
+  // last 24 h of parlay / single-bet legs that failed with
+  // `league_not_found` / `country_not_found` and, for each, what
+  // leagues Betway currently menus for that country.
+  const [leagueReview, setLeagueReview] = useState(null);
+
   const apiPrefix = engine === "quantum" ? "/quantum/history" : "/history";
 
   const loadDays = async () => {
@@ -126,6 +132,21 @@ const HistoryPage = () => {
 
   useEffect(() => { loadDays(); }, [engine]);
   useEffect(() => { if (selectedDate) loadDay(selectedDate); }, [selectedDate, engine]);
+
+  // 2026-11 — load the League-review card (fire-and-forget; empty on
+  // non-admin accounts since the endpoint is auth-gated and may 403).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await axios.get(`${API}/autopilot/league-review?hours=48`);
+        if (!cancelled) setLeagueReview(r.data || null);
+      } catch {
+        if (!cancelled) setLeagueReview(null);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const hasLiveFixture = useMemo(() => {
     if (!dayData?.predictions) return false;
@@ -278,6 +299,84 @@ const HistoryPage = () => {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-24">
+        {leagueReview && Array.isArray(leagueReview.items) && leagueReview.items.length > 0 && (
+          <section
+            className="nd-card p-5 mb-6 border-warning/40 bg-warning/[0.03]"
+            data-testid="league-review-card"
+          >
+            <header className="flex items-start gap-3 mb-4">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-warning mt-0.5" />
+              <div className="flex-1">
+                <h3 className="font-display text-lg font-bold tracking-[-0.01em]">
+                  League review · {leagueReview.items.length} league{leagueReview.items.length === 1 ? "" : "s"} not on Betway
+                </h3>
+                <p className="text-xs text-muted-foreground mt-1">
+                  Legs in the last {leagueReview.hours || 48} h that failed with
+                  <code className="mx-1 px-1.5 py-0.5 rounded bg-muted text-foreground text-[11px]">league_not_found</code>
+                  or
+                  <code className="mx-1 px-1.5 py-0.5 rounded bg-muted text-foreground text-[11px]">country_not_found</code>.
+                  Map the league to its real Betway name, or switch it off in the whitelist.
+                </p>
+              </div>
+            </header>
+            <div className="space-y-3" data-testid="league-review-items">
+              {leagueReview.items.map((row, idx) => {
+                const alt = (leagueReview.betway_leagues_by_country || {})[row.country] || [];
+                return (
+                  <div
+                    key={`${row.league}|${row.country}|${idx}`}
+                    className="rounded-xl border border-border bg-card p-4"
+                    data-testid={`league-review-row-${idx}`}
+                  >
+                    <div className="flex items-start justify-between gap-3 flex-wrap mb-2">
+                      <div className="min-w-0">
+                        <div className="font-display font-semibold text-base flex items-center gap-2 flex-wrap">
+                          <span className="mr-0.5" aria-hidden>{countryToFlag(row.country)}</span>
+                          <span className="truncate">{row.league || "Unknown league"}</span>
+                          <Badge variant="outline" className="border-destructive/40 text-destructive bg-destructive/5 text-[10px]">
+                            {row.reason}
+                          </Badge>
+                        </div>
+                        <div className="text-xs text-muted-foreground mt-0.5">
+                          {row.country || "No country"} · {row.count} failed leg{row.count === 1 ? "" : "s"}
+                          {row.last_at ? ` · last ${new Date(row.last_at).toLocaleString()}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                    {row.fixtures && row.fixtures.length > 0 && (
+                      <div className="mt-2 text-xs text-muted-foreground">
+                        <span className="eyebrow mr-1">Fixtures:</span>
+                        {row.fixtures.slice(0, 3).join(" · ")}
+                        {row.fixtures.length > 3 ? ` · +${row.fixtures.length - 3}` : ""}
+                      </div>
+                    )}
+                    <div className="mt-3">
+                      <p className="eyebrow">Betway currently menus for {row.country || "this country"}:</p>
+                      {alt.length === 0 ? (
+                        <p className="text-xs text-muted-foreground mt-1" data-testid={`league-review-no-alts-${idx}`}>
+                          No leagues seen in the last 48 h — Betway may not list this country right now.
+                        </p>
+                      ) : (
+                        <div className="mt-2 flex flex-wrap gap-1.5" data-testid={`league-review-alts-${idx}`}>
+                          {alt.slice(0, 20).map((a) => (
+                            <Badge
+                              key={a.normalized || a.name}
+                              variant="outline"
+                              className="border-border bg-subtle text-foreground text-[11px]"
+                            >
+                              {a.name}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {days.length > 0 && (() => {
           // Iter 134 — Dedupe by date (some days have multiple snapshots
           // saved under different day_keys).  Sum the pick counts.

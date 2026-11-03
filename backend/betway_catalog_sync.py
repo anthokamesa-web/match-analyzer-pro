@@ -250,6 +250,19 @@ async def sync_betway_catalog(db) -> Dict[str, Any]:
         {"country": a["country"], "name": a["name"], "slug": a["slug"]}
         for a in additions
     ]
+
+    # 2026-11 (EFL Trophy fix) — stamp every discovered league in the
+    # unified `betway_league_last_seen` ledger too, not just extensions.
+    # The 48h-seen guard in supported_leagues.verdict + autopilot
+    # pre-filter reads from that ledger and must see catalog leagues
+    # (which never flow through the extensions table) as "live".
+    try:
+        import betway_league_last_seen as _lls
+        pairs = [(country, name) for (country, name, _, _) in parsed]
+        if pairs:
+            await _lls.touch_many(db, pairs, source="catalog_sync")
+    except Exception as e:
+        logger.warning("[catalog-sync] last_seen stamping failed: %s", e)
     logger.info(
         "[catalog-sync] discovered=%d, already_known=%d, added=%d",
         summary["discovered"], summary["already_known"], summary["added"],

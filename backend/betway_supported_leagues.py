@@ -159,7 +159,15 @@ async def get_history(db) -> Dict[str, Any]:
     if now - float(_cache.get("at") or 0) > _CACHE_TTL_S or "data" not in _cache:
         wl = await _load_whitelist(db)
         mnf = await _load_mnf_counts(db)
-        _cache["data"] = {**wl, "mnf": mnf}
+        # 2026-11 (EFL Trophy fix) — pre-load the 48h-seen set so
+        # ``verdict`` can reject leagues Betway no longer menus.
+        try:
+            from betway_league_last_seen import recently_seen_keys
+            seen = await recently_seen_keys(db)
+        except Exception as e:
+            logger.warning(f"[betway-supported] seen-keys load failed: {e}")
+            seen = set()
+        _cache["data"] = {**wl, "mnf": mnf, "seen": seen}
         _cache["at"] = now
     return _cache["data"]
 
@@ -190,6 +198,7 @@ def verdict(history: Dict[str, Any], league: Optional[str],
       - 'manually_disabled'           : user removed from admin
       - 'auto_disabled'               : repeatedly failed on Betway
       - 'match_not_found_repeatedly'  : would also trigger auto-disable
+      - 'league_not_recently_seen_on_betway' : not in menu <48h (EFL Trophy fix)
     """
     nk = _key(league)
     ck = _country_key(country)
@@ -211,6 +220,16 @@ def verdict(history: Dict[str, Any], league: Optional[str],
     # flip auto_disabled next time it saves (the writer below does that).
     if history["mnf"].get((nk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
         return False, "match_not_found_repeatedly"
+    # 2026-11 (EFL Trophy fix) — reject leagues not seen in Betway's
+    # menu in the last 48 h.  Only enforced when the seen-ledger has
+    # content (fresh pod with an empty ledger would otherwise drop
+    # everything).  Intl rows exempt — Betway menus them under
+    # /world or /uefa-club-competitions, which don't always map 1:1
+    # to our stored (country, league) pair.
+    seen: set = history.get("seen") or set()
+    if seen and not row.get("is_international"):
+        if (ck, nk) not in seen:
+            return False, "league_not_recently_seen_on_betway"
     if row.get("is_international"):
         return True, "international_competition"
     return True, "reached_whitelist"
