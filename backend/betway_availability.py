@@ -31,6 +31,28 @@ from betway_automation import (
 
 logger = logging.getLogger(__name__)
 
+
+class BrowserDiedError(RuntimeError):
+    """Raised by a worker when its ``context.new_page()`` or the warm-up
+    probe fails with "Target page, context or browser has been closed".
+    The refresh pass catches it, cancels every pending worker and either
+    retries once with a fresh browser (first failure in a pass) or bails
+    with ``last_error="browser died"`` (second failure).
+    """
+
+
+def _is_browser_closed_error(exc: BaseException) -> bool:
+    """True if the exception came from a dead Playwright
+    page/context/browser."""
+    msg = (str(exc) or "").lower()
+    return (
+        "has been closed" in msg
+        or "target page, context or browser has been closed" in msg
+        or "browser has been closed" in msg
+        or "connection closed" in msg
+    )
+
+
 # Cache layout:
 #   _CACHE["leagues"][normalised_league_name] = [
 #       { home, away, event_href, card_text_norm }, ...
@@ -42,6 +64,18 @@ _CACHE: Dict[str, Any] = {
     "updated_at": 0.0,
     "refreshing": False,
     "last_error": None,
+    # 2026-11 reliability: per-league scrape timestamps so the merge
+    # step in refresh_once can drop leagues not re-scraped in the last
+    # LEAGUE_STALE_DROP_S.  Lets us scrape only a slice (30) of leagues
+    # per pass while still ageing out leagues Betway has removed.
+    "league_updated_at": {},
+    # Rotation offset — index into the sorted league path list where
+    # the next pass should start.  Advances by MAX_LEAGUES_PER_PASS so
+    # every league is covered within a few passes.
+    "rotation_offset": 0,
+    # Set to True by a worker that saw a "browser has been closed"
+    # error.  Other workers short-circuit and return immediately.
+    "pass_dead": False,
 }
 
 # How often the scheduled loop refreshes (seconds).  5 minutes balances
@@ -52,6 +86,13 @@ REFRESH_INTERVAL_S = 300
 # outage.  Bumped to 1h so reloads/restarts using the persisted snapshot
 # can still serve badges before the first in-process refresh finishes.
 STALENESS_UNKNOWN_S = 3600  # 1 hour
+
+# 2026-11 reliability — spec caps / budgets.
+MAX_LEAGUES_PER_PASS = 30        # cap scraping to 30 leagues/pass
+PER_LEAGUE_TIMEOUT_S = 30        # per-league wait_for budget
+PASS_SOFT_BUDGET_S = 200         # asyncio.wait soft deadline
+LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
+EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
 
 # Stale-while-revalidate persistence — every successful refresh dumps
 # the snapshot to MongoDB so a backend reload (which wipes the in-
@@ -494,13 +535,37 @@ async def _scrape_one_league_with_own_page(
     context, league_name: str, path: str
 ) -> Tuple[str, List[Dict[str, str]]]:
     """Open a fresh page from the shared context, scrape, close.
-    Used by the parallel scrape pool so each worker has its own page."""
+    Used by the parallel scrape pool so each worker has its own page.
+
+    2026-11 reliability (spec #2) — if ``context.new_page()`` fails
+    with "has been closed", raise :class:`BrowserDiedError`.  The
+    refresh pass marks itself dead and every pending worker returns
+    immediately instead of banging on a corpse for 30 s each.
+    """
+    # Early exit if a previous worker already saw a dead browser.
+    if _CACHE.get("pass_dead"):
+        return league_name, []
     page = None
     try:
-        page = await context.new_page()
+        try:
+            page = await context.new_page()
+        except Exception as e:
+            if _is_browser_closed_error(e):
+                _CACHE["pass_dead"] = True
+                raise BrowserDiedError(
+                    f"new_page failed for {league_name!r}: {e}"
+                ) from e
+            raise
         cards = await _scrape_one_league(page, league_name, path)
         return league_name, cards
+    except BrowserDiedError:
+        raise
     except Exception as e:
+        if _is_browser_closed_error(e):
+            _CACHE["pass_dead"] = True
+            raise BrowserDiedError(
+                f"scrape {league_name!r} saw a closed browser: {e}"
+            ) from e
         logger.warning(f"parallel scrape {league_name} failed: {e}")
         return league_name, []
     finally:
@@ -511,187 +576,311 @@ async def _scrape_one_league_with_own_page(
             pass
 
 
+async def _probe_browser(context) -> None:
+    """Spec #1 — open one test page after discovery to confirm the
+    remote browser is still alive.  Raises :class:`BrowserDiedError`
+    when it isn't."""
+    probe = None
+    try:
+        try:
+            probe = await context.new_page()
+        except Exception as e:
+            if _is_browser_closed_error(e):
+                raise BrowserDiedError(f"probe new_page failed: {e}") from e
+            raise
+        try:
+            await probe.goto(
+                "https://betway.com/g/en-ca/sports",
+                wait_until="domcontentloaded",
+                timeout=15000,
+            )
+        except Exception as e:
+            if _is_browser_closed_error(e):
+                raise BrowserDiedError(f"probe goto failed: {e}") from e
+            # Non-fatal — e.g. slow network; browser itself is still alive.
+            logger.warning(f"availability probe soft failure: {e}")
+    finally:
+        if probe is not None:
+            try:
+                await probe.close()
+            except Exception:
+                pass
+
+
+async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], Dict[str, str]]:
+    """Spec #3/#4 — one bounded, cancellable scrape pass.  Spins up a
+    fresh browser, scrapes up to ``MAX_LEAGUES_PER_PASS`` leagues
+    starting at the rotating offset, cancels anything that doesn't
+    finish inside ``PASS_SOFT_BUDGET_S``.  Returns ``(summary,
+    new_leagues, discovered)``.  Raises :class:`BrowserDiedError` if
+    the browser dies.
+    """
+    summary: Dict[str, int] = {}
+    new_leagues: Dict[str, List[Dict[str, str]]] = {}
+    discovered: Dict[str, str] = {}
+
+    pw, browser, page = await _launch(headless=True, slowmo_ms=0)
+    context = page.context
+    try:
+        # Warm the domain once so cookies are set.
+        warmup_err: Optional[Exception] = None
+        try:
+            await page.goto(
+                "https://betway.com/g/en-ca/sports",
+                wait_until="domcontentloaded", timeout=25000,
+            )
+            await asyncio.sleep(1.2)
+            await _scrub_overlays(page)
+        except Exception as e:
+            warmup_err = e
+
+        if warmup_err is not None and (
+            context.pages is None or page.is_closed()
+        ):
+            raise BrowserDiedError(
+                f"browser/context died during warm-up: {warmup_err}"
+            )
+
+        # Discover every league Betway lists right now.
+        try:
+            discovered = await _discover_betway_leagues(page)
+        except Exception as e:
+            discovered = {}
+            if _is_browser_closed_error(e):
+                raise BrowserDiedError(f"discovery saw dead browser: {e}") from e
+
+        # Spec #1 — if discovery found nothing, probe one page to tell
+        # a dead browser from a legitimately empty menu.  Probe
+        # raising BrowserDiedError bubbles to refresh_once's retry.
+        if not discovered:
+            await _probe_browser(context)
+
+        # Build the merged path-to-keys map: seed first, then
+        # discovered (lower priority — only adds NEW paths).
+        path_to_keys: Dict[str, List[str]] = {}
+        for key, path in _LEAGUE_URL_MAP.items():
+            path_to_keys.setdefault(path, []).append(key)
+        for key, path in discovered.items():
+            if path in path_to_keys:
+                if key not in path_to_keys[path]:
+                    path_to_keys[path].append(key)
+            else:
+                path_to_keys[path] = [key]
+
+        # Spec #4 — cap to MAX_LEAGUES_PER_PASS, rotating start.
+        all_paths = sorted(path_to_keys.keys())
+        total_paths = len(all_paths)
+        if total_paths == 0:
+            return summary, new_leagues, discovered
+        offset = int(_CACHE.get("rotation_offset") or 0) % total_paths
+        if total_paths <= MAX_LEAGUES_PER_PASS:
+            slice_paths = all_paths
+            next_offset = 0
+        else:
+            slice_paths = (all_paths + all_paths)[offset:offset + MAX_LEAGUES_PER_PASS]
+            next_offset = (offset + MAX_LEAGUES_PER_PASS) % total_paths
+        _CACHE["rotation_offset"] = next_offset
+        logger.info(
+            f"[avail] rotation offset={offset}/{total_paths} "
+            f"scraping {len(slice_paths)} league(s) this pass "
+            f"(cap={MAX_LEAGUES_PER_PASS}); next offset={next_offset}"
+        )
+
+        # ── Parallel per-league scrape ──────────────────────────
+        sem = asyncio.Semaphore(_LEAGUE_SCRAPE_CONCURRENCY)
+        _CACHE["pass_dead"] = False
+        browser_died_in_scrape: Optional[BaseException] = None
+
+        async def _worker(path: str, keys: List[str]):
+            async with sem:
+                if _CACHE.get("pass_dead"):
+                    return keys[0], []
+                primary = keys[0]
+                try:
+                    return await asyncio.wait_for(
+                        _scrape_one_league_with_own_page(
+                            context, primary, path
+                        ),
+                        timeout=PER_LEAGUE_TIMEOUT_S,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        f"parallel scrape {primary} timed out after "
+                        f"{PER_LEAGUE_TIMEOUT_S}s -- skipping"
+                    )
+                    return primary, []
+                except BrowserDiedError:
+                    raise
+
+        tasks = [
+            asyncio.create_task(_worker(path, path_to_keys[path]))
+            for path in slice_paths
+        ]
+        # Spec #3 — asyncio.wait with 200 s soft budget; cancel the
+        # rest and keep whatever already came back.
+        done, pending = await asyncio.wait(
+            tasks, timeout=PASS_SOFT_BUDGET_S,
+            return_when=asyncio.ALL_COMPLETED,
+        )
+        if pending:
+            logger.warning(
+                f"[avail] soft budget {PASS_SOFT_BUDGET_S}s reached — "
+                f"cancelling {len(pending)} unfinished league(s), "
+                f"keeping {len(done)} completed"
+            )
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        for t in done:
+            try:
+                res = t.result()
+            except BrowserDiedError as e:
+                browser_died_in_scrape = e
+                continue
+            except Exception:
+                continue
+            if not isinstance(res, tuple) or len(res) != 2:
+                continue
+            primary, cards = res
+            if not cards:
+                summary[primary] = 0
+                continue
+            for p in slice_paths:
+                keys = path_to_keys.get(p) or []
+                if keys and keys[0] == primary:
+                    for k in keys:
+                        new_leagues[k] = cards
+                    break
+            summary[primary] = len(cards)
+            if len(summary) <= 5 or len(summary) % 10 == 0:
+                logger.info(
+                    f"availability: {primary}: {len(cards)} fixtures"
+                )
+
+        if browser_died_in_scrape is not None:
+            raise BrowserDiedError(str(browser_died_in_scrape))
+    finally:
+        try:
+            await browser.close()
+        except Exception:
+            pass
+        try:
+            await pw.stop()
+        except Exception:
+            pass
+
+    return summary, new_leagues, discovered
+
+
 async def refresh_once() -> Dict[str, Any]:
     """Perform a single refresh pass across every mapped league.  Safe
     to call directly (e.g. from a cache-warming endpoint).  Returns a
-    summary dict of {league: card_count}."""
+    summary dict of {league: card_count}.
+
+    2026-11 reliability spec implementation:
+    - #1: probe + one browser relaunch retry if the browser is dead
+    - #3: asyncio.wait with 200 s soft budget; cancel + keep partial
+    - #4: ≤30 leagues per pass with rotating start
+    - #5: merge into previous cache, drop leagues not seen in 2 h,
+          never save a 0-fixture pass
+    - #7: ``[avail] leader=True pod=<hostname>`` at start
+    """
     if _CACHE["refreshing"]:
         logger.info("availability refresh already in progress — skipping")
         return {"skipped": True}
     _CACHE["refreshing"] = True
+    _CACHE["pass_dead"] = False
     t0 = time.monotonic()
     summary: Dict[str, int] = {}
     new_leagues: Dict[str, List[Dict[str, str]]] = {}
+    discovered: Dict[str, str] = {}
+
+    # Spec #7 — start-of-pass log line.
     try:
-        pw, browser, page = await _launch(headless=True, slowmo_ms=0)
-        context = page.context
-        try:
-            # Warm the domain once so cookies are set
-            warmup_err: Optional[Exception] = None
+        from leader_lease import is_leader_sync
+        leader = bool(is_leader_sync())
+    except Exception:
+        leader = True
+    import socket as _socket
+    try:
+        hostname = _socket.gethostname()
+    except Exception:
+        hostname = "unknown"
+    logger.info(f"[avail] leader={leader} pod={hostname}")
+
+    try:
+        attempts = 0
+        last_dead_error: Optional[BrowserDiedError] = None
+        while attempts < 2:
+            attempts += 1
             try:
-                await page.goto(
-                    "https://betway.com/g/en-ca/sports",
-                    wait_until="domcontentloaded", timeout=25000,
-                )
-                await asyncio.sleep(1.2)
-                await _scrub_overlays(page)
-            except Exception as e:
-                warmup_err = e
-
-            # Iter 93 — If the browser/context died during warm-up (seen in
-            # prod as "Target page, context or browser has been closed"),
-            # every one of the 43 per-league workers below is guaranteed to
-            # fail the same way, but each only discovers that after its own
-            # page.goto timeout — turning what should be a fast failure into
-            # a ~30-minute dead refresh pass that still reports "OK, 0
-                    # fixtures" at the end. Detect a dead context right here and
-            # bail immediately so the next scheduled refresh (5 min later)
-            # gets a fresh browser sooner, instead of the cache sitting
-            # silently empty/stale for 30+ minutes.
-            if warmup_err is not None and (
-                context.pages is None or page.is_closed()
-            ):
-                logger.warning(
-                    "availability refresh: browser/context died during "
-                    f"warm-up ({warmup_err}) — aborting this pass early "
-                    "instead of running 43 doomed per-league scrapes"
-                )
-                _CACHE["last_error"] = f"warmup failed: {warmup_err}"
-                return {"aborted": True, "reason": "browser_died_during_warmup"}
-
-            # Discover every league Betway lists right now (auto-extends
-            # the seed _LEAGUE_URL_MAP).  Cached implicitly because the
-            # whole loop runs every 5-min anyway.
-            try:
-                discovered = await _discover_betway_leagues(page)
-            except Exception:
-                discovered = {}
-
-            # Build the merged path-to-keys map: seed first, then
-            # discovered (lower priority — only adds NEW paths).
-            path_to_keys: Dict[str, List[str]] = {}
-            for key, path in _LEAGUE_URL_MAP.items():
-                path_to_keys.setdefault(path, []).append(key)
-            for key, path in discovered.items():
-                if path in path_to_keys:
-                    # Already mapped — just add the discovered alias
-                    if key not in path_to_keys[path]:
-                        path_to_keys[path].append(key)
-                else:
-                    path_to_keys[path] = [key]
-
-            # ── Parallel per-league scrape ──────────────────────────
-            sem = asyncio.Semaphore(_LEAGUE_SCRAPE_CONCURRENCY)
-
-            # Iter 93 -- Seen in prod: a refresh pass hangs indefinitely
-            # (status endpoint stuck at refreshing=true with no browser
-            # process left), with nothing in the logs past the per-league
-            # "goto failed" warnings -- meaning something *inside* one
-            # league's scrape (most likely page.evaluate against a wedged
-            # remote-CDP page) hung past its nominal timeouts, and
-            # asyncio.gather just waits forever for it. Bound each worker
-            # explicitly so one stuck page can never block the whole pass
-            # -- a worker that times out counts the same as one that
-            # threw, not a reason to hang the refreshing lock forever.
-            #
-            # 2026-11 reliability — Tightened to 25 s so the sum of
-            # stuck leagues can't blow the 180 s overall refresh budget
-            # even on a slow Browserless pod.
-            _PER_LEAGUE_WORKER_TIMEOUT_S = 25
-
-            async def _worker(path, keys):
-                async with sem:
-                    primary = keys[0]
-                    try:
-                        return await asyncio.wait_for(
-                            _scrape_one_league_with_own_page(
-                                context, primary, path
-                            ),
-                            timeout=_PER_LEAGUE_WORKER_TIMEOUT_S,
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            f"parallel scrape {primary} timed out after "
-                            f"{_PER_LEAGUE_WORKER_TIMEOUT_S}s -- skipping"
-                        )
-                        return primary, []
-
-            tasks = [_worker(path, keys) for path, keys in path_to_keys.items()]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            for idx, res in enumerate(results):
-                if isinstance(res, Exception):
-                    continue
-                primary, cards = res
-                if not cards:
-                    # Iter 243 — Already warned inside the scraper per
-                    # league, but surface a second concise WARNING at
-                    # the refresh-level too so the aggregate failure is
-                    # easy to spot in `grep availability` log scans.
+                summary, new_leagues, discovered = await _run_pass()
+                break
+            except BrowserDiedError as bde:
+                last_dead_error = bde
+                if attempts == 1:
                     logger.warning(
-                        f"availability refresh: 0 fixtures for '{primary}' "
-                        f"— skipping (see per-league diag above)"
+                        f"[avail] browser died on first attempt "
+                        f"({bde}); relaunching once with a fresh browser"
                     )
-                    summary[primary] = 0
                     continue
-                # Find the keys list for this primary
-                path_for_primary = None
-                for path, keys in path_to_keys.items():
-                    if keys and keys[0] == primary:
-                        path_for_primary = path
-                        for k in keys:
-                            new_leagues[k] = cards
-                        break
-                summary[primary] = len(cards)
-                if len(summary) <= 5 or len(summary) % 10 == 0:
-                    logger.info(
-                        f"availability: {primary}: {len(cards)} fixtures"
-                    )
-        finally:
-            try:
-                await browser.close()
-            except Exception:
-                pass
-            try:
-                await pw.stop()
-            except Exception:
-                pass
+                _CACHE["last_error"] = "browser died"
+                dt = time.monotonic() - t0
+                logger.warning(
+                    f"availability refresh FAILED after {attempts} attempt(s) "
+                    f"in {dt:.1f}s — browser died, previous cache preserved"
+                )
+                return {
+                    "aborted": True,
+                    "reason": "browser_died",
+                    "attempts": attempts,
+                    "error": str(bde),
+                }
+        else:
+            if last_dead_error is not None:
+                _CACHE["last_error"] = "browser died"
+                logger.warning(
+                    "availability refresh FAILED — browser died, "
+                    "previous cache preserved"
+                )
+                return {"aborted": True, "reason": "browser_died"}
 
-        # 2026-11 reliability (EFL Trophy fix): a refresh that found 0
-        # fixtures across every league is almost certainly a proxy
-        # block, bot-check, or site-wide DOM drift — NOT real data.
-        # Saving/timestamping it would advertise a "fresh cache" of
-        # zero availability and trip the autopilot's "unknown → skip"
-        # guard into the wrong branch (empty cache looks the same as
-        # "we checked, everything's gone").  Keep the previous snapshot
-        # and `updated_at` untouched so callers correctly see the data
-        # as stale rather than freshly-empty.
-        prev_count = sum(len(v) for v in _CACHE["leagues"].values())
+        # Spec #5 — never save a 0-fixture pass.
         new_count = sum(len(v) for v in new_leagues.values())
+        prev_count = sum(len(v) for v in _CACHE["leagues"].values())
         if new_count == 0:
             logger.warning(
-                f"availability refresh produced 0 fixtures across all "
-                f"leagues — NOT updating cache timestamp (previous "
-                f"snapshot preserved, {prev_count} fixtures)"
+                f"availability refresh produced 0 fixtures — NOT updating "
+                f"cache timestamp (previous snapshot preserved, "
+                f"{prev_count} fixtures)"
             )
-        elif _CACHE["updated_at"] > 0 and new_count < 0.5 * prev_count:
+            dt = time.monotonic() - t0
             logger.warning(
-                f"availability refresh partial ({new_count} fixtures vs "
-                f"{prev_count} previously) — preserving previous snapshot"
+                f"availability refresh FAILED in {dt:.1f}s — "
+                f"0 fixtures across {len(summary)} league(s) scraped"
             )
-        else:
-            _CACHE["leagues"] = new_leagues
-            _CACHE["updated_at"] = time.time()
-            # Persist for next reload so the OLD snapshot serves
-            # badges while the in-process cache rebuilds.
-            await _persist_cache()
+            return summary
 
-        # 2026-11 — stamp `last_seen_at` for every league Betway's menu
-        # discovery returned, regardless of whether we also scraped
-        # fixtures for it.  This feeds the 48h-seen guard in
-        # `betway_supported_leagues.verdict` + the autopilot pre-filter
-        # so legs for leagues Betway no longer menus (EFL Trophy,
-        # dropped youth cups, etc.) get rejected before slip build.
+        # Spec #5 — merge new leagues into previous cache, dropping
+        # leagues not seen in LEAGUE_STALE_DROP_S (= 2 h).
+        now = time.time()
+        merged: Dict[str, List[Dict[str, str]]] = {}
+        league_ts = dict(_CACHE.get("league_updated_at") or {})
+        for name, cards in (_CACHE.get("leagues") or {}).items():
+            ts = float(league_ts.get(name) or 0)
+            if now - ts <= LEAGUE_STALE_DROP_S:
+                merged[name] = cards
+        for name, cards in new_leagues.items():
+            merged[name] = cards
+            league_ts[name] = now
+        _CACHE["leagues"] = merged
+        _CACHE["league_updated_at"] = league_ts
+        _CACHE["updated_at"] = now
+        await _persist_cache()
+
+        # Stamp `last_seen_at` for every league Betway's menu
+        # discovery returned (feeds supported_leagues 48h guard).
         try:
             if discovered and _db is not None:
                 import re as _re
@@ -714,8 +903,6 @@ async def refresh_once() -> Dict[str, Any]:
                             await _lls.touch_many(
                                 _db, pairs, source="availability_refresh")
                     except RuntimeError:
-                        # Threaded refresher — no loop yet; punt the
-                        # upsert via a sync pymongo client.
                         import os as _os
                         from pymongo import MongoClient as _MC
                         _url = _os.environ.get("MONGO_URL")
@@ -724,7 +911,6 @@ async def refresh_once() -> Dict[str, Any]:
                             _c = _MC(_url, serverSelectionTimeoutMS=5000)
                             try:
                                 _coll = _c[_dbn][_lls.COLLECTION]
-                                _now = time.time()
                                 from datetime import datetime as _dt, timezone as _tz
                                 _now_dt = _dt.now(_tz.utc)
                                 for country, name in pairs:
@@ -755,24 +941,16 @@ async def refresh_once() -> Dict[str, Any]:
 
         _CACHE["last_error"] = None
         dt = time.monotonic() - t0
-        total = sum(summary.values())
+        total_new = sum(summary.values())
+        total_cached = sum(len(v) for v in _CACHE["leagues"].values())
         logger.info(
-            f"availability refresh OK in {dt:.1f}s — {total} fixtures across "
-            f"{len(summary)} leagues"
+            f"availability refresh OK in {dt:.1f}s — scraped {total_new} "
+            f"fixtures across {len(summary)} league(s); merged cache "
+            f"total: {total_cached} fixtures across "
+            f"{len(_CACHE['leagues'])} league(s)"
         )
-        # Iter 243 — Aggregate-level WARNING: discovered N leagues but
-        # scraped 0 fixtures across all of them. Signals a proxy
-        # block, bot-check, or site-wide DOM drift that per-league
-        # warnings alone would scatter across the log.
         empty_leagues = [name for name, cnt in summary.items() if cnt == 0]
-        if summary and total == 0:
-            logger.warning(
-                f"availability refresh produced 0 fixtures across "
-                f"{len(summary)} leagues — likely a proxy block, bot-check, "
-                f"or Betway DOM change. Check the per-league 'ldjson_events=' "
-                f"diag lines above."
-            )
-        elif empty_leagues:
+        if empty_leagues:
             logger.warning(
                 f"availability refresh: {len(empty_leagues)}/{len(summary)} "
                 f"league(s) returned 0 fixtures: "
@@ -780,13 +958,14 @@ async def refresh_once() -> Dict[str, Any]:
             )
     except Exception as e:
         _CACHE["last_error"] = str(e)
-        logger.exception("availability refresh failed")
+        logger.exception("availability refresh FAILED (uncaught)")
     finally:
         _CACHE["refreshing"] = False
+        _CACHE["pass_dead"] = False
     return summary
 
 
-_REFRESH_HARD_BUDGET_S = 180  # tightened from 225s to leave slack under the 240s thread watchdog
+_REFRESH_HARD_BUDGET_S = 300  # spec #6 — 300 s covers 200 s soft budget + teardown slack
 
 
 async def _refresh_loop():
@@ -852,7 +1031,7 @@ async def _refresh_loop():
 
         t = threading.Thread(target=_thread_body, daemon=True, name="betway-refresh")
         t.start()
-        deadline = time.time() + 195  # ceiling tightened; _REFRESH_HARD_BUDGET_S + 15s grace
+        deadline = time.time() + _REFRESH_HARD_BUDGET_S + 15  # spec #6 — 300 s hard + 15 s grace
         while t.is_alive() and time.time() < deadline:
             await asyncio.sleep(1)
         if t.is_alive():
@@ -867,13 +1046,14 @@ async def _refresh_loop():
             # force-released so the NEXT scheduled pass gets a fresh
             # browser instead of being blocked by a dead one forever.
             logger.warning(
-                "refresh thread exceeded 4min — force-releasing the "
-                "refreshing lock so future refreshes aren't blocked by "
-                "this orphaned thread"
+                f"refresh thread exceeded {_REFRESH_HARD_BUDGET_S}s — "
+                "force-releasing the refreshing lock so future refreshes "
+                "aren't blocked by this orphaned thread"
             )
             _CACHE["refreshing"] = False
-            _CACHE["last_error"] = "refresh thread exceeded 4min watchdog — lock force-released"
-        # Adaptive backoff after consecutive empty refreshes
+            _CACHE["last_error"] = f"refresh thread exceeded {_REFRESH_HARD_BUDGET_S}s watchdog — lock force-released"
+        # Adaptive backoff after consecutive empty refreshes.
+        # Spec #6 — pause for 15 min (not 60) after 3 empties.
         total = sum(len(v) for v in _CACHE.get("leagues", {}).values())
         if total == 0:
             consecutive_empty += 1
@@ -881,10 +1061,11 @@ async def _refresh_loop():
             consecutive_empty = 0
         sleep_for = REFRESH_INTERVAL_S
         if consecutive_empty >= 3:
-            sleep_for = max(REFRESH_INTERVAL_S, 3600)  # 60 min
+            sleep_for = max(REFRESH_INTERVAL_S, EMPTY_BACKOFF_SLEEP_S)
             logger.warning(
                 f"availability refresh: {consecutive_empty} consecutive empty "
-                f"passes — backing off to {sleep_for}s (likely network-blocked from Betway)"
+                f"passes — backing off to {sleep_for}s "
+                f"(likely network-blocked from Betway)"
             )
         await asyncio.sleep(sleep_for)
 
