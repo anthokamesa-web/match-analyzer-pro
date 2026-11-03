@@ -89,8 +89,13 @@ STALENESS_UNKNOWN_S = 3600  # 1 hour
 
 # 2026-11 reliability — spec caps / budgets.
 MAX_LEAGUES_PER_PASS = 30        # cap scraping to 30 leagues/pass
-PER_LEAGUE_TIMEOUT_S = 30        # per-league wait_for budget
-PASS_SOFT_BUDGET_S = 200         # asyncio.wait soft deadline
+PER_LEAGUE_TIMEOUT_S = 60        # per-league wait_for budget (30 s was shorter than a single
+                                 # proxied league load under 3-way concurrency -> every league timed out)
+# Browserless kills a session at its `timeout=` (5 min default for placements) which
+# surfaced as 'Target page, context or browser has been closed' mid-pass.  The reader
+# gets a longer cap; refresh_once's finally still closes the browser.
+_AVAIL_SESSION_TIMEOUT_MS = 480000
+PASS_SOFT_BUDGET_S = 240         # asyncio.wait soft deadline
 LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
 EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
 
@@ -429,6 +434,38 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     ]
     for hub in hubs:
         try:
+            await asyncio.wait_for(
+                _discover_one_hub(page, hub, discovered), timeout=_DISCOVER_HUB_TIMEOUT_S
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"discover leagues from {hub} timed out after "
+                f"{_DISCOVER_HUB_TIMEOUT_S}s (page={page.url}) — skipping hub"
+            )
+            continue
+        except Exception as e:
+            logger.warning(f"discover leagues from {hub} failed: {e}")
+            continue
+    if discovered:
+        logger.info(f"discovered {len(discovered)} Betway league paths")
+        try:
+            from betway_automation import set_dynamic_league_map
+            set_dynamic_league_map(discovered)
+        except Exception as pub_err:
+            logger.warning(f"could not publish discovered leagues: {pub_err}")
+    return discovered
+
+
+_DISCOVER_HUB_TIMEOUT_S = 45
+
+
+async def _discover_one_hub(page, hub: str, discovered: Dict[str, str]) -> None:
+    await _discover_one_hub_inner(page, hub, discovered)
+
+
+async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) -> None:
+    if True:
+        if True:
             await page.goto(hub, wait_until="domcontentloaded", timeout=25000)
             await asyncio.sleep(1.5)
             await _scrub_overlays(page)
@@ -437,13 +474,13 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
             # country row so its leagues render.
             for _ in range(30):
                 try:
-                    await page.evaluate("window.scrollBy(0, 1200)")
+                    await _ev(page, "window.scrollBy(0, 1200)")
                 except Exception:
                     pass
                 await asyncio.sleep(0.2)
             # Scroll back to top so expand actions have room
             try:
-                await page.evaluate("window.scrollTo(0, 0)")
+                await _ev(page, "window.scrollTo(0, 0)")
             except Exception:
                 pass
             await asyncio.sleep(0.5)
@@ -452,7 +489,7 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
             # name — short, no numbers.  We click every top-level
             # expandable row we can find.
             try:
-                await page.evaluate(
+                await _ev(page, 
                     """() => {
                         var all = Array.from(document.querySelectorAll(
                             'button, [role="button"], [aria-expanded]'
@@ -461,6 +498,11 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
                         for (var i = 0; i < all.length; i++) {
                             var el = all[i];
                             var t = (el.textContent || '').trim();
+                            // Never click anything that navigates away from the hub
+                            // (links, promo/login buttons) — a navigation mid-discovery
+                            // left page.evaluate hanging forever on preview.
+                            if (el.closest('a[href]') || el.tagName === 'A' ||
+                                /parlay|login|log in|join|register|sign|deposit|promo|bonus|help|app/i.test(t)) continue;
                             if (t && t.length > 1 && t.length < 40 && !/\\d/.test(t)) {
                                 try { el.click(); clicked++; } catch (e) {}
                             }
@@ -475,12 +517,12 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
             # Re-scroll to let newly expanded leagues render.
             for _ in range(10):
                 try:
-                    await page.evaluate("window.scrollBy(0, 1500)")
+                    await _ev(page, "window.scrollBy(0, 1500)")
                 except Exception:
                     pass
                 await asyncio.sleep(0.2)
             try:
-                links = await page.evaluate(
+                links = await _ev(page, 
                     """() => {
                         const out = {};
                         for (const a of document.querySelectorAll(
@@ -509,20 +551,6 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
                 key = _normalize_team(name)
                 if key and key not in discovered:
                     discovered[key] = path
-        except Exception as e:
-            logger.warning(f"discover leagues from {hub} failed: {e}")
-            continue
-    if discovered:
-        logger.info(f"discovered {len(discovered)} Betway league paths")
-        # Iter 90c — publish into the automation's dynamic map so
-        # subsequent bet placements can resolve newly-listed leagues
-        # (Copa do Brasil U20, Paulista U20, …) without a code change.
-        try:
-            from betway_automation import set_dynamic_league_map
-            set_dynamic_league_map(discovered)
-        except Exception as pub_err:
-            logger.warning(f"could not publish discovered leagues: {pub_err}")
-    return discovered
 
 
 # Concurrency limit when scraping per-league hubs.  Betway is generally
@@ -571,8 +599,8 @@ async def _scrape_one_league_with_own_page(
     finally:
         try:
             if page is not None:
-                await page.close()
-        except Exception:
+                await asyncio.wait_for(page.close(), timeout=5)
+        except BaseException:
             pass
 
 
@@ -619,7 +647,9 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
     new_leagues: Dict[str, List[Dict[str, str]]] = {}
     discovered: Dict[str, str] = {}
 
-    pw, browser, page = await _launch(headless=True, slowmo_ms=0)
+    pw, browser, page = await _launch(
+        headless=True, slowmo_ms=0, session_timeout_ms=_AVAIL_SESSION_TIMEOUT_MS
+    )
     context = page.context
     try:
         # Warm the domain once so cookies are set.
@@ -730,7 +760,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             )
             for t in pending:
                 t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=15
+                )
+            except BaseException:
+                pass
 
         for t in done:
             try:
@@ -762,12 +797,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             raise BrowserDiedError(str(browser_died_in_scrape))
     finally:
         try:
-            await browser.close()
-        except Exception:
+            await asyncio.wait_for(browser.close(), timeout=10)
+        except BaseException:
             pass
         try:
-            await pw.stop()
-        except Exception:
+            await asyncio.wait_for(pw.stop(), timeout=10)
+        except BaseException:
             pass
 
     return summary, new_leagues, discovered
@@ -965,7 +1000,7 @@ async def refresh_once() -> Dict[str, Any]:
     return summary
 
 
-_REFRESH_HARD_BUDGET_S = 300  # spec #6 — 300 s covers 200 s soft budget + teardown slack
+_REFRESH_HARD_BUDGET_S = 420  # spec #6 — covers discovery (<=90 s) + 270 s soft budget + teardown slack
 
 
 async def _refresh_loop():

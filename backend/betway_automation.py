@@ -3117,14 +3117,15 @@ def _ensure_playwright_browsers(timeout_s: int = 240, force: bool = False) -> No
 _BROWSERLESS_SESSION_TIMEOUT_MS = 300000
 
 
-def _with_browserless_timeout(url: Optional[str]) -> Optional[str]:
+def _with_browserless_timeout(url: Optional[str], timeout_ms: Optional[int] = None) -> Optional[str]:
     if not url or "browserless" not in url or "timeout=" in url:
         return url
     sep = "&" if "?" in url else "?"
-    return f"{url}{sep}timeout={_BROWSERLESS_SESSION_TIMEOUT_MS}"
+    return f"{url}{sep}timeout={timeout_ms or _BROWSERLESS_SESSION_TIMEOUT_MS}"
 
 
-async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None):
+async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None,
+                  session_timeout_ms: Optional[int] = None):
     """Launch Chromium + create the Betway browser context.
 
     `storage_state` (Iter 230) — optional dict-shaped Playwright
@@ -3145,7 +3146,9 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     """
     from playwright.async_api import async_playwright
 
-    remote_ws = _with_browserless_timeout(os.environ.get("BROWSER_WS_ENDPOINT"))
+    remote_ws = _with_browserless_timeout(
+        os.environ.get("BROWSER_WS_ENDPOINT"), session_timeout_ms
+    )
 
     # Self-heal binaries before launching — pod recycles can wipe them.
     # First attempt is cheap (returns immediately if any chromium-* dir
