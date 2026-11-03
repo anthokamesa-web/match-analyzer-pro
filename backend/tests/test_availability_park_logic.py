@@ -67,5 +67,35 @@ def test_real_page_resets_strikes():
     p = "/sports/grp/soccer/x/y"
     _reset(p)
     asyncio.run(_run(_FakePage(True), p))
-    assert asyncio.run(_run(_FakePage(False), p)) == "passed-not-found-check"
+    assert ba._CACHE["nf_counts"][p] == 1
+    ba._clear_not_found(p)
     assert p not in ba._CACHE["nf_counts"]
+
+
+def test_late_detection_helper_counts_strikes():
+    """The post-scrape check (SPA renders the 404 view late) uses the same helper."""
+    p = "/sports/grp/soccer/x/y"
+    _reset(p)
+    assert asyncio.run(ba._record_not_found(_FakePage(False), "x", "u", p)) is False
+    assert asyncio.run(ba._record_not_found(_FakePage(True), "x", "u", p)) is True
+    assert p not in ba._CACHE["dead_paths"]
+    assert asyncio.run(ba._record_not_found(_FakePage(True), "x", "u", p)) is True
+    assert p in ba._CACHE["dead_paths"]
+
+
+def test_zero_fixture_pass_does_not_advance_rotation():
+    """A total-failure pass (proxy outage) must retry the same slice."""
+    async def _fake_pass():
+        ba._CACHE["rotation_prev"] = 7
+        ba._CACHE["rotation_offset"] = 37
+        return {}, {}, {}
+
+    orig = ba._run_pass
+    ba._run_pass = _fake_pass
+    ba._CACHE["refreshing"] = False
+    try:
+        asyncio.run(ba.refresh_once())
+    finally:
+        ba._run_pass = orig
+        ba._CACHE["refreshing"] = False
+    assert ba._CACHE["rotation_offset"] == 7

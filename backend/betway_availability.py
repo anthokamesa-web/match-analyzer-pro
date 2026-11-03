@@ -185,6 +185,47 @@ async def _persist_cache():
         logger.warning(f"availability persist failed: {e}")
 
 
+async def _record_not_found(page, league_name: str, url: str, path: str) -> bool:
+    """True if the page currently shows Betway's "Page not found".
+
+    "Page not found" can be a stale path OR a proxy-exit error page, so we
+    don't park on a single hit: park only after DEAD_PATH_STRIKES
+    consecutive misses, then re-check once DEAD_PATH_TTL_S expires.  The
+    check runs both right after load and again if the scrape came back
+    empty, because the SPA sometimes renders the 404 view late."""
+    try:
+        nf = bool(await asyncio.wait_for(
+            page.evaluate("document.body.innerText.includes('Sorry, Page not found')"), 8
+        ))
+    except Exception:
+        return False
+    if not nf:
+        return False
+    _nf = _CACHE.setdefault("nf_counts", {})
+    _nf[path] = _nf.get(path, 0) + 1
+    if _nf[path] >= DEAD_PATH_STRIKES:
+        _CACHE.setdefault("dead_paths", {})[path] = time.time()
+        resume = datetime.fromtimestamp(
+            time.time() + DEAD_PATH_TTL_S, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M UTC")
+        logger.warning(
+            f"[avail] PARKED league {league_name!r} url={url} — Betway "
+            f"'Page not found' {_nf[path]}x in a row; skipping until {resume} "
+            f"(re-checked after {DEAD_PATH_TTL_S // 3600}h)"
+        )
+    else:
+        logger.info(
+            f"[avail] {league_name!r} url={url}: 'Page not found' "
+            f"({_nf[path]}/{DEAD_PATH_STRIKES}) — will retry before parking"
+        )
+    return True
+
+
+def _clear_not_found(path: str) -> None:
+    _CACHE.setdefault("nf_counts", {}).pop(path, None)
+    _CACHE.setdefault("dead_paths", {}).pop(path, None)
+
+
 async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str, str]]:
     """Navigate to a single league hub and extract every event-card's
     text + href.  Returns a list of normalised cards.  Resilient — any
@@ -209,37 +250,8 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
     # Give odds buttons time to lazy-render before scraping.  Betway
     # paints team names quickly but odds populate ~3-4s later.
     await asyncio.sleep(3.0)
-    # "Page not found" can be a stale path OR a proxy-exit error page, so
-    # don't park on a single hit: park only after 2 consecutive misses,
-    # then re-check once the TTL expires.  Any real page resets the count.
-    nf_now = False
-    try:
-        nf_now = bool(await asyncio.wait_for(
-            page.evaluate("document.body.innerText.includes('Sorry, Page not found')"), 8
-        ))
-    except Exception:
-        pass
-    _nf = _CACHE.setdefault("nf_counts", {})
-    if nf_now:
-        _nf[path] = _nf.get(path, 0) + 1
-        if _nf[path] >= DEAD_PATH_STRIKES:
-            _CACHE.setdefault("dead_paths", {})[path] = time.time()
-            resume = datetime.fromtimestamp(
-                time.time() + DEAD_PATH_TTL_S, tz=timezone.utc
-            ).strftime("%Y-%m-%d %H:%M UTC")
-            logger.warning(
-                f"[avail] PARKED league {league_name!r} url={url} — Betway "
-                f"'Page not found' {_nf[path]}x in a row; skipping until {resume} "
-                f"(re-checked after {DEAD_PATH_TTL_S // 3600}h)"
-            )
-        else:
-            logger.info(
-                f"[avail] {league_name!r} url={url}: 'Page not found' "
-                f"({_nf[path]}/{DEAD_PATH_STRIKES}) — will retry before parking"
-            )
+    if await _record_not_found(page, league_name, url, path):
         return []
-    _nf.pop(path, None)
-    _CACHE.get("dead_paths", {}).pop(path, None)
     await _scrub_overlays(page)
     # League pages are usually short — one scroll pass reveals everything
     for _ in range(5):
@@ -341,6 +353,12 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 f"{diag.get('wrappers_total')} "
                 f"-> {len(cards)} cards"
             )
+        if cards:
+            _clear_not_found(path)
+        elif await _record_not_found(page, league_name, url, path):
+            return []
+        else:
+            _clear_not_found(path)
         if not cards:
             # Iter 243 — Explicit WARNING on empty leagues so refresh
             # logs reveal drift (e.g. Betway removes ldjson, swaps
@@ -745,6 +763,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         if total_paths == 0:
             return summary, new_leagues, discovered
         offset = int(_CACHE.get("rotation_offset") or 0) % total_paths
+        _CACHE["rotation_prev"] = offset
         if total_paths <= MAX_LEAGUES_PER_PASS:
             slice_paths = all_paths
             next_offset = 0
@@ -947,6 +966,10 @@ async def refresh_once() -> Dict[str, Any]:
         new_count = sum(len(v) for v in new_leagues.values())
         prev_count = sum(len(v) for v in _CACHE["leagues"].values())
         if new_count == 0:
+            # Total failure (proxy outage etc.) — don't let rotation skip
+            # the 30 leagues we just failed to read; retry the same slice.
+            if _CACHE.get("rotation_prev") is not None:
+                _CACHE["rotation_offset"] = _CACHE["rotation_prev"]
             logger.warning(
                 f"availability refresh produced 0 fixtures — NOT updating "
                 f"cache timestamp (previous snapshot preserved, "
