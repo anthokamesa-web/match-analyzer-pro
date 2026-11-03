@@ -459,7 +459,6 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "primeira liga":       "/sports/grp/soccer/portugal/primeira-liga",
     "super lig":           "/sports/grp/soccer/turkey/super-lig",
     "jupiler pro league":  "/sports/grp/soccer/belgium/pro-league",
-    "pro league":          "/sports/grp/soccer/belgium/pro-league",
     "belgian pro league":  "/sports/grp/soccer/belgium/pro-league",
     "scottish premiership": "/sports/grp/soccer/scotland/premiership",
     "premiership":         "/sports/grp/soccer/scotland/premiership",
@@ -609,15 +608,15 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
     "ukraine": {
         "premier league": "/sports/grp/soccer/ukraine/premier-league",
     },
-    "saudiarabia": {
+    "saudi arabia": {
         "pro league": "/sports/grp/soccer/saudi-arabia/pro-league",
     },
     "serbia": {
         "super liga": "/sports/grp/soccer/serbia/super-liga",
     },
     "belgium": {
-        "jupiler pro league": "/sports/grp/soccer/belgium/jupiler-pro-league",
-        "pro league":          "/sports/grp/soccer/belgium/jupiler-pro-league",
+        "jupiler pro league": "/sports/grp/soccer/belgium/pro-league",
+        "pro league":          "/sports/grp/soccer/belgium/pro-league",
     },
     "turkey": {
         "super lig": "/sports/grp/soccer/turkey/super-lig",
