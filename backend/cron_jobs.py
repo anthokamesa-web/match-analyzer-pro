@@ -264,7 +264,21 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         (low-value confidence buckets, calibration inversions,
         country-market blind spots, recency drift) and primes the
         in-memory filter set used by `get_top_predictions`.
+
+        2026-11 reliability — all heavy CPU work inside
+        ``rebuild_calibration_table`` / ``rebuild_accuracy_summary``
+        is offloaded to worker threads via ``asyncio.to_thread`` so
+        the main event loop stays free for ``/health`` and the rest
+        of the site throughout the rebuild.  Explicit BEGIN/END
+        timestamp lines frame the job so freezes can be lined up with
+        it in the logs.
         """
+        import time as _time
+        t_begin = _time.time()
+        logger.info(
+            f"[cal-rebuild] JOB BEGIN at "
+            f"{datetime.now(timezone.utc).isoformat()}"
+        )
         from calibration import rebuild_calibration_table, load_calibration_meta
         out = await rebuild_calibration_table(db)
         await load_calibration_meta(db)
@@ -280,6 +294,11 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
             await prime_trust_cache(db)
         except Exception as e:
             logger.warning(f"trust_score prime step failed: {e}")
+        elapsed = int((_time.time() - t_begin) * 1000)
+        logger.info(
+            f"[cal-rebuild] JOB END at "
+            f"{datetime.now(timezone.utc).isoformat()} — total {elapsed} ms"
+        )
         return out
 
     async def daily_slip_job():

@@ -32,9 +32,10 @@ never display more confidence than the bucket has historically delivered.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, List, Tuple
+from typing import Dict, Optional, List, Tuple, Any
 import logging
 import math
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -468,34 +469,29 @@ async def get_team_calibration(
     return out
 
 
-async def rebuild_calibration_table(db) -> Dict:
+def _aggregate_calibration_sync(
+    docs: List[Dict],
+    disabled_markets: set,
+    cutoff_30d_iso: str,
+    cutoff_90d_iso: str,
+) -> Dict[str, Any]:
+    """CPU-heavy aggregation extracted out of the main event loop.
+
+    2026-11 reliability — this used to live inline inside an ``async``
+    function.  Even though ``async for doc in cursor`` yielded between
+    Mongo batches, the per-doc Python work (dict insert, bucket calc,
+    recency weight) is 100 % sync CPU and starved the main event loop
+    for minutes on large datasets, blocking ``/health`` and every
+    other request.  Called via ``asyncio.to_thread`` so the event loop
+    stays responsive.
     """
-    Walk db.prediction_results and rebuild db.market_calibration with rows for
-    every (market_type, league_name, bucket) and one (market_type, _GLOBAL_, bucket)
-    fallback row per market.
-
-    Iter 42 — also rebuilds db.team_market_calibration with rows per
-    (team_norm, market_type) plus a (team_norm, _ANY_) cross-market row.
-
-    Iter 56 (Per-team calibration v2): each settled outcome is weighted
-    by recency.  The most recent 30 days count 1.0; 30-90 days count 0.7;
-    90+ days count 0.4.  This makes the calibration responsive to recent
-    form drift instead of being dragged by 6-month-old outcomes.
-    """
-    from datetime import datetime, timezone, timedelta
-
-    # Iter 209d — soft-off filter (admin-disabled markets are excluded
-    # from calibration so disabled markets don't drag the table).
-    from market_settings import get_disabled_markets
-    disabled_markets = await get_disabled_markets(db, "classic")
-
-    now_dt = datetime.now(timezone.utc)
-    cutoff_30d = now_dt - timedelta(days=30)
-    cutoff_90d = now_dt - timedelta(days=90)
+    from datetime import datetime
+    cutoff_30d = datetime.fromisoformat(cutoff_30d_iso)
+    cutoff_90d = datetime.fromisoformat(cutoff_90d_iso)
 
     def _recency_weight(settled_iso: str) -> float:
         if not settled_iso:
-            return 0.5  # unknown date — middling weight
+            return 0.5
         try:
             t = datetime.fromisoformat(settled_iso.replace("Z", "+00:00"))
             if t >= cutoff_30d:
@@ -505,21 +501,11 @@ async def rebuild_calibration_table(db) -> Dict:
             return 0.4
         except Exception:
             return 0.5
-    # by_market[market][league][bucket] -> {samples, hits, raw_sum}
+
     agg: Dict[str, Dict[str, Dict[int, Dict]]] = {}
-    # team_agg[team_norm][market | _ANY_] -> {samples, hits, raw_sum, name}
     team_agg: Dict[str, Dict[str, Dict]] = {}
 
-    # Iter 75 — Exclude historical-backfill baseline rows.  Same reasoning
-    # as Iter 74 accuracy fix: backfill rows explode both sides of every
-    # market per fixture, so they collapse the calibration table's
-    # bucket-0 to the natural market base rate and drag the isotonic
-    # interpolation for adjacent buckets.  Calibration must learn from
-    # LIVE algorithm picks only — those carry a real `confidence` value.
-    async for doc in db.prediction_results.find(
-        {"results": {"$exists": True}, "origin": {"$ne": "historical_backfill"}},
-        {"_id": 0},
-    ):
+    for doc in docs:
         settled_iso = doc.get("settled_at") or doc.get("generated_at") or ""
         rw = _recency_weight(settled_iso)
         for r in doc.get("results", []) or []:
@@ -527,12 +513,8 @@ async def rebuild_calibration_table(db) -> Dict:
             if outcome is None:
                 continue
             raw_mt = (r.get("market_type") or "Unknown").strip()
-            # Iter 209d — skip markets disabled via admin toggle.
             if raw_mt in disabled_markets:
                 continue
-            # Iter 209 — direction-aware key so BTTS-Yes and BTTS-No
-            # calibrate as independent markets.  Cross-market team
-            # aggregation still uses the raw market for ANY/_per-market_.
             mt = calibration_key(raw_mt, r.get("prediction"))
             league = (r.get("league_name") or doc.get("league_name") or "Unknown").strip()
             conf = r.get("confidence") or 0
@@ -547,7 +529,6 @@ async def rebuild_calibration_table(db) -> Dict:
                 slot["w_samples"] += rw
                 slot["w_hits"] += rw if outcome else 0
 
-            # === Team aggregation (both home & away count toward each team) ===
             for tname in (r.get("home_team_name"), r.get("away_team_name")):
                 if not tname:
                     continue
@@ -575,9 +556,6 @@ async def rebuild_calibration_table(db) -> Dict:
                 raw_avg = s["raw_sum"] / n
                 w_n = s.get("w_samples", 0.0)
                 w_hit_rate = round((s.get("w_hits", 0.0) / w_n) * 100, 1) if w_n > 0 else hit_rate
-                # Iter 94 — Beta-Bernoulli posterior lower bound (95% CI).
-                # For n<30 this shrinks the rate toward 50% to protect
-                # against over-fitting to small samples.
                 posterior = _posterior_hit_rate_pct(s["hits"], n)
                 rows.append({
                     "market_type": mt,
@@ -593,19 +571,11 @@ async def rebuild_calibration_table(db) -> Dict:
                     "delta_pp": round(hit_rate - raw_avg, 1),
                 })
 
-    await db.market_calibration.delete_many({})
-    if rows:
-        await db.market_calibration.insert_many(rows)
-
-    # === Team rows ===
     team_rows: List[Dict] = []
     for tnorm, markets in team_agg.items():
         for market_key, s in markets.items():
             n = s["samples"]
-            if n == 0:
-                continue
-            # Skip noise — single-pick teams aren't useful and explode row count.
-            if n < 2:
+            if n == 0 or n < 2:
                 continue
             hit_rate = (s["hits"] / n) * 100
             raw_avg = s["raw_sum"] / n
@@ -622,28 +592,9 @@ async def rebuild_calibration_table(db) -> Dict:
                 "weighted_hit_rate": w_hit_rate,
                 "delta_pp": round(hit_rate - raw_avg, 1),
             })
-    await db.team_market_calibration.delete_many({})
-    if team_rows:
-        await db.team_market_calibration.insert_many(team_rows)
-        # Index for fast lookup at predict time.
-        try:
-            await db.team_market_calibration.create_index([
-                ("team_norm", 1), ("market_type", 1)
-            ])
-        except Exception:
-            pass
 
-    # Auto-detect high-delta markets — Iter 206 uses |delta| (abs) so
-    # we catch both:
-    #   • Over-confident markets (raw_avg − actual ≥ +10pp), e.g.
-    #     Classic BTTS, HT Result, Cards, Asian Handicap.
-    #   • Under-confident markets (actual − raw_avg ≥ +10pp), e.g.
-    #     Quantum BTTS / HT BTTS / O/U which chronically show 60%
-    #     confidence on 75%-hit-rate predictions.
-    # Markets with |delta| ≥ VERY_HIGH_DELTA_THRESHOLD_PP (18pp) get
-    # the near-total replacement blend (0.85 toward history).
-    high_delta = []
-    very_high_delta = []
+    high_delta: List[str] = []
+    very_high_delta: List[str] = []
     for mt, leagues in agg.items():
         global_buckets = leagues.get(GLOBAL_KEY, {})
         total_n = sum(b["samples"] for b in global_buckets.values())
@@ -658,20 +609,10 @@ async def rebuild_calibration_table(db) -> Dict:
         delta = raw_avg - actual_pct
         if abs(delta) >= VERY_HIGH_DELTA_THRESHOLD_PP:
             very_high_delta.append(mt)
-            high_delta.append(mt)   # also a member of the wider set
+            high_delta.append(mt)
         elif abs(delta) >= HIGH_DELTA_THRESHOLD_PP:
             high_delta.append(mt)
-    set_high_delta_markets(high_delta)
-    set_very_high_delta_markets(very_high_delta)
 
-    # === Iter 68 — Per-(market, league) pair self-learning ===
-    # A pair is flagged HIGH-DELTA when ≥12pp over-confident with ≥15
-    # samples in that specific league — even if the market is globally
-    # well-calibrated.  Forces the heavy 70/30 blend on that league's
-    # picks, while other leagues keep their normal 30/70 blend.
-    # Threshold is intentionally lower than the global one (15pp / 30
-    # samples) because per-league volumes are smaller; the pair-level
-    # boost is meant to catch outlier leagues early.
     high_delta_pairs: List[Tuple[str, str]] = []
     underperforming_pairs: List[Tuple[str, str]] = []
     for mt, leagues in agg.items():
@@ -688,22 +629,12 @@ async def rebuild_calibration_table(db) -> Dict:
             actual_pct = (h / n) * 100
             raw_avg = raw_sum / n
             pair_delta = raw_avg - actual_pct
-            # Iter 206 — abs-aware so under-confident pairs count too,
-            # lower threshold (12 → 10pp).
             if abs(pair_delta) >= 10.0:
                 high_delta_pairs.append((mt, league_key))
-            # Underperforming when historical hit rate is < 40% with
-            # decent volume — these picks should never be surfaced for
-            # this league/market combo.
             if actual_pct < 40.0:
                 underperforming_pairs.append((mt, league_key))
-    set_high_delta_pairs(high_delta_pairs)
-    set_underperforming_pairs(underperforming_pairs)
 
-    # Persist the high-delta list so downstream consumers (e.g. the
-    # API filter that hides experimental markets) can read it without
-    # importing the in-memory module state.
-    underperforming = []
+    underperforming: List[str] = []
     for mt, leagues in agg.items():
         gb = leagues.get(GLOBAL_KEY, {})
         n = sum(b["samples"] for b in gb.values())
@@ -713,6 +644,109 @@ async def rebuild_calibration_table(db) -> Dict:
         rate = (h / n) * 100
         if rate < 45.0:
             underperforming.append(mt)
+
+    return {
+        "rows": rows,
+        "team_rows": team_rows,
+        "high_delta": high_delta,
+        "very_high_delta": very_high_delta,
+        "high_delta_pairs": high_delta_pairs,
+        "underperforming_pairs": underperforming_pairs,
+        "underperforming": underperforming,
+        "markets_tracked": len(agg),
+        "leagues_tracked": len({lg for m in agg.values() for lg in m if lg != GLOBAL_KEY}),
+        "teams_tracked": len(team_agg),
+    }
+
+
+async def rebuild_calibration_table(db) -> Dict:
+    """
+    Walk db.prediction_results and rebuild db.market_calibration with rows for
+    every (market_type, league_name, bucket) and one (market_type, _GLOBAL_, bucket)
+    fallback row per market.
+
+    Iter 42 — also rebuilds db.team_market_calibration with rows per
+    (team_norm, market_type) plus a (team_norm, _ANY_) cross-market row.
+
+    Iter 56 (Per-team calibration v2): each settled outcome is weighted
+    by recency.
+
+    2026-11 reliability — all CPU-heavy aggregation runs in
+    ``asyncio.to_thread`` so the main event loop stays responsive to
+    ``/health`` and other requests while the rebuild processes
+    hundreds of thousands of settled predictions.
+    """
+    from datetime import datetime, timezone, timedelta
+    import asyncio
+
+    t0 = time.time()
+    logger.info(
+        f"[cal-rebuild] BEGIN at {datetime.now(timezone.utc).isoformat()} "
+        f"— offloading aggregation to worker thread"
+    )
+
+    from market_settings import get_disabled_markets
+    disabled_markets = await get_disabled_markets(db, "classic")
+
+    now_dt = datetime.now(timezone.utc)
+    cutoff_30d = now_dt - timedelta(days=30)
+    cutoff_90d = now_dt - timedelta(days=90)
+
+    # Phase 1 — async fetch of all docs (Mongo I/O stays on the loop).
+    docs: List[Dict] = []
+    async for doc in db.prediction_results.find(
+        {"results": {"$exists": True}, "origin": {"$ne": "historical_backfill"}},
+        {"_id": 0},
+    ):
+        docs.append(doc)
+    fetch_ms = int((time.time() - t0) * 1000)
+    logger.info(
+        f"[cal-rebuild] fetched {len(docs)} docs in {fetch_ms} ms — "
+        f"starting sync aggregation via asyncio.to_thread"
+    )
+
+    # Phase 2 — heavy aggregation in a worker thread.
+    agg_t0 = time.time()
+    out = await asyncio.to_thread(
+        _aggregate_calibration_sync,
+        docs,
+        set(disabled_markets),
+        cutoff_30d.isoformat(),
+        cutoff_90d.isoformat(),
+    )
+    agg_ms = int((time.time() - agg_t0) * 1000)
+    rows = out["rows"]
+    team_rows = out["team_rows"]
+    high_delta = out["high_delta"]
+    very_high_delta = out["very_high_delta"]
+    high_delta_pairs = out["high_delta_pairs"]
+    underperforming_pairs = out["underperforming_pairs"]
+    underperforming = out["underperforming"]
+    logger.info(
+        f"[cal-rebuild] aggregation finished in {agg_ms} ms — "
+        f"writing {len(rows)} market rows + {len(team_rows)} team rows"
+    )
+
+    # Phase 3 — async writes.
+    await db.market_calibration.delete_many({})
+    if rows:
+        await db.market_calibration.insert_many(rows)
+
+    await db.team_market_calibration.delete_many({})
+    if team_rows:
+        await db.team_market_calibration.insert_many(team_rows)
+        try:
+            await db.team_market_calibration.create_index([
+                ("team_norm", 1), ("market_type", 1)
+            ])
+        except Exception:
+            pass
+
+    set_high_delta_markets(high_delta)
+    set_very_high_delta_markets(very_high_delta)
+    set_high_delta_pairs(high_delta_pairs)
+    set_underperforming_pairs(underperforming_pairs)
+
     await db.calibration_meta.update_one(
         {"_id": "latest"},
         {"$set": {
@@ -721,22 +755,32 @@ async def rebuild_calibration_table(db) -> Dict:
             "underperforming_markets": underperforming,
             "high_delta_pairs": [list(p) for p in high_delta_pairs],
             "underperforming_pairs": [list(p) for p in underperforming_pairs],
-            "rebuilt_at": __import__("datetime").datetime.utcnow().isoformat(),
+            "rebuilt_at": now_dt.isoformat(),
         }},
         upsert=True,
+    )
+
+    total_ms = int((time.time() - t0) * 1000)
+    logger.info(
+        f"[cal-rebuild] END at {datetime.now(timezone.utc).isoformat()} "
+        f"— total {total_ms} ms (fetch {fetch_ms} ms, "
+        f"aggregate-off-loop {agg_ms} ms)"
     )
 
     return {
         "rows_written": len(rows),
         "team_rows_written": len(team_rows),
-        "markets_tracked": len(agg),
-        "leagues_tracked": len({lg for m in agg.values() for lg in m if lg != GLOBAL_KEY}),
-        "teams_tracked": len(team_agg),
+        "markets_tracked": out["markets_tracked"],
+        "leagues_tracked": out["leagues_tracked"],
+        "teams_tracked": out["teams_tracked"],
         "high_delta_markets": high_delta,
         "very_high_delta_markets": very_high_delta,
         "underperforming_markets": underperforming,
         "high_delta_pairs_count": len(high_delta_pairs),
         "underperforming_pairs_count": len(underperforming_pairs),
+        "elapsed_ms": total_ms,
+        "fetch_ms": fetch_ms,
+        "aggregate_off_loop_ms": agg_ms,
     }
 
 

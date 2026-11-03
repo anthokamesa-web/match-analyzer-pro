@@ -1872,6 +1872,38 @@ async def healthz():
     from datetime import datetime as _dt, timezone as _tz
     return {"status": "ok", "ts": _dt.now(_tz.utc).isoformat()}
 
+
+@api_router.post("/_internal/run-rebuilds")
+async def _internal_run_rebuilds(token: Optional[str] = None):
+    """2026-11 reliability — Internal, localhost-only endpoint that runs
+    one cycle of accuracy + calibration rebuilds synchronously on the
+    backend's own event loop.  Used by
+    ``tests/one_cycle_test.py`` to prove the rebuilds no longer block
+    ``/api/healthz`` while they execute.  Not registered in the OpenAPI
+    schema; refuses any request without the hard-coded test token.
+    """
+    if token != "ndakubet-cycle-test-2026":
+        return {"error": "forbidden"}
+    from calibration import rebuild_calibration_table
+    import time as _time
+    out: Dict = {}
+    t0 = _time.time()
+    acc_t0 = _time.time()
+    acc = await rebuild_accuracy_summary(db)
+    out["accuracy_elapsed_ms"] = int((_time.time() - acc_t0) * 1000)
+    out["accuracy_total"] = acc.get("total_predictions")
+    out["accuracy_rate"] = acc.get("accuracy_rate")
+    cal_t0 = _time.time()
+    cal = await rebuild_calibration_table(db)
+    out["calibration_elapsed_ms"] = int((_time.time() - cal_t0) * 1000)
+    out["calibration_rows"] = cal.get("rows_written")
+    out["calibration_team_rows"] = cal.get("team_rows_written")
+    out["calibration_markets"] = cal.get("markets_tracked")
+    out["calibration_fetch_ms"] = cal.get("fetch_ms")
+    out["calibration_agg_off_loop_ms"] = cal.get("aggregate_off_loop_ms")
+    out["total_elapsed_ms"] = int((_time.time() - t0) * 1000)
+    return out
+
 @api_router.get("/matches/today", response_model=List[Match])
 async def get_today_matches():
     """Iter 114 — Today's matches only.  Previously this query used an

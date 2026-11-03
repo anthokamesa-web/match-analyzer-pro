@@ -998,6 +998,12 @@ async def _refresh_loop():
         # Ticket 288530 — hard budget below the 240s watchdog. On timeout the
         # cancellation runs refresh_once's `finally`, which closes the remote
         # browser, so an abandoned pass can't keep holding a Browserless slot.
+        from datetime import datetime, timezone
+        t_begin = time.time()
+        logger.info(
+            f"[avail] BEGIN pass at {datetime.now(timezone.utc).isoformat()} "
+            f"— running in dedicated thread with own asyncio loop"
+        )
         try:
             asyncio.run(asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S))
         except asyncio.TimeoutError:
@@ -1007,6 +1013,15 @@ async def _refresh_loop():
             )
         except Exception:
             logger.exception("refresh thread crashed")
+        finally:
+            elapsed = int((time.time() - t_begin) * 1000)
+            total_leagues = len(_CACHE.get("leagues", {}) or {})
+            total_fixtures = sum(len(v) for v in (_CACHE.get("leagues", {}) or {}).values())
+            logger.info(
+                f"[avail] END pass at {datetime.now(timezone.utc).isoformat()} "
+                f"— elapsed {elapsed} ms; cache now holds "
+                f"{total_leagues} leagues / {total_fixtures} fixtures"
+            )
 
     while True:
         # 2026-11 — only the leader runs the refresh.  Follower replicas

@@ -12,7 +12,7 @@ Stores results in:
 
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 
 import requests
 
@@ -1056,34 +1056,22 @@ async def backfill_corners_cards(db, api_key: str, max_fixtures: int = 200) -> D
     }
 
 
-async def rebuild_accuracy_summary(db) -> Dict:
-    """Aggregate db.prediction_results into a flat summary doc.
+def _aggregate_accuracy_sync(
+    docs: List[Dict],
+    disabled: set,
+) -> Dict[str, Any]:
+    """CPU-heavy accuracy aggregation extracted off the main loop.
 
-    Iter 209d — Markets disabled via `market_settings` are excluded from
-    the totals/by_market/by_risk_level breakdown (soft-off: engine still
-    generates + grades, only hidden from reports).
-
-    Iter 74 — Exclude the historical-backfill baseline rows.  The Iter 71
-    backfill exploded ~415k fixtures × ~22 outcomes into 9.3M rows so the
-    profile aggregator could learn per-league market base rates.  Those
-    rows have `origin: "historical_backfill"` and MUST NOT be counted as
-    algorithm accuracy — otherwise the summary collapses to the market
-    base rate (1X2 → 33.3%, BTTS → 50%, DC → 66.7% etc.) instead of the
-    algorithm's real hit rate.
+    2026-11 reliability — same offload pattern as
+    ``_aggregate_calibration_sync``: this used to run inline inside an
+    ``async for`` on the main event loop, blocking ``/health`` and
+    every other request for the duration of the summary rebuild.
     """
-    from market_settings import get_disabled_markets
-    disabled = await get_disabled_markets(db, "classic")
-
     by_market: Dict[str, Dict[str, int]] = {}
     by_risk: Dict[str, Dict[str, int]] = {}
     total = 0
     correct = 0
-
-    cursor = db.prediction_results.find(
-        {"origin": {"$ne": "historical_backfill"}},
-        {"_id": 0, "results": 1},
-    )
-    async for doc in cursor:
+    for doc in docs:
         for r in doc.get("results", []) or []:
             outcome = r.get("outcome")
             if outcome is None:
@@ -1091,14 +1079,10 @@ async def rebuild_accuracy_summary(db) -> Dict:
             raw_mt = r.get("market_type") or "Unknown"
             if raw_mt in disabled:
                 continue
-            # Iter 76 — split BTTS + HT BTTS by direction so the
-            # dashboard shows Yes and No as independent rows.
             mt = _display_market_key(raw_mt, r.get("prediction"))
             risk = r.get("risk_level") or "Medium"
-
             by_market.setdefault(mt, {"total": 0, "correct": 0})
             by_risk.setdefault(risk, {"total": 0, "correct": 0})
-
             by_market[mt]["total"] += 1
             by_risk[risk]["total"] += 1
             if outcome:
@@ -1106,11 +1090,63 @@ async def rebuild_accuracy_summary(db) -> Dict:
                 by_risk[risk]["correct"] += 1
                 correct += 1
             total += 1
-
     for mt, stats in by_market.items():
         stats["accuracy"] = round((stats["correct"] / stats["total"]) * 100, 1) if stats["total"] else 0
     for risk, stats in by_risk.items():
         stats["accuracy"] = round((stats["correct"] / stats["total"]) * 100, 1) if stats["total"] else 0
+    return {
+        "total": total,
+        "correct": correct,
+        "by_market": by_market,
+        "by_risk": by_risk,
+    }
+
+
+async def rebuild_accuracy_summary(db) -> Dict:
+    """Aggregate db.prediction_results into a flat summary doc.
+
+    2026-11 reliability — the CPU-heavy Python aggregation runs in
+    ``asyncio.to_thread`` so the main event loop stays responsive to
+    ``/health`` and other requests.  Also emits BEGIN/END timestamp
+    lines so operators can tell when a freeze lines up with this job.
+    """
+    import asyncio
+    import time as _time
+    from market_settings import get_disabled_markets
+
+    t0 = _time.time()
+    logger.info(
+        f"[acc-rebuild] BEGIN at {datetime.now(timezone.utc).isoformat()} "
+        f"— offloading aggregation to worker thread"
+    )
+
+    disabled = await get_disabled_markets(db, "classic")
+
+    # Phase 1 — fetch docs (I/O stays on the loop; motor yields between batches).
+    docs: List[Dict] = []
+    async for doc in db.prediction_results.find(
+        {"origin": {"$ne": "historical_backfill"}},
+        {"_id": 0, "results": 1},
+    ):
+        docs.append(doc)
+    fetch_ms = int((_time.time() - t0) * 1000)
+    logger.info(
+        f"[acc-rebuild] fetched {len(docs)} docs in {fetch_ms} ms — "
+        f"starting sync aggregation via asyncio.to_thread"
+    )
+
+    # Phase 2 — sync aggregation in a worker thread.
+    agg_t0 = _time.time()
+    out = await asyncio.to_thread(_aggregate_accuracy_sync, docs, set(disabled))
+    agg_ms = int((_time.time() - agg_t0) * 1000)
+    total = out["total"]
+    correct = out["correct"]
+    by_market = out["by_market"]
+    by_risk = out["by_risk"]
+    logger.info(
+        f"[acc-rebuild] aggregation finished in {agg_ms} ms — "
+        f"writing {len(by_market)} market rows"
+    )
 
     summary = {
         "total_predictions": total,
@@ -1125,6 +1161,13 @@ async def rebuild_accuracy_summary(db) -> Dict:
         {"_kind": "global"},
         {"$set": {"_kind": "global", **summary}},
         upsert=True,
+    )
+
+    total_ms = int((_time.time() - t0) * 1000)
+    logger.info(
+        f"[acc-rebuild] END at {datetime.now(timezone.utc).isoformat()} "
+        f"— total {total_ms} ms (fetch {fetch_ms} ms, "
+        f"aggregate-off-loop {agg_ms} ms)"
     )
     return summary
 
