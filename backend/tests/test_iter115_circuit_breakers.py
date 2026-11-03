@@ -78,15 +78,16 @@ def test_all_five_scrapers_consult_breaker_before_http():
 
 
 def test_betway_loop_has_adaptive_backoff():
-    """Iter 115 — `_refresh_loop` in betway_availability must back off
-    to >=1 hour after 3 consecutive empty refresh passes so log spam
-    is bounded when production network can't reach betway.com."""
+    """`_refresh_loop` must back off after 3 consecutive empty refresh
+    passes.  The pause was shortened from 60 to 15 min by the 2026-11
+    reliability spec (EMPTY_BACKOFF_SLEEP_S) so a recovered network is
+    noticed quickly; it must still be well above the 5-min cadence."""
     import inspect
-    from betway_availability import _refresh_loop
-    src = inspect.getsource(_refresh_loop)
+    import betway_availability as ba
+    src = inspect.getsource(ba._refresh_loop)
     assert "consecutive_empty" in src, (
         "_refresh_loop must track consecutive_empty refresh passes"
     )
-    assert "3600" in src or "60 * 60" in src, (
-        "_refresh_loop must back off to at least 3600s after the trip"
-    )
+    assert "EMPTY_BACKOFF_SLEEP_S" in src
+    assert ba.EMPTY_BACKOFF_SLEEP_S >= 10 * 60
+    assert ba.EMPTY_BACKOFF_SLEEP_S > ba.REFRESH_INTERVAL_S

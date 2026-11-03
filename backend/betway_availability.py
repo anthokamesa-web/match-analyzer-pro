@@ -96,6 +96,7 @@ PER_LEAGUE_TIMEOUT_S = 60        # per-league wait_for budget (30 s was shorter 
 # gets a longer cap; refresh_once's finally still closes the browser.
 _AVAIL_SESSION_TIMEOUT_MS = 480000
 PASS_SOFT_BUDGET_S = 240         # asyncio.wait soft deadline
+DEAD_PATH_TTL_S = 6 * 3600       # park 'Page not found' league URLs this long
 LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
 EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
 
@@ -206,6 +207,17 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
     # Give odds buttons time to lazy-render before scraping.  Betway
     # paints team names quickly but odds populate ~3-4s later.
     await asyncio.sleep(3.0)
+    # Betway removes off-season / delisted league pages ("Page not found").
+    # Remember the path so rotation stops spending a scrape slot on it.
+    try:
+        if await asyncio.wait_for(
+            page.evaluate("document.body.innerText.includes('Sorry, Page not found')"), 8
+        ):
+            _CACHE.setdefault("dead_paths", {})[path] = time.time()
+            logger.info(f"availability: {league_name}: Betway page not found — parking {path} for {DEAD_PATH_TTL_S // 3600}h")
+            return []
+    except Exception:
+        pass
     await _scrub_overlays(page)
     # League pages are usually short — one scroll pass reveals everything
     for _ in range(5):
@@ -701,7 +713,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 path_to_keys[path] = [key]
 
         # Spec #4 — cap to MAX_LEAGUES_PER_PASS, rotating start.
-        all_paths = sorted(path_to_keys.keys())
+        _now = time.time()
+        _dead = _CACHE.get("dead_paths") or {}
+        all_paths = sorted(
+            p for p in path_to_keys.keys()
+            if _now - _dead.get(p, 0) > DEAD_PATH_TTL_S
+        )
         total_paths = len(all_paths)
         if total_paths == 0:
             return summary, new_leagues, discovered

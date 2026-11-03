@@ -151,3 +151,8 @@ frontend/node_modules/.cache/default-development/72.pack
 frontend/node_modules/.cache/default-development/74.pack
 frontend/node_modules/.cache/default-development/76.pack
 frontend/node_modules/.cache/default-development/77.pack
+
+# local run artefacts
+.emergent/testing/.runtime/
+test_reports/*.log
+prod_backfill_batches.log
