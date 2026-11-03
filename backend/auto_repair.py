@@ -104,12 +104,13 @@ async def _heal_betway_cache_from_snapshot(db) -> int:
         )
         if not snap or not snap.get("leagues"):
             return 0
-        snap_age = time.time() - (snap.get("updated_at_ts") or 0)
+        snap_ts = snap.get("updated_at") or snap.get("updated_at_ts") or 0  # persist writes `updated_at`
+        snap_age = time.time() - snap_ts
         if snap_age > 60 * 60:
             # Snapshot itself is too old — nothing to restore.
             return 0
         _CACHE["leagues"] = snap["leagues"]
-        _CACHE["updated_at"] = snap.get("updated_at_ts") or time.time()
+        _CACHE["updated_at"] = snap_ts or time.time()
         logger.warning(
             f"[watchdog] restored betway availability cache from DB snapshot "
             f"({len(snap['leagues'])} leagues, snapshot age {snap_age:.0f}s)"

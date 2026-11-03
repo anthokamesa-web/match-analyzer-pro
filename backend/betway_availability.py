@@ -241,8 +241,11 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 let data;
                 try { data = JSON.parse(script.textContent); }
                 catch (e) { return { cards: [], diag: {reason: 'ldjson_parse_err', err: String(e)} }; }
-                const events = (data['@graph'] || data || [])
-                    .filter(x => x && x['@type'] === 'SportsEvent');
+                // A league with a single fixture ships a bare SportsEvent
+                // object (no @graph array) — normalise to an array.
+                let raw = (data && data['@graph']) || data || [];
+                if (!Array.isArray(raw)) raw = [raw];
+                const events = raw.filter(x => x && x['@type'] === 'SportsEvent');
 
                 // Collect every outcome button's text in DOM order.
                 const outcomeNodes = Array.from(document.querySelectorAll(
@@ -709,7 +712,11 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         else:
             slice_paths = (all_paths + all_paths)[offset:offset + MAX_LEAGUES_PER_PASS]
             next_offset = (offset + MAX_LEAGUES_PER_PASS) % total_paths
-        _CACHE["rotation_offset"] = next_offset
+        # Don't advance blindly by the cap: only leagues that actually
+        # finished count (see below), otherwise the tail of every slice
+        # is skipped each cycle.  Until then keep the current offset so a
+        # dead-browser retry re-scrapes the same slice.
+        _CACHE["rotation_offset"] = offset
         logger.info(
             f"[avail] rotation offset={offset}/{total_paths} "
             f"scraping {len(slice_paths)} league(s) this pass "
@@ -752,6 +759,22 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             tasks, timeout=PASS_SOFT_BUDGET_S,
             return_when=asyncio.ALL_COMPLETED,
         )
+        if total_paths > MAX_LEAGUES_PER_PASS:
+            # tasks start in slice order, so completed ones form a prefix.
+            completed = 0
+            for t in tasks:
+                if t in done and not t.cancelled():
+                    completed += 1
+                else:
+                    break
+            completed = max(1, completed)
+            _CACHE["rotation_offset"] = (offset + completed) % total_paths
+            logger.info(
+                f"[avail] {completed}/{len(slice_paths)} leagues completed; "
+                f"rotation advances to {_CACHE['rotation_offset']}"
+            )
+        else:
+            _CACHE["rotation_offset"] = 0
         if pending:
             logger.warning(
                 f"[avail] soft budget {PASS_SOFT_BUDGET_S}s reached — "
