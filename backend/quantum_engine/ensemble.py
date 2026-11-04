@@ -240,6 +240,11 @@ def build_quantum_markets(
             "away_elo": round(away_elo, 1),
             "rho_league": round(rho_league, 3),
             "hfa_used": round(hfa_used, 1),
+            "probs_1x2": {
+                "home": round(blended["p_home"], 4),
+                "draw": round(blended["p_draw"], 4),
+                "away": round(blended["p_away"], 4),
+            },
             "top_scores": [(h, a, round(p, 4)) for h, a, p in top_scores],
             "mc_std_total_goals": round(mc["std_total_goals"], 3),
             "n_sims": n_sims,
