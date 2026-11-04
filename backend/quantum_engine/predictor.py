@@ -128,20 +128,38 @@ async def predict_match(
     the resulting deltas into λ shifts + post-blend market probability
     nudges, and stamps the H2H feature snapshot into `meta.h2h`.
     """
-    # 1. Resolve Elo — pull from cached ratings, fall back to default
+    # 1. Resolve Elo — pull from persisted ratings; if BOTH sides are
+    # missing we fall back to equal 1500s AND soften the home-field
+    # advantage so the engine doesn't just rubber-stamp every fixture
+    # as a home win.  2026-11 fix for the "every pick is Home" bug.
+    _rating_source_home = "override" if home_elo is not None else "default"
+    _rating_source_away = "override" if away_elo is not None else "default"
     if home_elo is None or away_elo is None:
-        elo_doc = await db.quantum_elo_ratings.find_one(
-            {"team_id": {"$in": [home_team_id, away_team_id]}},
-            {"_id": 0},
+        from quantum_elo_persistence import get_ratings_bulk
+        fetched = await get_ratings_bulk(
+            db, [home_team_id, away_team_id],
         )
-        # Lightweight default — equal ratings means the league average
-        # determines lambdas
-        if home_elo is None:
-            home_elo = (elo_doc or {}).get("rating") if (elo_doc or {}).get("team_id") == home_team_id else 1500.0
-        if away_elo is None:
-            away_elo = (elo_doc or {}).get("rating") if (elo_doc or {}).get("team_id") == away_team_id else 1500.0
-    home_elo = float(home_elo or 1500.0)
-    away_elo = float(away_elo or 1500.0)
+        if home_elo is None and fetched.get(int(home_team_id)) is not None:
+            home_elo = fetched[int(home_team_id)]
+            _rating_source_home = "persisted"
+        if away_elo is None and fetched.get(int(away_team_id)) is not None:
+            away_elo = fetched[int(away_team_id)]
+            _rating_source_away = "persisted"
+    home_elo = float(home_elo if home_elo is not None else 1500.0)
+    away_elo = float(away_elo if away_elo is not None else 1500.0)
+
+    # 2026-11 fix — Soften home-field advantage when either rating is
+    # defaulted.  With both at 1500 the stock 60-pt HFA would otherwise
+    # set P(home win) ≈ 0.586 on every fixture — exactly the "every
+    # pick is Home" symptom the user reported.  When neither side has
+    # a persisted rating we drop HFA to ~10 pts (near-neutral); when
+    # only one side is persisted we halve HFA to 30 pts.
+    if _rating_source_home != "persisted" and _rating_source_away != "persisted":
+        _hfa_override = 10.0
+    elif _rating_source_home != "persisted" or _rating_source_away != "persisted":
+        _hfa_override = 30.0
+    else:
+        _hfa_override = None  # use default 60-pt HFA
 
     # 2. League scoring profile (auto-learned).  Cheap fallback.
     league_avg_goals = 2.6
@@ -338,7 +356,16 @@ async def predict_match(
         away_form_adj=away_form_adj,
         market_odds=market_odds,
         historical_calibration=historical,
+        hfa_override=_hfa_override,
     )
+    # Stamp rating-source into meta so the UI/logs can tell apart
+    # "engine saw real Elo numbers" from "engine fell back to 1500s".
+    try:
+        meta = result.setdefault("meta", {})
+        meta["rating_source_home"] = _rating_source_home
+        meta["rating_source_away"] = _rating_source_away
+    except Exception:
+        pass
 
     # Iter 55 — Post-blend H2H probability nudge.  Applies the ±5pp
     # 1X2 skew and the ±6pp BTTS/O-U shifts to the Quantum markets

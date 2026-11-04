@@ -69,14 +69,19 @@ def derive_expected_goals_from_elo(
     r_home: float,
     r_away: float,
     league_avg_goals: float = 2.6,
+    hfa: float = HFA,
 ) -> Tuple[float, float]:
     """Map Elo gap → expected-goals split for the Dixon-Coles model.
 
     A 100-point Elo edge maps to ≈ +0.4 goal differential.  The split
     is anchored on `league_avg_goals` (default 2.6, EPL-ish) so totals
     stay realistic when both teams are strong.
+
+    ``hfa`` defaults to the module's 60-pt constant; callers that
+    detect missing ratings can pass a smaller value so the engine
+    doesn't lean on an unearned home-field edge.
     """
-    p_home = expected_score(r_home, r_away)
+    p_home = expected_score(r_home, r_away, hfa=hfa)
     # Goal-difference proxy: linearised
     gd_expected = (p_home - 0.5) * 2.5
     # Total goals: low for two defensive sides, high for two attacking

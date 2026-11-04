@@ -529,13 +529,13 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             # country row so its leagues render.
             for _ in range(30):
                 try:
-                    await _ev(page, "window.scrollBy(0, 1200)")
+                    await page.evaluate("window.scrollBy(0, 1200)")
                 except Exception:
                     pass
                 await asyncio.sleep(0.2)
             # Scroll back to top so expand actions have room
             try:
-                await _ev(page, "window.scrollTo(0, 0)")
+                await page.evaluate("window.scrollTo(0, 0)")
             except Exception:
                 pass
             await asyncio.sleep(0.5)
@@ -544,8 +544,7 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             # name — short, no numbers.  We click every top-level
             # expandable row we can find.
             try:
-                await _ev(page, 
-                    """() => {
+                await page.evaluate("""() => {
                         var all = Array.from(document.querySelectorAll(
                             'button, [role="button"], [aria-expanded]'
                         ));
@@ -572,13 +571,12 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             # Re-scroll to let newly expanded leagues render.
             for _ in range(10):
                 try:
-                    await _ev(page, "window.scrollBy(0, 1500)")
+                    await page.evaluate("window.scrollBy(0, 1500)")
                 except Exception:
                     pass
                 await asyncio.sleep(0.2)
             try:
-                links = await _ev(page, 
-                    """() => {
+                links = await page.evaluate("""() => {
                         const out = {};
                         for (const a of document.querySelectorAll(
                             "a[href*='/grp/soccer/']"

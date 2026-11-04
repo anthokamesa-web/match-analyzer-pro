@@ -67,6 +67,7 @@ def build_quantum_markets(
     market_odds: Optional[Dict[str, float]] = None,
     historical_calibration: Optional[Dict[str, Dict[str, float]]] = None,
     n_sims: int = 10000,
+    hfa_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run the full Quantum pipeline for a single match.
 
@@ -74,9 +75,18 @@ def build_quantum_markets(
       * `markets`: list[market_dict] — the rankable prediction list
       * `ht_markets`: list[market_dict] — halftime sub-engine output
       * `meta`: lambdas, top scores, simulation variance, etc.
+
+    ``hfa_override`` — when at least one Elo rating is missing from
+    the persisted store the caller passes a reduced value (10-30 pts
+    instead of the default 60) so the engine doesn't favour home on
+    every unseen fixture.  See 2026-11 fix in ``predictor.py``.
     """
     # 1. Derive expected goals from Elo, then apply form adjustments
-    lam_h, lam_a = derive_expected_goals_from_elo(home_elo, away_elo, league_avg_goals)
+    from .elo import HFA as _DEFAULT_HFA
+    hfa_used = _DEFAULT_HFA if hfa_override is None else float(hfa_override)
+    lam_h, lam_a = derive_expected_goals_from_elo(
+        home_elo, away_elo, league_avg_goals, hfa=hfa_used,
+    )
     lam_h = max(0.1, lam_h + home_form_adj)
     lam_a = max(0.1, lam_a + away_form_adj)
 
@@ -229,6 +239,7 @@ def build_quantum_markets(
             "home_elo": round(home_elo, 1),
             "away_elo": round(away_elo, 1),
             "rho_league": round(rho_league, 3),
+            "hfa_used": round(hfa_used, 1),
             "top_scores": [(h, a, round(p, 4)) for h, a, p in top_scores],
             "mc_std_total_goals": round(mc["std_total_goals"], 3),
             "n_sims": n_sims,
