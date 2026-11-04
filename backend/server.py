@@ -1904,6 +1904,38 @@ async def _internal_run_rebuilds(token: Optional[str] = None):
     out["total_elapsed_ms"] = int((_time.time() - t0) * 1000)
     return out
 
+
+@api_router.post("/_internal/seed-ratings-from-history")
+async def _internal_seed_ratings_from_history(
+    token: Optional[str] = None,
+    lookback_days: int = 365,
+):
+    """2026-02 Quantum Elo — Internal, admin-token-protected endpoint
+    that triggers ``seed_ratings_from_history`` on demand so operators
+    don't have to wait for the nightly ``quantum-elo-reseed@02:00 UTC``
+    cron the first time ratings need to be populated.  Mirrors the
+    exact pattern of ``/_internal/run-rebuilds``: hard-coded token
+    gate, synchronous run on the backend's own event loop (Elo walker
+    itself off-loads to a worker thread), not registered in OpenAPI.
+    """
+    if token != "ndakubet-cycle-test-2026":
+        return {"error": "forbidden"}
+    from quantum_elo_persistence import seed_ratings_from_history
+    import time as _time
+    t0 = _time.time()
+    res = await seed_ratings_from_history(db, lookback_days=lookback_days)
+    out: Dict = {
+        "teams": res.get("teams"),
+        "matches": res.get("matches"),
+        "fetch_ms": res.get("fetch_ms"),
+        "aggregate_off_loop_ms": res.get("aggregate_off_loop_ms"),
+        "total_ms": res.get("total_ms"),
+        "lookback_days": lookback_days,
+    }
+    out["total_elapsed_ms"] = int((_time.time() - t0) * 1000)
+    return out
+
+
 @api_router.get("/matches/today", response_model=List[Match])
 async def get_today_matches():
     """Iter 114 — Today's matches only.  Previously this query used an
