@@ -128,38 +128,49 @@ async def predict_match(
     the resulting deltas into λ shifts + post-blend market probability
     nudges, and stamps the H2H feature snapshot into `meta.h2h`.
     """
-    # 1. Resolve Elo — pull from persisted ratings; if BOTH sides are
-    # missing we fall back to equal 1500s AND soften the home-field
-    # advantage so the engine doesn't just rubber-stamp every fixture
-    # as a home win.  2026-11 fix for the "every pick is Home" bug.
+    # 1. Resolve Elo — pull from persisted ratings; scale home-field
+    # advantage by rating confidence (matches_played).  2026-11 fix for
+    # the "every pick is Home" bug: when a team has only walked a
+    # handful of matches through the Elo updater, its rating is still
+    # near 1500 and a full 60-pt HFA biases the engine toward Home on
+    # every tight match-up.
     _rating_source_home = "override" if home_elo is not None else "default"
     _rating_source_away = "override" if away_elo is not None else "default"
+    _mp_home = 0
+    _mp_away = 0
     if home_elo is None or away_elo is None:
-        from quantum_elo_persistence import get_ratings_bulk
-        fetched = await get_ratings_bulk(
-            db, [home_team_id, away_team_id],
-        )
-        if home_elo is None and fetched.get(int(home_team_id)) is not None:
-            home_elo = fetched[int(home_team_id)]
+        from quantum_elo_persistence import get_rating_rows
+        rows = await get_rating_rows(db, [home_team_id, away_team_id])
+        hr = rows.get(int(home_team_id))
+        ar = rows.get(int(away_team_id))
+        if home_elo is None and hr is not None:
+            home_elo = hr["rating"]
+            _mp_home = hr["matches_played"]
             _rating_source_home = "persisted"
-        if away_elo is None and fetched.get(int(away_team_id)) is not None:
-            away_elo = fetched[int(away_team_id)]
+        if away_elo is None and ar is not None:
+            away_elo = ar["rating"]
+            _mp_away = ar["matches_played"]
             _rating_source_away = "persisted"
     home_elo = float(home_elo if home_elo is not None else 1500.0)
     away_elo = float(away_elo if away_elo is not None else 1500.0)
 
-    # 2026-11 fix — Soften home-field advantage when either rating is
-    # defaulted.  With both at 1500 the stock 60-pt HFA would otherwise
-    # set P(home win) ≈ 0.586 on every fixture — exactly the "every
-    # pick is Home" symptom the user reported.  When neither side has
-    # a persisted rating we drop HFA to ~10 pts (near-neutral); when
-    # only one side is persisted we halve HFA to 30 pts.
+    # 2026-11 fix — Scale home-field advantage by rating confidence.
+    # When both ratings have >=40 matches walked through them we trust
+    # the numbers and apply the full 60-pt HFA; below that we linearly
+    # interpolate down to 10 pts at zero matches, so a thin seed can't
+    # rubber-stamp Home on fixtures where the Elo gap already covers
+    # the home edge.  ``min_mp`` uses the WEAKER side — one well-rated
+    # team doesn't rescue a near-default opponent.
+    _min_mp = min(_mp_home, _mp_away)
     if _rating_source_home != "persisted" and _rating_source_away != "persisted":
         _hfa_override = 10.0
     elif _rating_source_home != "persisted" or _rating_source_away != "persisted":
-        _hfa_override = 30.0
+        _hfa_override = 25.0
+    elif _min_mp >= 40:
+        _hfa_override = None  # full default 60-pt HFA
     else:
-        _hfa_override = None  # use default 60-pt HFA
+        # Linear ramp 10 → 60 pts as min(mp_home, mp_away) goes 0 → 40.
+        _hfa_override = 10.0 + (50.0 * _min_mp / 40.0)
 
     # 2. League scoring profile (auto-learned).  Cheap fallback.
     league_avg_goals = 2.6
@@ -364,6 +375,8 @@ async def predict_match(
         meta = result.setdefault("meta", {})
         meta["rating_source_home"] = _rating_source_home
         meta["rating_source_away"] = _rating_source_away
+        meta["matches_played_home"] = _mp_home
+        meta["matches_played_away"] = _mp_away
     except Exception:
         pass
 

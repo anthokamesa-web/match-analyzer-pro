@@ -103,6 +103,32 @@ async def get_ratings_bulk(db, team_ids: Iterable[int]) -> Dict[int, float]:
     return out
 
 
+async def get_rating_rows(db, team_ids: Iterable[int]) -> Dict[int, Dict[str, Any]]:
+    """Richer bulk fetch that also returns ``matches_played`` so the
+    predictor can scale home-field advantage by rating confidence.
+    """
+    ids = [int(t) for t in team_ids if t is not None]
+    if not ids:
+        return {}
+    out: Dict[int, Dict[str, Any]] = {}
+    try:
+        cursor = db[COLLECTION].find(
+            {"team_id": {"$in": ids}},
+            {"_id": 0, "team_id": 1, "rating": 1, "matches_played": 1},
+        )
+        async for row in cursor:
+            tid = row.get("team_id")
+            if tid is None:
+                continue
+            out[int(tid)] = {
+                "rating": float(row.get("rating") or DEFAULT_RATING),
+                "matches_played": int(row.get("matches_played") or 0),
+            }
+    except Exception as e:
+        logger.warning(f"[elo-persist] get_rating_rows failed: {e}")
+    return out
+
+
 async def get_rating_count(db) -> int:
     try:
         return await db[COLLECTION].estimated_document_count()

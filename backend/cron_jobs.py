@@ -673,6 +673,33 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
     # from ah-gt-recalibrate@02:15.  Still runs AFTER calibration
     # rebuild (23:30) so the hit-rate table is fresh.
     tasks.append(asyncio.create_task(_daily_loop("auto-route@02:05 UTC", 2, 5, auto_route_job)))
+
+    # 2026-11 — Quantum Elo reseed at 02:00 UTC (right after settle +
+    # calibration land, before auto-route reads fresh ratings).  This
+    # rebuilds `quantum_elo_ratings` from the last 365 days of settled
+    # matches so ratings don't drift if the settle pipeline misses a
+    # fixture.  The incremental updater in `accuracy_tracker` keeps
+    # the table fresh between reseeds.
+    async def quantum_elo_reseed_job():
+        import time as _t
+        t0 = _t.time()
+        logger.info(
+            f"[quantum-elo-reseed] JOB BEGIN at "
+            f"{datetime.now(timezone.utc).isoformat()}"
+        )
+        try:
+            from quantum_elo_persistence import seed_ratings_from_history
+            out = await seed_ratings_from_history(db, lookback_days=365)
+        except Exception as e:
+            logger.exception("quantum-elo-reseed failed")
+            out = {"error": str(e)}
+        elapsed = int((_t.time() - t0) * 1000)
+        logger.info(
+            f"[quantum-elo-reseed] JOB END at "
+            f"{datetime.now(timezone.utc).isoformat()} — total {elapsed} ms"
+        )
+        return out
+    tasks.append(asyncio.create_task(_daily_loop("quantum-elo-reseed@02:00 UTC", 2, 0, quantum_elo_reseed_job)))
     tasks.append(asyncio.create_task(_daily_loop("daily-slip@06:00 UTC", 6, 0, daily_slip_job, catchup_check=_missing_morning_slip)))
     # Iter 86b — Was 06:00 (collision with daily-slip).  Moved to 06:05.
     tasks.append(asyncio.create_task(_daily_loop("smart-slip@06:05 UTC", 6, 5, smart_slip_job, catchup_check=_missing_smart_slip)))

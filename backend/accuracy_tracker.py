@@ -918,6 +918,25 @@ async def update_results_for_finished_matches(
                     league_id=int(league_id) if league_id else None,
                     fixture_id=int(fid),
                 )
+                # 2026-11 — also upsert the Quantum-engine Elo table
+                # so `quantum_elo_ratings` stays current without
+                # waiting for a nightly reseed.  Separate from
+                # TeamRatingStore (different scale + K-factor).
+                try:
+                    from quantum_elo_persistence import update_ratings_after_match
+                    await update_ratings_after_match(
+                        db,
+                        home_team_id=int(home_id),
+                        away_team_id=int(away_id),
+                        home_goals=int(home_goals),
+                        away_goals=int(away_goals),
+                        league_id=int(league_id) if league_id else None,
+                        home_team_name=home_name or "",
+                        away_team_name=away_name or "",
+                        match_date_iso=fx.get("fixture", {}).get("date"),
+                    )
+                except Exception as _elo_err:
+                    logger.debug(f"quantum_elo update skipped fid={fid}: {_elo_err}")
             # Observe outcome per market — feed the adaptive weights
             if league_id is not None:
                 _outcome_1x2 = 1 if home_goals > away_goals else 0  # binary: home wins?
