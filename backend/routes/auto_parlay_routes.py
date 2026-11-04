@@ -237,6 +237,36 @@ def _request_to_parlay(payload: ParlayIn) -> ParlayRequest:
 # ─────────────────────────────────────────────────────────────
 # Background placement worker (parallels auto_bet_routes._place_worker)
 # ─────────────────────────────────────────────────────────────
+async def _park_stuck_parlay_slip(db, slip_id: str, reason: str) -> None:
+    """If a slip is still `placing` after the worker was interrupted, move it
+    to needs_review (never failed: Place Bet may have been clicked, and
+    failed would free the dedup slot and allow a second real bet)."""
+    try:
+        now = _iso_now()
+        await db.auto_parlay_slips.update_one(
+            {"id": slip_id, "state": AutoBetState.PLACING.value},
+            {
+                "$set": {
+                    "state": AutoBetState.NEEDS_REVIEW.value,
+                    "stage": "worker_interrupted",
+                    "needs_review_at": now,
+                    "message": (
+                        "Placement was interrupted (" + reason + "). Place Bet "
+                        "may have gone through on Betway - check My Bets before "
+                        "retrying."
+                    ),
+                },
+                "$push": {"timeline": {
+                    "state": AutoBetState.NEEDS_REVIEW.value,
+                    "note": "worker interrupted while placing; stopped to avoid double-stake",
+                    "at": now,
+                }},
+            },
+        )
+    except BaseException as park_err:  # noqa: BLE001 - never mask the original error
+        logger.warning(f"parlay worker: could not park slip {slip_id}: {park_err}")
+
+
 async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
     try:
         doc = await db.auto_parlay_slips.find_one({"id": slip_id, "user_id": user_id}, {"_id": 0})
@@ -259,7 +289,8 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
             return
 
         doc["state"] = AutoBetState.PLACING.value
-        doc["timeline"].append({"state": AutoBetState.PLACING.value, "note": "launching Betway automation", "at": _iso_now()})
+        doc["placing_at"] = _iso_now()
+        doc["timeline"].append({"state": AutoBetState.PLACING.value, "note": "launching Betway automation", "at": doc["placing_at"]})
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
         from betway_automation import run_betway_parlay
@@ -501,8 +532,16 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
             )
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
+    except asyncio.CancelledError:
+        # App restart / redeploy cancelled the task mid-placement.  Betway may
+        # already have accepted the slip, so park it for review, then re-raise.
+        await _park_stuck_parlay_slip(
+            db, slip_id, "worker cancelled (app restart or shutdown) while placing"
+        )
+        raise
     except Exception as e:
         logger.exception(f"parlay worker unexpected failure: {e}")
+        await _park_stuck_parlay_slip(db, slip_id, f"unexpected error: {e}")
 
 
 # ─────────────────────────────────────────────────────────────

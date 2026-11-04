@@ -50,12 +50,46 @@ async def reap_stale_placing(db) -> int:
                 "needs_review_at": now.isoformat(),
             }},
         )
+        total = reaped.modified_count
         if reaped.modified_count:
             logger.warning(
                 f"[autopilot-scheduler] moved {reaped.modified_count} stale "
                 f"placing bets to needs_review"
             )
-        return reaped.modified_count
+        # Parlay slips live in a separate collection and were never reaped,
+        # so a slip whose worker died stayed in `placing` forever.  A parlay
+        # can legitimately wait 10 min for the placement lock plus 4 min for
+        # Betway, so use a 15 min window measured from when it entered
+        # `placing` (falls back to created_at for older slips).  Same rule
+        # as above: needs_review, never failed, to avoid a double stake.
+        parlay_cutoff = (now - _td(minutes=15)).isoformat()
+        parlay_reaped = await db.auto_parlay_slips.update_many(
+            {
+                "state": "placing",
+                "$or": [
+                    {"placing_at": {"$lt": parlay_cutoff}},
+                    {"placing_at": {"$exists": False}, "created_at": {"$lt": parlay_cutoff}},
+                    {"placing_at": None, "created_at": {"$lt": parlay_cutoff}},
+                ],
+            },
+            {"$set": {
+                "state": "needs_review",
+                "message": (
+                    "Worker died or timed out while placing. Place Bet may "
+                    "have gone through on Betway - check My Bets before "
+                    "retrying."
+                ),
+                "stage": "worker_timeout",
+                "needs_review_at": now.isoformat(),
+            }},
+        )
+        if parlay_reaped.modified_count:
+            logger.warning(
+                f"[autopilot-scheduler] moved {parlay_reaped.modified_count} stale "
+                f"placing parlay slips to needs_review"
+            )
+        total += parlay_reaped.modified_count
+        return total
     except Exception as reap_err:
         logger.warning(f"[autopilot-scheduler] reap failed: {reap_err}")
         return 0
