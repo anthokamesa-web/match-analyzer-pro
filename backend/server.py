@@ -1936,6 +1936,112 @@ async def _internal_seed_ratings_from_history(
     return out
 
 
+@api_router.post("/_internal/regen-today-predictions")
+async def _internal_regen_today_predictions(token: Optional[str] = None):
+    """2026-11 Quantum Elo fix follow-up — Internal, admin-token-protected
+    endpoint that regenerates Quantum predictions for every NS fixture
+    whose UTC date is today, on whichever environment it is deployed to.
+
+    Mirrors ``tools/regen_today_predictions.py`` (previously only runnable
+    from a shell with repo access, so it never ran against production
+    after a republish -- same deploy-boundary gap ``seed-ratings-from-
+    history`` was added to close for Elo ratings). Writes into
+    ``quantum_predictions`` so ``quantum_overlay`` picks up the refreshed
+    numbers on the next schedule / autopilot read. Place no bets.
+    """
+    if token != "ndakubet-cycle-test-2026":
+        return {"error": "forbidden"}
+    import time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    from quantum_engine import predict_match
+
+    today = _dt.now(_tz.utc).strftime("%Y-%m-%d")
+    fixtures = await db.matches.find(
+        {"date": {"$regex": f"^{today}"}, "status": "NS"},
+        {"_id": 0},
+    ).sort("date", 1).to_list(1000)
+    if not fixtures:
+        return {"date": today, "fixtures": 0, "generated": 0, "results": []}
+
+    fids = [int(f["fixture_id"]) for f in fixtures if f.get("fixture_id")]
+    cleared_quantum = (await db.quantum_predictions.delete_many({"fixture_id": {"$in": fids}})).deleted_count
+    cleared_cache = (await db.prediction_cache.delete_many({})).deleted_count
+
+    t0 = _time.time()
+    results = []
+    failures = []
+    for m in fixtures:
+        fid = int(m.get("fixture_id"))
+        ht = (m.get("home_team") or {})
+        at = (m.get("away_team") or {})
+        lg = (m.get("league") or {})
+        try:
+            res = await predict_match(
+                db,
+                home_team_id=ht.get("id"),
+                away_team_id=at.get("id"),
+                home_team_name=ht.get("name") or "Home",
+                away_team_name=at.get("name") or "Away",
+                league_id=lg.get("id"),
+                league_name=lg.get("name") or "",
+                upcoming_kickoff_iso=m.get("date"),
+            )
+            await db.quantum_predictions.update_one(
+                {"fixture_id": fid},
+                {"$set": {
+                    "fixture_id": fid,
+                    "home_team": ht.get("name"),
+                    "away_team": at.get("name"),
+                    "league_id": lg.get("id"),
+                    "league_name": lg.get("name"),
+                    "markets": res["markets"],
+                    "meta": res["meta"],
+                    "generated_at": _dt.now(_tz.utc).isoformat(),
+                }},
+                upsert=True,
+            )
+            probs = (res.get("meta") or {}).get("probs_1x2") or {}
+            p_home = float(probs.get("home") or 0)
+            p_draw = float(probs.get("draw") or 0)
+            p_away = float(probs.get("away") or 0)
+            if p_home >= p_draw and p_home >= p_away:
+                pick, conf = "HOME", p_home
+            elif p_away >= p_draw and p_away >= p_home:
+                pick, conf = "AWAY", p_away
+            else:
+                pick, conf = "DRAW", p_draw
+            results.append({
+                "fixture_id": fid, "home": ht.get("name"), "away": at.get("name"),
+                "league": lg.get("name"), "p_home": p_home, "p_draw": p_draw,
+                "p_away": p_away, "pick": pick, "confidence": conf,
+            })
+        except Exception as exc:
+            failures.append({"fixture_id": fid, "error": str(exc)})
+
+    from collections import Counter
+    total = len(results) or 1
+    picks = Counter(r["pick"] for r in results)
+    avg_conf = sum(r["confidence"] for r in results) / total
+
+    return {
+        "date": today,
+        "fixtures": len(fixtures),
+        "generated": len(results),
+        "failed": len(failures),
+        "failures": failures[:10],
+        "cleared_quantum_predictions": cleared_quantum,
+        "cleared_prediction_cache": cleared_cache,
+        "pick_distribution": {
+            "home": picks.get("HOME", 0),
+            "draw": picks.get("DRAW", 0),
+            "away": picks.get("AWAY", 0),
+        },
+        "average_confidence": round(avg_conf, 4),
+        "elapsed_ms": int((_time.time() - t0) * 1000),
+        "results": results,
+    }
+
+
 @api_router.get("/matches/today", response_model=List[Match])
 async def get_today_matches():
     """Iter 114 — Today's matches only.  Previously this query used an
