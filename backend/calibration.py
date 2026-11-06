@@ -4,8 +4,16 @@ Auto-learning calibration table — per league + per team + global fallback.
 Stage 1 — League/global bucket lookup (Iter 41):
   1. Try (market, exact league, bucket) → if samples ≥ MIN_SAMPLES, blend.
   2. Else (market, _GLOBAL_, bucket) → blend if samples ≥ GLOBAL_MIN_SAMPLES.
-  3. Else **isotonic interpolation** between the nearest neighbouring buckets
-     that DO have enough samples.
+  3. Else **linear interpolation** between the two nearest neighbouring
+     buckets that DO have enough samples.
+
+  Note (Phase B3 — truthful naming): this fallback is linear interpolation
+  across neighbouring bucket means, NOT the ``sklearn.isotonic.IsotonicRegression``
+  pool-adjacent-violators algorithm.  The empirical bucket hit-rates ARE
+  typically monotonic in confidence, so the interpolation behaves similarly
+  in practice, but it is not a true isotonic fit.  The internal helper is
+  therefore named ``_hit_rate_via_monotonic_interp`` and callers must not
+  claim isotonic calibration guarantees.
 
 Stage 2 — Per-team bias (Iter 42):
   After resolving the league hit-rate, pull each team's own historical
@@ -268,15 +276,24 @@ def _bucket_for(confidence: float) -> int:
     return int(c // BUCKET_WIDTH) * BUCKET_WIDTH
 
 
-def _hit_rate_via_isotonic(
+def _hit_rate_via_monotonic_interp(
     table: Dict[int, Dict],
     bucket: int,
     min_samples: int,
 ) -> Optional[float]:
-    """When the requested bucket itself has too few samples, interpolate
+    """Phase B3 — linear interpolation between neighbouring bucket means.
+
+    When the requested bucket itself has too few samples, interpolate
     between the closest buckets above and below that DO meet the
-    threshold.  Returns the interpolated hit rate or `None` if there's
-    nothing usable on either side."""
+    threshold.  Returns the interpolated hit rate or ``None`` if there's
+    nothing usable on either side.
+
+    NOTE: Despite the historical name "isotonic" in earlier comments,
+    this is NOT ``sklearn.isotonic.IsotonicRegression``.  It is a
+    bucket-neighbour linear interpolation.  Empirical bucket hit-rates
+    are typically monotonic in confidence, so the result tends to look
+    isotonic, but this function makes no monotonicity guarantee.
+    """
     if not table:
         return None
     valid = sorted(
@@ -337,7 +354,8 @@ def _resolve_hit_rate(
     bucket: int,
     league_name: Optional[str],
 ) -> Optional[float]:
-    """3-stage lookup with isotonic fallback.  Prefers recency-weighted
+    """3-stage lookup with monotonic-interp fallback (see Phase B3 note).
+    Prefers recency-weighted
     hit rate (Iter 56) when the row carries one; falls back to plain
     actual_hit_rate for legacy rows."""
 
@@ -362,12 +380,13 @@ def _resolve_hit_rate(
     if g_row and g_row.get("samples", 0) >= GLOBAL_MIN_SAMPLES:
         return _rate(g_row)
 
-    # 3. Isotonic interpolation across the league table first, then global
+    # 3. Monotonic-interp (linear between neighbouring bucket means)
+    #    across the league table first, then global
     if league_name and league_name in market_table:
-        h = _hit_rate_via_isotonic(market_table[league_name], bucket, MIN_SAMPLES)
+        h = _hit_rate_via_monotonic_interp(market_table[league_name], bucket, MIN_SAMPLES)
         if h is not None:
             return h
-    h = _hit_rate_via_isotonic(
+    h = _hit_rate_via_monotonic_interp(
         market_table.get(GLOBAL_KEY, {}), bucket, GLOBAL_MIN_SAMPLES
     )
     return h

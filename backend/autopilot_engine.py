@@ -229,33 +229,50 @@ def kelly_stake(
         f* = (b*p - q) / b  with q = 1-p
         stake = bankroll * f* * kelly_fraction
 
-    Returns the stake in money units.  Returns ``0.0`` when:
-        * confidence or odds is invalid
+    Phase B2 — tightened input validation.  Returns ``0.0`` when any
+    of the following holds, so the caller always treats 0 as SKIP:
+        * confidence or odds is None / NaN / non-finite / out of range
+        * bankroll, kelly_fraction, min_stake, max_stake is invalid
         * edge is non-positive
-        * calculated stake is below the bookmaker minimum
-          (Phase A7 — we NEVER bump the Kelly stake upward to reach
-          ``min_stake``; that would risk more capital than Kelly
-          prescribes.  The caller must treat ``0.0`` as SKIP with
-          reason ``STAKE_BELOW_BOOKMAKER_MINIMUM``.)
+        * calculated stake is below the bookmaker minimum (Phase A7 —
+          min_stake is an eligibility gate, never an upward bump)
     Clamps the upper side to ``max_stake`` only.
     """
-    if confidence_pct is None or odds is None:
+    # Phase B2 — reject any non-finite input up front.
+    for v in (confidence_pct, odds, bankroll, kelly_fraction, min_stake, max_stake):
+        if v is None:
+            # confidence/odds may legitimately be None at call sites;
+            # bankroll/stake config SHOULD never be None.  Treating
+            # them all as SKIP is the safe posture.
+            return 0.0
+        try:
+            if not math.isfinite(float(v)):
+                return 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    if float(confidence_pct) < 0.0 or float(confidence_pct) > 100.0:
         return 0.0
-    p = max(0.0, min(1.0, float(confidence_pct) / 100.0))
+    if float(odds) <= 1.0:
+        return 0.0
+    if float(bankroll) <= 0.0 or float(kelly_fraction) <= 0.0:
+        return 0.0
+    if float(min_stake) < 0.0 or float(max_stake) <= 0.0:
+        return 0.0
+    if float(min_stake) > float(max_stake):
+        return 0.0
+    p = float(confidence_pct) / 100.0
     b = float(odds) - 1.0
-    if b <= 0:
-        return 0.0
     q = 1.0 - p
     f_star = (b * p - q) / b
     if f_star <= 0:
         return 0.0  # negative edge → skip
-    raw = bankroll * f_star * kelly_fraction
-    if raw < min_stake:
+    raw = float(bankroll) * f_star * float(kelly_fraction)
+    if raw < float(min_stake):
         # Phase A7 — bookmaker minimum is an eligibility gate, never an
         # upward adjustment to the Kelly recommendation.  Below the
         # floor we SKIP the bet.
         return 0.0
-    return min(max_stake, round(raw, 2))
+    return min(float(max_stake), round(raw, 2))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -391,8 +408,13 @@ def rank_candidates(
                 p = conf / 100.0
                 b = max(0.001, odds - 1.0)
                 edge_bonus = max(0.0, b * p - (1.0 - p)) * 10.0
-                live_bonus = 1.5 if is_live else 0.0   # small bump for in-play opportunities
-                score = conf * (1.0 + risk_bonus) + edge_bonus + live_bonus
+                # Phase B6 — live-match status does NOT get an arbitrary
+                # ranking boost.  Liveness is an eligibility signal,
+                # never a quality signal.  If backtesting later proves
+                # a live-specific adjustment improves out-of-sample
+                # performance, this is the hook to re-enable it; until
+                # then, no unsupported constant goes on the scoreline.
+                score = conf * (1.0 + risk_bonus) + edge_bonus
                 dedup = f"{match_id}|{canonical_key}|{canonical_side}"
                 cand = Candidate(
                     match_id=match_id,

@@ -4235,13 +4235,30 @@ async def get_top_predictions(
                         raw_conf,
                         league_name=_league_for_filter or "",
                     )
+                    # Phase B1 — canonical probability pipeline metadata.
+                    # Every market records its raw model probability (0-100
+                    # percentage) BEFORE any adjustment, so downstream
+                    # consumers can tell the pre- and post-calibration
+                    # values apart.  ``raw_model_probability_pct`` is the
+                    # pre-shrink value; ``calibrated_probability_pct`` /
+                    # ``final_probability_pct`` is whatever we route to
+                    # EV, Kelly, and ranking — i.e. ``confidence`` after
+                    # any auto-shrink below.
+                    m.setdefault("raw_model_probability_pct", raw_conf)
                     if target is not None:
                         m["raw_confidence"] = raw_conf
                         m["confidence"] = round(target, 1)
+                        m["calibrated_probability_pct"] = round(target, 1)
+                        m["final_probability_pct"] = round(target, 1)
+                        m["probability_source"] = "calibration_shrink"
                         r = m.get("rationale") or ""
                         if "Auto-shrunk" not in r:
                             scope = f" [{_league_for_filter}]" if _league_for_filter else ""
                             m["rationale"] = (r + f" · 📐 Auto-shrunk{scope} {raw_conf:.1f}%→{target:.1f}% (calibration inversion)").strip(" ·")
+                    else:
+                        m.setdefault("calibrated_probability_pct", raw_conf)
+                        m.setdefault("final_probability_pct", raw_conf)
+                        m.setdefault("probability_source", "raw_model")
                 filtered = [
                     m for m in markets
                     if m.get("market_type") not in underperforming
