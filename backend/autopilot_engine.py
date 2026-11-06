@@ -308,6 +308,14 @@ class Candidate:
     # EV is the primary quality signal; the ranker score blends it
     # with confidence but no longer awards arbitrary live bonuses.
     expected_value_per_unit: float = 0.0
+    # Phase D3 — structured decision log so every eligibility/ranking
+    # outcome is reproducible from the Candidate alone.  Keys follow
+    # the audit's schema example: raw_model_probability_pct,
+    # calibrated_probability_pct, final_probability_pct,
+    # bookmaker_odds, expected_value, historical_sample_size,
+    # historical_hit_rate, eligibility_status, rejection_reasons,
+    # selection_score.  Populated by ``rank_candidates``.
+    evaluation_record: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -330,6 +338,7 @@ class Candidate:
             "is_live": self.is_live,
             "country": self.country,
             "expected_value_per_unit": self.expected_value_per_unit,
+            "evaluation_record": self.evaluation_record,
         }
 
 
@@ -450,6 +459,34 @@ def rank_candidates(
                     is_live=is_live,
                     country=league_country,
                     expected_value_per_unit=round(expected_value_per_unit, 4),
+                    # Phase D3 — fully structured decision log so this
+                    # candidate's acceptance can be reproduced from
+                    # the record alone.  Rejected candidates don't
+                    # reach this point so ``eligibility_status`` is
+                    # always ``ACCEPTED`` here; the equivalent
+                    # REJECTED record lives in audit logs attached
+                    # upstream (e.g. shrink reasons, filter reasons).
+                    evaluation_record={
+                        "fixture_id": match_id,
+                        "market_id": canonical_key,
+                        "selection_side": canonical_side,
+                        "raw_model_probability_pct": float(m.get("raw_model_probability_pct") or conf),
+                        "calibrated_probability_pct": float(m.get("calibrated_probability_pct") or conf),
+                        "final_probability_pct": conf,
+                        "probability_source": m.get("probability_source") or "raw_model",
+                        "bookmaker_odds": odds,
+                        "bookmaker_odds_source": (
+                            "provider" if m.get("odds") else "estimated"
+                        ),
+                        "expected_value": round(expected_value_per_unit, 4),
+                        "historical_sample_size": int(m.get("historical_sample_size") or 0),
+                        "historical_hit_rate_pct": m.get("historical_hit_rate_pct"),
+                        "eligibility_status": "ACCEPTED",
+                        "rejection_reasons": [],
+                        "selection_score": round(score, 4),
+                        "risk_level": risk,
+                        "is_live": is_live,
+                    },
                 )
                 out.append(cand)
     out.sort(key=lambda c: -c.score)

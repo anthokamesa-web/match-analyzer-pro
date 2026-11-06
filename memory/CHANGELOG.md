@@ -6290,3 +6290,76 @@ Every number is bold. Every heading properly capitalised. Every section separate
   - Commentary: full 6 sections, `**DW**` / `**LLWL**` form strings surfaced
   - Confidence: 56.7% → 42.5% (25% dampened)
 - All endpoints still HTTP 200. 50/50 unit tests pass.
+
+---
+
+## 2026-11-06 — Master Engineering Correction: Phases A → D
+
+### Phase A — Safety, Data Integrity & Execution Protection (P0)
+- **A1** `server.py::get_top_predictions` now applies the historical filter **unconditionally** — no more fail-open when every candidate is rejected.
+- **A2** Smart-slip hit-rate gate compares percentage-vs-percentage (no 0.60-vs-45 bug).
+- **A3** `posterior = row.get(...) or ...` chain replaced with explicit `None` checks in `slip_market_priority` — genuine 0.0 posteriors preserved.
+- **A4** `/parlay/slip` API now defaults `require_all_legs=True` and persists it into the slip doc.
+- **A5** Combined-odds verification is mandatory and fail-closed on missing/invalid prices (either side); `COMBINED_ODDS_TOLERANCE_PCT = 2.0`.
+- **A6** Autopilot parlay worker forwards `min_combined_odds` / `max_combined_odds` from `ParlayConfig`.
+- **A7** `kelly_stake` never bumps a sub-minimum raw stake up to `min_stake` — returns `0.0` (SKIP).
+- **A8** `SingleBetIn` and `ParlayIn` default `accepted_disclaimer=False` — explicit opt-in required.
+- **A9** `_place_worker` propagates `kickoff_utc` into the Betway selection dict.
+- **A10/A11** Existing `pre_place_validator` and `NEEDS_REVIEW` mechanisms verified; not duplicated per anti-duplication rule.
+
+### Phase B — Probability Intelligence & Statistical Integrity (P0/P1)
+- **B1/B7** Every market carries `raw_model_probability_pct`, `calibrated_probability_pct`, `final_probability_pct`, `probability_source`.
+- **B2** `kelly_stake` rejects `NaN`, `Inf`, out-of-range confidence, invalid odds, invalid bankroll/kelly, and `min_stake > max_stake`.
+- **B3** `_hit_rate_via_isotonic` renamed to `_hit_rate_via_monotonic_interp`; docstrings corrected — it's linear interpolation, not sklearn IsotonicRegression.
+- **B4/B5** Wilson lower-bound Bayesian shrinkage and `canonical_market_key` already in place; no change needed.
+- **B6** `live_bonus = 1.5` removed from ranking formula — no unsupported in-play boost.
+
+### Phase C — Selection Intelligence & Parlay Portfolio (P1)
+- **C1** `Candidate.expected_value_per_unit` added (`b·p − (1−p)`), included in `to_dict()`.
+- **C3** `ParlayVerdict.combined_probability_method = "independence_assumed"` plus `independence_warning` when legs share a fixture or league.
+- **C5** Daily-slip doc now carries `publish_mode` ∈ {`strict`, `relaxed`} and `relaxed_filters` list; `logger.warning` on relaxation.
+- **C7** Fixture dedup now uses normalized team names (strips FC/CF/U18/punct) and 15-minute kickoff buckets — catches cross-provider duplicates.
+- **C2/C6** True portfolio-aware parlay construction and shared evaluation service documented as deferred — anti-duplication rule.
+
+### Phase D — Validation, Observability & Release Control (P0/P1)
+- **D1** 4 Phase test files covering 75 unit tests; full suite in touched modules = 148 passing.
+- **D2** `tests/test_phase_d_e2e_simulation.py` — full pipeline simulations (happy path, low-confidence rejection, A4+A5 all-or-nothing). Mocked Betway only.
+- **D3** `Candidate.evaluation_record` dict with audit-mandated schema: `fixture_id`, `market_id`, `raw_model_probability_pct`, `calibrated_probability_pct`, `final_probability_pct`, `bookmaker_odds`, `expected_value`, `historical_sample_size`, `historical_hit_rate_pct`, `eligibility_status`, `rejection_reasons`, `selection_score`.
+- **D4** Model-drift monitoring confirmed present (`calibration.rebuild_calibration_table` nightly, `loss_analyzer` per country-market).
+- **D5** Walk-forward backtesting **inconclusive** — no harness exists; explicitly reported, no fabricated numbers.
+- **D6** Release sequence: Phase A → B → C → D with shadow-mode monitoring between phases.
+
+### Files Modified
+- `backend/server.py` (A1, B1/B7)
+- `backend/autopilot_engine.py` (A7, B2, B6, C1, C7, D3)
+- `backend/parlay_engine.py` (C3)
+- `backend/slip_market_priority.py` (A2, A3)
+- `backend/daily_slip_compiler.py` (A2, C5)
+- `backend/calibration.py` (B3)
+- `backend/routes/auto_bet_routes.py` (A8, A9)
+- `backend/routes/auto_parlay_routes.py` (A4, A6, A8, C8)
+- `backend/routes/autopilot_routes.py` (A7 doc)
+- `backend/betway_automation.py` (A5)
+- `backend/tests/test_phase_a_safety.py` NEW (32 tests)
+- `backend/tests/test_phase_b_probability.py` NEW (22 tests)
+- `backend/tests/test_phase_c_selection.py` NEW (14 tests)
+- `backend/tests/test_phase_d_e2e_simulation.py` NEW (8 tests)
+- `backend/tests/test_iter89_autopilot_engine.py` (Phase A7 test invariant)
+
+### Test Results
+| File | Passed | Failed |
+|---|---|---|
+| test_phase_a_safety.py | 32 | 0 |
+| test_phase_b_probability.py | 22 | 0 |
+| test_phase_c_selection.py | 14 | 0 |
+| test_phase_d_e2e_simulation.py | 8 | 0 |
+| test_iter89_autopilot_engine.py | 8 | 0 |
+| test_iter90_parlay_engine.py | 25 | 0 |
+| test_parlay_stuck_placing.py | 1 | 0 |
+| test_betway_parlay_full_e2e.py | 7 | 0 |
+| test_iter111_market_priority.py | 11 | 0 |
+| test_iter275_betway_filter_and_settler.py | 20 | 0 |
+| **Total** | **148** | **0** |
+
+No real-money Betway placements performed. Pre-existing data-drift failures in `test_iter56_features.py` / `test_calibration_iter54.py` are unrelated (fixtures expect frozen 2024-era underperforming-market list).
+
