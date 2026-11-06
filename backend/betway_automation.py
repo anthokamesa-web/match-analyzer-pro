@@ -6389,16 +6389,47 @@ async def _run(
                         f"{m.get('clicked_outcome_name')!r}" for m in missing
                     )
                 )
-            if (
-                require_all_legs
-                and odds_diff_pct is not None
-                and odds_diff_pct > 2.0
-            ):
-                fail_reasons.append(
-                    f"slip combined odds {live_combined} differs from "
-                    f"expected {expected_combined:.4f} by {odds_diff_pct:.2f}% "
-                    "(threshold 2%)"
-                )
+            # Phase A5 — mandatory combined-odds verification for any
+            # all-or-nothing parlay.  The previous gate only fired when
+            # ``require_all_legs`` was true AND both the expected and
+            # live combined prices were readable; if either side was
+            # ``None`` the verification was silently skipped and an
+            # unverified parlay could proceed.  Now:
+            #   * missing expected combined odds     → ABORT
+            #   * missing live Betway combined odds  → ABORT
+            #   * non-positive / <=1.0 either side   → ABORT
+            #   * diff > tolerance (default 2%)      → ABORT
+            # Callers that explicitly want to skip verification must
+            # pass ``require_all_legs=False`` (API default is True).
+            COMBINED_ODDS_TOLERANCE_PCT = 2.0
+            if require_all_legs:
+                def _valid_price(p) -> bool:
+                    try:
+                        return p is not None and float(p) > 1.0
+                    except (TypeError, ValueError):
+                        return False
+
+                if not _valid_price(expected_combined):
+                    fail_reasons.append(
+                        "cannot verify parlay price: expected combined odds "
+                        "unreadable / invalid from the per-leg accepted "
+                        "selections (require_all_legs=True)"
+                    )
+                elif not _valid_price(live_combined):
+                    fail_reasons.append(
+                        "cannot verify parlay price: live Betway combined "
+                        "odds unreadable / invalid from the slip "
+                        "(require_all_legs=True)"
+                    )
+                elif (
+                    odds_diff_pct is not None
+                    and odds_diff_pct > COMBINED_ODDS_TOLERANCE_PCT
+                ):
+                    fail_reasons.append(
+                        f"slip combined odds {live_combined} differs from "
+                        f"expected {expected_combined:.4f} by {odds_diff_pct:.2f}% "
+                        f"(threshold {COMBINED_ODDS_TOLERANCE_PCT}%)"
+                    )
 
             if fail_reasons:
                 # Clear the slip (best effort) and bail.

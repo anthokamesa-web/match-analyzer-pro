@@ -564,19 +564,26 @@ async def build_daily_slip_for_date(
     #      via `league_edge`+`league_samples` already attached above).
     # If <5 legs pass we relax the league-market gate (keep the confidence
     # gate) to ensure the slip still publishes on quiet days.
+    #
+    # Phase A2 — percentage/fraction unit fix.  ``league_edge`` is
+    # produced by ``slip_market_priority.score_candidate`` which stores
+    # hit rates in **percentage points** (0–100 scale, not 0–1).  The
+    # earlier code divided the floor by 100 and compared a percentage
+    # value against a fraction, so a 45% edge trivially passed a
+    # "60% threshold".  Compare percentage-vs-percentage explicitly.
     if slot == "smart":
         strict_floor = PER_SLOT_MIN_CONFIDENCE.get("smart", 72.0)
-        floor_frac = SMART_LEAGUE_MARKET_FLOOR_PCT / 100.0
+        hit_rate_floor_pct = float(SMART_LEAGUE_MARKET_FLOOR_PCT)  # percentage points
         def _passes_smart_gate(c: Dict[str, Any]) -> bool:
             if float(c.get("confidence") or 0) < strict_floor:
                 return False
-            edge = c.get("league_edge")
+            edge_pct = c.get("league_edge")   # percentage-points (0-100)
             samples = int(c.get("league_samples") or 0)
-            if edge is None or samples < SMART_LEAGUE_MARKET_MIN_SAMPLES:
+            if edge_pct is None or samples < SMART_LEAGUE_MARKET_MIN_SAMPLES:
                 # No reliable history — disallow.  We'd rather skip than
                 # take a wild guess on the smart slot.
                 return False
-            return float(edge) >= floor_frac
+            return float(edge_pct) >= hit_rate_floor_pct
         strict = [c for c in candidates if _passes_smart_gate(c)]
         if len(strict) >= target_legs:
             candidates = strict

@@ -81,7 +81,9 @@ class SingleBetIn(BaseModel):
     event_match_confidence: Optional[float] = Field(default=None, ge=0, le=1)
     kickoff_utc: Optional[str] = None
     is_live: bool = False
-    accepted_disclaimer: bool = True
+    # Phase A8 — fail-closed: callers must explicitly confirm the
+    # disclaimer.  Omitted field or ``False`` now rejects.
+    accepted_disclaimer: bool = False
     note: Optional[str] = None
     country: Optional[str] = None
 
@@ -502,6 +504,11 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
             "odds": req.get("odds"),
             "confidence": req.get("quantum_confidence"),
             "is_live": bool(req.get("is_live", False)),
+            # Phase A9 — propagate kickoff_utc into the Betway worker
+            # so fixture matching can use the timestamp rather than
+            # only team-name heuristics (the automation already honours
+            # this field when present).
+            "kickoff_utc": req.get("kickoff_utc"),
         }]
 
         from betway_automation import run_betway_parlay

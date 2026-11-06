@@ -93,12 +93,17 @@ async def build_priority_table(db) -> Dict[str, Dict[str, Dict[str, Any]]]:
         slot = out.setdefault(league, {}).setdefault(
             mt, {"by_bucket": {}, "samples": 0, "hits": 0}
         )
+        # Phase A3 — preserve ``None`` so a missing stat is not
+        # indistinguishable from a genuine 0% hit rate.  Downstream
+        # ``score_candidate`` explicitly handles both cases.
+        def _opt_float(v):
+            return None if v is None else float(v)
         slot["by_bucket"][bucket] = {
             "samples": int(r.get("samples") or 0),
             "hits": int(r.get("hits") or 0),
-            "actual_hit_rate": float(r.get("actual_hit_rate") or 0.0),
-            "weighted_hit_rate": float(r.get("weighted_hit_rate") or 0.0),
-            "posterior_lower_hit_rate": float(r.get("posterior_lower_hit_rate") or 0.0),
+            "actual_hit_rate": _opt_float(r.get("actual_hit_rate")),
+            "weighted_hit_rate": _opt_float(r.get("weighted_hit_rate")),
+            "posterior_lower_hit_rate": _opt_float(r.get("posterior_lower_hit_rate")),
             "raw_avg_conf": float(r.get("raw_avg_conf") or 0.0),
         }
         slot["samples"] += int(r.get("samples") or 0)
@@ -205,7 +210,18 @@ def score_candidate(
                     out["score"] = round(out["score"] - 10.0, 2)
         return out
 
-    posterior = row.get("posterior_lower_hit_rate") or row.get("weighted_hit_rate") or row.get("actual_hit_rate") or 0.0
+    # Phase A3 — explicit None checks so a genuine ``0.0`` posterior
+    # (a market that has literally failed every sampled bet) is NOT
+    # silently replaced by a more favourable fallback value.  The old
+    # ``or`` chain treated zero as missing, which hid real losers.
+    posterior = row.get("posterior_lower_hit_rate")
+    if posterior is None:
+        posterior = row.get("weighted_hit_rate")
+    if posterior is None:
+        posterior = row.get("actual_hit_rate")
+    if posterior is None:
+        posterior = 0.0
+    posterior = float(posterior)
     samples = int(row.get("samples") or 0)
     out["league_edge"] = posterior
     out["samples"] = samples

@@ -1128,22 +1128,16 @@ def build_autopilot_router(db) -> APIRouter:
 
         empty_reason = None
         if not ranked:
-            # Iter 92 — a `min_stake` set too high relative to
-            # `bankroll * kelly_fraction` silently empties this list: every
-            # candidate's Kelly-sized stake falls under min_stake, and
-            # kelly_stake() only rounds UP to min_stake when the raw stake is
-            # already at least half of it (otherwise it treats the edge as
-            # too thin and returns 0, which rank_candidates then drops).
-            # When min_stake can structurally never be reached at ANY edge
-            # under this bankroll/kelly_fraction combo, that -- not
-            # confidence or market selection -- is almost certainly why the
-            # list is empty, so say so instead of the generic hint.
-            # Best case is a near-certain winner with long odds: cap the
-            # growth factor at a generous b=9 (odds 10.0) so the check
-            # stays a structural upper bound, not a per-bet judgement.
+            # Phase A7 — kelly_stake() now NEVER rounds a sub-minimum
+            # raw stake up to min_stake.  Below the bookmaker floor we
+            # return 0 and ``rank_candidates`` drops the candidate.
+            # When ``min_stake`` can structurally never be reached at
+            # ANY edge under this bankroll/kelly_fraction combo, that
+            # — not confidence or market selection — is why the list
+            # is empty, so surface a structural hint.
             best_case_f_star = (9.0 * 0.999 - 0.001) / 9.0
             best_case_raw = cfg.bankroll * best_case_f_star * cfg.kelly_fraction
-            if best_case_raw < (cfg.min_stake * 0.5):
+            if best_case_raw < cfg.min_stake:
                 empty_reason = (
                     f"min_stake (${cfg.min_stake:.2f}) is too high for your bankroll "
                     f"(${cfg.bankroll:.2f}) and kelly_fraction ({cfg.kelly_fraction}): "

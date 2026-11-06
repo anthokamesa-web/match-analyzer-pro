@@ -43,12 +43,16 @@ def test_kelly_clamps_to_max_stake():
                        min_stake=1.0, max_stake=10.0) == 10.0
 
 
-def test_kelly_floors_to_min_stake_when_raw_at_least_half():
-    # Small raw stake but >= 0.5 of min_stake → floor to min_stake
+def test_kelly_phase_a7_never_bumps_raw_below_min_stake():
+    # Phase A7 — bookmaker min_stake is an eligibility gate, never an
+    # upward adjustment.  Previously this test asserted "snap up to
+    # min_stake when raw ≥ 0.5*min"; that bumping behaviour risked
+    # more capital than Kelly prescribed and is now removed.  Below
+    # the floor we SKIP (return 0.0).
     s = kelly_stake(80.0, 1.90, bankroll=10.0, kelly_fraction=0.1,
                     min_stake=1.0, max_stake=10.0)
-    # raw ≈ 0.578 → should snap to 1.0 (since 0.578 >= 0.5)
-    assert s == 1.0
+    # raw ≈ 0.578 → below 1.0 min → skip (NOT bumped)
+    assert s == 0.0
 
 
 def test_kelly_skips_when_raw_below_half_of_min_stake():

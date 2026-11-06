@@ -126,6 +126,9 @@ class ParlayLegIn(BaseModel):
     home_team: str = Field(min_length=1, max_length=128)
     away_team: str = Field(min_length=1, max_length=128)
     league: Optional[str] = None
+    # Phase A C8 — carry country through so downstream historical filters
+    # and audit logs can distinguish same-named teams across countries.
+    country: Optional[str] = None
     market_label: str = Field(min_length=1, max_length=128)
     pick: str = Field(min_length=1, max_length=128)
     odds: float = Field(gt=1.0, le=1000)
@@ -139,7 +142,16 @@ class ParlayLegIn(BaseModel):
 class ParlayIn(BaseModel):
     legs: List[ParlayLegIn] = Field(min_length=2, max_length=20)
     stake: float = Field(gt=0, le=10000)
-    accepted_disclaimer: bool = True
+    # Phase A8 — fail-closed: the API now demands an explicit ``True``
+    # from the caller.  Empty payloads, missing fields, and ``False``
+    # all reject.  The previous ``True`` default silently accepted
+    # callers that never confirmed the disclaimer.
+    accepted_disclaimer: bool = False
+    # Phase A4 — Betway parlay execution is all-or-nothing by default.
+    # Callers who want the OLD "submit whatever landed on the slip"
+    # behaviour must now opt in explicitly; Autopilot always sends
+    # ``True`` and the API default now matches that posture.
+    require_all_legs: bool = True
     note: Optional[str] = None
 
 
@@ -222,6 +234,8 @@ def _request_to_parlay(payload: ParlayIn) -> ParlayRequest:
             home_team=leg.home_team,
             away_team=leg.away_team,
             league=leg.league,
+            # Phase A C8 — forward country metadata into the dataclass.
+            country=leg.country,
             market_label=leg.market_label,
             pick=leg.pick,
             odds=leg.odds,
@@ -297,6 +311,13 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         from placement_lock import placement_lock
         selections = doc.get("selections") or []
         require_all_legs = bool(doc.get("require_all_legs", False))
+        # Phase A6 — forward the configured combined-odds band into the
+        # Playwright worker so a parlay whose live Betway price falls
+        # outside the user's tolerance is rejected in-flight (parallels
+        # the single-bet worker at ``auto_bet_routes._place_worker``).
+        _parlay_cfg_doc = await db.auto_parlay_config.find_one({"user_id": user_id}) or {}
+        from parlay_engine import ParlayConfig as _ParlayConfig
+        _parlay_cfg = _ParlayConfig.from_dict(_parlay_cfg_doc)
         # 2026-11 reliability — the 240 s placement budget starts AFTER
         # we hold the Mongo lock, not before: waiting on the lock does
         # not consume the slip's Betway budget, so a long queue on a
@@ -319,6 +340,10 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                             betway_url=account.get("betway_url"),
                             action="place",
                             require_all_legs=require_all_legs,
+                            # Phase A6 — enforce the parlay-config
+                            # combined-odds band at Betway placement.
+                            min_odds=_parlay_cfg.min_combined_odds,
+                            max_odds=_parlay_cfg.max_combined_odds,
                         ),
                         timeout=240,
                     )
@@ -650,6 +675,9 @@ def build_auto_parlay_router(db) -> APIRouter:
             "updated_at": now,
             "placed_at": None,
             "note": payload.note,
+            # Phase A4 — persist the caller's all-or-nothing intent so
+            # the background worker enforces it when it runs the slip.
+            "require_all_legs": bool(payload.require_all_legs),
         }
 
         if not verdict.ok:

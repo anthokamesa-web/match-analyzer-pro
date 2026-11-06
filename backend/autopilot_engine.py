@@ -228,8 +228,16 @@ def kelly_stake(
         b = odds - 1 (profit multiplier)
         f* = (b*p - q) / b  with q = 1-p
         stake = bankroll * f* * kelly_fraction
-    Returns a stake clamped between [min_stake, max_stake]. Returns 0.0
-    when edge is non-positive (f* <= 0) — caller should SKIP those.
+
+    Returns the stake in money units.  Returns ``0.0`` when:
+        * confidence or odds is invalid
+        * edge is non-positive
+        * calculated stake is below the bookmaker minimum
+          (Phase A7 — we NEVER bump the Kelly stake upward to reach
+          ``min_stake``; that would risk more capital than Kelly
+          prescribes.  The caller must treat ``0.0`` as SKIP with
+          reason ``STAKE_BELOW_BOOKMAKER_MINIMUM``.)
+    Clamps the upper side to ``max_stake`` only.
     """
     if confidence_pct is None or odds is None:
         return 0.0
@@ -243,9 +251,10 @@ def kelly_stake(
         return 0.0  # negative edge → skip
     raw = bankroll * f_star * kelly_fraction
     if raw < min_stake:
-        # Round up to min_stake only if the raw stake is at least half of
-        # min_stake — otherwise the edge is too thin to justify minimum.
-        return min_stake if raw >= (min_stake * 0.5) else 0.0
+        # Phase A7 — bookmaker minimum is an eligibility gate, never an
+        # upward adjustment to the Kelly recommendation.  Below the
+        # floor we SKIP the bet.
+        return 0.0
     return min(max_stake, round(raw, 2))
 
 

@@ -4255,8 +4255,14 @@ async def get_top_predictions(
                         confidence=float(m.get("confidence") or 50),
                     )
                 ]
-                if filtered:
-                    markets = filtered
+                # Phase A1 — fail-closed. Historically the engine did
+                # ``if filtered: markets = filtered`` which re-admitted
+                # rejected candidates whenever every market was filtered
+                # out. The correct semantic is "all rejected" and the
+                # caller must see an empty list so it can distinguish
+                # "no candidates" from "all candidates failed the risk
+                # filters".  See Phase A audit, item A1.
+                markets = filtered
 
             # Iter 76 — Trust Score badge per market.
             try:
