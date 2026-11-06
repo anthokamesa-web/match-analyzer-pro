@@ -571,6 +571,11 @@ async def build_daily_slip_for_date(
     # earlier code divided the floor by 100 and compared a percentage
     # value against a fraction, so a 45% edge trivially passed a
     # "60% threshold".  Compare percentage-vs-percentage explicitly.
+    # Phase C5 — defaults (overridden inside the smart-slot block when
+    # we actually computed them) so the slip doc can reference them
+    # unconditionally without raising UnboundLocalError on non-smart slots.
+    smart_publish_mode = "strict"
+    smart_relaxed_filters: List[str] = []
     if slot == "smart":
         strict_floor = PER_SLOT_MIN_CONFIDENCE.get("smart", 72.0)
         hit_rate_floor_pct = float(SMART_LEAGUE_MARKET_FLOOR_PCT)  # percentage points
@@ -585,6 +590,11 @@ async def build_daily_slip_for_date(
                 return False
             return float(edge_pct) >= hit_rate_floor_pct
         strict = [c for c in candidates if _passes_smart_gate(c)]
+        # Phase C5 — record whether we had to relax any filter, and which
+        # one.  The default MUST be strict; relaxation is a last-resort
+        # fallback that keeps the slip publishing on quiet days but
+        # MUST be surfaced to the operator so trust in historical floors
+        # is never silently eroded.
         if len(strict) >= target_legs:
             candidates = strict
             logger.info(
@@ -598,9 +608,17 @@ async def build_daily_slip_for_date(
                 if float(c.get("confidence") or 0) >= strict_floor
             ]
             candidates = relaxed
-            logger.info(
-                f"[smart-slip] {date_str}: league-market gate relaxed ({len(strict)} strict "
-                f"< {target_legs} target) → kept {len(relaxed)} legs by confidence floor only"
+            smart_publish_mode = "relaxed"
+            smart_relaxed_filters = [
+                f"league_market_hit_rate_floor_{SMART_LEAGUE_MARKET_FLOOR_PCT}pct",
+                f"league_market_min_samples_{SMART_LEAGUE_MARKET_MIN_SAMPLES}",
+            ]
+            logger.warning(
+                f"[smart-slip] {date_str}: RELAXED publish — "
+                f"league-market gate dropped ({len(strict)} strict "
+                f"< {target_legs} target) → kept {len(relaxed)} legs by "
+                f"confidence floor only.  Filters relaxed: "
+                f"{smart_relaxed_filters}"
             )
 
     legs = _select_top_n(candidates, target_legs)
@@ -636,6 +654,11 @@ async def build_daily_slip_for_date(
         # Iter 111 — market-priority telemetry: flags whether the league
         # × market accuracy data was consulted when ranking legs.
         "league_market_priority": league_market_priority_used,
+        # Phase C5 — audit which filters (if any) were relaxed to let
+        # this slip publish.  Smart-slot slips only; non-smart slots
+        # keep both fields at their defaults.
+        "publish_mode": smart_publish_mode,
+        "relaxed_filters": smart_relaxed_filters,
     }
 
     # Iter 122 — Never persist a 0-leg slip. If the candidate pool is

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -302,6 +303,11 @@ class Candidate:
     # countries (e.g. "Serie A" in Brazil vs. Italy) and pick the
     # correct hardcoded path from `_COUNTRY_LEAGUE_URL_MAP`.
     country: str = ""
+    # Phase C1 — expected value per $1 staked, computed against the
+    # final (calibrated) probability and the available odds.  Positive
+    # EV is the primary quality signal; the ranker score blends it
+    # with confidence but no longer awards arbitrary live bonuses.
+    expected_value_per_unit: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -323,6 +329,7 @@ class Candidate:
             "score": self.score,
             "is_live": self.is_live,
             "country": self.country,
+            "expected_value_per_unit": self.expected_value_per_unit,
         }
 
 
@@ -407,7 +414,14 @@ def rank_candidates(
                 risk_bonus = 0.05 if risk.lower() == "low" else 0.0
                 p = conf / 100.0
                 b = max(0.001, odds - 1.0)
-                edge_bonus = max(0.0, b * p - (1.0 - p)) * 10.0
+                # Phase C1 — expected value per $1 staked.
+                # EV = b·p − (1 − p) = b·p + p − 1
+                # Positive EV is the primary quality signal; we expose
+                # it on the Candidate so downstream consumers (parlay
+                # builders, UI, reports) can filter/rank by true EV
+                # rather than by raw confidence alone.
+                expected_value_per_unit = (b * p) - (1.0 - p)
+                edge_bonus = max(0.0, expected_value_per_unit) * 10.0
                 # Phase B6 — live-match status does NOT get an arbitrary
                 # ranking boost.  Liveness is an eligibility signal,
                 # never a quality signal.  If backtesting later proves
@@ -435,20 +449,59 @@ def rank_candidates(
                     score=round(score, 4),
                     is_live=is_live,
                     country=league_country,
+                    expected_value_per_unit=round(expected_value_per_unit, 4),
                 )
                 out.append(cand)
     out.sort(key=lambda c: -c.score)
     return out
 
 
-def _match_fingerprint(c: "Candidate") -> Tuple[str, str, str]:
-    """Case-folded (home, away, kickoff) tuple used to dedupe candidates
-    across providers / id mismatches.  Two picks with the same teams and
-    kickoff are the same fixture even if their ``match_id`` differs.
+_TEAM_NORM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _normalize_team(name: str) -> str:
+    """Phase C7 — strip whitespace, punctuation, and FC/CF suffixes to
+    normalise team names across providers.  "Manchester United FC" and
+    "Manchester Utd" both collapse to a canonical slug so a duplicate
+    fixture emitted by two providers can't slip through.
     """
-    h = (c.home_team or "").strip().lower()
-    a = (c.away_team or "").strip().lower()
-    k = (c.kickoff_iso or "").strip()
+    n = (name or "").strip().lower()
+    n = _TEAM_NORM_RE.sub(" ", n)
+    # Drop common suffixes / corporate noise.
+    for suffix in (" fc", " cf", " sc", " ac", " u18", " u19", " u21", " u23", " ii", " b"):
+        if n.endswith(suffix):
+            n = n[: -len(suffix)]
+    return " ".join(n.split())
+
+
+def _kickoff_bucket(kickoff_iso: str) -> str:
+    """Round the kickoff to the nearest 15-minute window so a provider
+    emitting 15:00 and another emitting 15:05 for the same match still
+    land in the same bucket.
+    """
+    from datetime import datetime, timezone
+    if not kickoff_iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        minutes_past_hour = dt.minute - (dt.minute % 15)
+        return dt.strftime(f"%Y-%m-%dT%H:{minutes_past_hour:02d}Z")
+    except Exception:
+        return kickoff_iso.strip()
+
+
+def _match_fingerprint(c: "Candidate") -> Tuple[str, str, str]:
+    """Phase C7 — normalised (home, away, kickoff-bucket) tuple used
+    to dedupe candidates across providers / id mismatches.  Two picks
+    with the same normalised team names AND a kickoff that rounds to
+    the same 15-minute window are the same fixture even if their
+    ``match_id`` strings differ.
+    """
+    h = _normalize_team(c.home_team)
+    a = _normalize_team(c.away_team)
+    k = _kickoff_bucket(c.kickoff_iso or "")
     return (h, a, k)
 
 

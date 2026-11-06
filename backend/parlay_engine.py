@@ -144,6 +144,15 @@ class ParlayVerdict:
     leg_verdicts: List[LegVerdict] = field(default_factory=list)
     combined_odds: float = 1.0
     slip_confidence_pct: float = 0.0  # product of leg probs × 100
+    # Phase C3 — explicit independence contract.  The combined slip
+    # probability here is the SIMPLE PRODUCT of per-leg calibrated
+    # probabilities, which is only mathematically correct when all
+    # legs are independent.  In practice legs from the same match,
+    # same league, or correlated leagues/markets violate that
+    # assumption.  Expose the method + warning so downstream consumers
+    # cannot silently treat this as a verified joint probability.
+    combined_probability_method: str = "independence_assumed"
+    independence_warning: Optional[str] = None
 
     def add(self, reason: str) -> None:
         self.reasons.append(reason)
@@ -246,6 +255,10 @@ def evaluate_parlay(
     combined_odds = 1.0
     combined_prob = 1.0
     seen_match_ids: set = set()
+    # Phase C3 — unconditionally track fixtures seen so we can emit
+    # the independence warning even when ``allow_same_fixture_legs``
+    # permits duplicates on the slip.
+    all_match_ids: List[str] = []
     for leg in legs:
         lv = _validate_leg(leg, autobet_cfg, parlay_cfg.min_leg_confidence)
         v.leg_verdicts.append(lv)
@@ -254,6 +267,7 @@ def evaluate_parlay(
         combined_odds *= max(1.0001, float(leg.odds or 1.0))
         p = max(0.0, min(1.0, float(leg.quantum_confidence or 0.0) / 100.0))
         combined_prob *= p
+        all_match_ids.append(leg.match_id)
         if not parlay_cfg.allow_same_fixture_legs:
             if leg.match_id in seen_match_ids:
                 v.add(
@@ -264,6 +278,29 @@ def evaluate_parlay(
 
     v.combined_odds = round(combined_odds, 4)
     v.slip_confidence_pct = round(combined_prob * 100.0, 2)
+    # Phase C3 — set an explicit warning whenever the independence
+    # assumption is likely violated.  Detection heuristic:
+    #   * any two legs share a fixture (match_id)
+    #   * any two legs share a league (same-league correlation)
+    # These are strong signals that the simple product understates
+    # the joint probability.  The downstream UI/log consumer MUST
+    # surface this to the operator; we do NOT auto-adjust the number.
+    _league_counts: Dict[str, int] = {}
+    for leg in legs:
+        lg = (leg.league or "").strip().lower()
+        if lg:
+            _league_counts[lg] = _league_counts.get(lg, 0) + 1
+    _warnings: List[str] = []
+    if len(set(all_match_ids)) < len(all_match_ids):
+        _warnings.append("same-fixture legs (product understates joint prob)")
+    _dup_leagues = [lg for lg, n in _league_counts.items() if n >= 2]
+    if _dup_leagues:
+        _warnings.append(
+            f"multiple legs in league(s) {sorted(_dup_leagues)} "
+            "(correlation not modelled)"
+        )
+    if _warnings:
+        v.independence_warning = "; ".join(_warnings)
 
     if v.combined_odds < parlay_cfg.min_combined_odds:
         v.add(
