@@ -281,6 +281,26 @@ async def _run_parlay_tick(
         new_slip_id, parlay_dedup_key, to_betway_selections,
     )
 
+    # 2026-11 (autopilot safeguard) — if the Betway availability cache
+    # is DEGRADED (too few fixtures after a refresh or a large single-
+    # refresh drop), pause this tick with a clear reason rather than
+    # select legs from an impoverished pool.  The flag is reset on the
+    # next healthy refresh so we don't need manual re-enablement.
+    try:
+        from betway_availability import is_availability_degraded
+        _deg, _deg_reason = is_availability_degraded()
+    except Exception:
+        _deg, _deg_reason = False, None
+    if _deg:
+        envelope["skip_reason"] = (
+            f"autopilot paused: Betway availability degraded — {_deg_reason}. "
+            f"The scraper will auto-resume once a refresh pass reports "
+            f"a healthy fixture pool again."
+        )
+        envelope["degraded"] = True
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
     # 2026-11 (grow-till-target parlay) — ``parlay_legs`` is now the
     # MINIMUM, not the fixed count.  See grow-loop below for details.
 
@@ -923,6 +943,24 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
     }
     if stop:
         envelope["skip_reason"] = reason
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+
+    # 2026-11 (autopilot safeguard) — same DEGRADED gate as _run_parlay_tick.
+    # If the Betway availability cache is degraded, pause the single-bet
+    # tick too so we never place against a decimated fixture pool.
+    try:
+        from betway_availability import is_availability_degraded
+        _deg, _deg_reason = is_availability_degraded()
+    except Exception:
+        _deg, _deg_reason = False, None
+    if _deg:
+        envelope["skip_reason"] = (
+            f"autopilot paused: Betway availability degraded — {_deg_reason}. "
+            f"The scraper will auto-resume once a refresh pass reports "
+            f"a healthy fixture pool again."
+        )
+        envelope["degraded"] = True
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
 

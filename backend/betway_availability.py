@@ -100,6 +100,14 @@ PASS_SOFT_BUDGET_S = 240         # asyncio.wait soft deadline
 DEAD_PATH_STRIKES = 2            # consecutive 'Page not found' before parking
 DEAD_PATH_TTL_S = 6 * 3600       # park 'Page not found' league URLs this long
 LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
+
+# 2026-11 (autopilot safeguard) — Minimum fixture pool considered
+# "healthy".  A refresh that lands fewer than this across ALL leagues
+# is flagged as DEGRADED so the autopilot pauses rather than
+# selecting legs from an impoverished pool.  A 50% single-refresh
+# drop (from a previously-healthy baseline) also triggers the flag.
+_MIN_HEALTHY_FIXTURES = 40
+_DEGRADED_DROP_FRAC = 0.50
 EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
 
 # Stale-while-revalidate persistence — every successful refresh dumps
@@ -1084,6 +1092,37 @@ async def refresh_once() -> Dict[str, Any]:
                 f"league(s) returned 0 fixtures: "
                 f"{empty_leagues[:10]}{'…' if len(empty_leagues) > 10 else ''}"
             )
+
+        # 2026-11 (autopilot safeguard) — Flag the refresh as DEGRADED
+        # when the pool shrank so much (from the prior cache or in
+        # absolute terms) that any grown parlay would be forced to
+        # lean on a tiny sample.  The autopilot tick reads this flag
+        # at the top of each run and pauses with a clear warning
+        # instead of quietly running on an impoverished pool.
+        _CACHE["degraded"] = False
+        _CACHE["degraded_reason"] = None
+        _CACHE["degraded_at"] = None
+        new_total = sum(len(v) for v in merged.values())
+        if new_total < _MIN_HEALTHY_FIXTURES:
+            _CACHE["degraded"] = True
+            _CACHE["degraded_reason"] = (
+                f"only {new_total} fixtures across {len(merged)} leagues "
+                f"after refresh (minimum healthy = {_MIN_HEALTHY_FIXTURES}); "
+                f"Betway page layout likely changed"
+            )
+            _CACHE["degraded_at"] = now
+            logger.warning(f"[avail] DEGRADED: {_CACHE['degraded_reason']}")
+        elif prev_count >= _MIN_HEALTHY_FIXTURES and (
+            (prev_count - new_total) / max(1, prev_count) >= _DEGRADED_DROP_FRAC
+        ):
+            drop_pct = (prev_count - new_total) / max(1, prev_count) * 100.0
+            _CACHE["degraded"] = True
+            _CACHE["degraded_reason"] = (
+                f"pool shrank {drop_pct:.0f}% ({prev_count} → {new_total}) "
+                f"in one refresh; Betway page layout likely changed"
+            )
+            _CACHE["degraded_at"] = now
+            logger.warning(f"[avail] DEGRADED: {_CACHE['degraded_reason']}")
     except Exception as e:
         _CACHE["last_error"] = str(e)
         logger.exception("availability refresh FAILED (uncaught)")
@@ -1431,7 +1470,32 @@ def get_betway_cache_meta() -> Dict[str, Any]:
         "fixture_count": sum(len(v) for v in (_CACHE.get("leagues") or {}).values()),
         "seed_league_count": seed_count,
         "last_error": _CACHE.get("last_error"),
+        # 2026-11 (autopilot safeguard) — surface the degraded flag so
+        # /api/autopilot/status and the frontend warning banner can
+        # both read it from a single source.
+        "degraded": bool(_CACHE.get("degraded")),
+        "degraded_reason": _CACHE.get("degraded_reason"),
+        "degraded_at": _CACHE.get("degraded_at"),
     }
+
+
+def is_availability_degraded() -> Tuple[bool, Optional[str]]:
+    """Phase 2026-11 (autopilot safeguard) — single-source check the
+    autopilot ticks call at the top of each run.  Returns
+    ``(True, human_reason)`` when the last refresh produced too few
+    fixtures (absolute floor or large %-drop); the autopilot then
+    pauses that tick with the returned reason.
+
+    Returns ``(False, None)`` whenever the cache is healthy OR has
+    never been populated — we refuse to auto-pause a brand-new
+    container that just hasn't scraped yet, because that would mean
+    the safeguard pauses itself on every cold start.
+    """
+    if not _CACHE.get("leagues"):
+        return False, None  # cold start — not yet enough data to decide
+    if _CACHE.get("degraded"):
+        return True, _CACHE.get("degraded_reason") or "availability degraded"
+    return False, None
 
 
 
