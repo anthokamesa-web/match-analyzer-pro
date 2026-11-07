@@ -6671,11 +6671,25 @@ async def _run(
         # [min_odds, max_odds] band.  This runs after the stake has
         # been filled (ensures Betway has repriced the slip) but
         # before the irreversible Place Bet click.
-        try:
-            slip_odds = await _read_slip_odds(page)
-        except Exception as _e:
-            logger.warning(f"_read_slip_odds raised: {_e}")
-            slip_odds = {"legs": [], "combined_decimal": None}
+        #
+        # 2026-11 (odds-read race fix) — Betway reprices "Total Returns"
+        # asynchronously after the stake field is filled; a single read
+        # straight after a flat 0.4s sleep sometimes lands before that
+        # repricing finishes (observed: stake read fine, returns still
+        # None), which was tripping "could not read slip odds" and
+        # aborting an otherwise-fine slip. Retry a few times with short
+        # waits so we only give up once the value is actually missing,
+        # not just not-yet-rendered.
+        slip_odds = {"legs": [], "combined_decimal": None}
+        for _attempt in range(4):
+            try:
+                slip_odds = await _read_slip_odds(page)
+            except Exception as _e:
+                logger.warning(f"_read_slip_odds raised (attempt {_attempt + 1}): {_e}")
+                slip_odds = {"legs": [], "combined_decimal": None}
+            if slip_odds.get("combined_decimal") is not None:
+                break
+            await asyncio.sleep(0.5)
         result["slip_odds"] = slip_odds
         combined = slip_odds.get("combined_decimal")
         if (min_odds is not None or max_odds is not None):

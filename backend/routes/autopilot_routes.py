@@ -61,6 +61,29 @@ def _today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _stake_floor_hint(cfg: "AutopilotConfig") -> Optional[str]:
+    """Phase A7 follow-up — kelly_stake() never rounds a sub-minimum raw
+    stake up to min_stake, so when min_stake can structurally never be
+    reached at ANY edge under this bankroll/kelly_fraction combo, every
+    candidate silently gets stake<=0 and is dropped before ranking.
+    Returns a human-readable hint when that structural condition holds,
+    else None. Shared by the dry-run preview and the real tick skip
+    messages so "ranked=0" is never reported without this context when
+    it is the actual cause.
+    """
+    best_case_f_star = (9.0 * 0.999 - 0.001) / 9.0
+    best_case_raw = cfg.bankroll * best_case_f_star * cfg.kelly_fraction
+    if best_case_raw < cfg.min_stake:
+        return (
+            f"min_stake (${cfg.min_stake:.2f}) is too high for your bankroll "
+            f"(${cfg.bankroll:.2f}) and kelly_fraction ({cfg.kelly_fraction}): "
+            "even a near-ideal bet can't size up to it, so every candidate gets "
+            "silently skipped. Lower min_stake, or raise bankroll/kelly_fraction, "
+            "to see picks."
+        )
+    return None
+
+
 async def _load_config(db, user_id: str) -> AutopilotConfig:
     doc = await db.autopilot_config.find_one({"user_id": user_id}, {"_id": 0})
     return AutopilotConfig.from_dict(doc)
@@ -258,7 +281,8 @@ async def _run_parlay_tick(
         new_slip_id, parlay_dedup_key, to_betway_selections,
     )
 
-    n = max(2, min(4, int(cfg.parlay_legs or 3)))
+    # 2026-11 (grow-till-target parlay) — ``parlay_legs`` is now the
+    # MINIMUM, not the fixed count.  See grow-loop below for details.
 
     # Combine single-bet dedup keys with per-match keys from existing
     # autopilot slips so we don't rebuild the same slip tick-over-tick.
@@ -374,25 +398,96 @@ async def _run_parlay_tick(
     # Only confirmed-available picks reach selection now.
     ranked_for_pick = available_true
 
-    picks = select_top_n(ranked_for_pick, combined_used, n,
-                         already_used_fingerprints=parlay_fps)
+    # ── 2026-11 (grow-till-target parlay) ──────────────────────────
+    # ``parlay_legs`` is now the MINIMUM leg count, not the fixed one.
+    # We grow the slip leg-by-leg through the ranked list (already
+    # filtered above for blacklist, Betway availability, market-line
+    # availability) until either:
+    #   (a) the running combined odds reach ``cfg.parlay_target_odds``
+    #       AND we have at least ``parlay_legs`` legs on the slip, OR
+    #   (b) we hit the hard cap of 8 legs (risk ceiling), OR
+    #   (c) we run out of eligible candidates.
+    # Case (c) with fewer than ``parlay_legs`` legs → skip tick (the
+    # existing "only X/N eligible" branch below).
+    # Case (b) without reaching the target → skip tick with a clear
+    # reason rather than place a slip beneath the target.
+    # The dedup fingerprint path inside ``select_top_n`` is preserved
+    # by re-using its same ``dedup_key`` + fingerprint checks here.
+    parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
+    PARLAY_HARD_CAP_LEGS = 8
+    parlay_target = float(cfg.parlay_target_odds or 2.0)
+    parlay_max = float(cfg.parlay_max_odds or 100.0)
+
+    # Reproduce the dedup machinery from ``select_top_n`` so we can
+    # evaluate candidates one at a time and stop the instant the
+    # combined odds reach the target.
+    from autopilot_engine import _match_fingerprint
+    picks: List[Candidate] = []
+    running_combined = 1.0
+    local_used = set(combined_used)
+    local_fps = set(parlay_fps)
+    seen_match_ids_in_slip: set = set()
+    for c in ranked_for_pick:
+        if c.dedup_key in local_used:
+            continue
+        if c.match_id in seen_match_ids_in_slip:
+            # already placed a leg on this fixture in the current slip
+            continue
+        fp = _match_fingerprint(c)
+        if fp in local_fps:
+            continue
+        # Simulate adding this leg.
+        trial_combined = running_combined * max(1.0001, float(c.estimated_odds or 1.0))
+        if trial_combined > parlay_max:
+            # Would blow past the safety ceiling.  Skip this candidate
+            # and keep looking (a shorter-odds leg may still fit).
+            continue
+        picks.append(c)
+        local_used.add(c.dedup_key)
+        local_fps.add(fp)
+        seen_match_ids_in_slip.add(c.match_id)
+        running_combined = trial_combined
+        # Stop once we have the minimum legs AND hit the target.
+        if len(picks) >= parlay_min_legs and running_combined >= parlay_target:
+            break
+        if len(picks) >= PARLAY_HARD_CAP_LEGS:
+            break
+
     confirmed_true_count = sum(1 for c in picks if c in available_true)
-    if len(picks) < n:
-        envelope["skip_reason"] = (
-            f"parlay_mode: only {len(picks)}/{n} eligible candidates from "
-            f"different matches (ranked={len(ranked)}, used={len(used)}, "
+    # Case (c) — not enough legs even reach the minimum.
+    if len(picks) < parlay_min_legs:
+        reason = (
+            f"parlay_mode: only {len(picks)}/{parlay_min_legs} eligible "
+            f"candidates from different matches (ranked={len(ranked)}, "
+            f"used={len(used)}, "
             f"dropped_blacklisted={dropped_blacklisted}, "
             f"dropped_market_line={dropped_market_line}, "
             f"dropped_unknown_league={dropped_unknown_league}, "
             f"dropped_unavailable_on_betway={dropped_unavailable})"
         )
+        if not ranked:
+            hint = _stake_floor_hint(cfg)
+            if hint:
+                reason += f" — {hint}"
+        envelope["skip_reason"] = reason
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    # Case (b) — we have ≥ parlay_min_legs but either hit the hard
+    # cap or exhausted candidates WITHOUT reaching the target odds.
+    if running_combined < parlay_target:
+        envelope["skip_reason"] = (
+            f"parlay_mode: combined odds {running_combined:.2f} did not "
+            f"reach target {parlay_target:.2f} after {len(picks)} legs "
+            f"(hard cap {PARLAY_HARD_CAP_LEGS}); refusing to place a "
+            f"slip beneath the configured target"
+        )
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     # If none of the picks are Betway-confirmed, skip this tick entirely —
     # we'd be gambling the whole slip on unverified listings.
-    if confirmed_true_count < n and confirmed_true_count == 0 and dropped_unavailable:
+    if confirmed_true_count < len(picks) and confirmed_true_count == 0 and dropped_unavailable:
         envelope["skip_reason"] = (
-            f"parlay_mode: 0/{n} picks confirmed available on Betway "
+            f"parlay_mode: 0/{len(picks)} picks confirmed available on Betway "
             f"(dropped_unavailable_on_betway={dropped_unavailable}); "
             f"waiting for availability refresh"
         )
@@ -402,6 +497,9 @@ async def _run_parlay_tick(
     envelope["candidate"] = {
         "mode": "parlay",
         "legs": [c.to_dict() for c in picks],
+        "combined_odds": round(running_combined, 4),
+        "target_odds": parlay_target,
+        "hard_cap_legs": PARLAY_HARD_CAP_LEGS,
     }
 
     autobet_cfg = await _load_autobet_config(db, user_id)
@@ -415,10 +513,13 @@ async def _run_parlay_tick(
     # own thresholds so a user who only configures the Autopilot page
     # doesn't need to also configure the standalone parlay page.
     from parlay_engine import ParlayConfig
+    # Grow-till-target: the slip's actual leg count may exceed
+    # ``parlay_min_legs``.  Pin the ParlayConfig to the actual size.
+    _slip_leg_count = len(picks)
     parlay_cfg = ParlayConfig(
         enabled=True,
-        min_legs=n,
-        max_legs=n,
+        min_legs=_slip_leg_count,
+        max_legs=_slip_leg_count,
         min_combined_odds=1.0001,  # autopilot handles its own odds bounds
         max_combined_odds=100000.0,
         min_leg_confidence=cfg.min_confidence,
@@ -516,7 +617,7 @@ async def _run_parlay_tick(
         ranked_for_pick=ranked_for_pick,
         already_used=combined_used,
         already_used_fps=parlay_fps,
-        n=n,
+        n=len(picks),
     ))
     return envelope
 
@@ -906,7 +1007,12 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
 
     cand = select_next(ranked, used)
     if cand is None:
-        envelope["skip_reason"] = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
+        reason = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
+        if not ranked:
+            hint = _stake_floor_hint(cfg)
+            if hint:
+                reason += f" — {hint}"
+        envelope["skip_reason"] = reason
         envelope["duration_ms"] = int((time.time() - started) * 1000)
         return envelope
     envelope["candidate"] = cand.to_dict()
@@ -1128,23 +1234,7 @@ def build_autopilot_router(db) -> APIRouter:
 
         empty_reason = None
         if not ranked:
-            # Phase A7 — kelly_stake() now NEVER rounds a sub-minimum
-            # raw stake up to min_stake.  Below the bookmaker floor we
-            # return 0 and ``rank_candidates`` drops the candidate.
-            # When ``min_stake`` can structurally never be reached at
-            # ANY edge under this bankroll/kelly_fraction combo, that
-            # — not confidence or market selection — is why the list
-            # is empty, so surface a structural hint.
-            best_case_f_star = (9.0 * 0.999 - 0.001) / 9.0
-            best_case_raw = cfg.bankroll * best_case_f_star * cfg.kelly_fraction
-            if best_case_raw < cfg.min_stake:
-                empty_reason = (
-                    f"min_stake (${cfg.min_stake:.2f}) is too high for your bankroll "
-                    f"(${cfg.bankroll:.2f}) and kelly_fraction ({cfg.kelly_fraction}): "
-                    "even a near-ideal bet can't size up to it, so every candidate gets "
-                    "silently skipped. Lower min_stake, or raise bankroll/kelly_fraction, "
-                    "to see picks."
-                )
+            empty_reason = _stake_floor_hint(cfg)
         return {
             "date": preview_date,
             "config": cfg.to_dict(),

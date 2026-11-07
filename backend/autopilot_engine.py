@@ -156,8 +156,18 @@ class AutopilotConfig:
     # them as ONE slip via run_betway_parlay (require_all_legs=True), and
     # counts the slip as a single bet toward daily caps.
     parlay_mode_enabled: bool = False
-    parlay_legs: int = 3                    # 2..4
+    parlay_legs: int = 3                    # 2..4 — MINIMUM legs on the slip
     parlay_stake: float = 1.0               # one stake for the whole slip
+    # 2026-11 (grow-till-target parlay) — grow the slip leg-by-leg
+    # until the running combined odds (product of each accepted leg's
+    # price) is AT LEAST ``parlay_target_odds``.  Once the target is
+    # reached the slip stops growing (even if more candidates are
+    # available).  ``parlay_max_odds`` is an upper safety cap: if the
+    # running combined ever strictly exceeds it, we reject the tick
+    # rather than place a dangerously-long-shot slip.  The hard cap
+    # on leg count is fixed at 8 to limit risk regardless of target.
+    parlay_target_odds: float = 2.0
+    parlay_max_odds: float = 100.0
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutopilotConfig":
@@ -185,6 +195,9 @@ class AutopilotConfig:
             parlay_mode_enabled=bool(d.get("parlay_mode_enabled", False)),
             parlay_legs=max(2, min(4, int(d.get("parlay_legs", 3)))),
             parlay_stake=float(d.get("parlay_stake", 1.0)),
+            # 2026-11 (grow-till-target parlay) — clamped to sane ranges.
+            parlay_target_odds=max(1.01, min(10000.0, float(d.get("parlay_target_odds", 2.0)))),
+            parlay_max_odds=max(1.01, min(10000.0, float(d.get("parlay_max_odds", 100.0)))),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -210,6 +223,8 @@ class AutopilotConfig:
             "parlay_mode_enabled": self.parlay_mode_enabled,
             "parlay_legs": self.parlay_legs,
             "parlay_stake": self.parlay_stake,
+            "parlay_target_odds": self.parlay_target_odds,
+            "parlay_max_odds": self.parlay_max_odds,
         }
 
 

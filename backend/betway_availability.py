@@ -1003,13 +1003,23 @@ async def refresh_once() -> Dict[str, Any]:
             if discovered and _db is not None:
                 import re as _re
                 import betway_league_last_seen as _lls
+                # 2026-11 (last_seen key fix) — Betway's own menu link text
+                # ends in "Betting" (e.g. "Premier League Betting"), which is
+                # not part of the league's name and was never stripped before
+                # being stored. That suffix made every normalized key here
+                # permanently mismatch betway_supported_leagues' clean-name
+                # keys, so the 48h "seen" guard rejected every league —
+                # including ones correctly on the whitelist and actively
+                # confirmed by this very refresh.
+                _BETTING_SUFFIX_RE = _re.compile(r"\s+betting$", _re.IGNORECASE)
                 pairs = []
                 for key, path in discovered.items():
                     m = _re.search(r"/grp/soccer/([^/?#]+)/([^/?#]+)", path or "")
                     if not m:
                         continue
                     country_slug, _league_slug = m.group(1), m.group(2)
-                    pairs.append((country_slug, key))
+                    league_name = _BETTING_SUFFIX_RE.sub("", key).strip() or key
+                    pairs.append((country_slug, league_name))
                 if pairs:
                     import asyncio as _asyncio
                     try:
