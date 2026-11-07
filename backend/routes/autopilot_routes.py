@@ -421,17 +421,30 @@ async def _run_parlay_tick(
     # Reproduce the dedup machinery from ``select_top_n`` so we can
     # evaluate candidates one at a time and stop the instant the
     # combined odds reach the target.
+    #
+    # 2026-11 (dedup fix) — ``combined_used`` contains TWO key formats:
+    #   * single-bet keys:  "{match_id}|{canonical_market_key}|{canonical_side}"
+    #   * parlay match keys: "{match_id}|*|*" (from _parlay_leg_dedup_keys_today)
+    # A Candidate's ``dedup_key`` always carries a real market_key and
+    # side, so the string-exact ``c.dedup_key in local_used`` check
+    # never matched the ``*|*`` entries and silently failed to block
+    # same-day repeats.  Extract the match_id portion from every used
+    # key and check it separately — the same two-step pattern used by
+    # ``autopilot_engine.select_top_n`` at the caller.
     from autopilot_engine import _match_fingerprint
     picks: List[Candidate] = []
     running_combined = 1.0
     local_used = set(combined_used)
     local_fps = set(parlay_fps)
-    seen_match_ids_in_slip: set = set()
+    used_matches = {k.split("|", 1)[0] for k in combined_used}
+    seen_match_ids_in_slip: set = set(used_matches)
     for c in ranked_for_pick:
         if c.dedup_key in local_used:
             continue
         if c.match_id in seen_match_ids_in_slip:
-            # already placed a leg on this fixture in the current slip
+            # Blocks both (a) another leg on the SAME fixture inside
+            # THIS slip and (b) any fixture already used today via a
+            # previously-placed single or parlay.
             continue
         fp = _match_fingerprint(c)
         if fp in local_fps:

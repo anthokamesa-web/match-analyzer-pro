@@ -71,7 +71,13 @@ def _grow_slip(
     running_combined = 1.0
     local_used = set(combined_used)
     local_fps = set(parlay_fps)
-    seen_match_ids = set()
+    # 2026-11 (dedup fix) — mirror the production two-format extraction:
+    # single-bet keys carry a real market_key+side, parlay keys use "*|*"
+    # — extract just the match_id portion from every used entry so a
+    # game already used today is blocked regardless of which key format
+    # it was stored under.
+    used_matches = {k.split("|", 1)[0] for k in combined_used}
+    seen_match_ids = set(used_matches)
     for c in ranked_for_pick:
         if c.dedup_key in local_used:
             continue
@@ -265,6 +271,75 @@ class TestGrowTillTargetParlay:
             parlay_min_legs=2, parlay_target=3.0,
         )
         assert all(p.match_id != "a" for p in picks)
+
+    # ── Dedup fix — 2026-11 ──────────────────────────────────────
+    def test_parlay_match_key_star_star_blocks_match_in_next_cycle(self):
+        """REGRESSION — ``_parlay_leg_dedup_keys_today`` stores entries
+        as ``"{match_id}|*|*"``.  The grow loop MUST exclude candidates
+        whose ``match_id`` appears in that key, even when their
+        full dedup_key doesn't match.  Before the fix the exact-string
+        check ``c.dedup_key in local_used`` never matched and games
+        placed in one cycle appeared again in the next cycle's slip.
+        """
+        # Game 'a' was placed inside a parlay in cycle 1 → stored as "a|*|*"
+        used_from_prior_cycle = {"a|*|*"}
+        # Cycle 2 ranked list still contains game 'a' alongside fresh ones
+        cands = [
+            _mk_candidate("a", odds=2.0),
+            _mk_candidate("b", odds=2.0),
+            _mk_candidate("c", odds=2.0),
+        ]
+        picks, combined, skip = _grow_slip(
+            cands, used_from_prior_cycle, set(),
+            parlay_min_legs=2, parlay_target=3.0,
+        )
+        match_ids = [p.match_id for p in picks]
+        assert "a" not in match_ids, (
+            f"game 'a' was placed in the previous cycle (stored as 'a|*|*') "
+            f"but appeared in the next cycle's picks: {match_ids}"
+        )
+        # Fresh games should still build a valid slip
+        assert skip is None
+        assert len(picks) >= 2
+
+    def test_single_bet_key_also_blocks_match_in_next_cycle(self):
+        """Complementary to the parlay-key test: a single bet placed
+        earlier today stores ``"{match_id}|FT_1X2|home"``.  The match
+        must still be excluded for the next parlay cycle's grow loop."""
+        used_from_single_bet = {"a|FT_1X2|home"}
+        cands = [
+            _mk_candidate("a", odds=2.0, pick="BTTS Yes"),  # different market on same match
+            _mk_candidate("b", odds=2.0),
+            _mk_candidate("c", odds=2.0),
+        ]
+        picks, combined, skip = _grow_slip(
+            cands, used_from_single_bet, set(),
+            parlay_min_legs=2, parlay_target=3.0,
+        )
+        assert all(p.match_id != "a" for p in picks)
+
+    def test_mixed_key_formats_all_block(self):
+        """``combined_used`` is a UNION of single-bet dedup keys and
+        parlay-leg dedup keys. Both formats must contribute to the
+        set of excluded match_ids."""
+        used = {
+            "a|FT_1X2|home",   # single-bet key format
+            "b|*|*",            # parlay key format
+        }
+        cands = [
+            _mk_candidate("a", odds=2.0),
+            _mk_candidate("b", odds=2.0),
+            _mk_candidate("c", odds=2.0),
+            _mk_candidate("d", odds=2.0),
+        ]
+        picks, combined, skip = _grow_slip(
+            cands, used, set(),
+            parlay_min_legs=2, parlay_target=3.0,
+        )
+        placed = {p.match_id for p in picks}
+        assert "a" not in placed
+        assert "b" not in placed
+        assert placed.issubset({"c", "d"})
 
     def test_combined_odds_is_actual_product(self):
         """Running combined must equal the exact product of accepted
