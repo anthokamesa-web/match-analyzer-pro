@@ -498,6 +498,15 @@ async def _run_parlay_tick(
             f"dropped_unknown_league={dropped_unknown_league}, "
             f"dropped_unavailable_on_betway={dropped_unavailable})"
         )
+        # 2026-11 — surface the "only Betway-eligible leagues" filter's
+        # contribution so the user can see WHY their ranked pool shrank.
+        bfr = envelope.get("betway_filter_removed_count") or 0
+        bfr_reasons = envelope.get("betway_filter_removed") or {}
+        if bfr:
+            reason += (
+                f" — betway-eligible-leagues filter removed {bfr} candidate(s) "
+                f"before ranking ({bfr_reasons})"
+            )
         if not ranked:
             hint = _stake_floor_hint(cfg)
             if hint:
@@ -1035,12 +1044,15 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
                     kept.append(c)
                 else:
                     removed[why] = removed.get(why, 0) + 1
+            envelope["betway_filter_before"] = len(ranked)
+            envelope["betway_filter_after"] = len(kept)
             if removed:
                 logger.info(
                     f"[autopilot] betway-supported filter removed "
                     f"{len(ranked) - len(kept)} of {len(ranked)} candidate(s): {removed}"
                 )
                 envelope["betway_filter_removed"] = removed
+                envelope["betway_filter_removed_count"] = len(ranked) - len(kept)
             ranked = kept
         except Exception as sf_err:
             logger.warning(f"[autopilot] betway-supported filter failed: {sf_err}")
@@ -1059,6 +1071,13 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
     cand = select_next(ranked, used)
     if cand is None:
         reason = f"no eligible candidates (ranked={len(ranked)}, used={len(used)})"
+        bfr = envelope.get("betway_filter_removed_count") or 0
+        bfr_reasons = envelope.get("betway_filter_removed") or {}
+        if bfr:
+            reason += (
+                f" — betway-eligible-leagues filter removed {bfr} candidate(s) "
+                f"before ranking ({bfr_reasons})"
+            )
         if not ranked:
             hint = _stake_floor_hint(cfg)
             if hint:
@@ -1382,6 +1401,154 @@ def build_autopilot_router(db) -> APIRouter:
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
         return await run_tick(db, user["id"], trigger="manual")
+
+    @router.get("/parlay-diagnose")
+    async def parlay_diagnose(user=Depends(get_current_user)):
+        """READ-ONLY dry-run of the current parlay tick's ranking and
+        filter pipeline.  Does not enqueue or place any bet.
+
+        Returns the per-candidate verdicts for the Betway-supported
+        leagues filter (so each drop shows app-side country / league vs
+        the Betway canonical name the system would have expected) and
+        the Kelly-sized stake each surviving candidate would receive
+        under the user's current config (with a pass/fail check against
+        the $25 bookmaker-minimum floor).
+        """
+        from autopilot_engine import AutopilotConfig, rank_candidates, kelly_stake
+        from betway_supported_leagues import (
+            get_history, verdict, _key, _country_key,
+        )
+        from betway_league_blacklist import all_blacklisted_leagues
+
+        MIN_STAKE_FLOOR = 25.0
+        today = _today_utc()
+        cfg_doc = await db.autopilot_configs.find_one(
+            {"user_id": user["id"]}, {"_id": 0}
+        )
+        cfg = AutopilotConfig.from_dict(cfg_doc) if cfg_doc else AutopilotConfig()
+
+        schedule = await get_day_schedule(db, today, engine="standard")
+        payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
+        ranked_initial = rank_candidates(payload, cfg)
+        bl = await all_blacklisted_leagues(db) or set()
+        ranked_after_bl = [c for c in ranked_initial
+                           if (c.league or "").strip().lower() not in bl]
+
+        history = await get_history(db)
+        wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
+
+        def _closest_match(league: str, country: str):
+            lk = _key(league)
+            ck = _country_key(country)
+            # same country, name overlap
+            for r in wl_rows:
+                if _country_key(r.get("country")) != ck:
+                    continue
+                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                    nk = _key(name)
+                    if nk and (nk == lk or nk in lk or lk in nk):
+                        return r
+            # intl rows
+            for r in wl_rows:
+                if not r.get("is_international"):
+                    continue
+                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                    nk = _key(name)
+                    if nk and (nk == lk or nk in lk or lk in nk):
+                        return r
+            # any row with name overlap
+            for r in wl_rows:
+                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                    nk = _key(name)
+                    if nk and (nk == lk or nk in lk or lk in nk):
+                        return r
+            return None
+
+        kept: List[Any] = []
+        dropped_items: List[Dict[str, Any]] = []
+        bucket: Dict[str, int] = {}
+        for c in ranked_after_bl:
+            ok, why = verdict(history, c.league, c.country)
+            if ok:
+                kept.append(c)
+                continue
+            bucket[why] = bucket.get(why, 0) + 1
+            closest = _closest_match(c.league or "", c.country or "")
+            dropped_items.append({
+                "reason": why,
+                "app_country": c.country or "",
+                "app_league": c.league or "",
+                "home_team": c.home_team,
+                "away_team": c.away_team,
+                "betway_name_closest": (closest or {}).get("betway_name"),
+                "betway_country_closest": (closest or {}).get("country"),
+                "country_key_matched": (
+                    _country_key((closest or {}).get("country")) == _country_key(c.country)
+                ) if closest else False,
+            })
+
+        kept_items: List[Dict[str, Any]] = []
+        for c in kept:
+            stake = kelly_stake(
+                c.confidence, c.estimated_odds, cfg.bankroll, cfg.kelly_fraction,
+                cfg.min_stake, cfg.max_stake,
+            )
+            kept_items.append({
+                "home_team": c.home_team,
+                "away_team": c.away_team,
+                "country": c.country,
+                "league": c.league,
+                "pick": c.pick_label,
+                "confidence_pct": round(c.confidence, 2),
+                "odds": round(c.estimated_odds, 2),
+                "kelly_stake_usd": round(stake, 2),
+                "passes_25_min": stake >= MIN_STAKE_FLOOR,
+            })
+
+        # Country-key mapping audit — flag any provider-side country that
+        # has no row at all in the whitelist (same shape as USA fix).
+        country_audit = []
+        seen: Dict[str, str] = {}
+        for c in ranked_after_bl:
+            raw = (c.country or "").strip()
+            if raw and raw not in seen:
+                seen[raw] = _country_key(raw)
+        for raw, norm in sorted(seen.items()):
+            has_row = any(_country_key(r.get("country")) == norm for r in wl_rows)
+            country_audit.append({
+                "provider_country": raw,
+                "normalized_key": norm,
+                "whitelist_has_rows": has_row,
+            })
+
+        slip_stake = float(cfg.parlay_stake) if cfg.parlay_mode_enabled else None
+        return {
+            "date": today,
+            "config": {
+                "parlay_mode_enabled": cfg.parlay_mode_enabled,
+                "only_betway_eligible_leagues": cfg.only_betway_eligible_leagues,
+                "bankroll": cfg.bankroll,
+                "kelly_fraction": cfg.kelly_fraction,
+                "min_stake": cfg.min_stake,
+                "max_stake": cfg.max_stake,
+                "parlay_stake": cfg.parlay_stake,
+            },
+            "counts": {
+                "ranked_raw": len(ranked_initial),
+                "after_blacklist": len(ranked_after_bl),
+                "kept": len(kept),
+                "dropped_total": len(dropped_items),
+                "dropped_by_reason": bucket,
+            },
+            "dropped": dropped_items,
+            "kept": kept_items,
+            "parlay_slip": {
+                "slip_stake_usd": slip_stake,
+                "passes_25_min": (slip_stake is not None and slip_stake >= MIN_STAKE_FLOOR),
+            } if cfg.parlay_mode_enabled else None,
+            "country_audit": country_audit,
+        }
+
 
     @router.post("/bets/{bet_id}/resolve-review")
     async def resolve_review(bet_id: str,

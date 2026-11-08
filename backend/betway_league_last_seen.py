@@ -30,6 +30,15 @@ COLLECTION = "betway_league_last_seen"
 RECENT_SEEN_HOURS = 48
 _INDEX_CREATED = False
 
+# Keep in sync with betway_supported_leagues._COUNTRY_KEY_ALIASES so the
+# normalized country keys we store here match what ``verdict()`` looks
+# up with.  Without this alias, an MLS fixture would be stored under
+# country_normalized="usa" but queried as "unitedstates", so the 48h
+# seen-guard would permanently reject an actively-listed league.
+_COUNTRY_KEY_ALIASES = {
+    "usa": "unitedstates",
+}
+
 
 def _strip_accents(s: str) -> str:
     s = unicodedata.normalize("NFKD", s or "")
@@ -39,6 +48,14 @@ def _strip_accents(s: str) -> str:
 def _norm(value: Optional[str]) -> str:
     """Lowercase alnum-only (matches betway_supported_leagues._key)."""
     return re.sub(r"[^a-z0-9]+", "", _strip_accents((value or "").lower())).strip()
+
+
+def _country_norm(value: Optional[str]) -> str:
+    """Country-aware norm — alnum-only + the same alias map
+    ``betway_supported_leagues._country_key`` applies, so the stored
+    key matches what ``verdict()`` queries with."""
+    ck = _norm(value)
+    return _COUNTRY_KEY_ALIASES.get(ck, ck)
 
 
 async def ensure_indexes(db) -> None:
@@ -62,7 +79,7 @@ async def touch(db, country: Optional[str], name: Optional[str],
     nk = _norm(name)
     if not nk:
         return
-    ck = _norm(country)
+    ck = _country_norm(country)
     await ensure_indexes(db)
     now = datetime.now(timezone.utc)
     try:
@@ -97,7 +114,7 @@ async def touch_many(db, pairs: Iterable[Tuple[Optional[str], Optional[str]]],
         nk = _norm(name)
         if not nk:
             continue
-        ck = _norm(country)
+        ck = _country_norm(country)
         try:
             await db[COLLECTION].update_one(
                 {"country_normalized": ck, "normalized": nk},
@@ -127,7 +144,7 @@ async def was_seen_recently(db, country: Optional[str], name: Optional[str],
     nk = _norm(name)
     if not nk:
         return False
-    ck = _norm(country)
+    ck = _country_norm(country)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     try:
         doc = await db[COLLECTION].find_one(
@@ -172,7 +189,7 @@ async def leagues_seen_for_country(
     in the last ``hours``.  Used by the League-review history card to
     show the user the alternatives when a leg fails with
     ``league_not_found``."""
-    ck = _norm(country)
+    ck = _country_norm(country)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     out: List[Dict[str, Any]] = []
     try:

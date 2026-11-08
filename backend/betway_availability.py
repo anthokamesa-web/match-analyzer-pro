@@ -1075,6 +1075,185 @@ async def refresh_once() -> Dict[str, Any]:
         except Exception as _lls_err:
             logger.warning(f"availability: last_seen stamping failed: {_lls_err}")
 
+        # 2026-11 (fixture-based last_seen) — Soccer-menu discovery only
+        # returns a handful of leagues (some sessions as few as 4) which
+        # left Serie A, Bundesliga, Eredivisie, MLS etc. unseen even
+        # though this very refresh had just pulled fixtures from them.
+        # Any league whose per-league scrape returned ≥1 fixture is by
+        # definition live on Betway right now, so stamp it as seen using
+        # the exact (country, betway_name) the whitelist uses — that's
+        # what verdict() reads with.
+        try:
+            if new_leagues and _db is not None:
+                import betway_league_last_seen as _lls_fx
+                try:
+                    from betway_supported_leagues import (
+                        _load_whitelist as _wl_load,
+                        _key as _wl_key,
+                        _country_key as _wl_country_key,
+                    )
+                except Exception:
+                    _wl_load = None  # type: ignore
+                    _wl_key = None   # type: ignore
+                    _wl_country_key = None  # type: ignore
+
+                wl_by_country: Dict[Tuple[str, str], Dict[str, Any]] = {}
+                wl_intl: Dict[str, Dict[str, Any]] = {}
+                if _wl_load is not None:
+                    try:
+                        _wl = await _wl_load(_db)
+                        wl_by_country = _wl.get("by_country") or {}
+                        wl_intl = _wl.get("intl") or {}
+                    except Exception as _wlerr:
+                        logger.debug(
+                            f"availability: whitelist load for fixture "
+                            f"last_seen failed: {_wlerr}"
+                        )
+
+                import re as _re2
+                _BETTING_SUFFIX_RE2 = _re2.compile(r"\s+betting$", _re2.IGNORECASE)
+                # Keys in new_leagues may come from EITHER the hard-
+                # coded ``_LEAGUE_URL_MAP`` (seed) OR Betway's own
+                # menu (``discovered``).  Check both so the country
+                # slug is always resolvable.
+                _path_lookup: Dict[str, str] = {}
+                try:
+                    _path_lookup.update(_LEAGUE_URL_MAP)
+                except Exception:
+                    pass
+                try:
+                    _path_lookup.update(discovered or {})
+                except Exception:
+                    pass
+
+                fx_pairs: List[Tuple[str, str]] = []
+                # Dedupe per (country_norm, name_norm) so a league aliased
+                # to several URL-map keys doesn't trigger N redundant
+                # upserts.
+                seen_keys: set = set()
+                for _league_key, _cards in (new_leagues or {}).items():
+                    if not _cards:
+                        continue
+                    _clean = _BETTING_SUFFIX_RE2.sub("", _league_key).strip() or _league_key
+                    _path = _path_lookup.get(_league_key) or ""
+                    _m = _re2.search(r"/grp/soccer/([^/?#]+)/", _path or "")
+                    _country_slug = _m.group(1) if _m else ""
+
+                    _row = None
+                    if _wl_key is not None and _wl_country_key is not None:
+                        _nk = _wl_key(_clean)
+                        _ck_path = _wl_country_key(_country_slug.replace("-", " "))
+                        if _ck_path and _nk:
+                            _row = wl_by_country.get((_ck_path, _nk))
+                        # Intl fallback — Champions League etc. don't
+                        # have a country on the whitelist.
+                        if _row is None and _nk and _nk in wl_intl:
+                            _row = wl_intl[_nk]
+
+                    if _row is not None:
+                        _country_out = _row.get("country") or ""
+                        _bname = _row.get("betway_name") or _clean
+                        # Stamp the betway_name AND every app_alias so
+                        # any provider-side alias (API-Sports often
+                        # sends "Jupiler Pro League" where Betway lists
+                        # "Pro League") still resolves via the 48h
+                        # seen-guard.
+                        _candidates: List[str] = [_bname]
+                        for _al in (_row.get("app_aliases") or []):
+                            if _al and _al not in _candidates:
+                                _candidates.append(_al)
+                        for _nm_out in _candidates:
+                            _dk = (
+                                _lls_fx._country_norm(_country_out),
+                                _lls_fx._norm(_nm_out),
+                            )
+                            if not _dk[1] or _dk in seen_keys:
+                                continue
+                            seen_keys.add(_dk)
+                            fx_pairs.append((_country_out, _nm_out))
+                        continue
+                    else:
+                        # Fallback — league not on whitelist (e.g. a new
+                        # extension not yet mapped).  Still stamp seen
+                        # using URL-slug country so the catalog-sync /
+                        # admin page shows it under the right header.
+                        _country_out = _country_slug.replace("-", " ") if _country_slug else ""
+                        _name_out = _clean
+
+                    # Dedupe on normalized keys (what we'd actually write)
+                    _dk = (
+                        _lls_fx._country_norm(_country_out),
+                        _lls_fx._norm(_name_out),
+                    )
+                    if not _dk[1] or _dk in seen_keys:
+                        continue
+                    seen_keys.add(_dk)
+                    fx_pairs.append((_country_out, _name_out))
+
+                if fx_pairs:
+                    try:
+                        _loop = asyncio.get_event_loop()
+                        if _loop.is_running():
+                            asyncio.ensure_future(_lls_fx.touch_many(
+                                _db, fx_pairs, source="availability_fixtures"))
+                        else:
+                            await _lls_fx.touch_many(
+                                _db, fx_pairs, source="availability_fixtures")
+                        logger.info(
+                            f"availability: stamped {len(fx_pairs)} league(s) "
+                            f"as seen from fixture scrape"
+                        )
+                        # Invalidate the betway-supported history cache
+                        # so verdict() picks up the fresh seen set on
+                        # the next autopilot tick, not 60s from now.
+                        try:
+                            from betway_supported_leagues import _cache as _bsl_cache
+                            _bsl_cache.pop("data", None)
+                            _bsl_cache["at"] = 0.0
+                        except Exception:
+                            pass
+                    except RuntimeError:
+                        # No running loop fallback — mirror the
+                        # discovered-touch sync writer above.
+                        import os as _os2
+                        from pymongo import MongoClient as _MC2
+                        _url2 = _os2.environ.get("MONGO_URL")
+                        _dbn2 = _os2.environ.get("DB_NAME")
+                        if _url2 and _dbn2:
+                            _c2 = _MC2(_url2, serverSelectionTimeoutMS=5000)
+                            try:
+                                _coll2 = _c2[_dbn2][_lls_fx.COLLECTION]
+                                from datetime import datetime as _dt2, timezone as _tz2
+                                _now_dt2 = _dt2.now(_tz2.utc)
+                                for _ctry, _nm in fx_pairs:
+                                    _nk2 = _lls_fx._norm(_nm)
+                                    if not _nk2:
+                                        continue
+                                    _ck2 = _lls_fx._country_norm(_ctry)
+                                    _coll2.update_one(
+                                        {"country_normalized": _ck2,
+                                         "normalized": _nk2},
+                                        {"$set": {
+                                            "last_seen_at": _now_dt2,
+                                            "display_country": _ctry or "",
+                                            "display_name": _nm or "",
+                                            "source": "availability_fixtures",
+                                        },
+                                         "$setOnInsert": {
+                                            "country_normalized": _ck2,
+                                            "normalized": _nk2,
+                                            "first_seen_at": _now_dt2,
+                                        }},
+                                        upsert=True,
+                                    )
+                            finally:
+                                _c2.close()
+        except Exception as _lls_fx_err:
+            logger.warning(
+                f"availability: fixture-based last_seen stamping "
+                f"failed: {_lls_fx_err}"
+            )
+
         _CACHE["last_error"] = None
         dt = time.monotonic() - t0
         total_new = sum(summary.values())

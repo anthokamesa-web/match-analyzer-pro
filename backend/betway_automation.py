@@ -1766,6 +1766,13 @@ async def _clear_betslip(page, max_rounds: int = 10) -> int:
     return clicked
 
 
+# Ticket #298874 - text of the outcome button most recently clicked.  The
+# positional DNB/Double Chance branch records its own odds; every other market
+# (Over/Under, BTTS, ...) clicks through this helper, so remember the button text
+# here and let the per-leg report derive ``clicked_button_odds`` from it.
+_LAST_OUTCOME_CLICK: Dict[str, Optional[str]] = {"text": None}
+
+
 async def _click_outcome_reliably(loc) -> str:
     """Ticket #288530 - click a Betway outcome button so the pick really lands on the slip.
 
@@ -1780,6 +1787,10 @@ async def _click_outcome_reliably(loc) -> str:
     the element (verified live to add the pick), (3) forced pointer click.
     Returns the method that did not raise.  Callers must still verify the slip.
     """
+    try:
+        _LAST_OUTCOME_CLICK["text"] = (await loc.inner_text(timeout=1500)) or None
+    except Exception:
+        _LAST_OUTCOME_CLICK["text"] = None
     try:
         await loc.click(timeout=2500)
         return "pointer"
@@ -4186,6 +4197,7 @@ async def _run(
                 "clicked_button_odds",
             ):
                 result[_k] = None
+            _LAST_OUTCOME_CLICK["text"] = None
 
             query = team_a or team_b or pick
             if not query:
@@ -5310,6 +5322,26 @@ async def _run(
                                         )
                                     except Exception:
                                         _tabs_already_visible = False
+                                # Ticket #298874 - same rule for non-HT markets (BTTS,
+                                # Over/Under, ...).  A section that already shows visible
+                                # outcome buttons is open; clicking its header would close
+                                # it (no aria-expanded to tell us), and every pick lookup
+                                # then fails with "Couldn't find market".
+                                if not is_ht_market and not _tabs_already_visible and aria != "false":
+                                    try:
+                                        _open_out = page.locator(
+                                            "section[data-testid='market-table-section']"
+                                        ).filter(
+                                            has=page.locator(_hdr_sel).filter(has_text=pat)
+                                        ).first.locator(
+                                            "[data-testid='outcome']"
+                                        ).first
+                                        _tabs_already_visible = (
+                                            await _open_out.count() > 0
+                                            and await _open_out.is_visible()
+                                        )
+                                    except Exception:
+                                        _tabs_already_visible = False
                                 if (aria == "false" or aria is None) and not _tabs_already_visible:
                                     try:
                                         await header.click(timeout=1500)
@@ -6045,6 +6077,61 @@ async def _run(
                             except Exception:
                                 continue
 
+                if (
+                    not clicked_pick
+                    and expanded_section_locator is not None
+                    and not is_ht_market and not is_dnb_market and not is_dc_market
+                ):
+                    # Ticket #298874 - the matched section has no usable outcome
+                    # buttons (it was closed).  Open it once with a DOM click and
+                    # retry the pick inside that section only.  No page-wide
+                    # fallback, so a wrong-row bet stays impossible.
+                    try:
+                        _outs = expanded_section_locator.locator("[data-testid='outcome']")
+                        _n_out = await _outs.count()
+                        if _n_out == 0:
+                            logger.info(
+                                f"Betway: '{market}' section has no outcome buttons - "
+                                f"opening it via DOM click and retrying"
+                            )
+                            await expanded_section_locator.locator(
+                                "[data-testid='table-header'], header"
+                            ).first.evaluate("(el) => el.click()")
+                            await asyncio.sleep(1.0)
+                            _n_out = await _outs.count()
+                        if _n_out > 0:
+                            for v in variants:
+                                try:
+                                    _rl = scope_locator.locator(
+                                        f"button:has-text('{v}'), "
+                                        f"[role='button']:has-text('{v}'), "
+                                        f"a:has-text('{v}'), "
+                                        f"[data-testid='outcome']:has-text('{v}')"
+                                    ).first
+                                    if await _rl.count() > 0:
+                                        try:
+                                            await _rl.scroll_into_view_if_needed(timeout=1000)
+                                        except Exception:
+                                            pass
+                                        await _click_outcome_reliably(_rl)
+                                        clicked_pick = True
+                                        break
+                                except Exception:
+                                    continue
+                            if not clicked_pick:
+                                _pi = _positional_index(pick, market)
+                                if _pi is not None and _n_out >= _pi + 1:
+                                    try:
+                                        await _outs.nth(_pi).scroll_into_view_if_needed(timeout=1000)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        await _click_outcome_reliably(_outs.nth(_pi))
+                                        clicked_pick = True
+                                    except Exception:
+                                        pass
+                    except Exception as _re:
+                        logger.warning(f"Betway: reopen-section retry failed for '{market}': {_re}")
                 if not clicked_pick:
                     # Last-ditch: generic odds clickable. Betway uses
                     # <div role="button" data-testid="outcome"> — NOT a
@@ -6133,6 +6220,25 @@ async def _run(
                         pass
                     continue
                 added += 1
+                # Ticket #298874 - non-DNB/Double Chance legs (Over/Under, ...) never set
+                # clicked_button_odds, so the pre-place combined-odds check saw no price
+                # and aborted the whole slip.  Take the price from the clicked button's
+                # text, but only if its last token really is odds.  An unreadable price
+                # stays None and the slip is still aborted - the gate is not loosened.
+                if not result.get("clicked_button_odds"):
+                    _odds_tok = ((_LAST_OUTCOME_CLICK.get("text") or "").replace("−", "-").strip().split() or [""])[-1]
+                    if re.fullmatch(r"[+-]\d{2,}|\d+\.\d{2}", _odds_tok or ""):
+                        result["clicked_button_odds"] = _odds_tok
+                        logger.info(
+                            f"[parlay-verify] leg odds from clicked button: "
+                            f"market={market!r} pick={pick!r} odds={_odds_tok!r}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[parlay-verify] no readable odds on clicked button: "
+                            f"market={market!r} pick={pick!r} "
+                            f"text={_LAST_OUTCOME_CLICK.get('text')!r}"
+                        )
                 # Iter 244 — Per-leg structured report for parlay runs
                 # so the caller can confirm exactly which button was
                 # clicked and show it to the user.
