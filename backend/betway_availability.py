@@ -70,6 +70,17 @@ _CACHE: Dict[str, Any] = {
     # LEAGUE_STALE_DROP_S.  Lets us scrape only a slice (30) of leagues
     # per pass while still ageing out leagues Betway has removed.
     "league_updated_at": {},
+    # 2026-02 resume: per-league "last attempt" timestamp, written for
+    # every league whose worker RAN this pass (even on timeout / error)
+    # but NOT for ones cancelled by the soft budget.  Used to:
+    #   • skip leagues whose last successful scrape was within
+    #     RECENT_SUCCESS_SKIP_S (30 min) — they already have fresh data
+    #   • pick up where the previous pass left off when it timed out
+    #     mid-slice (resume from the next unchecked league)
+    # The *cycle* resets once every league has been checked at least
+    # once since ``cycle_started_at``.
+    "league_checked_at": {},
+    "cycle_started_at": 0.0,
     # Rotation offset — index into the sorted league path list where
     # the next pass should start.  Advances by MAX_LEAGUES_PER_PASS so
     # every league is covered within a few passes.
@@ -82,6 +93,11 @@ _CACHE: Dict[str, Any] = {
 # How often the scheduled loop refreshes (seconds).  5 minutes balances
 # freshness against Playwright load.
 REFRESH_INTERVAL_S = 300
+# 2026-02 resume: a league scraped successfully within this many
+# seconds is SKIPPED on the next pass (we already have fresh data for
+# it).  Covers the full user-visible window so a 5-min cadence picks
+# the same league ~once per 30 min.
+RECENT_SUCCESS_SKIP_S = 30 * 60
 # After this much staleness, `is_match_available` returns None (unknown)
 # instead of False so the UI doesn't show misleading ✗ icons during an
 # outage.  Bumped to 1h so reloads/restarts using the persisted snapshot
@@ -176,6 +192,12 @@ async def load_persisted_cache():
     _CACHE["league_updated_at"] = {
         name: float(_lts.get(name) or updated_at) for name in leagues
     }
+    # 2026-02 resume: rehydrate per-league "last checked" times + cycle
+    # anchor so the first refresh after a restart continues from the
+    # next unchecked league instead of restarting from the top.
+    _cks = doc.get("league_checked_at") or {}
+    _CACHE["league_checked_at"] = {k: float(v) for k, v in _cks.items() if v}
+    _CACHE["cycle_started_at"] = float(doc.get("cycle_started_at") or 0.0)
     total = sum(len(v) for v in leagues.values())
     logger.info(
         f"availability re-hydrated from MongoDB: {len(leagues)} leagues, "
@@ -212,6 +234,12 @@ async def _persist_cache():
                     # Ticket 298874 — persist per-league scrape times so a
                     # restart does not make every league look infinitely old.
                     "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
+                    # 2026-02 resume: persist per-league "last checked"
+                    # times + current cycle anchor so a restart picks up
+                    # from the next unchecked league instead of starting
+                    # over from the top.
+                    "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
+                    "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
                 }},
                 upsert=True,
             )
@@ -906,7 +934,17 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             else:
                 path_to_keys[path] = [key]
 
-        # Spec #4 — cap to MAX_LEAGUES_PER_PASS, rotating start.
+        # ── 2026-02 resume: pick the next slice of UNCHECKED leagues.
+        # Rules (user-approved):
+        #   (a) Skip any league scraped SUCCESSFULLY within the last
+        #       RECENT_SUCCESS_SKIP_S (30 min).  We already have fresh
+        #       data; don't burn a worker slot on it.
+        #   (b) Resume from where the previous pass stopped — pick the
+        #       first N leagues whose ``league_checked_at`` predates
+        #       ``cycle_started_at``.
+        #   (c) Once every league has a ``league_checked_at`` inside
+        #       the current cycle, open a fresh cycle (reset anchor) so
+        #       passes keep covering the full catalog over time.
         _now = time.time()
         _dead = _CACHE.get("dead_paths") or {}
         all_paths = sorted(
@@ -916,23 +954,64 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         total_paths = len(all_paths)
         if total_paths == 0:
             return summary, new_leagues, discovered
-        offset = int(_CACHE.get("rotation_offset") or 0) % total_paths
-        _CACHE["rotation_prev"] = offset
-        if total_paths <= MAX_LEAGUES_PER_PASS:
-            slice_paths = all_paths
-            next_offset = 0
-        else:
-            slice_paths = (all_paths + all_paths)[offset:offset + MAX_LEAGUES_PER_PASS]
-            next_offset = (offset + MAX_LEAGUES_PER_PASS) % total_paths
-        # Don't advance blindly by the cap: only leagues that actually
-        # finished count (see below), otherwise the tail of every slice
-        # is skipped each cycle.  Until then keep the current offset so a
-        # dead-browser retry re-scrapes the same slice.
-        _CACHE["rotation_offset"] = offset
+
+        _checked_at = _CACHE.get("league_checked_at") or {}
+        _cycle_start = float(_CACHE.get("cycle_started_at") or 0.0)
+        # Cycle init on first-ever pass OR after a full snapshot discard.
+        if _cycle_start <= 0:
+            _cycle_start = _now
+            _CACHE["cycle_started_at"] = _cycle_start
+
+        def _primary(path: str) -> str:
+            return (path_to_keys.get(path) or [""])[0]
+
+        # Rule (a) — skip "recently successful" leagues (checked AND
+        # yielded at least one card within the last 30 min).
+        _leagues_cache = _CACHE.get("leagues") or {}
+        def _recently_successful(path: str) -> bool:
+            prim = _primary(path)
+            ck = float(_checked_at.get(prim) or 0.0)
+            if _now - ck > RECENT_SUCCESS_SKIP_S:
+                return False
+            # "Successful" = has cards in the current cache.  An empty
+            # scrape doesn't earn a 30-min skip (we want to re-probe).
+            return bool(_leagues_cache.get(prim))
+
+        paths_to_consider = [p for p in all_paths if not _recently_successful(p)]
+        skipped_recent = total_paths - len(paths_to_consider)
+
+        # Rule (b)+(c) — "unchecked in this cycle" means `checked_at`
+        # is before the cycle anchor.  When the set is empty every
+        # league has been visited this cycle, so open a new one.
+        def _unchecked_in_cycle(p: str) -> bool:
+            prim = _primary(p)
+            return float(_checked_at.get(prim) or 0.0) < _cycle_start
+
+        unchecked = [p for p in paths_to_consider if _unchecked_in_cycle(p)]
+        if not unchecked:
+            _cycle_start = _now
+            _CACHE["cycle_started_at"] = _cycle_start
+            unchecked = list(paths_to_consider)
+            logger.info("[avail] cycle complete — starting new cycle")
+
+        slice_paths = unchecked[:MAX_LEAGUES_PER_PASS]
+        start_league = _primary(slice_paths[0]) if slice_paths else None
+        _CACHE["pass_start_league"] = start_league
+        # Keep rotation_offset / rotation_prev set to the position of the
+        # start league in `all_paths` — a few other code paths (dead
+        # browser retry, logging) still reference them.
+        try:
+            start_offset = all_paths.index(slice_paths[0]) if slice_paths else 0
+        except ValueError:
+            start_offset = 0
+        _CACHE["rotation_prev"] = start_offset
+        _CACHE["rotation_offset"] = start_offset
+        next_offset = (start_offset + len(slice_paths)) % total_paths
         logger.info(
-            f"[avail] rotation offset={offset}/{total_paths} "
+            f"[avail] rotation offset={start_offset}/{total_paths} "
             f"scraping {len(slice_paths)} league(s) this pass "
-            f"(cap={MAX_LEAGUES_PER_PASS}); next offset={next_offset}"
+            f"(cap={MAX_LEAGUES_PER_PASS}, skipped_recent={skipped_recent}, "
+            f"start={start_league!r}); next offset={next_offset}"
         )
 
         # ── Parallel per-league scrape ──────────────────────────
@@ -987,7 +1066,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 else:
                     break
             completed = max(1, completed)
-            _CACHE["rotation_offset"] = (offset + completed) % total_paths
+            _CACHE["rotation_offset"] = (start_offset + completed) % total_paths
             logger.info(
                 f"[avail] {completed}/{len(slice_paths)} leagues completed; "
                 f"rotation advances to {_CACHE['rotation_offset']}"
@@ -1032,6 +1111,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             if not isinstance(res, tuple) or len(res) != 2:
                 continue
             primary, cards = res
+            # 2026-02 resume: stamp *every* completed worker (success,
+            # empty, timeout, or scrape error) so the next pass skips
+            # past it.  Soft-budget-cancelled tasks are NOT in `done`
+            # so they remain unchecked and will be picked up first
+            # next pass.
+            _CACHE.setdefault("league_checked_at", {})[primary] = time.time()
             if not cards:
                 summary[primary] = 0
                 continue
@@ -1163,11 +1248,13 @@ async def refresh_once() -> Dict[str, Any]:
         # made it into `summary` — those are "attempted but failed".
         _attempted = len(set(summary.keys()) | _failed_set)
         _discovered_cnt = int(_CACHE.get("last_discovered_count") or 0)
+        _start_league = _CACHE.get("pass_start_league") or "(none)"
         logger.info(
-            f"[avail] refresh summary — discovered={_discovered_cnt} "
-            f"attempted={_attempted} succeeded={_succeeded_cnt} "
-            f"empty={_succeeded_empty_cnt} timed_out={_timeout_cnt} "
-            f"failed={_failed_cnt} fixtures={new_count}"
+            f"[avail] refresh summary — start={_start_league!r} "
+            f"discovered={_discovered_cnt} attempted={_attempted} "
+            f"succeeded={_succeeded_cnt} empty={_succeeded_empty_cnt} "
+            f"timed_out={_timeout_cnt} failed={_failed_cnt} "
+            f"fixtures={new_count}"
         )
 
         if new_count == 0:
