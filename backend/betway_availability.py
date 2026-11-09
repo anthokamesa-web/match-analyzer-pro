@@ -316,6 +316,16 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
     for attempt in (1, 2):
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            # 2026-02 (ParlayClub-redirect fix) — if Betway bounced us
+            # to a promo page, don't paint it as an empty fixture list.
+            landed = getattr(page, "url", "") or ""
+            if landed and _looks_like_promo_redirect(landed, path):
+                logger.warning(
+                    f"availability scrape: {league_name} redirected to "
+                    f"promo URL ({landed}) instead of {url}"
+                )
+                _mark_pass_failed(league_name)
+                return []
             break
         except Exception as e:
             last_exc = e
@@ -562,11 +572,23 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     the ones we hard-coded.
 
     Resilient — returns {} on any exception.
+
+    2026-02 (ParlayClub-redirect fix) — Betway now 302-redirects
+    ``/sports/cat/soccer`` with the ``/all`` suffix to a
+    ``ParlayClub`` promo page (seen in production ``en-ca``).  That
+    hub is removed from the fallback list because it has stopped
+    carrying the league index.  Both remaining hubs are tried; if
+    any lands on a ParlayClub / promo page it's logged as a redirect
+    error and skipped (instead of silently returning an empty link
+    set).
     """
     discovered: Dict[str, str] = {}
     hubs = [
+        # Primary — the Canadian geo-targeted soccer hub.
         "https://betway.com/g/en-ca/sports/cat/soccer",
-        "https://betway.com/g/en-ca/sports/cat/soccer/all",
+        # Fallback — generic locale.  Served when geo-detection fails
+        # or when the ``en-ca`` variant is temporarily broken.
+        "https://betway.com/g/en/sports/cat/soccer",
     ]
     for hub in hubs:
         try:
@@ -579,6 +601,13 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
                 f"{_DISCOVER_HUB_TIMEOUT_S}s (page={page.url}) — skipping hub"
             )
             continue
+        except _ParlayClubRedirect as pcr:
+            logger.warning(
+                f"discover leagues from {hub} redirected to "
+                f"ParlayClub/promo URL ({pcr.landed_url}) — Betway no "
+                f"longer serves the league index at this path; skipping"
+            )
+            continue
         except Exception as e:
             logger.warning(f"discover leagues from {hub} failed: {e}")
             continue
@@ -589,7 +618,46 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
             set_dynamic_league_map(discovered)
         except Exception as pub_err:
             logger.warning(f"could not publish discovered leagues: {pub_err}")
+    # Expose the discovery count to the end-of-pass summary log.
+    _CACHE["last_discovered_count"] = len(discovered)
     return discovered
+
+
+class _ParlayClubRedirect(Exception):
+    """Raised when a Betway page we expected to contain the league
+    index (or a league fixture list) 302-redirects to a ParlayClub /
+    promo / registration page that carries no fixtures."""
+
+    def __init__(self, landed_url: str) -> None:
+        super().__init__(landed_url)
+        self.landed_url = landed_url
+
+
+# URL fragments that indicate Betway bounced the request to a promo
+# landing page instead of serving the sports index/fixtures.  Checked
+# after every ``page.goto()`` in discovery and per-league scrape.
+_REDIRECT_SENTINELS = (
+    "parlayclub",
+    "parlay-club",
+    "/promo",
+    "/promotions",
+    "/registration",
+    "/account/login",
+)
+
+
+def _looks_like_promo_redirect(url: str, expected_substr: str) -> bool:
+    """Return True if ``url`` is clearly a promo/login/registration
+    page.  ``expected_substr`` is a stable substring of the URL we
+    asked for (e.g. ``"/sports/cat/soccer"`` or ``"/grp/soccer/"``).
+    If it is still present we assume Betway served the right page even
+    if it also carries promo query params.
+    """
+    u = (url or "").lower()
+    if expected_substr and expected_substr.lower() in u:
+        return False
+    return any(s in u for s in _REDIRECT_SENTINELS)
+
 
 
 _DISCOVER_HUB_TIMEOUT_S = 45
@@ -603,6 +671,12 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
     if True:
         if True:
             await page.goto(hub, wait_until="domcontentloaded", timeout=25000)
+            # 2026-02 (ParlayClub-redirect fix) — bail out loudly instead
+            # of returning a silent empty-link set when Betway bounces
+            # us to a promo / registration page.
+            landed = getattr(page, "url", "") or ""
+            if landed and _looks_like_promo_redirect(landed, "/sports/cat/soccer"):
+                raise _ParlayClubRedirect(landed)
             await asyncio.sleep(1.5)
             await _scrub_overlays(page)
             # Iter 90c — Aggressive lazy-load: Betway hides most leagues
@@ -1088,10 +1162,12 @@ async def refresh_once() -> Dict[str, Any]:
         # Include leagues that were cancelled by the soft budget / never
         # made it into `summary` — those are "attempted but failed".
         _attempted = len(set(summary.keys()) | _failed_set)
+        _discovered_cnt = int(_CACHE.get("last_discovered_count") or 0)
         logger.info(
-            f"[avail] refresh summary — attempted={_attempted} "
-            f"succeeded={_succeeded_cnt} empty={_succeeded_empty_cnt} "
-            f"timed_out={_timeout_cnt} failed={_failed_cnt}"
+            f"[avail] refresh summary — discovered={_discovered_cnt} "
+            f"attempted={_attempted} succeeded={_succeeded_cnt} "
+            f"empty={_succeeded_empty_cnt} timed_out={_timeout_cnt} "
+            f"failed={_failed_cnt} fixtures={new_count}"
         )
 
         if new_count == 0:

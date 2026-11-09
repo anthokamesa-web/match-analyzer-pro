@@ -345,6 +345,8 @@ def test_refresh_summary_log_counts(caplog):
         None,
     )
     assert summary_line is not None, "no refresh-summary log line emitted"
+    assert "discovered=" in summary_line, summary_line
+    assert "fixtures=" in summary_line, summary_line
     assert "attempted=5" in summary_line, (
         "attempted must include soft-budget-cancelled leagues that are "
         f"in pass_failed_leagues but not in `summary` — got: {summary_line}"
@@ -353,3 +355,48 @@ def test_refresh_summary_log_counts(caplog):
     assert "empty=1" in summary_line
     assert "timed_out=1" in summary_line
     assert "failed=2" in summary_line, summary_line
+
+
+# ──────────────────────────────────────────────────────────────────
+# 2026-02 ParlayClub-redirect detection
+# ──────────────────────────────────────────────────────────────────
+def test_promo_redirect_detector():
+    """`_looks_like_promo_redirect` must flag ParlayClub/promo URLs
+    but accept the real sports index/fixtures pages."""
+    assert ba._looks_like_promo_redirect(
+        "https://betway.com/g/en-ca/parlayclub", "/sports/cat/soccer"
+    )
+    assert ba._looks_like_promo_redirect(
+        "https://betway.com/g/en-ca/promotions/weekend", "/grp/soccer/"
+    )
+    assert ba._looks_like_promo_redirect(
+        "https://betway.com/g/en-ca/account/registration", "/grp/soccer/"
+    )
+    # False positives — must NOT be flagged.
+    assert not ba._looks_like_promo_redirect(
+        "https://betway.com/g/en-ca/sports/cat/soccer", "/sports/cat/soccer"
+    )
+    assert not ba._looks_like_promo_redirect(
+        "https://betway.com/g/en-ca/sports/grp/soccer/england/premier-league?promo=welcome",
+        "/grp/soccer/england/premier-league",
+    )
+    assert not ba._looks_like_promo_redirect(
+        "https://betway.com/g/en/sports/cat/soccer", "/sports/cat/soccer"
+    )
+
+
+def test_promo_redirect_discovery_hubs_updated():
+    """The `/soccer/all` hub was removed in 2026-02 because Betway
+    now redirects it to ParlayClub.  The generic `/g/en/` fallback
+    was added in its place."""
+    import inspect
+    src = inspect.getsource(ba._discover_betway_leagues)
+    assert "/sports/cat/soccer/all" not in src, (
+        "`/soccer/all` must be removed from the discovery hub list; "
+        "Betway redirects it to ParlayClub and it no longer carries "
+        "the league index"
+    )
+    assert "https://betway.com/g/en/sports/cat/soccer" in src, (
+        "the generic `/g/en/` fallback hub must be in the discovery "
+        "list so a `/g/en-ca/` redirect still has a chance to recover"
+    )
