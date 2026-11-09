@@ -261,3 +261,95 @@ def test_mark_pass_failed_populates_set():
     ba._mark_pass_failed("Premier League")
     ba._mark_pass_failed("Serie A")
     assert ba._CACHE["pass_failed_leagues"] == {"Premier League", "Serie A"}
+
+
+# ──────────────────────────────────────────────────────────────────
+# 2026-02 reload-TTL fix — snapshot ≤ 2 h must re-hydrate
+# ──────────────────────────────────────────────────────────────────
+def test_persisted_reload_window_is_two_hours():
+    """`load_persisted_cache` must accept snapshots up to
+    `LEAGUE_STALE_DROP_S` (2 h) old so a restart that happens >60 min
+    after the previous successful refresh does NOT leave the cache
+    empty for the 5-min first-refresh window."""
+    assert ba.LEAGUE_STALE_DROP_S == 2 * 3600
+
+    class _FakeDb:
+        def __init__(self, docs): self._docs = docs
+        def __getitem__(self, name):
+            parent = self
+            class _Col:
+                async def find_one(self, q):
+                    return parent._docs.get(q.get("_id"))
+            return _Col()
+
+    now = time.time()
+    # Snapshot 90 min old — older than legacy 60-min window, inside 2 h.
+    doc = {
+        "_id": "latest",
+        "leagues": {"League A": [_fx(3600, "A")]},
+        "updated_at": now - 90 * 60,
+        "league_updated_at": {"League A": now - 90 * 60},
+    }
+    ba._db = _FakeDb({"latest": doc})
+    ba._CACHE["updated_at"] = 0  # force cold start
+    asyncio.get_event_loop().run_until_complete(ba.load_persisted_cache())
+    assert "League A" in ba._CACHE["leagues"], (
+        "90-min-old snapshot must re-hydrate; current TTL is too tight"
+    )
+
+    # Snapshot 130 min old — outside the 2 h window; discard.
+    ba._CACHE["leagues"] = {}
+    ba._CACHE["league_updated_at"] = {}
+    ba._CACHE["updated_at"] = 0
+    doc["updated_at"] = now - 130 * 60
+    doc["league_updated_at"] = {"League A": now - 130 * 60}
+    asyncio.get_event_loop().run_until_complete(ba.load_persisted_cache())
+    assert ba._CACHE["leagues"] == {}, (
+        "130-min-old snapshot must be discarded; outside 2 h window"
+    )
+
+
+# ──────────────────────────────────────────────────────────────────
+# Summary log counts — succeeded / timed_out / failed / empty
+# ──────────────────────────────────────────────────────────────────
+def test_refresh_summary_log_counts(caplog):
+    """A refresh with a mix of outcomes must emit a single summary
+    line carrying attempted / succeeded / empty / timed_out / failed."""
+    _seed_prev("good", [_fx(3600, "g")] * 20, age_s=_FRESH_PAST_S)
+    _seed_prev("empty-today", [_fx(3600, "e")] * 5, age_s=_FRESH_PAST_S)
+    _seed_prev("timed-out", [_fx(3600, "t")] * 5, age_s=_FRESH_PAST_S)
+    _seed_prev("errored", [_fx(3600, "f")] * 5, age_s=_FRESH_PAST_S)
+
+    async def _stub():
+        # Four leagues completed, plus one cancelled by soft budget
+        # (in failed_set but NOT in summary) — should still count as
+        # attempted=5.
+        ba._CACHE["pass_failed_leagues"] = {"timed-out", "errored", "cancelled-by-budget"}
+        ba._CACHE["pass_timeout_leagues"] = {"timed-out"}
+        summary = {
+            "good": 20,          # succeeded
+            "empty-today": 0,    # succeeded_empty (scraped OK, 0 fixtures)
+            "timed-out": 0,      # timed_out
+            "errored": 0,        # failed
+        }
+        new_leagues = {"good": [_fx(3600, "g")] * 20, "empty-today": []}
+        return summary, new_leagues, {}
+
+    ba._run_pass = _stub
+
+    with caplog.at_level("INFO"):
+        asyncio.get_event_loop().run_until_complete(ba.refresh_once())
+
+    summary_line = next(
+        (r.message for r in caplog.records if "refresh summary" in r.message),
+        None,
+    )
+    assert summary_line is not None, "no refresh-summary log line emitted"
+    assert "attempted=5" in summary_line, (
+        "attempted must include soft-budget-cancelled leagues that are "
+        f"in pass_failed_leagues but not in `summary` — got: {summary_line}"
+    )
+    assert "succeeded=1" in summary_line
+    assert "empty=1" in summary_line
+    assert "timed_out=1" in summary_line
+    assert "failed=2" in summary_line, summary_line

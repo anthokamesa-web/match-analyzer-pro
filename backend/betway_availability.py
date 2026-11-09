@@ -148,12 +148,21 @@ async def load_persisted_cache():
     leagues = doc.get("leagues") or {}
     updated_at = float(doc.get("updated_at") or 0.0)
     age = time.time() - updated_at
-    # Don't bother re-hydrating from a snapshot older than the staleness
-    # window — it'd just show null (unknown) anyway.
-    if age > STALENESS_UNKNOWN_S:
+    # 2026-02 (deploy-cache-empty fix) — previously snapshots older than
+    # STALENESS_UNKNOWN_S (60 min) were discarded on restart, which
+    # matched the autopilot's own 60-min gate and made every post-deploy
+    # tick skip with "availability cache is empty or stale (>60 min)"
+    # until the first refresh completed (≤5 min).  Match the 2 h window
+    # the per-league merge already uses to carry stale leagues forward
+    # (LEAGUE_STALE_DROP_S) so a restart never empties the cache while
+    # the data is still reasonably current.  Fixtures whose kickoff has
+    # passed are now naturally filtered out of the pool-shrank check
+    # (see `_future_fixture_count`), so re-hydrating up to 2 h of
+    # history is safe.
+    if age > LEAGUE_STALE_DROP_S:
         logger.info(
             f"availability persisted snapshot too old ({int(age)}s) — "
-            f"discarding"
+            f"discarding (window={LEAGUE_STALE_DROP_S}s)"
         )
         return
     _CACHE["leagues"] = leagues
@@ -253,14 +262,20 @@ def _clear_not_found(path: str) -> None:
     _CACHE.setdefault("dead_paths", {}).pop(path, None)
 
 
-def _mark_pass_failed(league_name: str) -> None:
+def _mark_pass_failed(league_name: str, *, timed_out: bool = False) -> None:
     """Record that *league_name* failed to scrape this pass (timeout,
     goto failure, generic exception).  The pool-shrank guard then
     excludes the league from its comparison because its previous
     fixtures are carried over for up to ``LEAGUE_STALE_DROP_S`` (= 2 h)
     rather than being replaced with a fresh count.
+
+    When ``timed_out=True`` the league is additionally recorded in
+    ``pass_timeout_leagues`` so the refresh-end summary log can split
+    "timed out" from "failed" counts.
     """
     _CACHE.setdefault("pass_failed_leagues", set()).add(league_name)
+    if timed_out:
+        _CACHE.setdefault("pass_timeout_leagues", set()).add(league_name)
 
 
 def _future_fixture_count(cards: List[Dict[str, Any]], now_epoch: float) -> int:
@@ -851,8 +866,10 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         _CACHE["pass_dead"] = False
         # Fresh failure set for this pass — pool-shrank guard skips
         # these leagues (their previous fixtures are carried over for
-        # up to LEAGUE_STALE_DROP_S = 2 h via the merge below).
+        # up to LEAGUE_STALE_DROP_S = 2 h via the merge below).  The
+        # timeout sub-set is used only by the end-of-pass summary log.
         _CACHE["pass_failed_leagues"] = set()
+        _CACHE["pass_timeout_leagues"] = set()
         browser_died_in_scrape: Optional[BaseException] = None
 
         async def _worker(path: str, keys: List[str]):
@@ -872,7 +889,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                         f"parallel scrape {primary} timed out after "
                         f"{PER_LEAGUE_TIMEOUT_S}s -- skipping"
                     )
-                    _mark_pass_failed(primary)
+                    _mark_pass_failed(primary, timed_out=True)
                     return primary, []
                 except BrowserDiedError:
                     raise
@@ -1051,6 +1068,32 @@ async def refresh_once() -> Dict[str, Any]:
         # baseline (the merge below rebinds both dicts, so these stay intact).
         prev_leagues = _CACHE["leagues"]
         prev_ts = _CACHE.get("league_updated_at") or {}
+
+        # 2026-02 (refresh observability) — summary log every refresh,
+        # even when the whole pass fails, so operators can tell at a
+        # glance whether the pool shrank, timed out, or was blocked.
+        #   succeeded = leagues that returned cards this pass
+        #   empty     = leagues scraped OK but had 0 cards today
+        #   timed_out = per-league 30 s worker timeout or soft-budget cancel
+        #   failed    = goto failure, JS probe exception, generic exception
+        _attempted = len(summary)
+        _failed_set = set(_CACHE.get("pass_failed_leagues") or set())
+        _timeout_set = set(_CACHE.get("pass_timeout_leagues") or set())
+        _timeout_cnt = len(_timeout_set)
+        _failed_cnt = len(_failed_set - _timeout_set)
+        _succeeded_cnt = sum(1 for lg, c in summary.items()
+                             if lg not in _failed_set and c > 0)
+        _succeeded_empty_cnt = sum(1 for lg, c in summary.items()
+                                   if lg not in _failed_set and c == 0)
+        # Include leagues that were cancelled by the soft budget / never
+        # made it into `summary` — those are "attempted but failed".
+        _attempted = len(set(summary.keys()) | _failed_set)
+        logger.info(
+            f"[avail] refresh summary — attempted={_attempted} "
+            f"succeeded={_succeeded_cnt} empty={_succeeded_empty_cnt} "
+            f"timed_out={_timeout_cnt} failed={_failed_cnt}"
+        )
+
         if new_count == 0:
             # Total failure (proxy outage etc.) — don't let rotation skip
             # the 30 leagues we just failed to read; retry the same slice.
@@ -1450,6 +1493,10 @@ async def _refresh_loop():
             return True
 
     consecutive_empty = 0
+    # 2026-02 (deploy-cache-empty fix) — flag the first iteration so the
+    # log makes it obvious that the loop runs a refresh immediately on
+    # startup rather than waiting for the 5-min cadence.
+    first_iteration = True
 
     def _thread_body():
         # Ticket 288530 — hard budget below the 240s watchdog. On timeout the
@@ -1502,6 +1549,12 @@ async def _refresh_loop():
             continue
 
         t = threading.Thread(target=_thread_body, daemon=True, name="betway-refresh")
+        if first_iteration:
+            logger.info(
+                "[avail] startup — running immediate refresh (will not "
+                "wait for the 5-min cadence)"
+            )
+            first_iteration = False
         t.start()
         deadline = time.time() + _REFRESH_HARD_BUDGET_S + 15  # spec #6 — 300 s hard + 15 s grace
         while t.is_alive() and time.time() < deadline:
