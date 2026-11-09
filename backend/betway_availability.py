@@ -108,6 +108,13 @@ LEAGUE_STALE_DROP_S = 2 * 3600   # keep un-rescraped leagues ≤2 h
 # drop (from a previously-healthy baseline) also triggers the flag.
 _MIN_HEALTHY_FIXTURES = 40
 _DEGRADED_DROP_FRAC = 0.50
+# Ticket 298874 — the %-drop check compares ONLY leagues re-scraped in
+# this pass whose previous cards were themselves fresh (scraped within
+# _FRESH_BASELINE_S).  Leagues that merely aged out of the cache
+# (LEAGUE_STALE_DROP_S) or were restored after a restart are not a
+# valid baseline, so they can no longer fake a 'pool shrank' pause.
+_FRESH_BASELINE_S = 45 * 60
+_MIN_FRESH_BASELINE = 20
 EMPTY_BACKOFF_SLEEP_S = 15 * 60  # 15 min pause after 3 empty passes
 
 # Stale-while-revalidate persistence — every successful refresh dumps
@@ -151,6 +158,15 @@ async def load_persisted_cache():
         return
     _CACHE["leagues"] = leagues
     _CACHE["updated_at"] = updated_at
+    # Ticket 298874 — restore per-league scrape times.  Snapshots written
+    # before this fix have none: treat those leagues as scraped at the
+    # snapshot time (<= STALENESS_UNKNOWN_S old, so well inside the 2 h
+    # stale-drop) instead of timestamp 0, which dropped every restored
+    # league on the first refresh after a deploy and tripped the guard.
+    _lts = doc.get("league_updated_at") or {}
+    _CACHE["league_updated_at"] = {
+        name: float(_lts.get(name) or updated_at) for name in leagues
+    }
     total = sum(len(v) for v in leagues.values())
     logger.info(
         f"availability re-hydrated from MongoDB: {len(leagues)} leagues, "
@@ -184,6 +200,9 @@ async def _persist_cache():
                 {"$set": {
                     "leagues": _CACHE["leagues"],
                     "updated_at": _CACHE["updated_at"],
+                    # Ticket 298874 — persist per-league scrape times so a
+                    # restart does not make every league look infinitely old.
+                    "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
                 }},
                 upsert=True,
             )
@@ -971,6 +990,10 @@ async def refresh_once() -> Dict[str, Any]:
         # Spec #5 — never save a 0-fixture pass.
         new_count = sum(len(v) for v in new_leagues.values())
         prev_count = sum(len(v) for v in _CACHE["leagues"].values())
+        # Ticket 298874 — keep the pre-merge view for the guard's fresh
+        # baseline (the merge below rebinds both dicts, so these stay intact).
+        prev_leagues = _CACHE["leagues"]
+        prev_ts = _CACHE.get("league_updated_at") or {}
         if new_count == 0:
             # Total failure (proxy outage etc.) — don't let rotation skip
             # the 30 leagues we just failed to read; retry the same slice.
@@ -1282,6 +1305,18 @@ async def refresh_once() -> Dict[str, Any]:
         _CACHE["degraded_reason"] = None
         _CACHE["degraded_at"] = None
         new_total = sum(len(v) for v in merged.values())
+        # Ticket 298874 — fresh-baseline comparison: leagues scraped this
+        # pass that had fresh cards before, and what they returned now.
+        _fresh_prev = 0
+        _fresh_now = 0
+        for _lg, _cnt in summary.items():
+            _pc = len(prev_leagues.get(_lg) or [])
+            if _pc <= 0:
+                continue
+            if now - float(prev_ts.get(_lg) or 0) > _FRESH_BASELINE_S:
+                continue  # carried-over / restored data, not a real baseline
+            _fresh_prev += _pc
+            _fresh_now += int(_cnt or 0)
         if new_total < _MIN_HEALTHY_FIXTURES:
             _CACHE["degraded"] = True
             _CACHE["degraded_reason"] = (
@@ -1291,14 +1326,15 @@ async def refresh_once() -> Dict[str, Any]:
             )
             _CACHE["degraded_at"] = now
             logger.warning(f"[avail] DEGRADED: {_CACHE['degraded_reason']}")
-        elif prev_count >= _MIN_HEALTHY_FIXTURES and (
-            (prev_count - new_total) / max(1, prev_count) >= _DEGRADED_DROP_FRAC
+        elif _fresh_prev >= _MIN_FRESH_BASELINE and (
+            (_fresh_prev - _fresh_now) / max(1, _fresh_prev) >= _DEGRADED_DROP_FRAC
         ):
-            drop_pct = (prev_count - new_total) / max(1, prev_count) * 100.0
+            drop_pct = (_fresh_prev - _fresh_now) / max(1, _fresh_prev) * 100.0
             _CACHE["degraded"] = True
             _CACHE["degraded_reason"] = (
-                f"pool shrank {drop_pct:.0f}% ({prev_count} → {new_total}) "
-                f"in one refresh; Betway page layout likely changed"
+                f"pool shrank {drop_pct:.0f}% ({_fresh_prev} → {_fresh_now}) "
+                f"across leagues re-scraped this refresh; "
+                f"Betway page layout may have changed"
             )
             _CACHE["degraded_at"] = now
             logger.warning(f"[avail] DEGRADED: {_CACHE['degraded_reason']}")

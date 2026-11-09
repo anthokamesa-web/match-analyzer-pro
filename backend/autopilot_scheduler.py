@@ -135,6 +135,17 @@ async def _scheduler_loop(db) -> None:
                                     f"{env.get('candidate',{}).get('away_team','?')} / "
                                     f"{env.get('candidate',{}).get('market_type','?')} / "
                                     f"stake={env.get('candidate',{}).get('stake','?')})")
+                    # Persist the envelope so the user can inspect the
+                    # last skipped tick (per-candidate drops included).
+                    try:
+                        from datetime import datetime, timezone
+                        import copy
+                        snapshot = copy.deepcopy(env)
+                        snapshot["user_id"] = user_id
+                        snapshot["persisted_at"] = datetime.now(timezone.utc).isoformat()
+                        await db.autopilot_tick_log.insert_one(snapshot)
+                    except Exception as pe:
+                        logger.debug(f"[autopilot-scheduler] tick log persist failed: {pe}")
                 except Exception as tick_err:
                     logger.exception(f"[autopilot-scheduler] tick failed for user={user_id[:8]}: {tick_err}")
                 finally:

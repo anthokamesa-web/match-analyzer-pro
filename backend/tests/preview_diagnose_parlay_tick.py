@@ -89,7 +89,7 @@ async def diagnose_for_user(db, user_id: str) -> None:
     )
     from betway_league_blacklist import all_blacklisted_leagues
 
-    cfg_doc = await db.autopilot_configs.find_one({"user_id": user_id}, {"_id": 0})
+    cfg_doc = await db.autopilot_config.find_one({"user_id": user_id}, {"_id": 0})
     if not cfg_doc:
         # Synthesise a default config so the diagnostic still runs on
         # a preview pod with no armed users.  The config DEFAULTS mirror
@@ -215,7 +215,7 @@ async def main() -> None:
         await diagnose_for_user(db, argv_user)
         return
 
-    cursor = db.autopilot_configs.find(
+    cursor = db.autopilot_config.find(
         {"enabled": True}, {"_id": 0, "user_id": 1}
     )
     users = [doc["user_id"] async for doc in cursor]
@@ -223,7 +223,7 @@ async def main() -> None:
         # Fall back to ALL autopilot configs (not just enabled) so we
         # can still show the filter telemetry on a preview pod with no
         # armed bots.
-        cursor = db.autopilot_configs.find({}, {"_id": 0, "user_id": 1})
+        cursor = db.autopilot_config.find({}, {"_id": 0, "user_id": 1})
         users = [doc["user_id"] async for doc in cursor]
 
     print(f"Scanning {len(users)} autopilot_configs row(s): {users}\n")

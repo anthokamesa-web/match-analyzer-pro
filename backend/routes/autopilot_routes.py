@@ -1035,15 +1035,76 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
     # Betway Canada (proven by its own history or a known Betway page).
     if cfg.only_betway_eligible_leagues:
         try:
-            from betway_supported_leagues import get_history, verdict
+            from betway_supported_leagues import (
+                get_history, verdict, _key, _country_key,
+            )
             history = await get_history(db)
-            kept, removed = [], {}
+            kept, removed, removed_items = [], {}, []
+            # Load whitelist rows once so each dropped candidate can
+            # carry the Betway canonical name of its closest row, if
+            # any — same shape as /autopilot/parlay-diagnose.
+            try:
+                _wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
+            except Exception:
+                _wl_rows = []
+            def _closest(league: str, country: str):
+                lk = _key(league); ck = _country_key(country)
+                # Pass 1: EXACT key match within the same country (same
+                # rule the real filter uses — so the report never shows
+                # a shorter substring row when a precise one exists).
+                for r in _wl_rows:
+                    if _country_key(r.get("country")) != ck:
+                        continue
+                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                        if _key(name) == lk:
+                            return r
+                # Pass 2: same country, substring either direction.
+                for r in _wl_rows:
+                    if _country_key(r.get("country")) != ck:
+                        continue
+                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                        nk = _key(name)
+                        if nk and (nk in lk or lk in nk):
+                            return r
+                # Pass 3: intl rows exact → substring.
+                for r in _wl_rows:
+                    if not r.get("is_international"):
+                        continue
+                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                        if _key(name) == lk:
+                            return r
+                for r in _wl_rows:
+                    if not r.get("is_international"):
+                        continue
+                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                        nk = _key(name)
+                        if nk and (nk in lk or lk in nk):
+                            return r
+                # Pass 4: any row with name overlap (last-resort, ignore country).
+                for r in _wl_rows:
+                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                        nk = _key(name)
+                        if nk and (nk == lk or nk in lk or lk in nk):
+                            return r
+                return None
+
             for c in ranked:
                 ok, why = verdict(history, c.league, c.country)
                 if ok:
                     kept.append(c)
                 else:
                     removed[why] = removed.get(why, 0) + 1
+                    closest = _closest(c.league or "", c.country or "")
+                    removed_items.append({
+                        "reason": why,
+                        "app_country": c.country or "",
+                        "app_league": c.league or "",
+                        "home_team": c.home_team,
+                        "away_team": c.away_team,
+                        "match_id": c.match_id,
+                        "betway_name_closest": (closest or {}).get("betway_name"),
+                        "betway_country_closest": (closest or {}).get("country"),
+                    })
             envelope["betway_filter_before"] = len(ranked)
             envelope["betway_filter_after"] = len(kept)
             if removed:
@@ -1053,6 +1114,7 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
                 )
                 envelope["betway_filter_removed"] = removed
                 envelope["betway_filter_removed_count"] = len(ranked) - len(kept)
+                envelope["betway_filter_removed_items"] = removed_items
             ranked = kept
         except Exception as sf_err:
             logger.warning(f"[autopilot] betway-supported filter failed: {sf_err}")
@@ -1400,7 +1462,54 @@ def build_autopilot_router(db) -> APIRouter:
 
     @router.post("/tick")
     async def manual_tick(user=Depends(get_current_user)):
-        return await run_tick(db, user["id"], trigger="manual")
+        env = await run_tick(db, user["id"], trigger="manual")
+        # Persist the envelope so the user can inspect the last tick.
+        try:
+            import copy
+            snapshot = copy.deepcopy(env)
+            snapshot["user_id"] = user["id"]
+            snapshot["persisted_at"] = _iso_now()
+            await db.autopilot_tick_log.insert_one(snapshot)
+        except Exception:
+            pass
+        return env
+
+    @router.get("/tick-log")
+    async def tick_log(limit: int = 10, user=Depends(get_current_user)):
+        """Last N persisted autopilot tick envelopes for this user.
+
+        Each entry carries the full envelope — including
+        ``betway_filter_removed_items`` (the per-candidate list of
+        games removed by the Betway-supported leagues filter, each
+        with the league, country and Betway canonical name).
+        """
+        limit = max(1, min(int(limit), 50))
+        rows = await db.autopilot_tick_log.find(
+            {"user_id": user["id"]}, {"_id": 0},
+            sort=[("persisted_at", -1)],
+        ).to_list(length=limit)
+        return {"count": len(rows), "items": rows}
+
+    @router.get("/last-skip")
+    async def last_skip(user=Depends(get_current_user)):
+        """Most recent envelope where the tick was SKIPPED (no bet placed).
+
+        Convenience endpoint over /tick-log for the common question
+        "why did my last parlay tick skip?" — returns the latest row
+        with ``skip_reason`` set and ``placed_bet_id`` null, including
+        per-candidate drops.
+        """
+        row = await db.autopilot_tick_log.find_one(
+            {"user_id": user["id"],
+             "skip_reason": {"$ne": None},
+             "placed_bet_id": None},
+            {"_id": 0},
+            sort=[("persisted_at", -1)],
+        )
+        if not row:
+            return {"found": False}
+        return {"found": True, **row}
+
 
     @router.get("/parlay-diagnose")
     async def parlay_diagnose(user=Depends(get_current_user)):
@@ -1422,7 +1531,7 @@ def build_autopilot_router(db) -> APIRouter:
 
         MIN_STAKE_FLOOR = 25.0
         today = _today_utc()
-        cfg_doc = await db.autopilot_configs.find_one(
+        cfg_doc = await db.autopilot_config.find_one(
             {"user_id": user["id"]}, {"_id": 0}
         )
         cfg = AutopilotConfig.from_dict(cfg_doc) if cfg_doc else AutopilotConfig()
@@ -1440,21 +1549,34 @@ def build_autopilot_router(db) -> APIRouter:
         def _closest_match(league: str, country: str):
             lk = _key(league)
             ck = _country_key(country)
-            # same country, name overlap
+            # exact key match within the same country first
+            for r in wl_rows:
+                if _country_key(r.get("country")) != ck:
+                    continue
+                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                    if _key(name) == lk:
+                        return r
+            # same country, substring
             for r in wl_rows:
                 if _country_key(r.get("country")) != ck:
                     continue
                 for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
                     nk = _key(name)
-                    if nk and (nk == lk or nk in lk or lk in nk):
+                    if nk and (nk in lk or lk in nk):
                         return r
-            # intl rows
+            # intl rows exact → substring
+            for r in wl_rows:
+                if not r.get("is_international"):
+                    continue
+                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                    if _key(name) == lk:
+                        return r
             for r in wl_rows:
                 if not r.get("is_international"):
                     continue
                 for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
                     nk = _key(name)
-                    if nk and (nk == lk or nk in lk or lk in nk):
+                    if nk and (nk in lk or lk in nk):
                         return r
             # any row with name overlap
             for r in wl_rows:
