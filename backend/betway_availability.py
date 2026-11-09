@@ -253,6 +253,43 @@ def _clear_not_found(path: str) -> None:
     _CACHE.setdefault("dead_paths", {}).pop(path, None)
 
 
+def _mark_pass_failed(league_name: str) -> None:
+    """Record that *league_name* failed to scrape this pass (timeout,
+    goto failure, generic exception).  The pool-shrank guard then
+    excludes the league from its comparison because its previous
+    fixtures are carried over for up to ``LEAGUE_STALE_DROP_S`` (= 2 h)
+    rather than being replaced with a fresh count.
+    """
+    _CACHE.setdefault("pass_failed_leagues", set()).add(league_name)
+
+
+def _future_fixture_count(cards: List[Dict[str, Any]], now_epoch: float) -> int:
+    """Return how many cards in *cards* have a kickoff strictly in the
+    future relative to ``now_epoch``.  Cards without a parseable
+    ``start_date`` are counted (we can't prove their kickoff has
+    passed, so we keep the conservative behaviour).
+    """
+    from datetime import datetime as _dt, timezone as _tz
+    future = 0
+    for c in cards or []:
+        sd = (c.get("start_date") or "").strip() if isinstance(c, dict) else ""
+        if not sd:
+            future += 1
+            continue
+        try:
+            # Betway's ld+json emits ISO-8601 with 'Z' or ±HH:MM offsets.
+            iso = sd.replace("Z", "+00:00")
+            dt = _dt.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_tz.utc)
+            if dt.timestamp() > now_epoch:
+                future += 1
+        except Exception:
+            # Unparseable — count it, same conservative rule as above.
+            future += 1
+    return future
+
+
 async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str, str]]:
     """Navigate to a single league hub and extract every event-card's
     text + href.  Returns a list of normalised cards.  Resilient — any
@@ -271,6 +308,7 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 logger.warning(
                     f"availability scrape: goto failed twice for {url}: {e}"
                 )
+                _mark_pass_failed(league_name)
                 return []
             # Brief backoff before retry
             await asyncio.sleep(1.5)
@@ -365,6 +403,7 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
         )
     except Exception as e:
         logger.warning(f"availability scrape: JS probe failed for {league_name}: {e}")
+        _mark_pass_failed(league_name)
         return []
 
     # Flatten the new shape and surface the diag line once per league
@@ -675,6 +714,7 @@ async def _scrape_one_league_with_own_page(
                 f"scrape {league_name!r} saw a closed browser: {e}"
             ) from e
         logger.warning(f"parallel scrape {league_name} failed: {e}")
+        _mark_pass_failed(league_name)
         return league_name, []
     finally:
         try:
@@ -809,6 +849,10 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         # ── Parallel per-league scrape ──────────────────────────
         sem = asyncio.Semaphore(_LEAGUE_SCRAPE_CONCURRENCY)
         _CACHE["pass_dead"] = False
+        # Fresh failure set for this pass — pool-shrank guard skips
+        # these leagues (their previous fixtures are carried over for
+        # up to LEAGUE_STALE_DROP_S = 2 h via the merge below).
+        _CACHE["pass_failed_leagues"] = set()
         browser_died_in_scrape: Optional[BaseException] = None
 
         async def _worker(path: str, keys: List[str]):
@@ -828,6 +872,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                         f"parallel scrape {primary} timed out after "
                         f"{PER_LEAGUE_TIMEOUT_S}s -- skipping"
                     )
+                    _mark_pass_failed(primary)
                     return primary, []
                 except BrowserDiedError:
                     raise
@@ -864,8 +909,20 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 f"cancelling {len(pending)} unfinished league(s), "
                 f"keeping {len(done)} completed"
             )
+            # Pending tasks were started in `slice_paths` order; map
+            # each back to its primary league so the pool-shrank guard
+            # can skip them (their previous fixtures are preserved by
+            # the merge below).
+            _task_to_primary = {}
+            for _t, _p in zip(tasks, slice_paths):
+                _ks = path_to_keys.get(_p) or []
+                if _ks:
+                    _task_to_primary[_t] = _ks[0]
             for t in pending:
                 t.cancel()
+                _p_name = _task_to_primary.get(t)
+                if _p_name:
+                    _mark_pass_failed(_p_name)
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*pending, return_exceptions=True), timeout=15
@@ -1307,16 +1364,34 @@ async def refresh_once() -> Dict[str, Any]:
         new_total = sum(len(v) for v in merged.values())
         # Ticket 298874 — fresh-baseline comparison: leagues scraped this
         # pass that had fresh cards before, and what they returned now.
+        # 2026-02 (ticket #failed-league exclusion + kickoff-passed filter)
+        #   • Leagues that failed this pass (timeout, goto, JS probe,
+        #     browser-generic exception, soft-budget cancellation) are
+        #     EXCLUDED from the comparison — their previous fixtures are
+        #     already carried over for up to LEAGUE_STALE_DROP_S (2 h) via
+        #     the merge above, so treating them as "0 scraped now" would
+        #     wrongly flag the pool as shrunk.
+        #   • Fixtures whose kickoff has already passed are IGNORED on
+        #     both sides of the comparison, so a league that emptied
+        #     only because its games went live doesn't look like a drop.
         _fresh_prev = 0
         _fresh_now = 0
+        _failed = _CACHE.get("pass_failed_leagues") or set()
         for _lg, _cnt in summary.items():
-            _pc = len(prev_leagues.get(_lg) or [])
-            if _pc <= 0:
+            if _lg in _failed:
+                continue
+            _prev_cards = prev_leagues.get(_lg) or []
+            if not _prev_cards:
                 continue
             if now - float(prev_ts.get(_lg) or 0) > _FRESH_BASELINE_S:
                 continue  # carried-over / restored data, not a real baseline
-            _fresh_prev += _pc
-            _fresh_now += int(_cnt or 0)
+            _pc_future = _future_fixture_count(_prev_cards, now)
+            if _pc_future <= 0:
+                continue  # everything in the prior sample has kicked off
+            _new_cards = new_leagues.get(_lg) or []
+            _cn_future = _future_fixture_count(_new_cards, now)
+            _fresh_prev += _pc_future
+            _fresh_now += _cn_future
         if new_total < _MIN_HEALTHY_FIXTURES:
             _CACHE["degraded"] = True
             _CACHE["degraded_reason"] = (
