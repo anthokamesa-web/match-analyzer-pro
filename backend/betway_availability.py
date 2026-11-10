@@ -80,6 +80,12 @@ _CACHE: Dict[str, Any] = {
     # The *cycle* resets once every league has been checked at least
     # once since ``cycle_started_at``.
     "league_checked_at": {},
+    # 2026-02 (retry-cap): per-league count of consecutive non-success
+    # attempts in the current cycle.  Resets on any successful scrape
+    # or when a new cycle starts.  Once it reaches
+    # LEAGUE_MAX_RETRIES_PER_CYCLE the league is stamped in
+    # ``league_checked_at`` so it's left until the next cycle.
+    "league_retry_count": {},
     "cycle_started_at": 0.0,
     # Rotation offset — index into the sorted league path list where
     # the next pass should start.  Advances by MAX_LEAGUES_PER_PASS so
@@ -98,6 +104,12 @@ REFRESH_INTERVAL_S = 300
 # it).  Covers the full user-visible window so a 5-min cadence picks
 # the same league ~once per 30 min.
 RECENT_SUCCESS_SKIP_S = 30 * 60
+# 2026-02 (retry-cap) — a league that keeps coming back empty / timed
+# out / errored is retried in later passes until this many consecutive
+# failures are recorded in the current cycle.  After that it's left
+# alone until the next cycle so one broken page can't block cycle
+# completion forever.
+LEAGUE_MAX_RETRIES_PER_CYCLE = 3
 # After this much staleness, `is_match_available` returns None (unknown)
 # instead of False so the UI doesn't show misleading ✗ icons during an
 # outage.  Bumped to 1h so reloads/restarts using the persisted snapshot
@@ -198,6 +210,10 @@ async def load_persisted_cache():
     _cks = doc.get("league_checked_at") or {}
     _CACHE["league_checked_at"] = {k: float(v) for k, v in _cks.items() if v}
     _CACHE["cycle_started_at"] = float(doc.get("cycle_started_at") or 0.0)
+    # 2026-02 (retry-cap): rehydrate per-league retry counts so a
+    # restart mid-cycle doesn't reset the cap.
+    _rcs = doc.get("league_retry_count") or {}
+    _CACHE["league_retry_count"] = {k: int(v) for k, v in _rcs.items() if v}
     total = sum(len(v) for v in leagues.values())
     logger.info(
         f"availability re-hydrated from MongoDB: {len(leagues)} leagues, "
@@ -240,6 +256,11 @@ async def _persist_cache():
                     # over from the top.
                     "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
                     "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
+                    # 2026-02 (retry-cap): persist so the cap survives
+                    # a restart within the same cycle (otherwise a
+                    # chronically broken league would be re-attempted
+                    # indefinitely after every pod restart).
+                    "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
                 }},
                 upsert=True,
             )
@@ -395,9 +416,42 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 //     sections, each containing the kickoff time + a
                 //     "More Bets" SPA link.
                 //   • Odds live under [data-testid='outcome'] buttons.
-                // We parse ld+json for authoritative team/date pairs
-                // and pair each fixture with its 3-odd DOM triple by
-                // index (SSR emits them in sync).
+                // 2026-02 (resume) — robust team extraction: on some
+                // leagues (e.g. Serie B, Liga MX) ``homeTeam`` /
+                // ``awayTeam`` are objects or absent while ``competitor``
+                // or ``name`` ("A vs B") carry the data.  Try every
+                // known shape before giving up.
+                function pickTeam(raw) {
+                    if (!raw) return '';
+                    if (typeof raw === 'string') return raw.trim();
+                    if (typeof raw === 'object') {
+                        if (typeof raw.name === 'string') return raw.name.trim();
+                        if (raw['@value'] && typeof raw['@value'] === 'string') {
+                            return raw['@value'].trim();
+                        }
+                    }
+                    return '';
+                }
+                function teamsFromEvent(ev) {
+                    let home = pickTeam(ev.homeTeam) || pickTeam(ev.home);
+                    let away = pickTeam(ev.awayTeam) || pickTeam(ev.away);
+                    if ((!home || !away) && Array.isArray(ev.competitor)) {
+                        // Order: home listed first per schema.org convention.
+                        const names = ev.competitor.map(pickTeam).filter(Boolean);
+                        if (names.length >= 2) {
+                            home = home || names[0];
+                            away = away || names[1];
+                        }
+                    }
+                    if ((!home || !away) && typeof ev.name === 'string') {
+                        // "Home vs Away" / "Home v Away" / "Home - Away" / "Home @ Away"
+                        const m = ev.name.match(
+                            /^\s*(.+?)\s+(?:vs\.?|v|vs|-|—|@)\s+(.+?)\s*$/i
+                        );
+                        if (m) { home = home || m[1].trim(); away = away || m[2].trim(); }
+                    }
+                    return [home, away];
+                }
                 const script = document.querySelector(
                     "script[data-testid='ldjson-events']"
                 );
@@ -425,12 +479,12 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                     "[data-testid='event-info-wrapper']"
                 );
 
+                let skipped_missing_teams = 0;
                 const cards = [];
                 for (let i = 0; i < events.length; i++) {
                     const ev = events[i];
-                    const home = (ev.homeTeam || '').trim();
-                    const away = (ev.awayTeam || '').trim();
-                    if (!home || !away) continue;
+                    const [home, away] = teamsFromEvent(ev);
+                    if (!home || !away) { skipped_missing_teams++; continue; }
                     const start = (ev.startDate || '').trim();
                     // 3 outcomes per event (home/draw/away). Grab them
                     // by index; drop the triple if any token looks
@@ -450,12 +504,13 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                         ldjson_events: events.length,
                         outcomes_total: outcomes.length,
                         wrappers_total: wrappers.length,
+                        skipped_missing_teams: skipped_missing_teams,
                     },
                 };
             }"""
         )
     except Exception as e:
-        logger.warning(f"availability scrape: JS probe failed for {league_name}: {e}")
+        logger.warning(f"availability scrape: JS probe failed for {league_name} ({url}): {e}")
         _mark_pass_failed(league_name)
         return []
 
@@ -466,10 +521,11 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
         cards = cards.get("cards") or []
         if diag:
             logger.info(
-                f"availability: {league_name}: ldjson_events="
-                f"{diag.get('ldjson_events')} outcomes_total="
-                f"{diag.get('outcomes_total')} wrappers_total="
-                f"{diag.get('wrappers_total')} "
+                f"availability: {league_name}: url={url} "
+                f"ldjson_events={diag.get('ldjson_events')} "
+                f"outcomes_total={diag.get('outcomes_total')} "
+                f"wrappers_total={diag.get('wrappers_total')} "
+                f"skipped_missing_teams={diag.get('skipped_missing_teams', 0)} "
                 f"-> {len(cards)} cards"
             )
         if cards:
@@ -830,7 +886,8 @@ async def _scrape_one_league_with_own_page(
             raise BrowserDiedError(
                 f"scrape {league_name!r} saw a closed browser: {e}"
             ) from e
-        logger.warning(f"parallel scrape {league_name} failed: {e}")
+        _u = f"https://betway.com/g/en-ca{path}"
+        logger.warning(f"parallel scrape {league_name} ({_u}) failed: {e}")
         _mark_pass_failed(league_name)
         return league_name, []
     finally:
@@ -991,6 +1048,9 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         if not unchecked:
             _cycle_start = _now
             _CACHE["cycle_started_at"] = _cycle_start
+            # 2026-02 (retry-cap) — fresh cycle, every league gets a
+            # fresh retry allowance.
+            _CACHE["league_retry_count"] = {}
             unchecked = list(paths_to_consider)
             logger.info("[avail] cycle complete — starting new cycle")
 
@@ -1038,8 +1098,9 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                         timeout=PER_LEAGUE_TIMEOUT_S,
                     )
                 except asyncio.TimeoutError:
+                    _u = f"https://betway.com/g/en-ca{path}"
                     logger.warning(
-                        f"parallel scrape {primary} timed out after "
+                        f"parallel scrape {primary} ({_u}) timed out after "
                         f"{PER_LEAGUE_TIMEOUT_S}s -- skipping"
                     )
                     _mark_pass_failed(primary, timed_out=True)
@@ -1111,12 +1172,28 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             if not isinstance(res, tuple) or len(res) != 2:
                 continue
             primary, cards = res
-            # 2026-02 resume: stamp *every* completed worker (success,
-            # empty, timeout, or scrape error) so the next pass skips
-            # past it.  Soft-budget-cancelled tasks are NOT in `done`
-            # so they remain unchecked and will be picked up first
-            # next pass.
-            _CACHE.setdefault("league_checked_at", {})[primary] = time.time()
+            # 2026-02 (retry-cap) — stamp ``league_checked_at`` ONLY
+            # when the pass actually got fixtures for the league.
+            # Empty / scrape-error results increment ``league_retry_count``
+            # and are left unchecked so a later pass retries them —
+            # UNLESS the per-cycle retry cap has been reached, at
+            # which point we stamp to prevent one broken page from
+            # blocking cycle completion forever.  Soft-budget cancelled
+            # tasks are NOT in ``done`` so they don't reach this branch.
+            _now_stamp = time.time()
+            if cards:
+                _CACHE.setdefault("league_checked_at", {})[primary] = _now_stamp
+                _CACHE.setdefault("league_retry_count", {}).pop(primary, None)
+            else:
+                _rc = _CACHE.setdefault("league_retry_count", {})
+                _rc[primary] = int(_rc.get(primary) or 0) + 1
+                if _rc[primary] >= LEAGUE_MAX_RETRIES_PER_CYCLE:
+                    _CACHE.setdefault("league_checked_at", {})[primary] = _now_stamp
+                    logger.info(
+                        f"[avail] {primary}: retry cap "
+                        f"({LEAGUE_MAX_RETRIES_PER_CYCLE}) reached — "
+                        f"leaving until next cycle"
+                    )
             if not cards:
                 summary[primary] = 0
                 continue
