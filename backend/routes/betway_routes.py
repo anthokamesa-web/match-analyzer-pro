@@ -504,19 +504,10 @@ def build_betway_router(db) -> APIRouter:
         background.  Useful after seeding new aliases / URL paths so the
         cache picks them up immediately instead of waiting for the next
         5-minute scheduled cycle."""
-        import asyncio as _asyncio
-        from betway_availability import refresh_once, _CACHE
-        if _CACHE.get("refreshing"):
-            return {"queued": False, "reason": "already_refreshing"}
-
-        def _bg_run():
-            try:
-                _asyncio.run(refresh_once())
-            except Exception:
-                logger.exception("manual refresh_once failed")
-
-        background_tasks.add_task(_bg_run)
-        return {"queued": True}
+        # 2026-11 — runs in the dedicated background refresh thread (own
+        # asyncio loop), never on the API loop / request thread pool.
+        from betway_availability import trigger_background_refresh
+        return trigger_background_refresh("manual")
 
     @router.get("/availability/sample")
     async def availability_sample():

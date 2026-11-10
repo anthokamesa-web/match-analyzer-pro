@@ -102,6 +102,152 @@ def _apply_h2h_to_quantum_markets(markets: list, adj: Dict[str, Any]) -> None:
                 _shift(m, ht_o05_d * sign)
 
 
+# 2026-02 (goal-residual form) — constants + helpers used by
+# ``predict_match`` to compute a per-team λ nudge that is grounded in
+# RECENT GOALS rather than prediction hit-rate.
+_GOAL_RESIDUAL_WINDOW = 10
+_GOAL_RESIDUAL_MIN_SAMPLES = 4
+_GOAL_RESIDUAL_GLOBAL_SAMPLE = 500
+# Module-level cache keyed by date-string so the global centering
+# offset is computed at most once per prediction run.
+_GOAL_RESIDUAL_MEAN_CACHE: Dict[str, float] = {}
+
+
+async def _team_goal_residual(
+    db, team_name: Optional[str], upcoming_kickoff_iso: Optional[str],
+) -> Optional[float]:
+    """Return the team's mean ``actual_goals − predicted_lambda`` over
+    its last ``_GOAL_RESIDUAL_WINDOW`` settled quantum predictions.
+
+    Returns ``None`` when the team has fewer than
+    ``_GOAL_RESIDUAL_MIN_SAMPLES`` settled predictions in the window.
+    """
+    if not team_name:
+        return None
+    q: Dict[str, Any] = {
+        "$or": [
+            {"home_team": team_name},
+            {"away_team": team_name},
+        ],
+        "meta.lam_home": {"$exists": True},
+    }
+    if upcoming_kickoff_iso:
+        q["generated_at"] = {"$lt": upcoming_kickoff_iso}
+
+    cursor = db.quantum_predictions.find(
+        q,
+        {"_id": 0, "fixture_id": 1, "home_team": 1, "away_team": 1,
+         "meta.lam_home": 1, "meta.lam_away": 1, "generated_at": 1},
+        sort=[("generated_at", -1)],
+    ).limit(_GOAL_RESIDUAL_WINDOW * 3)
+    rows = [r async for r in cursor]
+    if not rows:
+        return None
+
+    fx_ids = [r.get("fixture_id") for r in rows if r.get("fixture_id") is not None]
+    if not fx_ids:
+        return None
+    results_cursor = db.quantum_prediction_results.find(
+        {"fixture_id": {"$in": fx_ids}, "actual_score.home": {"$exists": True}, "voided": {"$ne": True}},
+        {"_id": 0, "fixture_id": 1, "actual_score": 1},
+    )
+    results = {r["fixture_id"]: r.get("actual_score") or {}
+               async for r in results_cursor}
+
+    residuals = []
+    for r in rows:
+        fx = r.get("fixture_id")
+        score = results.get(fx)
+        if not score:
+            continue
+        meta = r.get("meta") or {}
+        if r.get("home_team") == team_name:
+            predicted = meta.get("lam_home")
+            actual = score.get("home")
+        elif r.get("away_team") == team_name:
+            predicted = meta.get("lam_away")
+            actual = score.get("away")
+        else:
+            continue
+        if predicted is None or actual is None:
+            continue
+        try:
+            residuals.append(float(actual) - float(predicted))
+        except (TypeError, ValueError):
+            continue
+        if len(residuals) >= _GOAL_RESIDUAL_WINDOW:
+            break
+
+    if len(residuals) < _GOAL_RESIDUAL_MIN_SAMPLES:
+        return None
+    return sum(residuals) / len(residuals)
+
+
+async def _global_goal_residual_mean(
+    db, upcoming_kickoff_iso: Optional[str],
+) -> float:
+    """Return the global mean ``actual_goals − predicted_lambda`` across
+    a large recent sample of settled quantum predictions.  Used to
+    centre per-team residuals so the AVERAGE adjustment across teams
+    is close to 0.
+
+    Cached in a module-level dict keyed by the date portion of
+    ``upcoming_kickoff_iso`` so we don't re-aggregate every call.
+    """
+    key = (upcoming_kickoff_iso or "")[:10] or "_default"
+    cached = _GOAL_RESIDUAL_MEAN_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    q: Dict[str, Any] = {"meta.lam_home": {"$exists": True}}
+    if upcoming_kickoff_iso:
+        q["generated_at"] = {"$lt": upcoming_kickoff_iso}
+    cursor = db.quantum_predictions.find(
+        q,
+        {"_id": 0, "fixture_id": 1, "meta.lam_home": 1, "meta.lam_away": 1},
+        sort=[("generated_at", -1)],
+    ).limit(_GOAL_RESIDUAL_GLOBAL_SAMPLE)
+    rows = [r async for r in cursor]
+    if not rows:
+        _GOAL_RESIDUAL_MEAN_CACHE[key] = 0.0
+        return 0.0
+
+    fx_ids = [r.get("fixture_id") for r in rows if r.get("fixture_id") is not None]
+    if not fx_ids:
+        _GOAL_RESIDUAL_MEAN_CACHE[key] = 0.0
+        return 0.0
+    results = {r["fixture_id"]: r.get("actual_score") or {}
+               async for r in db.quantum_prediction_results.find(
+                   {"fixture_id": {"$in": fx_ids},
+                    "actual_score.home": {"$exists": True},
+                    "voided": {"$ne": True}},
+                   {"_id": 0, "fixture_id": 1, "actual_score": 1},
+               )}
+
+    residuals = []
+    for r in rows:
+        fx = r.get("fixture_id")
+        score = results.get(fx)
+        if not score:
+            continue
+        meta = r.get("meta") or {}
+        lh = meta.get("lam_home")
+        la = meta.get("lam_away")
+        ah = score.get("home")
+        aa = score.get("away")
+        try:
+            if lh is not None and ah is not None:
+                residuals.append(float(ah) - float(lh))
+            if la is not None and aa is not None:
+                residuals.append(float(aa) - float(la))
+        except (TypeError, ValueError):
+            continue
+
+    mean = (sum(residuals) / len(residuals)) if residuals else 0.0
+    _GOAL_RESIDUAL_MEAN_CACHE[key] = mean
+    return mean
+
+
 async def predict_match(
     db,
     *,
@@ -203,46 +349,42 @@ async def predict_match(
     except Exception:
         pass
 
-    # Iter 145bq (F7) — Per-team form adjustment from auto-learned
-    # team_market_calibration.  Each team accumulates a `delta_pp`
-    # signal (actual_hit_rate − raw_avg_conf, weighted by recency).
-    # Positive delta = team consistently overperforms the model →
-    # nudge λ up; negative = underperforms → nudge λ down.
-    # Translation: 1 pp of delta ≈ 0.02 λ-goals (~5% xG shift),
-    # clamped to ±0.30 to keep low-sample teams from blowing up.
+    # 2026-02 (goal-residual form) — Per-team form adjustment based
+    # on each team's RECENT GOALS compared with the model's predicted
+    # λ for those matches.  Replaces the previous ``delta_pp``-based
+    # shift from ``quantum_team_market_calibration`` because that
+    # signal was prediction hit-rate (actual_hit_rate − raw_avg_conf),
+    # not goals — and because the hit-rate bias is lopsided (~92 % of
+    # teams carry a positive delta), it was inflating λ on both sides
+    # of nearly every match and over-picking Over.
+    #
+    # Rules (user-approved):
+    #   • Residual = mean(actual_goals − predicted_lambda) over the
+    #     team's last ``_GOAL_RESIDUAL_WINDOW`` settled predictions.
+    #   • Centred by subtracting the global mean residual (cached per
+    #     prediction run) so the AVERAGE adjustment across all teams
+    #     is ~0.
+    #   • Clamped to ±0.30 goals.
+    #   • Requires at least ``_GOAL_RESIDUAL_MIN_SAMPLES`` prior
+    #     settled matches, otherwise the adjustment is 0.
+    # Prediction hit-rate from ``quantum_team_market_calibration`` is
+    # NOT used here — it stays confined to confidence adjustment.
     home_form_adj = 0.0
     away_form_adj = 0.0
     try:
-        from .auto_learning import _normalize_team_name  # safe even if helper absent
+        offset = await _global_goal_residual_mean(db, upcoming_kickoff_iso)
+        home_res = await _team_goal_residual(
+            db, home_team_name, upcoming_kickoff_iso,
+        )
+        away_res = await _team_goal_residual(
+            db, away_team_name, upcoming_kickoff_iso,
+        )
+        if home_res is not None:
+            home_form_adj = max(-0.30, min(0.30, home_res - offset))
+        if away_res is not None:
+            away_form_adj = max(-0.30, min(0.30, away_res - offset))
     except Exception:
-        _normalize_team_name = None  # type: ignore
-    def _norm(name: Optional[str]) -> Optional[str]:
-        if not name:
-            return None
-        if _normalize_team_name:
-            try:
-                return _normalize_team_name(name)
-            except Exception:
-                pass
-        return name.strip().lower()
-    try:
-        names = [_norm(home_team_name), _norm(away_team_name)]
-        names = [n for n in names if n]
-        if names:
-            async for row in db.quantum_team_market_calibration.find(
-                {"team_norm": {"$in": names}, "market_type": "_ANY_"},
-                {"_id": 0, "team_norm": 1, "samples": 1, "delta_pp": 1},
-            ):
-                if int(row.get("samples") or 0) < 8:
-                    continue
-                delta = float(row.get("delta_pp") or 0.0)
-                lam_shift = max(-0.30, min(0.30, delta * 0.02))
-                if row["team_norm"] == _norm(home_team_name):
-                    home_form_adj = lam_shift
-                elif row["team_norm"] == _norm(away_team_name):
-                    away_form_adj = lam_shift
-    except Exception as _e:
-        # Non-fatal; absent table or query failure just leaves adj at 0.
+        # Non-fatal; absent data / query failure just leaves adj at 0.
         pass
 
     # Iter 55 — Head-to-Head engine.  Pull up to 25 prior meetings,

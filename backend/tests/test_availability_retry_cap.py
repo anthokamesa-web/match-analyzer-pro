@@ -40,20 +40,12 @@ class _FakeTask:
         return False
 
 
-def _apply_result(primary: str, cards: list) -> None:
-    """Replay the exact stamp branch in ``_run_pass``'s ``for t in done``
-    loop.  Pulled into a helper so each test can just assert on
-    ``_CACHE`` state without a browser / Playwright.
-    """
-    now_stamp = time.time()
-    if cards:
-        ba._CACHE.setdefault("league_checked_at", {})[primary] = now_stamp
-        ba._CACHE.setdefault("league_retry_count", {}).pop(primary, None)
-    else:
-        rc = ba._CACHE.setdefault("league_retry_count", {})
-        rc[primary] = int(rc.get(primary) or 0) + 1
-        if rc[primary] >= ba.LEAGUE_MAX_RETRIES_PER_CYCLE:
-            ba._CACHE.setdefault("league_checked_at", {})[primary] = now_stamp
+def _apply_result(primary: str, cards: list, status=None) -> str:
+    """Call the real accounting function used by ``_run_pass``."""
+    return ba._record_league_outcome(
+        primary, "/sports/grp/soccer/x/" + primary.lower().replace(" ", "-"),
+        cards, status=status, pass_no=1,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -131,3 +123,28 @@ def test_cycle_reset_clears_retry_counts():
     ba._CACHE["cycle_started_at"] = time.time()
     ba._CACHE["league_retry_count"] = {}
     assert ba._CACHE["league_retry_count"] == {}
+
+
+# ─────────────────────────────────────────────────────────────────
+# (6) Timeouts and failures are retried like empties, then capped.
+# ─────────────────────────────────────────────────────────────────
+def test_timeout_and_failed_are_not_checked_until_cap():
+    ba._CACHE["pass_timeout_leagues"] = {"Liga MX"}
+    assert _apply_result("Liga MX", []) == "timeout"
+    assert "Liga MX" not in ba._CACHE["league_checked_at"]
+    ba._CACHE["pass_timeout_leagues"] = set()
+    ba._CACHE["pass_failed_leagues"] = {"Liga MX"}
+    assert _apply_result("Liga MX", []) == "failed"
+    assert "Liga MX" not in ba._CACHE["league_checked_at"]
+    ba._CACHE["pass_failed_leagues"] = set()
+    assert _apply_result("Liga MX", [], status="timeout") == "timeout"
+    assert "Liga MX" in ba._CACHE["league_checked_at"]
+
+
+def test_log_line_has_url_and_result(caplog):
+    import logging
+    with caplog.at_level(logging.INFO, logger="betway_availability"):
+        _apply_result("Serie B", [])
+    msg = caplog.records[-1].getMessage()
+    assert "url=https://betway.com/g/en-ca/sports/grp/soccer/x/serie-b" in msg
+    assert "empty (attempt 1/3)" in msg and "will retry" in msg

@@ -76,8 +76,14 @@ async def run_prewarm(
 
     # 2. Betway availability cache refresh.
     try:
-        from betway_availability import refresh_once
-        steps.append(await _step("betway_cache", refresh_once()))
+        # 2026-11 — never run the Betway scraper on the API event loop:
+        # hand it to the background refresh worker and return at once.
+        from betway_availability import trigger_background_refresh
+
+        async def _queue_betway_refresh():
+            return trigger_background_refresh("prewarm")
+
+        steps.append(await _step("betway_cache", _queue_betway_refresh()))
     except Exception as e:
         logger.debug(f"[prewarm] betway_cache skipped: {e}")
 

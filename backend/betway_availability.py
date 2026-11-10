@@ -164,7 +164,7 @@ async def load_persisted_cache():
     """Re-hydrate the in-memory `_CACHE` from the last persisted
     snapshot.  Idempotent — fast no-op if there's nothing stored yet
     or the in-memory cache is already populated."""
-    if _db is None or _CACHE["updated_at"] > 0:
+    if _db is None or _CACHE["updated_at"] > 0 or _CACHE.get("leagues"):
         return
     try:
         doc = await _db[_PERSIST_COLLECTION].find_one({"_id": "latest"})
@@ -187,10 +187,32 @@ async def load_persisted_cache():
     # passed are now naturally filtered out of the pool-shrank check
     # (see `_future_fixture_count`), so re-hydrating up to 2 h of
     # history is safe.
+    # 2026-11 (resume fix) — cycle progress is restored even when the
+    # snapshot is old, so a restart continues from the next unchecked
+    # league rather than the top of the list.
+    _cks = doc.get("league_checked_at") or {}
+    _CACHE["league_checked_at"] = {k: float(v) for k, v in _cks.items() if v}
+    _CACHE["cycle_started_at"] = float(doc.get("cycle_started_at") or 0.0)
+    _rcs = doc.get("league_retry_count") or {}
+    _CACHE["league_retry_count"] = {k: int(v) for k, v in _rcs.items() if v}
+    _CACHE["league_progress"] = dict(doc.get("league_progress") or {})
     if age > LEAGUE_STALE_DROP_S:
+        # Whole-pass snapshot is old, but fixtures saved league-by-league
+        # by an interrupted pass may still be fresh — keep those only.
+        _lts_old = doc.get("league_updated_at") or {}
+        _now_l = time.time()
+        fresh = {
+            n: c for n, c in leagues.items()
+            if _now_l - float(_lts_old.get(n) or 0) <= LEAGUE_STALE_DROP_S
+        }
+        if fresh:
+            _CACHE["leagues"] = fresh
+            _CACHE["league_updated_at"] = {n: float(_lts_old[n]) for n in fresh}
         logger.info(
             f"availability persisted snapshot too old ({int(age)}s) — "
-            f"discarding (window={LEAGUE_STALE_DROP_S}s)"
+            f"discarding (window={LEAGUE_STALE_DROP_S}s); kept "
+            f"{len(fresh)} league(s) saved by an interrupted pass; cycle "
+            f"progress restored ({len(_CACHE['league_checked_at'])} checked)"
         )
         return
     _CACHE["leagues"] = leagues
@@ -204,16 +226,7 @@ async def load_persisted_cache():
     _CACHE["league_updated_at"] = {
         name: float(_lts.get(name) or updated_at) for name in leagues
     }
-    # 2026-02 resume: rehydrate per-league "last checked" times + cycle
-    # anchor so the first refresh after a restart continues from the
-    # next unchecked league instead of restarting from the top.
-    _cks = doc.get("league_checked_at") or {}
-    _CACHE["league_checked_at"] = {k: float(v) for k, v in _cks.items() if v}
-    _CACHE["cycle_started_at"] = float(doc.get("cycle_started_at") or 0.0)
-    # 2026-02 (retry-cap): rehydrate per-league retry counts so a
-    # restart mid-cycle doesn't reset the cap.
-    _rcs = doc.get("league_retry_count") or {}
-    _CACHE["league_retry_count"] = {k: int(v) for k, v in _rcs.items() if v}
+    # (checked / cycle / retry state already restored above.)
     total = sum(len(v) for v in leagues.values())
     logger.info(
         f"availability re-hydrated from MongoDB: {len(leagues)} leagues, "
@@ -325,6 +338,141 @@ def _mark_pass_failed(league_name: str, *, timed_out: bool = False) -> None:
     _CACHE.setdefault("pass_failed_leagues", set()).add(league_name)
     if timed_out:
         _CACHE.setdefault("pass_timeout_leagues", set()).add(league_name)
+
+
+def _league_url(path: str) -> str:
+    return f"https://betway.com/g/en-ca{path}"
+
+
+def _record_league_outcome(
+    primary: str, path: str, cards: List[Dict[str, Any]], *,
+    status: Optional[str] = None, pass_no: int = 0,
+) -> str:
+    """2026-11 (retry fix) — the single place that decides whether a
+    league counts as *checked* for the current cycle, and logs the
+    Betway URL + result for this pass.
+
+    * ``ok`` (≥1 fixture)  → stamped as checked, retry count cleared.
+    * ``empty`` / ``timeout`` / ``failed`` → NOT checked; retry count
+      +1 so a later pass retries it.  On the
+      ``LEAGUE_MAX_RETRIES_PER_CYCLE``-th (3rd) such attempt the league
+      is stamped so it is left alone until the next cycle.
+
+    ``status`` overrides the derived status (used for soft-budget
+    cancellations → ``timeout``).  Returns the status string.
+    """
+    if status is None:
+        if cards:
+            status = "ok"
+        elif primary in (_CACHE.get("pass_timeout_leagues") or set()):
+            status = "timeout"
+        elif primary in (_CACHE.get("pass_failed_leagues") or set()):
+            status = "failed"
+        else:
+            status = "empty"
+    now_stamp = time.time()
+    checked = _CACHE.setdefault("league_checked_at", {})
+    rc = _CACHE.setdefault("league_retry_count", {})
+    if status == "ok":
+        checked[primary] = now_stamp
+        rc.pop(primary, None)
+        outcome = f"ok ({len(cards)} fixtures) -> checked"
+    else:
+        rc[primary] = int(rc.get(primary) or 0) + 1
+        n = rc[primary]
+        if n >= LEAGUE_MAX_RETRIES_PER_CYCLE:
+            checked[primary] = now_stamp
+            outcome = (
+                f"{status} (attempt {n}/{LEAGUE_MAX_RETRIES_PER_CYCLE}) "
+                f"-> retry cap reached, leaving until next cycle"
+            )
+        else:
+            outcome = (
+                f"{status} (attempt {n}/{LEAGUE_MAX_RETRIES_PER_CYCLE}) "
+                f"-> NOT checked, will retry in a later pass"
+            )
+    log = logger.info if status == "ok" else logger.warning
+    log(f"[avail] pass#{pass_no} league={primary!r} url={_league_url(path)} result={outcome}")
+    return status
+
+
+_SYNC_MONGO = None
+
+
+def _sync_cache_coll():
+    """Lazily-created synchronous pymongo handle for the persisted
+    snapshot.  The refresh runs on its own thread + asyncio loop, so the
+    motor ``_db`` handle (bound to the main loop) can't be awaited here."""
+    global _SYNC_MONGO
+    if _db is None:
+        return None
+    import os
+    url, name = os.environ.get("MONGO_URL"), os.environ.get("DB_NAME")
+    if not url or not name:
+        return None
+    if _SYNC_MONGO is None:
+        from pymongo import MongoClient
+        _SYNC_MONGO = MongoClient(url, serverSelectionTimeoutMS=5000)
+    return _SYNC_MONGO[name][_PERSIST_COLLECTION]
+
+
+def _save_league_progress(
+    primary: str, path: str, keys: List[str], cards: List[Dict[str, Any]], *,
+    status: Optional[str] = None, pass_no: int = 0,
+) -> str:
+    """2026-11 (resume fix) — called the moment ONE league finishes.
+
+    1. Decide checked / retry via :func:`_record_league_outcome` (logs
+       the URL + result).
+    2. Merge the league's fixtures into the live cache straight away, so
+       they are kept even if the session later times out or fails.
+    3. Save progress (league name, time, fixtures found, status) plus the
+       cycle / checked / retry state to MongoDB, so a restart also
+       resumes from the next unchecked league.
+    """
+    status = _record_league_outcome(primary, path, cards, status=status, pass_no=pass_no)
+    now = time.time()
+    if cards:
+        # Copy-on-write: API handlers on the main thread read these dicts.
+        leagues = dict(_CACHE.get("leagues") or {})
+        lts = dict(_CACHE.get("league_updated_at") or {})
+        for k in (keys or [primary]):
+            leagues[k] = cards
+            lts[k] = now
+        _CACHE["leagues"] = leagues
+        _CACHE["league_updated_at"] = lts
+    prog = {
+        "league": primary,
+        "url": _league_url(path),
+        "at": now,
+        "at_iso": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "fixtures": len(cards or []),
+        "status": status,
+        "pass_no": pass_no,
+    }
+    lp = dict(_CACHE.get("league_progress") or {})
+    lp[primary] = prog
+    _CACHE["league_progress"] = lp
+    try:
+        coll = _sync_cache_coll()
+        if coll is not None:
+            safe_key = primary.replace(".", "_").replace("$", "_")
+            coll.update_one(
+                {"_id": "latest"},
+                {"$set": {
+                    "leagues": _CACHE.get("leagues") or {},
+                    "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
+                    "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
+                    "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
+                    "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
+                    f"league_progress.{safe_key}": prog,
+                    "last_progress": prog,
+                }},
+                upsert=True,
+            )
+    except Exception as e:
+        logger.warning(f"[avail] progress save failed for {primary!r}: {e}")
+    return status
 
 
 def _future_fixture_count(cards: List[Dict[str, Any]], now_epoch: float) -> int:
@@ -465,45 +613,79 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 if (!Array.isArray(raw)) raw = [raw];
                 const events = raw.filter(x => x && x['@type'] === 'SportsEvent');
 
-                // Collect every outcome button's text in DOM order.
-                const outcomeNodes = Array.from(document.querySelectorAll(
-                    "button[data-testid='outcome'], [data-testid='outcome']"
-                ));
-                const outcomes = outcomeNodes
-                    .map(b => (b.innerText || b.textContent || '').trim())
-                    .filter(Boolean);
+                const outcomesTotal = document.querySelectorAll(
+                    "[data-testid='outcome']"
+                ).length;
 
-                // Walk event-info-wrapper nodes in DOM order to confirm
-                // we have one wrapper per fixture.
-                const wrappers = document.querySelectorAll(
+                // 2026-11 (page-data fix) — the fixture list comes from
+                // the ld+json page data ONLY.  Card elements
+                // ([data-testid='event-info-wrapper']) are optional and
+                // used purely to attach odds, matched by team names —
+                // never by DOM index.  When a page has game data but 0
+                // cards (seen on Serie B / Liga MX), every game is still
+                // returned (odds = none) and outright-market buttons are
+                // not mis-assigned to games.
+                const norm = s => (s || '').toLowerCase()
+                    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                    .replace(/[^a-z0-9]+/g, ' ').trim();
+                const wrappers = Array.from(document.querySelectorAll(
                     "[data-testid='event-info-wrapper']"
-                );
+                ));
+                const sections = wrappers.map(w => {
+                    const box = w.closest("[data-testid='table-section']")
+                        || w.parentElement || w;
+                    const odds = Array.from(
+                        box.querySelectorAll("[data-testid='outcome']")
+                    ).map(b => {
+                        const pv = b.querySelector("[data-testid='outcome-price-value']");
+                        return ((pv || b).innerText || (pv || b).textContent || '').trim();
+                    }).filter(Boolean);
+                    return { text: ' ' + norm(box.innerText || box.textContent) + ' ',
+                             odds: odds, used: false };
+                });
 
                 let skipped_missing_teams = 0;
+                let outrights = 0;
+                let odds_matched = 0;
                 const cards = [];
                 for (let i = 0; i < events.length; i++) {
                     const ev = events[i];
                     const [home, away] = teamsFromEvent(ev);
-                    if (!home || !away) { skipped_missing_teams++; continue; }
+                    if (!home || !away) {
+                        // e.g. "Italy Serie B Winner 2026-27" — an
+                        // outright market, not a game.
+                        const hasComp = ev.homeTeam || ev.awayTeam ||
+                            (Array.isArray(ev.competitor) && ev.competitor.length);
+                        if (hasComp) skipped_missing_teams++; else outrights++;
+                        continue;
+                    }
                     const start = (ev.startDate || '').trim();
-                    // 3 outcomes per event (home/draw/away). Grab them
-                    // by index; drop the triple if any token looks
-                    // wrong — the downstream parser tolerates missing
-                    // odds via Nones.
-                    const triple = outcomes.slice(i*3, i*3+3);
-                    const parts = [home, away, ...triple];
+                    const nh = ' ' + norm(home) + ' ', na = ' ' + norm(away) + ' ';
+                    let triple = [];
+                    const sec = sections.find(s => !s.used &&
+                        s.text.includes(nh) && s.text.includes(na));
+                    if (sec) {
+                        sec.used = true;
+                        if (sec.odds.length >= 3) {
+                            triple = sec.odds.slice(0, 3);
+                            odds_matched++;
+                        }
+                    }
                     cards.push({
                         href: '',
-                        raw: parts.join(' | '),
+                        raw: [home, away, ...triple].join(' | '),
                         start_date: start,
                     });
                 }
                 return {
                     cards: cards,
                     diag: {
+                        source: 'ldjson',
                         ldjson_events: events.length,
-                        outcomes_total: outcomes.length,
+                        outcomes_total: outcomesTotal,
                         wrappers_total: wrappers.length,
+                        odds_matched: odds_matched,
+                        outrights: outrights,
                         skipped_missing_teams: skipped_missing_teams,
                     },
                 };
@@ -525,6 +707,8 @@ async def _scrape_one_league(page, league_name: str, path: str) -> List[Dict[str
                 f"ldjson_events={diag.get('ldjson_events')} "
                 f"outcomes_total={diag.get('outcomes_total')} "
                 f"wrappers_total={diag.get('wrappers_total')} "
+                f"odds_matched={diag.get('odds_matched')} "
+                f"outrights={diag.get('outrights', 0)} "
                 f"skipped_missing_teams={diag.get('skipped_missing_teams', 0)} "
                 f"-> {len(cards)} cards"
             )
@@ -667,34 +851,59 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     set).
     """
     discovered: Dict[str, str] = {}
-    hubs = [
-        # Primary — the Canadian geo-targeted soccer hub.
-        "https://betway.com/g/en-ca/sports/cat/soccer",
-        # Fallback — generic locale.  Served when geo-detection fails
-        # or when the ``en-ca`` variant is temporarily broken.
-        "https://betway.com/g/en/sports/cat/soccer",
-    ]
+    # 2026-11 (discovery URL fix) — try the last hub that worked first,
+    # then the rest in priority order.  Stop as soon as one hub returns
+    # a real league list; a ParlayClub / promo redirect is an ERROR for
+    # that hub and we fall through to the next one.
+    preferred = _CACHE.get("discovery_hub")
+    hubs = list(_DISCOVERY_HUBS)
+    if preferred in hubs:
+        hubs.remove(preferred)
+        hubs.insert(0, preferred)
+    working_hub: Optional[str] = None
+    errors: List[str] = []
     for hub in hubs:
+        before = len(discovered)
         try:
             await asyncio.wait_for(
                 _discover_one_hub(page, hub, discovered), timeout=_DISCOVER_HUB_TIMEOUT_S
             )
         except asyncio.TimeoutError:
+            errors.append(f"{hub}: timeout")
             logger.warning(
                 f"discover leagues from {hub} timed out after "
                 f"{_DISCOVER_HUB_TIMEOUT_S}s (page={page.url}) — skipping hub"
             )
             continue
         except _ParlayClubRedirect as pcr:
-            logger.warning(
-                f"discover leagues from {hub} redirected to "
-                f"ParlayClub/promo URL ({pcr.landed_url}) — Betway no "
-                f"longer serves the league index at this path; skipping"
+            errors.append(f"{hub}: ParlayClub redirect")
+            logger.error(
+                f"[avail] discovery ERROR: {hub} redirected to "
+                f"ParlayClub/promo page ({pcr.landed_url}) — no league list "
+                f"served here; trying next league-list URL"
             )
             continue
         except Exception as e:
+            if _is_browser_closed_error(e):
+                raise
+            errors.append(f"{hub}: {e}")
             logger.warning(f"discover leagues from {hub} failed: {e}")
             continue
+        found = len(discovered) - before
+        logger.info(f"[avail] discovery: {hub} -> {found} league link(s)")
+        if found >= _DISCOVERY_MIN_LEAGUES:
+            working_hub = hub
+            break
+    if working_hub:
+        if working_hub != preferred:
+            logger.info(f"[avail] discovery: working league-list URL is now {working_hub}")
+        _CACHE["discovery_hub"] = working_hub
+    else:
+        logger.warning(
+            f"[avail] discovery: no league-list URL returned "
+            f">= {_DISCOVERY_MIN_LEAGUES} leagues ({len(discovered)} total); "
+            f"errors={errors}"
+        )
     if discovered:
         logger.info(f"discovered {len(discovered)} Betway league paths")
         try:
@@ -745,6 +954,42 @@ def _looks_like_promo_redirect(url: str, expected_substr: str) -> bool:
 
 
 _DISCOVER_HUB_TIMEOUT_S = 45
+_DISCOVER_LINKS_JS = """() => {
+                        const out = {};
+                        for (const a of document.querySelectorAll(
+                            "a[href*='/grp/soccer/']"
+                        )) {
+                            const h = a.getAttribute('href') || '';
+                            const m = h.match(
+                                /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
+                            );
+                            if (!m) continue;
+                            const path = `/sports/grp/soccer/${m[1]}/${m[2]}`;
+                            const txt = (a.innerText || '').trim();
+                            if (txt && txt.length > 1 && txt.length < 80) {
+                                out[txt] = path;
+                            } else {
+                                const slug = m[2].replace(/-/g, ' ');
+                                out[slug] = path;
+                            }
+                        }
+                        return out;
+                    }"""
+# 2026-11 (discovery URL fix) — league-list URLs in priority order.
+# Verified 2026-11-10 from Preview:
+#   /sports/cat/soccer/all  -> full A-Z league index (26+ links before
+#                              expanding countries; no redirect today)
+#   /sports/cat/soccer      -> "popular" tab only (~9 links)
+#   /g/en/...               -> geo-redirects to en-ca
+# Each hub is checked for a ParlayClub / promo redirect, so if Betway
+# starts bouncing /all again it is logged as an error and the next URL
+# is used.
+_DISCOVERY_HUBS = (
+    "https://betway.com/g/en-ca/sports/cat/soccer/all",
+    "https://betway.com/g/en-ca/sports/cat/soccer",
+    "https://betway.com/g/en/sports/cat/soccer/all",
+)
+_DISCOVERY_MIN_LEAGUES = 15
 
 
 async def _discover_one_hub(page, hub: str, discovered: Dict[str, str]) -> None:
@@ -759,10 +1004,24 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             # of returning a silent empty-link set when Betway bounces
             # us to a promo / registration page.
             landed = getattr(page, "url", "") or ""
-            if landed and _looks_like_promo_redirect(landed, "/sports/cat/soccer"):
+            _lo = landed.lower()
+            if landed and (
+                "parlayclub" in _lo or "parlay-club" in _lo
+                or _looks_like_promo_redirect(landed, "/sports/cat/soccer")
+            ):
                 raise _ParlayClubRedirect(landed)
             await asyncio.sleep(1.5)
             await _scrub_overlays(page)
+            for _ in range(10):
+                try:
+                    await page.evaluate("window.scrollBy(0, 1500)")
+                except Exception:
+                    pass
+                await asyncio.sleep(0.3)
+            try:
+                links_before = await page.evaluate(_DISCOVER_LINKS_JS)
+            except Exception:
+                links_before = {}
             # Iter 90c — Aggressive lazy-load: Betway hides most leagues
             # behind country accordions. Scroll 30x then click every
             # country row so its leagues render.
@@ -815,30 +1074,26 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
                     pass
                 await asyncio.sleep(0.2)
             try:
-                links = await page.evaluate("""() => {
-                        const out = {};
-                        for (const a of document.querySelectorAll(
-                            "a[href*='/grp/soccer/']"
-                        )) {
-                            const h = a.getAttribute('href') || '';
-                            const m = h.match(
-                                /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
-                            );
-                            if (!m) continue;
-                            const path = `/sports/grp/soccer/${m[1]}/${m[2]}`;
-                            const txt = (a.innerText || '').trim();
-                            if (txt && txt.length > 1 && txt.length < 80) {
-                                out[txt] = path;
-                            } else {
-                                const slug = m[2].replace(/-/g, ' ');
-                                out[slug] = path;
-                            }
-                        }
-                        return out;
-                    }"""
-                )
+                links = await page.evaluate(_DISCOVER_LINKS_JS)
             except Exception:
                 links = {}
+            # 2026-11 — union with the links read BEFORE expanding: on the
+            # /all tab sections render open, and the expand-clicks above
+            # can collapse them (26 links before vs 4 after).
+            links = {**(links_before or {}), **(links or {})}
+            if not links:
+                # 2026-11 — ParlayClub can also be served in-page (SPA
+                # route, URL unchanged).  No league links + ParlayClub
+                # content = redirect error, not an empty league list.
+                try:
+                    txt = await page.evaluate(
+                        "() => ((document.title || '') + ' ' + "
+                        "((document.body && document.body.innerText) || '').slice(0, 4000))"
+                    )
+                except Exception:
+                    txt = ""
+                if "parlayclub" in (txt or "").lower().replace(" ", ""):
+                    raise _ParlayClubRedirect(f"{getattr(page, 'url', '')} (ParlayClub page content)")
             for name, path in (links or {}).items():
                 key = _normalize_team(name)
                 if key and key not in discovered:
@@ -1053,6 +1308,18 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             _CACHE["league_retry_count"] = {}
             unchecked = list(paths_to_consider)
             logger.info("[avail] cycle complete — starting new cycle")
+        else:
+            # 2026-11 (resume fix) — continue with leagues NOT yet tried
+            # in this cycle first (in list order), then leagues waiting
+            # for a retry (came back empty / timed out / failed).  So a
+            # refresh after a timeout picks up from the next league
+            # instead of re-walking the ones it just tried.
+            # Order = least-recently attempted first (from the per-league
+            # progress record); leagues never attempted have time 0.
+            _lp = _CACHE.get("league_progress") or {}
+            unchecked.sort(key=lambda p: (
+                float((_lp.get(_primary(p)) or {}).get("at") or 0.0), p,
+            ))
 
         slice_paths = unchecked[:MAX_LEAGUES_PER_PASS]
         start_league = _primary(slice_paths[0]) if slice_paths else None
@@ -1085,39 +1352,103 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         _CACHE["pass_timeout_leagues"] = set()
         browser_died_in_scrape: Optional[BaseException] = None
 
+        _pass_no = int(_CACHE.get("pass_no") or 0) + 1
+        _CACHE["pass_no"] = _pass_no
+        # 2026-11 (resume fix) — per-league bookkeeping for this pass.
+        #   _not_attempted: never ran (browser already dead) — no retry burnt
+        #   _started:       worker began scraping (primary -> path)
+        #   _finished:      outcome recorded + saved to Mongo
+        _not_attempted: set = set()
+        _started: Dict[str, str] = {}
+        _finished: set = set()
+        # Live view of this pass so refresh_once can still log a summary
+        # if the whole session is cancelled mid-pass.
+        _CACHE["pass_progress"] = {
+            "summary": summary, "new_leagues": new_leagues,
+            "not_reached": set(), "pass_no": _pass_no,
+        }
+
+        def _finish(primary: str, path: str, keys: List[str],
+                    cards: List[Dict[str, str]], status: Optional[str] = None) -> None:
+            """Record + SAVE one league's outcome the moment it is known,
+            so fixtures already collected survive a later timeout / crash."""
+            if primary in _finished:
+                return
+            _finished.add(primary)
+            _save_league_progress(
+                primary, path, keys, cards, status=status, pass_no=_pass_no,
+            )
+            summary[primary] = len(cards)
+            if cards:
+                for k in keys:
+                    new_leagues[k] = cards
+
         async def _worker(path: str, keys: List[str]):
             async with sem:
-                if _CACHE.get("pass_dead"):
-                    return keys[0], []
                 primary = keys[0]
+                if _CACHE.get("pass_dead"):
+                    _not_attempted.add(primary)
+                    logger.warning(
+                        f"[avail] pass#{_pass_no} league={primary!r} "
+                        f"url={_league_url(path)} result=not attempted "
+                        f"(browser died) -> NOT checked, retry not counted"
+                    )
+                    return primary, []
+                _started[primary] = path
                 try:
-                    return await asyncio.wait_for(
+                    _, cards = await asyncio.wait_for(
                         _scrape_one_league_with_own_page(
                             context, primary, path
                         ),
                         timeout=PER_LEAGUE_TIMEOUT_S,
                     )
                 except asyncio.TimeoutError:
-                    _u = f"https://betway.com/g/en-ca{path}"
                     logger.warning(
-                        f"parallel scrape {primary} ({_u}) timed out after "
-                        f"{PER_LEAGUE_TIMEOUT_S}s -- skipping"
+                        f"parallel scrape {primary} ({_league_url(path)}) timed "
+                        f"out after {PER_LEAGUE_TIMEOUT_S}s -- skipping"
                     )
                     _mark_pass_failed(primary, timed_out=True)
-                    return primary, []
+                    cards = []
                 except BrowserDiedError:
+                    # Browser died under this league — it is retried by
+                    # the relaunch / next pass; don't burn a retry.
+                    _started.pop(primary, None)
                     raise
+                _finish(primary, path, keys, cards)
+                return primary, cards
 
         tasks = [
             asyncio.create_task(_worker(path, path_to_keys[path]))
             for path in slice_paths
         ]
-        # Spec #3 — asyncio.wait with 200 s soft budget; cancel the
-        # rest and keep whatever already came back.
-        done, pending = await asyncio.wait(
-            tasks, timeout=PASS_SOFT_BUDGET_S,
-            return_when=asyncio.ALL_COMPLETED,
-        )
+        # Spec #3 — asyncio.wait with soft budget; cancel the rest and
+        # keep whatever already came back.
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=PASS_SOFT_BUDGET_S,
+                return_when=asyncio.ALL_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            # 2026-11 (resume fix) — the whole session was cancelled (hard
+            # budget / thread watchdog).  Leagues already finished are
+            # saved.  Leagues mid-scrape count as timed out (not checked,
+            # retried later).  Leagues not yet reached are left untouched
+            # so the next refresh starts from them.
+            for t in tasks:
+                t.cancel()
+            for prim, p in list(_started.items()):
+                if prim not in _finished:
+                    _mark_pass_failed(prim, timed_out=True)
+                    _finish(prim, p, path_to_keys.get(p) or [prim], [], status="timeout")
+            _nr = [(path_to_keys.get(p) or [""])[0] for p in slice_paths]
+            _nr = [x for x in _nr if x and x not in _finished and x not in _not_attempted]
+            _CACHE["pass_progress"]["not_reached"] = set(_nr)
+            logger.warning(
+                f"[avail] pass#{_pass_no} session cancelled mid-pass — "
+                f"{len(_finished)} league(s) saved, {len(_nr)} not reached; "
+                f"next refresh resumes from {(_nr[0] if _nr else None)!r}"
+            )
+            raise
         if total_paths > MAX_LEAGUES_PER_PASS:
             # tasks start in slice order, so completed ones form a prefix.
             completed = 0
@@ -1128,10 +1459,6 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                     break
             completed = max(1, completed)
             _CACHE["rotation_offset"] = (start_offset + completed) % total_paths
-            logger.info(
-                f"[avail] {completed}/{len(slice_paths)} leagues completed; "
-                f"rotation advances to {_CACHE['rotation_offset']}"
-            )
         else:
             _CACHE["rotation_offset"] = 0
         if pending:
@@ -1140,20 +1467,22 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 f"cancelling {len(pending)} unfinished league(s), "
                 f"keeping {len(done)} completed"
             )
-            # Pending tasks were started in `slice_paths` order; map
-            # each back to its primary league so the pool-shrank guard
-            # can skip them (their previous fixtures are preserved by
-            # the merge below).
-            _task_to_primary = {}
-            for _t, _p in zip(tasks, slice_paths):
-                _ks = path_to_keys.get(_p) or []
-                if _ks:
-                    _task_to_primary[_t] = _ks[0]
+            _path_of_task = dict(zip(tasks, slice_paths))
+            _nr = []
             for t in pending:
                 t.cancel()
-                _p_name = _task_to_primary.get(t)
-                if _p_name:
-                    _mark_pass_failed(_p_name)
+                _p = _path_of_task[t]
+                _ks = path_to_keys.get(_p) or []
+                if not _ks:
+                    continue
+                if _ks[0] in _started:
+                    # 2026-11 (retry fix) — cut off mid-scrape by the pass
+                    # budget = timed-out attempt (not checked, max 3/cycle).
+                    _mark_pass_failed(_ks[0], timed_out=True)
+                    _finish(_ks[0], _p, _ks, [], status="timeout")
+                else:
+                    _nr.append(_ks[0])
+            _CACHE["pass_progress"]["not_reached"] = set(_nr)
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*pending, return_exceptions=True), timeout=15
@@ -1163,51 +1492,11 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
 
         for t in done:
             try:
-                res = t.result()
+                t.result()
             except BrowserDiedError as e:
                 browser_died_in_scrape = e
-                continue
-            except Exception:
-                continue
-            if not isinstance(res, tuple) or len(res) != 2:
-                continue
-            primary, cards = res
-            # 2026-02 (retry-cap) — stamp ``league_checked_at`` ONLY
-            # when the pass actually got fixtures for the league.
-            # Empty / scrape-error results increment ``league_retry_count``
-            # and are left unchecked so a later pass retries them —
-            # UNLESS the per-cycle retry cap has been reached, at
-            # which point we stamp to prevent one broken page from
-            # blocking cycle completion forever.  Soft-budget cancelled
-            # tasks are NOT in ``done`` so they don't reach this branch.
-            _now_stamp = time.time()
-            if cards:
-                _CACHE.setdefault("league_checked_at", {})[primary] = _now_stamp
-                _CACHE.setdefault("league_retry_count", {}).pop(primary, None)
-            else:
-                _rc = _CACHE.setdefault("league_retry_count", {})
-                _rc[primary] = int(_rc.get(primary) or 0) + 1
-                if _rc[primary] >= LEAGUE_MAX_RETRIES_PER_CYCLE:
-                    _CACHE.setdefault("league_checked_at", {})[primary] = _now_stamp
-                    logger.info(
-                        f"[avail] {primary}: retry cap "
-                        f"({LEAGUE_MAX_RETRIES_PER_CYCLE}) reached — "
-                        f"leaving until next cycle"
-                    )
-            if not cards:
-                summary[primary] = 0
-                continue
-            for p in slice_paths:
-                keys = path_to_keys.get(p) or []
-                if keys and keys[0] == primary:
-                    for k in keys:
-                        new_leagues[k] = cards
-                    break
-            summary[primary] = len(cards)
-            if len(summary) <= 5 or len(summary) % 10 == 0:
-                logger.info(
-                    f"availability: {primary}: {len(cards)} fixtures"
-                )
+            except BaseException:
+                pass
 
         if browser_died_in_scrape is not None:
             raise BrowserDiedError(str(browser_died_in_scrape))
@@ -1222,6 +1511,32 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             pass
 
     return summary, new_leagues, discovered
+
+
+def _log_refresh_summary(summary: Optional[Dict[str, int]], *, outcome: str) -> None:
+    """2026-11 — one line per refresh, on EVERY exit path (completed,
+    timed out, browser died, crashed): start league, leagues succeeded /
+    empty / timed out / failed / not reached, total fixtures found."""
+    prog = _CACHE.get("pass_progress") or {}
+    if summary is None:
+        summary = prog.get("summary") or {}
+    failed_set = set(_CACHE.get("pass_failed_leagues") or set())
+    timeout_set = set(_CACHE.get("pass_timeout_leagues") or set())
+    succeeded = sum(1 for lg, c in summary.items() if c > 0)
+    empty = sum(1 for lg, c in summary.items() if c == 0 and lg not in failed_set)
+    timed_out = len(timeout_set)
+    failed = len(failed_set - timeout_set)
+    fixtures = sum(int(c) for c in summary.values())
+    not_reached = len(prog.get("not_reached") or ())
+    cache_total = sum(len(v) for v in (_CACHE.get("leagues") or {}).values())
+    logger.info(
+        f"[avail] refresh summary — pass#{prog.get('pass_no', '?')} "
+        f"outcome={outcome} start={_CACHE.get('pass_start_league') or '(none)'!r} "
+        f"discovered={int(_CACHE.get('last_discovered_count') or 0)} "
+        f"succeeded={succeeded} empty={empty} timed_out={timed_out} "
+        f"failed={failed} not_reached={not_reached} "
+        f"fixtures={fixtures} cache_total={cache_total}"
+    )
 
 
 async def refresh_once() -> Dict[str, Any]:
@@ -1259,6 +1574,15 @@ async def refresh_once() -> Dict[str, Any]:
     except Exception:
         hostname = "unknown"
     logger.info(f"[avail] leader={leader} pod={hostname}")
+    # 2026-11 (resume fix) — fixtures are now merged into the cache
+    # league-by-league DURING the pass, so snapshot the pre-pass view
+    # here for the pool-shrank guard's baseline (behaviour unchanged).
+    _prev_leagues_snapshot = dict(_CACHE.get("leagues") or {})
+    _prev_ts_snapshot = dict(_CACHE.get("league_updated_at") or {})
+    _CACHE["pass_progress"] = {}
+    _CACHE["pass_start_league"] = None
+    _CACHE["pass_failed_leagues"] = set()
+    _CACHE["pass_timeout_leagues"] = set()
 
     try:
         attempts = 0
@@ -1277,6 +1601,7 @@ async def refresh_once() -> Dict[str, Any]:
                     )
                     continue
                 _CACHE["last_error"] = "browser died"
+                _log_refresh_summary(None, outcome="browser died")
                 dt = time.monotonic() - t0
                 logger.warning(
                     f"availability refresh FAILED after {attempts} attempt(s) "
@@ -1302,37 +1627,10 @@ async def refresh_once() -> Dict[str, Any]:
         prev_count = sum(len(v) for v in _CACHE["leagues"].values())
         # Ticket 298874 — keep the pre-merge view for the guard's fresh
         # baseline (the merge below rebinds both dicts, so these stay intact).
-        prev_leagues = _CACHE["leagues"]
-        prev_ts = _CACHE.get("league_updated_at") or {}
+        prev_leagues = _prev_leagues_snapshot
+        prev_ts = _prev_ts_snapshot
 
-        # 2026-02 (refresh observability) — summary log every refresh,
-        # even when the whole pass fails, so operators can tell at a
-        # glance whether the pool shrank, timed out, or was blocked.
-        #   succeeded = leagues that returned cards this pass
-        #   empty     = leagues scraped OK but had 0 cards today
-        #   timed_out = per-league 30 s worker timeout or soft-budget cancel
-        #   failed    = goto failure, JS probe exception, generic exception
-        _attempted = len(summary)
-        _failed_set = set(_CACHE.get("pass_failed_leagues") or set())
-        _timeout_set = set(_CACHE.get("pass_timeout_leagues") or set())
-        _timeout_cnt = len(_timeout_set)
-        _failed_cnt = len(_failed_set - _timeout_set)
-        _succeeded_cnt = sum(1 for lg, c in summary.items()
-                             if lg not in _failed_set and c > 0)
-        _succeeded_empty_cnt = sum(1 for lg, c in summary.items()
-                                   if lg not in _failed_set and c == 0)
-        # Include leagues that were cancelled by the soft budget / never
-        # made it into `summary` — those are "attempted but failed".
-        _attempted = len(set(summary.keys()) | _failed_set)
-        _discovered_cnt = int(_CACHE.get("last_discovered_count") or 0)
-        _start_league = _CACHE.get("pass_start_league") or "(none)"
-        logger.info(
-            f"[avail] refresh summary — start={_start_league!r} "
-            f"discovered={_discovered_cnt} attempted={_attempted} "
-            f"succeeded={_succeeded_cnt} empty={_succeeded_empty_cnt} "
-            f"timed_out={_timeout_cnt} failed={_failed_cnt} "
-            f"fixtures={new_count}"
-        )
+        _log_refresh_summary(summary, outcome="completed")
 
         if new_count == 0:
             # Total failure (proxy outage etc.) — don't let rotation skip
@@ -1696,8 +1994,15 @@ async def refresh_once() -> Dict[str, Any]:
             )
             _CACHE["degraded_at"] = now
             logger.warning(f"[avail] DEGRADED: {_CACHE['degraded_reason']}")
+    except asyncio.CancelledError:
+        # Session hit the hard time budget — progress up to here is
+        # already saved league-by-league; log what this refresh did.
+        _CACHE["last_error"] = "refresh session timed out (cancelled)"
+        _log_refresh_summary(None, outcome="session timed out")
+        raise
     except Exception as e:
         _CACHE["last_error"] = str(e)
+        _log_refresh_summary(None, outcome=f"failed: {e}")
         logger.exception("availability refresh FAILED (uncaught)")
     finally:
         _CACHE["refreshing"] = False
@@ -1706,6 +2011,63 @@ async def refresh_once() -> Dict[str, Any]:
 
 
 _REFRESH_HARD_BUDGET_S = 420  # spec #6 — covers discovery (<=90 s) + 270 s soft budget + teardown slack
+
+
+def _refresh_thread_body(reason: str = "scheduled") -> None:
+    """Run ONE refresh in the calling (background) thread with its own
+    asyncio loop, so Playwright never runs on the main FastAPI loop and
+    can't block API requests or /api/healthz.
+
+    Ticket 288530 — hard budget below the watchdog.  On timeout the
+    cancellation runs refresh_once's `finally`, which closes the remote
+    browser, so an abandoned pass can't keep holding a Browserless slot.
+    Progress made before the timeout is already saved league-by-league.
+    """
+    t_begin = time.time()
+    logger.info(
+        f"[avail] BEGIN pass at {datetime.now(timezone.utc).isoformat()} "
+        f"(trigger={reason}) — running in background thread "
+        f"{__import__('threading').current_thread().name!r} with own asyncio loop"
+    )
+    try:
+        asyncio.run(asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S))
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"availability refresh exceeded {_REFRESH_HARD_BUDGET_S}s — "
+            "cancelled and remote browser closed (progress so far is saved; "
+            "next refresh resumes from the next unchecked league)"
+        )
+    except Exception:
+        logger.exception("refresh thread crashed")
+    finally:
+        elapsed = int((time.time() - t_begin) * 1000)
+        _lg = _CACHE.get("leagues", {}) or {}
+        logger.info(
+            f"[avail] END pass at {datetime.now(timezone.utc).isoformat()} "
+            f"— elapsed {elapsed} ms; cache now holds "
+            f"{len(_lg)} leagues / {sum(len(v) for v in _lg.values())} fixtures"
+        )
+
+
+def trigger_background_refresh(reason: str = "manual") -> Dict[str, Any]:
+    """2026-11 — start a refresh in a background thread and return
+    immediately.  Used by the manual-refresh route and the startup
+    prewarm so neither ever runs the scraper on the API's event loop."""
+    import threading
+    if _CACHE.get("refreshing"):
+        return {"queued": False, "reason": "already_refreshing"}
+    try:
+        from placement_lock import is_placement_in_progress
+        if is_placement_in_progress():
+            return {"queued": False, "reason": "placement_in_progress"}
+    except Exception:
+        pass
+    t = threading.Thread(
+        target=_refresh_thread_body, args=(reason,),
+        daemon=True, name=f"betway-refresh-{reason}",
+    )
+    t.start()
+    return {"queued": True, "thread": t.name}
 
 
 async def _refresh_loop():
@@ -1738,35 +2100,6 @@ async def _refresh_loop():
     # startup rather than waiting for the 5-min cadence.
     first_iteration = True
 
-    def _thread_body():
-        # Ticket 288530 — hard budget below the 240s watchdog. On timeout the
-        # cancellation runs refresh_once's `finally`, which closes the remote
-        # browser, so an abandoned pass can't keep holding a Browserless slot.
-        from datetime import datetime, timezone
-        t_begin = time.time()
-        logger.info(
-            f"[avail] BEGIN pass at {datetime.now(timezone.utc).isoformat()} "
-            f"— running in dedicated thread with own asyncio loop"
-        )
-        try:
-            asyncio.run(asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S))
-        except asyncio.TimeoutError:
-            logger.warning(
-                f"availability refresh exceeded {_REFRESH_HARD_BUDGET_S}s — "
-                "cancelled and remote browser closed"
-            )
-        except Exception:
-            logger.exception("refresh thread crashed")
-        finally:
-            elapsed = int((time.time() - t_begin) * 1000)
-            total_leagues = len(_CACHE.get("leagues", {}) or {})
-            total_fixtures = sum(len(v) for v in (_CACHE.get("leagues", {}) or {}).values())
-            logger.info(
-                f"[avail] END pass at {datetime.now(timezone.utc).isoformat()} "
-                f"— elapsed {elapsed} ms; cache now holds "
-                f"{total_leagues} leagues / {total_fixtures} fixtures"
-            )
-
     while True:
         # 2026-11 — only the leader runs the refresh.  Follower replicas
         # read the persisted cache from Mongo; running the refresh from
@@ -1788,7 +2121,10 @@ async def _refresh_loop():
             await asyncio.sleep(30)
             continue
 
-        t = threading.Thread(target=_thread_body, daemon=True, name="betway-refresh")
+        t = threading.Thread(
+            target=_refresh_thread_body, args=("scheduled",),
+            daemon=True, name="betway-refresh",
+        )
         if first_iteration:
             logger.info(
                 "[avail] startup — running immediate refresh (will not "
