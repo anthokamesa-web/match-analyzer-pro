@@ -43,10 +43,10 @@ ALL_URL = "https://betway.com/g/en-ca/sports/cat/soccer/all"
 
 # Soft timers — do NOT block the scraper if Betway is slow.
 _GOTO_TIMEOUT_MS = 30_000
-_IDLE_WAIT_S = 14
-_SCROLL_STEPS = 4
-_SCROLL_WAIT_S = 1.2
-_SETTLE_S = 3
+_IDLE_WAIT_S = 16
+_SCROLL_STEPS = 6
+_SCROLL_WAIT_S = 1.5
+_SETTLE_S = 5
 
 # Matches the normalisation `betway_supported_leagues._key` uses so our
 # whitelist lookups line up without having to import it here.

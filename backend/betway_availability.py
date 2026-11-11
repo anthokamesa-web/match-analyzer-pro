@@ -1503,6 +1503,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         _CACHE["pass_progress"] = {
             "summary": summary, "new_leagues": new_leagues,
             "not_reached": set(), "pass_no": _pass_no,
+            "calendar_stats": _cal_stats, "all_tab_stats": _all_stats,
         }
 
         def _finish(primary: str, path: str, keys: List[str],
