@@ -120,6 +120,12 @@ STALENESS_UNKNOWN_S = 3600  # 1 hour
 MAX_LEAGUES_PER_PASS = 30        # cap scraping to 30 leagues/pass
 PER_LEAGUE_TIMEOUT_S = 60        # per-league wait_for budget (30 s was shorter than a single
                                  # proxied league load under 3-way concurrency -> every league timed out)
+# 2026-11 hybrid-source change — leagues that hit retry_count ≥ 2 in
+# the current cycle (keep timing out) get this longer wait_for budget
+# so slow Betway pages have one real chance before being parked for
+# the cycle.  They also sort first in the slice (priority retry).
+PER_LEAGUE_TIMEOUT_PRIORITY_S = 120
+LEAGUE_PRIORITY_RETRY_THRESHOLD = 2
 # Browserless kills a session at its `timeout=` (5 min default for placements) which
 # surfaced as 'Target page, context or browser has been closed' mid-pass.  The reader
 # gets a longer cap; refresh_once's finally still closes the browser.
@@ -1234,6 +1240,72 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         if not discovered:
             await _probe_browser(context)
 
+        # 2026-11 (hybrid-sources) — run the two network-feed sources
+        # in parallel (Calendar + /all) in the same browser context.
+        # The results are stashed on ``_CACHE["pass_progress"]`` so
+        # refresh_once can both merge them into the cache AND emit
+        # per-source metrics.  Failures are logged, never raised: the
+        # per-league scraper still runs even if both sources return
+        # errors.
+        _cal_stats: Dict[str, Any] = {}
+        _all_stats: Dict[str, Any] = {}
+        try:
+            from betway_calendar_feed import (
+                capture_calendar_feed as _cap_cal,
+                capture_all_tab_feed as _cap_all,
+            )
+            wl_dict: Dict[str, Any] = {}
+            if _db is not None:
+                try:
+                    from betway_supported_leagues import _load_whitelist as _wl_load
+                    wl_dict = await _wl_load(_db)
+                except Exception as _wlerr:
+                    logger.warning(
+                        f"[avail] hybrid: whitelist load failed: {_wlerr}"
+                    )
+            if wl_dict:
+                try:
+                    _cal_stats, _all_stats = await asyncio.gather(
+                        _cap_cal(context, wl_dict),
+                        _cap_all(context, wl_dict),
+                        return_exceptions=False,
+                    )
+                except Exception as _src_err:
+                    logger.warning(
+                        f"[avail] hybrid: capture gather failed: {_src_err}"
+                    )
+            else:
+                logger.warning(
+                    "[avail] hybrid: whitelist empty — skipping Calendar + /all captures"
+                )
+        except Exception as _hyb_err:
+            logger.warning(f"[avail] hybrid: import/setup failed: {_hyb_err}")
+
+        # Normalise errors so downstream consumers can read them.
+        if not isinstance(_cal_stats, dict):
+            _cal_stats = {"error": f"calendar: {_cal_stats}"}
+        if not isinstance(_all_stats, dict):
+            _all_stats = {"error": f"all_tab: {_all_stats}"}
+        if _cal_stats.get("error"):
+            logger.warning(f"[avail] hybrid: Calendar source failed: {_cal_stats['error']}")
+        if _all_stats.get("error"):
+            logger.warning(f"[avail] hybrid: /all tab source failed: {_all_stats['error']}")
+
+        logger.info(
+            f"[avail] hybrid sources — "
+            f"calendar: {_cal_stats.get('whitelisted_event_count', 0)} match(es) / "
+            f"{_cal_stats.get('league_count', 0)} league(s) "
+            f"(filtered_out={_cal_stats.get('filtered_out_event_count', 0)}, "
+            f"took={_cal_stats.get('took_s', 0):.1f}s) | "
+            f"/all: {_all_stats.get('seen_league_count', 0)} whitelisted league(s) "
+            f"(filtered_out={_all_stats.get('filtered_out_league_count', 0)}, "
+            f"took={_all_stats.get('took_s', 0):.1f}s)"
+        )
+
+        _pass_prog = _CACHE.setdefault("pass_progress", {})
+        _pass_prog["calendar_stats"] = _cal_stats
+        _pass_prog["all_tab_stats"] = _all_stats
+
         # Build the merged path-to-keys map: seed first, then
         # discovered (lower priority — only adds NEW paths).
         path_to_keys: Dict[str, List[str]] = {}
@@ -1321,6 +1393,71 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 float((_lp.get(_primary(p)) or {}).get("at") or 0.0), p,
             ))
 
+        # 2026-11 (hybrid-sources) — restrict the scrape slice to
+        # whitelisted leagues that (i) the /all tab reports as having
+        # FixturesCount > 0 AND (ii) the Calendar did NOT already
+        # confirm within its 24h window (otherwise Calendar is the
+        # authoritative source).  Leagues at retry_count ≥
+        # LEAGUE_PRIORITY_RETRY_THRESHOLD are always kept in the slice
+        # (priority retry).  Fall back to the unrestricted list if
+        # both hybrid sources failed so we never scrape nothing.
+        _rc_map = _CACHE.get("league_retry_count") or {}
+        all_tab_seen = (_all_stats.get("seen_bw_names") or set()) if isinstance(_all_stats, dict) else set()
+        cal_covered = (_cal_stats.get("covered_pairs") or set()) if isinstance(_cal_stats, dict) else set()
+
+        def _is_whitelisted_and_seen(primary: str) -> bool:
+            # Primary keys in _LEAGUE_URL_MAP are lower-case clean
+            # names — the same shape capture_all_tab_feed stores.
+            return primary.lower() in all_tab_seen
+
+        def _is_calendar_covered(primary: str) -> bool:
+            # Covered pairs are keyed by (country_norm, name_norm).
+            # The name_norm is produced by _norm_key on the whitelist
+            # row's betway_name (≈ primary_key).  Country may differ
+            # per primary, so we check "any country_norm with this name".
+            import re as _re
+            name_norm = _re.sub(r"[^a-z0-9]+", "", primary.lower())
+            return any(nk == name_norm for _, nk in cal_covered)
+
+        hybrid_sources_usable = bool(all_tab_seen) and not (_all_stats.get("error") if isinstance(_all_stats, dict) else None)
+        if hybrid_sources_usable:
+            kept: List[str] = []
+            skipped_all_tab = 0
+            skipped_calendar = 0
+            for p in unchecked:
+                prim = _primary(p)
+                rc = int(_rc_map.get(prim) or 0)
+                if rc >= LEAGUE_PRIORITY_RETRY_THRESHOLD:
+                    # Priority retry — always keep.
+                    kept.append(p)
+                    continue
+                if not _is_whitelisted_and_seen(prim):
+                    skipped_all_tab += 1
+                    continue
+                if _is_calendar_covered(prim):
+                    skipped_calendar += 1
+                    continue
+                kept.append(p)
+            logger.info(
+                f"[avail] hybrid filter — kept={len(kept)}/{len(unchecked)} "
+                f"skipped_by_all_tab={skipped_all_tab} "
+                f"skipped_by_calendar={skipped_calendar}"
+            )
+            if kept:
+                unchecked = kept
+            else:
+                logger.warning(
+                    "[avail] hybrid filter removed every league — "
+                    "falling back to unrestricted slice"
+                )
+
+        # Priority retry — leagues at retry_count ≥ threshold go first
+        # so they get their long-timeout slot before the budget runs out.
+        unchecked.sort(key=lambda p: (
+            0 if int(_rc_map.get(_primary(p)) or 0) >= LEAGUE_PRIORITY_RETRY_THRESHOLD else 1,
+            p,
+        ))
+
         slice_paths = unchecked[:MAX_LEAGUES_PER_PASS]
         start_league = _primary(slice_paths[0]) if slice_paths else None
         _CACHE["pass_start_league"] = start_league
@@ -1395,17 +1532,23 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                     )
                     return primary, []
                 _started[primary] = path
+                _rc = int((_CACHE.get("league_retry_count") or {}).get(primary) or 0)
+                _timeout = (
+                    PER_LEAGUE_TIMEOUT_PRIORITY_S
+                    if _rc >= LEAGUE_PRIORITY_RETRY_THRESHOLD
+                    else PER_LEAGUE_TIMEOUT_S
+                )
                 try:
                     _, cards = await asyncio.wait_for(
                         _scrape_one_league_with_own_page(
                             context, primary, path
                         ),
-                        timeout=PER_LEAGUE_TIMEOUT_S,
+                        timeout=_timeout,
                     )
                 except asyncio.TimeoutError:
                     logger.warning(
                         f"parallel scrape {primary} ({_league_url(path)}) timed "
-                        f"out after {PER_LEAGUE_TIMEOUT_S}s -- skipping"
+                        f"out after {_timeout}s (retry_count={_rc}) -- skipping"
                     )
                     _mark_pass_failed(primary, timed_out=True)
                     cards = []
@@ -1529,13 +1672,20 @@ def _log_refresh_summary(summary: Optional[Dict[str, int]], *, outcome: str) -> 
     fixtures = sum(int(c) for c in summary.values())
     not_reached = len(prog.get("not_reached") or ())
     cache_total = sum(len(v) for v in (_CACHE.get("leagues") or {}).values())
+    cal = prog.get("calendar_stats") or {}
+    alltab = prog.get("all_tab_stats") or {}
     logger.info(
         f"[avail] refresh summary — pass#{prog.get('pass_no', '?')} "
         f"outcome={outcome} start={_CACHE.get('pass_start_league') or '(none)'!r} "
         f"discovered={int(_CACHE.get('last_discovered_count') or 0)} "
         f"succeeded={succeeded} empty={empty} timed_out={timed_out} "
         f"failed={failed} not_reached={not_reached} "
-        f"fixtures={fixtures} cache_total={cache_total}"
+        f"fixtures={fixtures} cache_total={cache_total} "
+        f"calendar={cal.get('whitelisted_event_count', 0)}m/"
+        f"{cal.get('league_count', 0)}L "
+        f"(filtered_out={cal.get('filtered_out_event_count', 0)}) "
+        f"all_tab={alltab.get('seen_league_count', 0)}L "
+        f"(filtered_out={alltab.get('filtered_out_league_count', 0)})"
     )
 
 
@@ -1630,6 +1780,49 @@ async def refresh_once() -> Dict[str, Any]:
         prev_leagues = _prev_leagues_snapshot
         prev_ts = _prev_ts_snapshot
 
+        # 2026-11 (hybrid-sources) — merge Calendar events (Source A)
+        # into the per-league scraper's new_leagues before the cache
+        # write.  Calendar is authoritative for kickoffs < 24h away
+        # when the per-league scraper either didn't run (hybrid filter
+        # skipped it) or produced zero cards for that league.
+        cal_stats = (_CACHE.get("pass_progress") or {}).get("calendar_stats") or {}
+        calendar_added_leagues = 0
+        calendar_added_events = 0
+        if isinstance(cal_stats, dict):
+            for bw_name, cards in (cal_stats.get("events_by_league") or {}).items():
+                if not cards:
+                    continue
+                existing = new_leagues.get(bw_name) or []
+                if not existing:
+                    new_leagues[bw_name] = list(cards)
+                    summary[bw_name] = len(cards)
+                    calendar_added_leagues += 1
+                    calendar_added_events += len(cards)
+                else:
+                    # Scraper got cards for this league too — merge by
+                    # (home, away) to avoid duplicating fixtures.
+                    seen_pairs = {
+                        (c.get("home", "").lower().strip(),
+                         c.get("away", "").lower().strip())
+                        for c in existing
+                    }
+                    new_cards = [
+                        c for c in cards
+                        if (c.get("home", "").lower().strip(),
+                            c.get("away", "").lower().strip()) not in seen_pairs
+                    ]
+                    if new_cards:
+                        new_leagues[bw_name] = existing + new_cards
+                        summary[bw_name] = len(new_leagues[bw_name])
+                        calendar_added_events += len(new_cards)
+        if calendar_added_events:
+            logger.info(
+                f"[avail] hybrid merge — Calendar added "
+                f"{calendar_added_events} fixture(s) across "
+                f"{calendar_added_leagues} league(s) not covered by per-league scrape"
+            )
+        new_count = sum(len(v) for v in new_leagues.values())
+
         _log_refresh_summary(summary, outcome="completed")
 
         if new_count == 0:
@@ -1665,6 +1858,52 @@ async def refresh_once() -> Dict[str, Any]:
         _CACHE["league_updated_at"] = league_ts
         _CACHE["updated_at"] = now
         await _persist_cache()
+
+        # 2026-11 (hybrid-sources) — stamp `last_seen_at` for every
+        # whitelisted (country, league) pair confirmed via the /all tab
+        # (FixturesCount > 0), even if the per-league scraper didn't
+        # run for it this pass.  Calendar-confirmed leagues are handled
+        # by the fixture-based stamping below (new_leagues merge).
+        try:
+            alltab_stats = (_CACHE.get("pass_progress") or {}).get("all_tab_stats") or {}
+            seen_pairs = alltab_stats.get("seen_pairs") or set()
+            if seen_pairs and _db is not None:
+                import betway_league_last_seen as _lls_alltab
+                # Rehydrate display-case names from the whitelist rather
+                # than the lower-case bw_name_lower the capture stores.
+                from betway_supported_leagues import _load_whitelist as _wl_load_a
+                _wl_a = await _wl_load_a(_db)
+                _by_country_a = _wl_a.get("by_country") or {}
+                _intl_a = _wl_a.get("intl") or {}
+                _pairs_out: List[Tuple[str, str]] = []
+                for (ck, bw_lower) in seen_pairs:
+                    _row = _by_country_a.get((ck, bw_lower)) or _intl_a.get(bw_lower)
+                    if _row is None:
+                        continue
+                    _pairs_out.append(
+                        (_row.get("country") or "", _row.get("betway_name") or "")
+                    )
+                if _pairs_out:
+                    try:
+                        _loop_a = asyncio.get_event_loop()
+                        if _loop_a.is_running():
+                            asyncio.ensure_future(_lls_alltab.touch_many(
+                                _db, _pairs_out, source="availability_all_tab"))
+                        else:
+                            await _lls_alltab.touch_many(
+                                _db, _pairs_out, source="availability_all_tab")
+                        logger.info(
+                            f"availability: stamped {len(_pairs_out)} league(s) "
+                            f"as seen from /all tab (FixturesCount>0)"
+                        )
+                    except Exception as _lls_a_err:
+                        logger.warning(
+                            f"availability: /all tab last_seen touch failed: {_lls_a_err}"
+                        )
+        except Exception as _alltab_err:
+            logger.warning(
+                f"availability: /all tab last_seen stamping failed: {_alltab_err}"
+            )
 
         # Stamp `last_seen_at` for every league Betway's menu
         # discovery returned (feeds supported_leagues 48h guard).
