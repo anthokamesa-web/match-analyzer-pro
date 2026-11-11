@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -93,6 +94,37 @@ def _match_whitelist(
 
 # ---------------------------------------------------------------------------
 # Odds formatting helpers (produce the same card shape the DOM scraper emits)
+
+async def _fresh_context_like(context: BrowserContext) -> BrowserContext:
+    """Open a fresh BrowserContext on the same Browser as ``context``,
+    carrying the critical kwargs (proxy, UA, locale, timezone) so our
+    captures run with the scraper's identity but a clean cookie jar.
+    """
+    browser = context.browser
+    if browser is None:
+        return context
+    ctx_kwargs: Dict[str, Any] = dict(
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1920, "height": 1080},
+        locale="en-CA",
+        timezone_id="America/Toronto",
+    )
+    srv = os.environ.get("BETWAY_PROXY_SERVER", "").strip()
+    if srv:
+        proxy_cfg: Dict[str, Any] = {"server": srv}
+        pu = os.environ.get("BETWAY_PROXY_USERNAME", "").strip()
+        pp = os.environ.get("BETWAY_PROXY_PASSWORD", "").strip()
+        if pu:
+            proxy_cfg["username"] = pu
+        if pp:
+            proxy_cfg["password"] = pp
+        ctx_kwargs["proxy"] = proxy_cfg
+    return await browser.new_context(**ctx_kwargs)
+
+
 # ---------------------------------------------------------------------------
 def _decimal_to_american(d: Optional[float]) -> str:
     try:
@@ -142,7 +174,12 @@ async def capture_calendar_feed(
 ) -> Dict[str, Any]:
     """Visit the soccer /calendar page, capture getUpcoming + getEvents,
     stitch them, whitelist-filter and group by the whitelist row's
-    ``betway_name`` (lower-case)."""
+    ``betway_name`` (lower-case).
+
+    Opens a FRESH BrowserContext on the same browser (inheriting the
+    proxy + UA kwargs) so cookies / state from the scraper's shared
+    session can't suppress Betway's Upcoming API.
+    """
     stats: Dict[str, Any] = {
         "events_by_league": {},    # betway_name_lower -> [card, ...]
         "raw_event_count": 0,
@@ -162,9 +199,13 @@ async def capture_calendar_feed(
     outcomes_by_market: Dict[int, List[Dict[str, Any]]] = {}
     markets_by_event: Dict[int, List[Dict[str, Any]]] = {}
 
+    fresh_ctx = None
     page = None
     try:
-        page = await context.new_page()
+        # Build a fresh context on the same browser so the warm-up /
+        # discovery cookies on `context` don't skew Betway's response.
+        fresh_ctx = await _fresh_context_like(context)
+        page = await fresh_ctx.new_page()
 
         async def on_response(resp):
             u = resp.url
@@ -230,6 +271,11 @@ async def capture_calendar_feed(
         if page is not None:
             try:
                 await page.close()
+            except Exception:
+                pass
+        if fresh_ctx is not None and fresh_ctx is not context:
+            try:
+                await fresh_ctx.close()
             except Exception:
                 pass
 
@@ -335,9 +381,11 @@ async def capture_all_tab_feed(
     t0 = time.monotonic()
     details: Optional[Dict[str, Any]] = None
 
+    fresh_ctx = None
     page = None
     try:
-        page = await context.new_page()
+        fresh_ctx = await _fresh_context_like(context)
+        page = await fresh_ctx.new_page()
 
         async def on_response(resp):
             if "getCategoryDetails" not in resp.url:
@@ -371,6 +419,11 @@ async def capture_all_tab_feed(
         if page is not None:
             try:
                 await page.close()
+            except Exception:
+                pass
+        if fresh_ctx is not None and fresh_ctx is not context:
+            try:
+                await fresh_ctx.close()
             except Exception:
                 pass
 

@@ -1264,16 +1264,21 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                         f"[avail] hybrid: whitelist load failed: {_wlerr}"
                     )
             if wl_dict:
+                # 2026-11 — run the two network sources SEQUENTIALLY (not
+                # in parallel).  Observed: parallel captures through the
+                # Betway proxy IP yielded 0 responses for both, while
+                # sequential captures hit 100+ events reliably.  Betway
+                # or the proxy throttle duplicate concurrent sessions.
                 try:
-                    _cal_stats, _all_stats = await asyncio.gather(
-                        _cap_cal(context, wl_dict),
-                        _cap_all(context, wl_dict),
-                        return_exceptions=False,
-                    )
-                except Exception as _src_err:
-                    logger.warning(
-                        f"[avail] hybrid: capture gather failed: {_src_err}"
-                    )
+                    _cal_stats = await _cap_cal(context, wl_dict)
+                except Exception as _cal_err:
+                    logger.warning(f"[avail] hybrid: Calendar crashed: {_cal_err}")
+                    _cal_stats = {"error": f"calendar crashed: {_cal_err}"}
+                try:
+                    _all_stats = await _cap_all(context, wl_dict)
+                except Exception as _at_err:
+                    logger.warning(f"[avail] hybrid: /all crashed: {_at_err}")
+                    _all_stats = {"error": f"/all crashed: {_at_err}"}
             else:
                 logger.warning(
                     "[avail] hybrid: whitelist empty — skipping Calendar + /all captures"
