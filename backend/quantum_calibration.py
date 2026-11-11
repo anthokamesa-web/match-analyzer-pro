@@ -86,19 +86,34 @@ async def rebuild_quantum_calibration_table(db) -> Dict:
             # Iter 209 — direction-aware BTTS calibration (Quantum).
             from calibration import calibration_key as _cal_key
             mt = _cal_key(raw_mt, r.get("prediction"))
-            league = (r.get("league_name") or doc.get("league_name") or "Unknown").strip()
+            # 2026-02 — key by league_id (as str); keep name+country
+            # as display fields on each row.
+            league_name_display = (
+                r.get("league_name") or doc.get("league_name") or "Unknown"
+            ).strip()
+            country_display = (
+                r.get("country") or doc.get("country") or ""
+            ).strip() or None
+            lid = r.get("league_id") or doc.get("league_id")
+            league_key = str(lid) if lid is not None else league_name_display
             conf = r.get("confidence") or 0
             b = _bucket_for(conf)
-            for league_key in (league, GLOBAL_KEY):
-                slot = agg.setdefault(mt, {}).setdefault(league_key, {}).setdefault(
+            for key in (league_key, GLOBAL_KEY):
+                slot = agg.setdefault(mt, {}).setdefault(key, {}).setdefault(
                     b, {"samples": 0, "hits": 0, "raw_sum": 0.0,
-                        "w_samples": 0.0, "w_hits": 0.0},
+                        "w_samples": 0.0, "w_hits": 0.0,
+                        "league_name": None, "country": None},
                 )
                 slot["samples"] += 1
                 slot["hits"] += 1 if outcome else 0
                 slot["raw_sum"] += float(conf)
                 slot["w_samples"] += rw
                 slot["w_hits"] += rw if outcome else 0
+                if key != GLOBAL_KEY:
+                    if slot["league_name"] is None:
+                        slot["league_name"] = league_name_display
+                    if slot["country"] is None and country_display:
+                        slot["country"] = country_display
             # === Team aggregation (Iter 145bl) ===
             # Tally home + away team buckets for both this specific
             # market and an `_ANY_` aggregate so calibrate_confidence
@@ -134,7 +149,11 @@ async def rebuild_quantum_calibration_table(db) -> Dict:
                 posterior = _posterior_hit_rate_pct(s["hits"], n)
                 rows.append({
                     "market_type": mt,
-                    "league_name": league_key,
+                    "league_id": league_key,
+                    "league_name": (
+                        s.get("league_name") if league_key != GLOBAL_KEY else GLOBAL_KEY
+                    ) or league_key,
+                    "country": s.get("country"),
                     "bucket_low": b,
                     "bucket_high": b + BUCKET_WIDTH - 1,
                     "samples": n,
@@ -152,7 +171,7 @@ async def rebuild_quantum_calibration_table(db) -> Dict:
         # Ensure index for fast lookups.
         try:
             await db.quantum_market_calibration.create_index([
-                ("league_name", 1), ("market_type", 1), ("bucket_low", 1),
+                ("league_id", 1), ("market_type", 1), ("bucket_low", 1),
             ])
         except Exception:
             pass

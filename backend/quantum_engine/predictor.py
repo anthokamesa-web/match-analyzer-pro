@@ -658,6 +658,7 @@ async def predict_match(
             home_team_name=home_team_name,
             away_team_name=away_team_name,
             league_name=league_name,
+            league_id=league_id,
         )
         result.setdefault("meta", {})["calibration"] = cal_summary
     except Exception as _e:  # noqa: BLE001 - never let calibration break a prediction

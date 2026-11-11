@@ -83,7 +83,14 @@ async def build_priority_table(db) -> Dict[str, Dict[str, Dict[str, Any]]]:
         return out
 
     async for r in cursor:
-        league = _norm_league(r.get("league_name"))
+        # 2026-02 (per-league_id keying) — prefer ``league_id`` as the
+        # table key so leagues sharing a name across countries don't
+        # collide.  Fall back to the normalised name for legacy rows.
+        lid = r.get("league_id")
+        if lid and lid != GLOBAL_KEY:
+            league = str(lid)
+        else:
+            league = _norm_league(r.get("league_name"))
         if not league:
             continue
         mt = (r.get("market_type") or "").strip()
@@ -161,9 +168,14 @@ def score_candidate(
     league_name: Optional[str],
     market_type: Optional[str],
     confidence: float,
+    league_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Compute a 0-100 selection score for one candidate.
+
+    2026-02 — prefers ``league_id`` as the table key (so leagues with
+    the same name across countries aren't merged).  Falls back to the
+    normalised league name when ``league_id`` is not provided.
 
     Returns:
         {
@@ -189,13 +201,14 @@ def score_candidate(
         "samples": 0,
         "shift": 0.0,
     }
-    if not market_type or not league_name or not table:
+    if not market_type or (not league_name and league_id is None) or not table:
         return out
-    row = _resolve_bucket_posterior(table, _norm_league(league_name), market_type, raw)
+    key = str(league_id) if league_id is not None else _norm_league(league_name)
+    row = _resolve_bucket_posterior(table, key, market_type, raw)
     if not row:
         # Fall back to the OVERALL (league, market) hit rate if we have
         # enough total samples — better than nothing for thin buckets.
-        league_map = table.get(_norm_league(league_name)) or {}
+        league_map = table.get(key) or {}
         mt_slot = league_map.get(market_type)
         if mt_slot and mt_slot["samples"] >= MIN_TRUSTWORTHY_SAMPLES:
             hr = mt_slot.get("overall_hit_rate")

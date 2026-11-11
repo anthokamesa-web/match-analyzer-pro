@@ -80,6 +80,7 @@ async def apply_quantum_calibration(
     home_team_name: Optional[str],
     away_team_name: Optional[str],
     league_name: Optional[str],
+    league_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Mutate `markets` in place, stamping each entry with the
     auto-learning + Kelly fields.  Returns a small summary dict for
@@ -114,7 +115,7 @@ async def apply_quantum_calibration(
         if mt not in cal_cache:
             try:
                 cal_cache[mt] = await get_calibration_for_market_league(
-                    db, mt, league_name, engine="quantum",
+                    db, mt, league_name, engine="quantum", league_id=league_id,
                 )
             except Exception as e:
                 logger.debug("[quantum-cal] %s table fetch failed: %s", mt, e)
@@ -125,6 +126,7 @@ async def apply_quantum_calibration(
                 league_name=league_name, market_type=mt,
                 team_table=team_table,
                 home_team=home_team_name, away_team=away_team_name,
+                league_id=league_id,
             )
             new_c = max(1.0, min(99.0, float(new_c)))
         except Exception as e:

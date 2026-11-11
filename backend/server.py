@@ -1021,6 +1021,7 @@ async def generate_prediction_with_external_sources(match: Match) -> Optional[Pr
             risk_from_confidence as _risk_local,
         )
         league_name = match.league.name if getattr(match, "league", None) else None
+        league_id = match.league.id if getattr(match, "league", None) else None
         home_name = match.home_team.name if getattr(match, "home_team", None) else None
         away_name = match.away_team.name if getattr(match, "away_team", None) else None
         team_table = await get_team_calibration(db, home_name, away_name)
@@ -1030,13 +1031,16 @@ async def generate_prediction_with_external_sources(match: Match) -> Optional[Pr
             # bucketed separately).  Non-BTTS markets get the raw key.
             mt = calibration_key(m.market_type, getattr(m, "prediction", None))
             if mt not in cal_cache:
-                cal_cache[mt] = await get_calibration_for_market_league(db, mt, league_name)
+                cal_cache[mt] = await get_calibration_for_market_league(
+                    db, mt, league_name, league_id=league_id,
+                )
             raw_c = m.confidence
             new_c = calibrate_confidence(
                 raw_c, cal_cache[mt],
                 league_name=league_name, market_type=mt,
                 team_table=team_table,
                 home_team=home_name, away_team=away_name,
+                league_id=league_id,
             )
             new_c = _cap_local(new_c)
             # Iter 145l — preserve the raw + delta so the UI can show
@@ -1598,6 +1602,7 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
             calibration_key,
         )
         league_name = match.league.name if getattr(match, "league", None) else None
+        league_id = match.league.id if getattr(match, "league", None) else None
         home_name = match.home_team.name if getattr(match, "home_team", None) else None
         away_name = match.away_team.name if getattr(match, "away_team", None) else None
         team_table = await get_team_calibration(db, home_name, away_name)
@@ -1606,13 +1611,16 @@ async def generate_professional_prediction(match: Match) -> Optional[Prediction]
             # Iter 209 — direction-aware BTTS calibration.
             mt = calibration_key(m.market_type, getattr(m, "prediction", None))
             if mt not in cal_cache:
-                cal_cache[mt] = await get_calibration_for_market_league(db, mt, league_name)
+                cal_cache[mt] = await get_calibration_for_market_league(
+                    db, mt, league_name, league_id=league_id,
+                )
             raw_c = m.confidence
             new_c = calibrate_confidence(
                 raw_c, cal_cache[mt],
                 league_name=league_name, market_type=mt,
                 team_table=team_table,
                 home_team=home_name, away_team=away_name,
+                league_id=league_id,
             )
             new_c = cap_confidence(new_c)
             # Iter 145l — stash raw + signed pp delta for inline UI.

@@ -326,26 +326,47 @@ def _hit_rate_via_monotonic_interp(
 
 
 async def get_calibration_for_market_league(
-    db, market_type: str, league_name: Optional[str] = None,
+    db, market_type: str,
+    league_name: Optional[str] = None,
     engine: str = "classic",
+    league_id: Optional[int] = None,
 ) -> Dict[str, Dict[int, Dict]]:
-    """Return {league_name: {bucket_low: row}} for one market.
+    """Return {league_key: {bucket_low: row}} for one market.
 
-    `engine` selects between Classic (`market_calibration`) and
-    Quantum (`quantum_market_calibration`) — same math, separate data.
+    ``engine`` selects between Classic (``market_calibration``) and
+    Quantum (``quantum_market_calibration``) — same math, separate data.
+
+    2026-02 (per-league_id keying) — to stop leagues with the same
+    name in different countries getting merged (e.g. "Premier League"
+    collided across 29 league_ids, "Serie A" across Brazil + Italy),
+    the collection is now keyed by ``league_id`` rather than
+    ``league_name``.  The in-memory table's inner key is the
+    league_id stringified ("1234") or ``_GLOBAL_`` for the fallback.
+    When callers still pass only ``league_name`` the function falls
+    back to the legacy name-based lookup for backward compatibility
+    during transition.
     """
     out: Dict[str, Dict[int, Dict]] = {GLOBAL_KEY: {}}
-    if league_name:
-        out[league_name] = {}
-    query = {
-        "market_type": market_type,
-        "league_name": {
-            "$in": [GLOBAL_KEY] + ([league_name] if league_name else [])
-        },
-    }
+    primary_key: Optional[str] = None
+    if league_id is not None:
+        primary_key = str(league_id)
+        out[primary_key] = {}
+        query_field = "league_id"
+        query_val = {"$in": [GLOBAL_KEY, primary_key]}
+    elif league_name:
+        primary_key = league_name
+        out[primary_key] = {}
+        query_field = "league_name"
+        query_val = {"$in": [GLOBAL_KEY, league_name]}
+    else:
+        query_field = "league_name"
+        query_val = GLOBAL_KEY
+
     coll_name = _MARKET_COLL.get(engine, _MARKET_COLL["classic"])
+    query = {"market_type": market_type, query_field: query_val}
     async for r in db[coll_name].find(query, {"_id": 0}):
-        out.setdefault(r["league_name"], {})[r["bucket_low"]] = r
+        key = r.get(query_field) or GLOBAL_KEY
+        out.setdefault(str(key), {})[r["bucket_low"]] = r
     return out
 
 
@@ -353,11 +374,17 @@ def _resolve_hit_rate(
     market_table: Dict[str, Dict[int, Dict]],
     bucket: int,
     league_name: Optional[str],
+    league_id: Optional[int] = None,
 ) -> Optional[float]:
     """3-stage lookup with monotonic-interp fallback (see Phase B3 note).
     Prefers recency-weighted
     hit rate (Iter 56) when the row carries one; falls back to plain
-    actual_hit_rate for legacy rows."""
+    actual_hit_rate for legacy rows.
+
+    2026-02 — prefers ``league_id`` (as str) as the table key.  Falls
+    back to ``league_name`` for backward compatibility during
+    transition.
+    """
 
     def _rate(row: Dict) -> float:
         """Iter 94 — for low-sample buckets (n<POSTERIOR_SHRINK_THRESHOLD)
@@ -369,9 +396,11 @@ def _resolve_hit_rate(
             return float(row["posterior_lower_hit_rate"])
         return float(row.get("weighted_hit_rate", row.get("actual_hit_rate", 0)))
 
+    primary_key = str(league_id) if league_id is not None else league_name
+
     # 1. Exact league bucket
-    if league_name and league_name in market_table:
-        row = market_table[league_name].get(bucket)
+    if primary_key and primary_key in market_table:
+        row = market_table[primary_key].get(bucket)
         if row and row.get("samples", 0) >= MIN_SAMPLES:
             return _rate(row)
 
@@ -382,8 +411,8 @@ def _resolve_hit_rate(
 
     # 3. Monotonic-interp (linear between neighbouring bucket means)
     #    across the league table first, then global
-    if league_name and league_name in market_table:
-        h = _hit_rate_via_monotonic_interp(market_table[league_name], bucket, MIN_SAMPLES)
+    if primary_key and primary_key in market_table:
+        h = _hit_rate_via_monotonic_interp(market_table[primary_key], bucket, MIN_SAMPLES)
         if h is not None:
             return h
     h = _hit_rate_via_monotonic_interp(
@@ -400,6 +429,7 @@ def calibrate_confidence(
     team_table: Optional[Dict[str, Dict[str, Dict]]] = None,
     home_team: Optional[str] = None,
     away_team: Optional[str] = None,
+    league_id: Optional[int] = None,
 ) -> float:
     """Soft-blend raw confidence with historical hit rate.  When the
     market is in the high-delta set, blend at 70% historical / 30% raw
@@ -410,11 +440,14 @@ def calibrate_confidence(
     Iter 42 — When `team_table` + `home_team`/`away_team` are provided,
     each team's per-market or cross-market historical hit rate nudges
     the blended confidence toward team-specific reality.
+
+    2026-02 — accepts ``league_id`` and prefers it for hit-rate lookup
+    so leagues sharing a name across countries no longer collide.
     """
     if not market_table:
         return raw
     bucket = _bucket_for(raw)
-    hist = _resolve_hit_rate(market_table, bucket, league_name)
+    hist = _resolve_hit_rate(market_table, bucket, league_name, league_id=league_id)
     if hist is None:
         return raw
     weight = _blend_weight_for(market_type, league_name)
@@ -535,18 +568,37 @@ def _aggregate_calibration_sync(
             if raw_mt in disabled_markets:
                 continue
             mt = calibration_key(raw_mt, r.get("prediction"))
-            league = (r.get("league_name") or doc.get("league_name") or "Unknown").strip()
+            # 2026-02 — key by league_id (as str); keep name+country
+            # as display fields on each row.  Falls back to the league
+            # name when league_id is missing (legacy rows).
+            league_name_display = (
+                r.get("league_name") or doc.get("league_name") or "Unknown"
+            ).strip()
+            country_display = (
+                r.get("country") or doc.get("country") or ""
+            ).strip() or None
+            lid = r.get("league_id") or doc.get("league_id")
+            league_key = str(lid) if lid is not None else league_name_display
             conf = r.get("confidence") or 0
             b = _bucket_for(conf)
-            for league_key in (league, GLOBAL_KEY):
-                slot = agg.setdefault(mt, {}).setdefault(league_key, {}).setdefault(
-                    b, {"samples": 0, "hits": 0, "raw_sum": 0.0, "w_samples": 0.0, "w_hits": 0.0}
+            for key in (league_key, GLOBAL_KEY):
+                slot = agg.setdefault(mt, {}).setdefault(key, {}).setdefault(
+                    b, {"samples": 0, "hits": 0, "raw_sum": 0.0,
+                         "w_samples": 0.0, "w_hits": 0.0,
+                         "league_name": None, "country": None}
                 )
                 slot["samples"] += 1
                 slot["hits"] += 1 if outcome else 0
                 slot["raw_sum"] += float(conf)
                 slot["w_samples"] += rw
                 slot["w_hits"] += rw if outcome else 0
+                if key != GLOBAL_KEY:
+                    # Remember the first non-null display name / country
+                    # so each row self-describes.
+                    if slot["league_name"] is None:
+                        slot["league_name"] = league_name_display
+                    if slot["country"] is None and country_display:
+                        slot["country"] = country_display
 
             for tname in (r.get("home_team_name"), r.get("away_team_name")):
                 if not tname:
@@ -578,7 +630,14 @@ def _aggregate_calibration_sync(
                 posterior = _posterior_hit_rate_pct(s["hits"], n)
                 rows.append({
                     "market_type": mt,
-                    "league_name": league_key,
+                    "league_id": league_key,
+                    # Display fields — the global row keeps league_name
+                    # == _GLOBAL_, per-league rows carry the real name
+                    # + country captured during aggregation.
+                    "league_name": (
+                        s.get("league_name") if league_key != GLOBAL_KEY else GLOBAL_KEY
+                    ) or league_key,
+                    "country": s.get("country"),
                     "bucket_low": b,
                     "bucket_high": b + BUCKET_WIDTH - 1,
                     "samples": n,

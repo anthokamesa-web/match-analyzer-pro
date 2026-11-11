@@ -240,6 +240,7 @@ async def _collect_candidate_picks(
                     "home_team": (match.get("home_team") or {}).get("name"),
                     "away_team": (match.get("away_team") or {}).get("name"),
                     "league": (match.get("league") or {}).get("name"),
+                    "league_id": (match.get("league") or {}).get("id"),
                     "country": (match.get("league") or {}).get("country"),
                     "kickoff": kickoff,
                     "market_type": mt,
@@ -545,6 +546,7 @@ async def build_daily_slip_for_date(
                 c.get("league"),
                 c.get("market_type"),
                 float(c.get("confidence") or 0),
+                league_id=c.get("league_id"),
             )
             c["selection_score"] = s["score"]
             c["league_edge"] = s["league_edge"]
