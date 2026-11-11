@@ -62,6 +62,12 @@ INTL: List[Dict[str, Any]] = [
     _row("Copa Sudamericana",           None, international=True),
     # International club
     _row("Gulf Club Champions League",  None, international=True),
+    # International friendlies — our schedule/predictions pipeline
+    # emits country="World", league="Friendlies" for these fixtures.
+    # Confirmed live on Betway at
+    # /g/en/sports/grp/soccer/international/friendlies (2026-11-11).
+    _row("Friendlies",                  None, international=True,
+         aliases=["International Friendlies", "Friendly", "Friendlies International"]),
 ]
 
 # ─── Country-anchored competitions ───────────────────────────────────
