@@ -167,7 +167,27 @@ async def get_history(db) -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"[betway-supported] seen-keys load failed: {e}")
             seen = set()
-        _cache["data"] = {**wl, "mnf": mnf, "seen": seen}
+        # 2026-11 (extensions-wiring fix) — the daily catalog-sync cron
+        # (betway_catalog_sync.sync_betway_catalog) auto-discovers
+        # leagues into `betway_league_extensions` and already feeds the
+        # Schedule x5 / Daily Slip pipelines via betway_league_filter,
+        # but this hand-seeded whitelist never consulted it, so
+        # Autopilot rejected leagues the daily scrape had *already*
+        # confirmed on Betway's live menu (e.g. "Friendlies"). Load it
+        # here as a fallback source, same (country, name) key shape
+        # betway_league_last_seen uses.
+        ext: Set[Tuple[str, str]] = set()
+        try:
+            async for doc in db["betway_league_extensions"].find(
+                {}, {"_id": 0, "country_normalized": 1, "normalized": 1},
+            ):
+                ck = doc.get("country_normalized") or ""
+                nk = doc.get("normalized") or ""
+                if nk:
+                    ext.add((ck, nk))
+        except Exception as e:
+            logger.warning(f"[betway-supported] extensions load failed: {e}")
+        _cache["data"] = {**wl, "mnf": mnf, "seen": seen, "extensions": ext}
         _cache["at"] = now
     return _cache["data"]
 
@@ -199,6 +219,9 @@ def verdict(history: Dict[str, Any], league: Optional[str],
       - 'auto_disabled'               : repeatedly failed on Betway
       - 'match_not_found_repeatedly'  : would also trigger auto-disable
       - 'league_not_recently_seen_on_betway' : not in menu <48h (EFL Trophy fix)
+      - 'reached_catalog_extension'    : allowed, matched the daily
+            catalog-sync's auto-discovered `betway_league_extensions`
+            (no hand-seeded whitelist row exists yet)
     """
     nk = _key(league)
     ck = _country_key(country)
@@ -206,6 +229,14 @@ def verdict(history: Dict[str, Any], league: Optional[str],
         return True, "no_country_info"
     row = _lookup(history, league, country)
     if row is None:
+        # 2026-11 (extensions-wiring fix) — before rejecting, check
+        # whether the daily catalog-sync scrape already confirmed this
+        # (country, league) on Betway's live menu, even though nobody
+        # hand-seeded a whitelist row for it (e.g. "Friendlies", or any
+        # competition betway_league_filter already trusts elsewhere).
+        ext: Set[Tuple[str, str]] = history.get("extensions") or set()
+        if ext and (ck, nk) in ext:
+            return True, "reached_catalog_extension"
         if not ck:
             return False, "international_not_verified"
         return False, "country_not_verified_on_betway" if (

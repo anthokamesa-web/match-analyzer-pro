@@ -52,6 +52,12 @@ INTL: List[Dict[str, Any]] = [
          aliases=["UEFA Women's Champions League"]),
     _row("UEFA Youth League",           None, international=True),
     _row("UEFA Nations League",         None, international=True),
+    # Confirmed live on Betway at
+    # /g/en/sports/grp/soccer/uefa-club-competitions/uefa-europa-cup-women
+    # (2026-11-11) — was missing, causing country_not_verified_on_betway
+    # drops for 'World' / 'UEFA Europa Cup - Women' fixtures.
+    _row("UEFA Europa Cup Women",       None, international=True,
+         aliases=["UEFA Europa Cup - Women"]),
     # AFC
     _row("AFC Champions League",        None, international=True),
     _row("AFC Champions League Two",    None, international=True),
