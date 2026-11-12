@@ -1,0 +1,897 @@
+{
+  "success": true,
+  "stage": "verified_pre_place",
+  "message": "Parlay slip assembled with 2 selection(s). No stake entered and no Place Bet pressed \u2014 verify_only mode.",
+  "bet_id": null,
+  "booking_code": null,
+  "dom_probe": null,
+  "skipped_selections": [
+    {
+      "home_team": "Scotland",
+      "away_team": "FYR Macedonia",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "reason": "Betway is showing a different team pair on this page. Confirm 'Scotland' vs 'FYR Macedonia' in Name Review.",
+      "candidate_games": [
+        {
+          "home": "Antigua and Barbuda",
+          "away": "Trinidad and Tobago",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Curacao",
+          "away": "Panama",
+          "start": "2026-11-13T00:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Deportivo Pasto",
+          "away": "Junior Barranquilla",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Llaneros FC",
+          "away": "Boyaca Chico",
+          "start": "2026-11-13T00:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Sao Bernardo FC SP",
+          "away": "Athletic Club MG",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Cerro Largo",
+          "away": "Progreso Montevideo",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Atletico Morelia",
+          "away": "Leones Negros UDG",
+          "start": "2026-11-13T02:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Estudiantes de La Plata",
+          "away": "Independiente Rivadavia",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Real Potosi",
+          "away": "Nacional Potosi",
+          "start": "2026-11-12T23:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "FC Real Bengaluru",
+          "away": "Bangalore Dream United FC",
+          "start": "2026-11-13T03:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "ASC Hokkaido",
+          "away": "Nankatsu SC",
+          "start": "2026-11-13T01:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Basara Hyogo",
+          "away": "Fukui United",
+          "start": "2026-11-13T01:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "SONIO Takamatsu",
+          "away": "Blancdieu Hirosaki",
+          "start": "2026-11-13T01:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Aries Tokyo",
+          "away": "Fukuyama City",
+          "start": "2026-11-13T04:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "FC Miyazaki",
+          "away": "Cobaltore Onagawa",
+          "start": "2026-11-13T04:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Tokyo United",
+          "away": "Mosuperio",
+          "start": "2026-11-13T04:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Moldova",
+          "away": "Kazakhstan",
+          "start": "2026-11-13T17:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Andorra",
+          "away": "Gibraltar",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Bulgaria",
+          "away": "Iceland",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Liechtenstein",
+          "away": "Azerbaijan",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Luxembourg",
+          "away": "Estonia",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Netherlands",
+          "away": "Greece",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Scotland",
+          "away": "North Macedonia",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Serbia",
+          "away": "Germany",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Slovakia",
+          "away": "Faroe Islands",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Slovenia",
+          "away": "Switzerland",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Singapore",
+          "away": "Paraguay",
+          "start": "2026-11-13T12:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "UAE",
+          "away": "Honduras",
+          "start": "2026-11-13T14:10:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Saudi Arabia",
+          "away": "South Korea",
+          "start": "2026-11-13T14:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Qatar",
+          "away": "Australia",
+          "start": "2026-11-13T14:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Kuwait",
+          "away": "Syria",
+          "start": "2026-11-13T16:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Comoros",
+          "away": "Republic of Congo",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Mozambique",
+          "away": "Ethiopia",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Zambia",
+          "away": "Burundi",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Burkina Faso",
+          "away": "Mauritania",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Cape Verde",
+          "away": "Liberia",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Gabon",
+          "away": "Lesotho",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Nigeria",
+          "away": "Tanzania",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "South Africa",
+          "away": "Kenya",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Tunisia",
+          "away": "Libya",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Egypt",
+          "away": "Malawi",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Mali",
+          "away": "Rwanda",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Morocco",
+          "away": "Niger",
+          "start": "2026-11-13T20:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Leganes",
+          "away": "Burgos",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Salamanca CF UDS",
+          "away": "Celta Vigo",
+          "start": "2026-11-13T20:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Turkey U21",
+          "away": "Czechia U21",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Finland U21",
+          "away": "Republic Of Ireland U21",
+          "start": "2026-11-13T16:15:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Denmark U21",
+          "away": "Netherlands U21",
+          "start": "2026-11-13T17:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Montevideo City Torque",
+          "away": "Racing Club Montevideo",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Poland U21",
+          "away": "Norway U21",
+          "start": "2026-11-13T16:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Germany U21",
+          "away": "Belgium U21",
+          "start": "2026-11-13T17:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "France U21",
+          "away": "Italy U21",
+          "start": "2026-11-13T17:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Albania U21",
+          "away": "Luxembourg U21",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "England U21",
+          "away": "Portugal U21",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Ponferradina",
+          "away": "CP Cacereno",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Gimnastic Tarragona",
+          "away": "Real Madrid Castilla",
+          "start": "2026-11-13T20:15:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Racing Club Women",
+          "away": "Independiente Women",
+          "start": "2026-11-13T20:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Wiener Neustadt",
+          "away": "SC Wieselburg",
+          "start": "2026-11-13T17:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "ASK Ebreichsdorf",
+          "away": "ASK Bau Pochhacker Ybbs",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "SKN St Polten II",
+          "away": "SKU Amstetten II",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "SV Schwechat",
+          "away": "WAF Brigittenau",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "FC Admira Wacker Modling II",
+          "away": "SV Langenrohr",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Al Shabab Manama",
+          "away": "Bahrain SC",
+          "start": "2026-11-13T15:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Etihad Al Reef",
+          "away": "Umm Al Hassam",
+          "start": "2026-11-13T15:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Al Hala Muharraq",
+          "away": "Budaiya",
+          "start": "2026-11-13T16:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Francs Borains U21",
+          "away": "RAAL La Louvire U21",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Sporting Hasselt U21",
+          "away": "RFC de Liege U21",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Venda Nova MG",
+          "away": "Betim MG II",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Zlin U19",
+          "away": "Dukla Prague U19",
+          "start": "2026-11-13T12:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Hellerup",
+          "away": "B 93",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Roskilde",
+          "away": "Nykobing",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Helsingor",
+          "away": "Holstebro BK",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Haras El Hodood",
+          "away": "El Daklyeh",
+          "start": "2026-11-13T12:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Maleyeit Kafr El Zayiat",
+          "away": "Team FC",
+          "start": "2026-11-13T12:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Tanta",
+          "away": "La Viena FC",
+          "start": "2026-11-13T12:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Millwall U21",
+          "away": "Sheffield United U21",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Peterborough United U21",
+          "away": "Newcastle U21",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Nantes Women",
+          "away": "Lens Women",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Budaorsi SC",
+          "away": "ETV-Erdi VSE",
+          "start": "2026-11-13T12:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Parikrama",
+          "away": "Hal FC",
+          "start": "2026-11-13T08:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Uttarpalli MS",
+          "away": "Barisha",
+          "start": "2026-11-13T09:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Al Hudod",
+          "away": "Al Hashd Al Shaabi",
+          "start": "2026-11-13T11:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Al Ramadi",
+          "away": "Al Najaf",
+          "start": "2026-11-13T11:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Peshmerga Sulaymaniya",
+          "away": "Al Qasim",
+          "start": "2026-11-13T11:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Tefik Canga",
+          "away": "KF Vjosa",
+          "start": "2026-11-13T12:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "FC Ulaanbaatar",
+          "away": "Hunters Mongolia",
+          "start": "2026-11-13T05:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Deren FC",
+          "away": "Central Stallions",
+          "start": "2026-11-13T08:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Jezero Plav",
+          "away": "Buducnost Podgorica",
+          "start": "2026-11-13T15:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Kloetinge",
+          "away": "HSV Hoek",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Shooting Stars",
+          "away": "Bendel Insurance",
+          "start": "2026-11-13T17:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Annagh United",
+          "away": "Ballinamallard United",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Ards FC",
+          "away": "Moyola Park",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Institute",
+          "away": "Armagh City",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Loughgall",
+          "away": "Glenavon",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Ballymena United",
+          "away": "Linfield",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Carrick Rangers",
+          "away": "Crusaders Belfast",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Coleraine",
+          "away": "Portadown",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Glentoran",
+          "away": "Bangor",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Larne FC",
+          "away": "Dungannon Swifts",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Limavady United",
+          "away": "Cliftonville",
+          "start": "2026-11-13T19:45:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Goczalkowice-Zdroj",
+          "away": "Stilon Gorzow",
+          "start": "2026-11-13T12:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Wisloka Debica",
+          "away": "Czarni Polaniec",
+          "start": "2026-11-13T17:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Polonia Nysa",
+          "away": "KP Polkowice",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Strathspey Thistle",
+          "away": "Deveronvale FC",
+          "start": "2026-11-13T20:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Gretna 2008",
+          "away": "Dalbeattie Star",
+          "start": "2026-11-13T20:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "GFK Dubocica",
+          "away": "Naftagas",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Star Sport Academy",
+          "away": "Old Edwardians",
+          "start": "2026-11-13T16:20:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "MSK Senec",
+          "away": "Nitra",
+          "start": "2026-11-13T17:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Primorje Ajdovscina",
+          "away": "Jesenice",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Dravinja",
+          "away": "Krka",
+          "start": "2026-11-13T16:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Triglav Kranj",
+          "away": "ND Bilje",
+          "start": "2026-11-13T16:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Dinoko City FC",
+          "away": "Soweto Super United FC",
+          "start": "2026-11-13T10:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Orlando Pirates II",
+          "away": "Mabopane JM",
+          "start": "2026-11-13T10:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Eersterus Rams FC",
+          "away": "University of Johannesburg FC",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "JBM FC",
+          "away": "Free Agents",
+          "start": "2026-11-13T14:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Young Pirates",
+          "away": "Dube Continental FC",
+          "start": "2026-11-13T14:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "TUT FC",
+          "away": "Leruma United",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Wits University FC",
+          "away": "Jomo Cosmos",
+          "start": "2026-11-13T16:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Beti Kozkor KE",
+          "away": "Doneztebe",
+          "start": "2026-11-13T19:15:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "San Juan",
+          "away": "Gazte Berriak",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "FC Portalban-Gletterens",
+          "away": "FC Echallens",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Rapperswil-Jona Women",
+          "away": "Grasshopper Zurich Women",
+          "start": "2026-11-13T18:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Gunners FC",
+          "away": "IAA SC",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Transit Camp",
+          "away": "Mbeya Kwanza",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Deportivo Lara",
+          "away": "Zamora Reserves",
+          "start": "2026-11-13T19:00:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Denbigh Town",
+          "away": "Gresford Athletic",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Swansea University",
+          "away": "Treowen Stars",
+          "start": "2026-11-13T19:30:00.000Z",
+          "source": "league_page"
+        },
+        {
+          "home": "Black Sailor FC",
+          "away": "Uhamiaji",
+          "start": "2026-11-13T13:00:00.000Z",
+          "source": "league_page"
+        }
+      ],
+      "candidate_url": "https://betway.com/g/en-ca/sports/cat/soccer/calendar"
+    }
+  ],
+  "slip_odds": {
+    "legs": [],
+    "combined_decimal": null,
+    "method": null,
+    "slip_html_hint": ""
+  },
+  "probe": null,
+  "timings": {
+    "legs": [
+      {
+        "country_menu_ms": 13613.6,
+        "hub_scroll_ms": 21971.7
+      },
+      {
+        "country_menu_ms": 13387.8,
+        "hub_scroll_ms": 10531.8,
+        "click_ms": 35859.6,
+        "slip_settle_ms": 268.4,
+        "leg_total_ms": 36128.2
+      },
+      {
+        "country_menu_ms": 14029.8,
+        "hub_scroll_ms": 10843.2,
+        "click_ms": 38112.1,
+        "slip_settle_ms": 241.9,
+        "leg_total_ms": 38354.2
+      }
+    ],
+    "connect_ms": 2338.6,
+    "session_check_ms": 3547.2,
+    "odds_read_ms": 90.8,
+    "total_ms": 147953.4
+  },
+  "clicked_outcome_name": null,
+  "clicked_outcome_position": null,
+  "clicked_outcome_label": null,
+  "clicked_button_text": null,
+  "clicked_button_odds": "-450",
+  "intl_menu_fallback": "league_not_found",
+  "placed_selections": [
+    {
+      "idx": 1,
+      "home_team": "Serbia",
+      "away_team": "Germany",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462614",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-900",
+      "slip_count_after_click": 1,
+      "slip_names_after_click": [
+        "Over1.5"
+      ],
+      "slip_kind_after_click": "single",
+      "slip_combined_american": "-900"
+    },
+    {
+      "idx": 2,
+      "home_team": "Slovakia",
+      "away_team": "Faroe Islands",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462631",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-450",
+      "slip_count_after_click": 2,
+      "slip_names_after_click": [
+        "Over",
+        "Over"
+      ],
+      "slip_kind_after_click": "parlay",
+      "slip_combined_american": "-280"
+    }
+  ],
+  "pre_place_slip_state": {
+    "count": 2,
+    "selection_names": [
+      "Over",
+      "Over"
+    ],
+    "mode": "betslip",
+    "kind": "parlay",
+    "combined_american": "-280",
+    "raw_text": "2 Pick Parlay\n@\n-280\nOver, Over\nView All\nWager (x1)\n$\n0.00\nPlace Bet\nTotal Returns\n$0.00\nAccept all future odds & line changes?",
+    "diag": {
+      "wager_field": true,
+      "root": "MAIN[quickbet]",
+      "card_testid": "double_1_0_2699158279_2699178229"
+    }
+  },
+  "pre_place_odds": {
+    "per_leg_decimal": [
+      1.1111111111111112,
+      1.2222222222222223
+    ],
+    "expected_combined_decimal": 1.358024691358025,
+    "slip_combined_decimal": 1.3571428571428572,
+    "diff_pct": 0.06493506493507922
+  }
+}
