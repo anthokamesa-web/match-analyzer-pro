@@ -1903,20 +1903,27 @@ async def _click_outcome_reliably(loc) -> str:
 
 
 async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
-                            interval: float = 0.8) -> Dict[str, Any]:
+                            interval: float = 0.25) -> Dict[str, Any]:
     """Betway's slip is server-side and eventually consistent (a pick can take a
     few seconds to appear).  Poll until it holds exactly ``expected`` legs or
-    the timeout elapses; return the last reading either way."""
+    the timeout elapses; return the last reading either way.
+
+    2026-11 (speed) — first miss retries at 0.15s (Betway typically settles
+    in 300-500ms), subsequent misses use ``interval``.  Exits immediately
+    the instant the count matches.
+    """
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
     last: Dict[str, Any] = {}
+    _polls = 0
     while True:
         last = await _read_slip_state(page)
         if (last.get("count") or 0) == expected:
             return last
         if loop.time() >= deadline:
             return last
-        await asyncio.sleep(interval)
+        await asyncio.sleep(0.15 if _polls == 0 else interval)
+        _polls += 1
 
 
 async def _ensure_betslip_mode(page) -> str:
@@ -3990,14 +3997,35 @@ async def _run(
         "skipped_selections": [],
         "slip_odds": None,
         "probe": None,
+        "timings": None,
     }
+
+    # 2026-11 (speed-instrumentation) — collect per-step wall-clock timings.
+    # Nothing in the result dict / stage machine depends on these; purely
+    # observability so we can see where the 3-leg run spends its seconds.
+    import time as _time_mod
+    _timings: Dict[str, Any] = {"legs": []}
+    _run_t0 = _time_mod.monotonic()
+
+    def _tmark(key: str, start_ts: float) -> float:
+        dt_ms = round((_time_mod.monotonic() - start_ts) * 1000.0, 1)
+        _timings[key] = dt_ms
+        logger.info(f"[timing] step={key} took={dt_ms:.1f}ms")
+        return dt_ms
+
+    def _tmark_leg(leg_idx: int, key: str, start_ts: float) -> float:
+        dt_ms = round((_time_mod.monotonic() - start_ts) * 1000.0, 1)
+        while len(_timings["legs"]) <= leg_idx:
+            _timings["legs"].append({})
+        _timings["legs"][leg_idx][key] = dt_ms
+        logger.info(f"[timing] step=leg{leg_idx+1}.{key} took={dt_ms:.1f}ms")
+        return dt_ms
 
     # 2026-11 (stuck-placing) — progress callback.  Wraps on_stage so
     # a failing writer never aborts placement.  When called it emits
     # the current result["stage"] with an optional detail string, so
     # the parlay-worker can persist it onto the slip and the UI knows
     # exactly where "placing" is stuck.
-    import time as _time_mod
     _stage_last_emit = {"ts": 0.0, "stage": None}
 
     async def _emit_stage(detail: Optional[str] = None) -> None:
@@ -4050,10 +4078,12 @@ async def _run(
                 loaded_state = None
 
         pw, browser, page = await _launch(headless, slowmo_ms, storage_state=loaded_state)
+        _tmark("connect_ms", _run_t0)
 
         # 1) Navigate
         result["stage"] = "navigate"
         await _emit_stage("opening Betway")
+        _nav_t0 = _time_mod.monotonic()
         await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
         await asyncio.sleep(0.8)
         # Accept cookies (one quick pass — we nuke the overlay with JS below
@@ -4082,6 +4112,7 @@ async def _run(
         # before the fresh login attempt below.
         session_reused = False
         if loaded_state is not None and action != "booking_code":
+            _sess_t0 = _time_mod.monotonic()
             # Wait up to ~5s for user-authenticated widgets (deposit CTA /
             # balance / avatar) to hydrate — Betway's SPA renders them
             # only after a few hundred ms post-goto.  Probing immediately
@@ -4095,6 +4126,7 @@ async def _run(
                 if session_reused:
                     break
                 await asyncio.sleep(1.0)
+            _tmark("session_check_ms", _sess_t0)
             if session_reused:
                 logger.info("Betway: session reused — skipping fresh login")
             else:
@@ -4436,6 +4468,7 @@ async def _run(
         except Exception as _cl_err:
             logger.warning(f"[slip-state] pre-clear failed: {_cl_err}")
         for i, sel_item in enumerate(selections):
+            _leg_t0 = _time_mod.monotonic()
             team_a = sel_item.get("home_team") or sel_item.get("team") or ""
             team_b = sel_item.get("away_team") or ""
             market = sel_item.get("market_label") or sel_item.get("market") or ""
@@ -4509,6 +4542,7 @@ async def _run(
                     cached_href = expected_event_url
 
                 if cached_href:
+                    _match_nav_t0 = _time_mod.monotonic()
                     event_url = cached_href
                     if event_url.startswith("/"):
                         from urllib.parse import urlparse
@@ -4535,6 +4569,7 @@ async def _run(
                     except Exception as e:
                         logger.warning(f"cache-href nav failed: {e}")
                         cached_event_loaded = False
+                    _tmark_leg(i, "match_page_ms", _match_nav_t0)
                 else:
                     cached_event_loaded = False
 
@@ -4543,6 +4578,7 @@ async def _run(
                 league_path = _league_url_path(league_name, country) if not cached_event_loaded else None
                 league_first_hit = False
                 if league_path:
+                    _lhub_t0 = _time_mod.monotonic()
                     league_full_url = f"{target_url.rstrip('/')}{league_path}"
                     # 2026-11 (redirect-detection) — track whether this
                     # specific league hub nav has already been retried
@@ -4632,6 +4668,7 @@ async def _run(
                     except Exception as e:
                         logger.warning(f"league hub post-nav check failed for {league_full_url}: {e}")
                         league_first_hit = False
+                    _tmark_leg(i, "league_page_ms", _lhub_t0)
 
                 # ── STEP 0c (Iter 241): League-not-in-map fallback.
                 # When the league isn't hardcoded, open Betway's Soccer
@@ -4650,9 +4687,11 @@ async def _run(
                     and country
                     and (league_name or "").strip()
                 ):
+                    _cmenu_t0 = _time_mod.monotonic()
                     status, league_hub_url = await _navigate_via_country_menu(
                         page, target_url, country, league_name
                     )
+                    _tmark_leg(i, "country_menu_ms", _cmenu_t0)
                     if status == "ok":
                         menu_nav_used = True
                         league_first_hit = True
@@ -4668,13 +4707,32 @@ async def _run(
                         last_skip_reason = "menu_load_failed"
                         continue
                     elif status in ("country_not_found", "league_not_found"):
-                        skipped.append({
-                            "home_team": team_a, "away_team": team_b,
-                            "market_label": market, "pick": pick,
-                            "reason": status,
-                        })
-                        last_skip_reason = status
-                        continue
+                        # Iter 2026-11 — for international ("World"/
+                        # confederation) buckets the menu nav only sees the
+                        # 'Popular Leagues' rail (~19 links), so legitimate
+                        # off-season or sub-tournament fixtures (WC / Euro
+                        # qualifiers that API-Sports tags under 'UEFA
+                        # Nations League') are missed.  Fall through to the
+                        # search-box + hub-browse path so a team-name match
+                        # can still resolve the event; record the reason
+                        # for telemetry but do not skip.
+                        if _is_intl_country(country):
+                            logger.info(
+                                f"intl menu nav: {league_name!r} absent from Popular "
+                                f"Leagues rail; falling through to team-name search "
+                                f"for {team_a!r} vs {team_b!r}"
+                            )
+                            result["intl_menu_fallback"] = status
+                            league_first_hit = False
+                            menu_nav_used = False
+                        else:
+                            skipped.append({
+                                "home_team": team_a, "away_team": team_b,
+                                "market_label": market, "pick": pick,
+                                "reason": status,
+                            })
+                            last_skip_reason = status
+                            continue
 
                 # If league hub was used, skip the search-box step entirely —
                 # we know the match is on the page (if it's on Betway at
@@ -4747,6 +4805,7 @@ async def _run(
                             needs_hub = True
 
                 if not cached_event_loaded and not league_first_hit and (not searched or needs_hub):
+                    _hub_t0 = _time_mod.monotonic()
                     # Try the Upcoming/Calendar hub FIRST — it lists every
                     # upcoming match (Serie A, La Liga, Eredivisie etc),
                     # not just the 5 featured "Popular" matches that
@@ -4762,17 +4821,36 @@ async def _run(
                                 timeout=25000,
                             )
                             await asyncio.sleep(1.4)
-                            # Scroll aggressively — calendar lazy-loads
-                            # leagues alphabetically and the user's target
-                            # fixture could be at any depth.  410+ cards
-                            # on a typical day → 32 scrolls × 1500px keeps
-                            # us within ~30 sec while exposing every card.
-                            for _ in range(32):
+                            # 2026-11 (speed) — scroll until the calendar
+                            # stops growing (early-exit) instead of a
+                            # fixed 32-scroll sweep; capped at 32 iterations
+                            # to keep the worst-case bound unchanged.
+                            _prev_h = 0
+                            _stable_ticks = 0
+                            for _scroll_i in range(32):
                                 try:
                                     await page.evaluate(_SCROLL_DOWN_JS)
                                 except Exception:
                                     pass
                                 await asyncio.sleep(0.25)
+                                try:
+                                    _cur_h = await page.evaluate(
+                                        "document.body ? document.body.scrollHeight : 0"
+                                    )
+                                except Exception:
+                                    _cur_h = 0
+                                if _cur_h and _cur_h == _prev_h:
+                                    _stable_ticks += 1
+                                    if _stable_ticks >= 3:
+                                        logger.info(
+                                            f"[speed] hub scroll early-exit after "
+                                            f"{_scroll_i + 1} iter (height stable "
+                                            f"at {_cur_h}px)"
+                                        )
+                                        break
+                                else:
+                                    _stable_ticks = 0
+                                    _prev_h = _cur_h
                             try:
                                 await page.evaluate(_SCROLL_TOP_JS)
                             except Exception:
@@ -4781,6 +4859,7 @@ async def _run(
                             break
                         except Exception as e:
                             logger.warning(f"hub nav failed for {hub_url}: {e}")
+                    _tmark_leg(i, "hub_scroll_ms", _hub_t0)
 
                 if cached_event_loaded or league_first_hit or not searched or needs_hub:
                     # When we already loaded the event page from the
@@ -6687,12 +6766,17 @@ async def _run(
                     "clicked_button_text": result.get("clicked_button_text"),
                     "clicked_button_odds": result.get("clicked_button_odds"),
                 })
+                # 2026-11 (speed) — mark click_ms from the start of this leg
+                # through the outcome-button click (match page + click work).
+                _tmark_leg(i, "click_ms", _leg_t0)
                 # Ticket #288530 - Betway's slip is server-side and eventually
                 # consistent.  After EVERY click wait for it to show the pick, then
                 # verify the leg count.  A parlay with a missing leg must never reach
                 # Place Bet: clear the slip, return, place nothing.
+                _settle_t0 = _time_mod.monotonic()
                 try:
                     _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
+                    _tmark_leg(i, "slip_settle_ms", _settle_t0)
                     placed_selections[-1]["slip_count_after_click"] = _slip.get("count")
                     placed_selections[-1]["slip_names_after_click"] = list(_slip.get("selection_names") or [])
                     placed_selections[-1]["slip_kind_after_click"] = _slip.get("kind")
@@ -6732,6 +6816,7 @@ async def _run(
                         return result
                 except Exception as _sl_err:
                     logger.warning(f"[slip-state] read failed: {_sl_err}")
+                _tmark_leg(i, "leg_total_ms", _leg_t0)
                 await asyncio.sleep(0.4)
             except Exception as e:
                 reason = f"Error on selection {i+1}: {e}"
@@ -6741,6 +6826,7 @@ async def _run(
                     "reason": reason,
                 })
                 last_skip_reason = reason
+                _tmark_leg(i, "leg_total_ms", _leg_t0)
                 continue
 
         # Surface skipped legs to the caller for UX messaging
@@ -7015,11 +7101,13 @@ async def _run(
             )
             # Read the live per-outcome prices + combined decimal before
             # we leave the slip, so callers can decide whether to place.
+            _vodds_t0 = _time_mod.monotonic()
             try:
                 verify_slip_odds = await _read_slip_odds(page)
             except Exception as _e:
                 logger.warning(f"[verify_only] _read_slip_odds raised: {_e}")
                 verify_slip_odds = {"legs": [], "combined_decimal": None}
+            _tmark("odds_read_ms", _vodds_t0)
             result["slip_odds"] = verify_slip_odds
             # Iter 247 — resize viewport to desktop so the slip rail is
             # visible, dismiss promo overlays, locate the slip bounding
@@ -7120,6 +7208,7 @@ async def _run(
         result["stage"] = "stake"
         await _emit_stage(f"entering stake ${stake}")
         await _scrub_overlays(page)
+        _stake_t0 = _time_mod.monotonic()
         if not await _fill_stake(page, f"{stake:.2f}", timeout=6000):
             # Capture a raw HTML snapshot of the slip rail so the next
             # selector-fix iteration has ground truth instead of guesses.
@@ -7191,6 +7280,7 @@ async def _run(
             return result
 
         await asyncio.sleep(0.4)
+        _tmark("stake_ms", _stake_t0)
         result["stage"] = "place_bet"
         await _emit_stage("clicking Place Bet")
         await _scrub_overlays(page)
@@ -7219,6 +7309,7 @@ async def _run(
         # waits so we only give up once the value is actually missing,
         # not just not-yet-rendered.
         slip_odds = {"legs": [], "combined_decimal": None}
+        _odds_t0 = _time_mod.monotonic()
         for _attempt in range(4):
             try:
                 slip_odds = await _read_slip_odds(page)
@@ -7228,6 +7319,7 @@ async def _run(
             if slip_odds.get("combined_decimal") is not None:
                 break
             await asyncio.sleep(0.5)
+        _tmark("odds_read_ms", _odds_t0)
 
         # 2026-11 (odds-fallback fix) — if _read_slip_odds still has
         # no combined_decimal, don't blind-reject.  The slip card itself
@@ -7421,7 +7513,9 @@ async def _run(
 
         page.on("response", _on_response)
 
+        _place_t0 = _time_mod.monotonic()
         clicked_place = await _click_place_bet(page)
+        _tmark("place_ms", _place_t0)
         if not clicked_place:
             try:
                 page.remove_listener("response", _on_response)
@@ -7528,6 +7622,29 @@ async def _run(
         return result
 
     finally:
+        # 2026-11 (speed-instrumentation) — always stamp total_ms + the
+        # per-step map so even crashed/aborted runs produce a timings
+        # report the caller can inspect.
+        try:
+            _timings["total_ms"] = round(
+                (_time_mod.monotonic() - _run_t0) * 1000.0, 1
+            )
+            result["timings"] = _timings
+            _leg_summary = ", ".join(
+                f"leg{idx + 1}={lg.get('leg_total_ms', lg.get('click_ms'))}ms"
+                for idx, lg in enumerate(_timings.get("legs") or [])
+            )
+            logger.info(
+                f"[timing] TOTAL={_timings['total_ms']:.0f}ms "
+                f"connect={_timings.get('connect_ms')}ms "
+                f"session={_timings.get('session_check_ms')}ms "
+                f"stake={_timings.get('stake_ms')}ms "
+                f"odds={_timings.get('odds_read_ms')}ms "
+                f"place={_timings.get('place_ms')}ms "
+                f"legs=[{_leg_summary}]"
+            )
+        except Exception as _tsum_err:
+            logger.warning(f"[timing] summary failed: {_tsum_err}")
         await _tear_down(pw, browser)
 
 

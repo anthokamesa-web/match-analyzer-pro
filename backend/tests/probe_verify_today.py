@@ -199,6 +199,26 @@ async def main():
     print(f"screenshot        : {shot_path}")
     print(f"timeline (tail)   : {(result.get('timeline') or [])[-10:]}")
 
+    # 2026-11 (speed-instrumentation) — pretty timings table
+    timings = result.get("timings") or {}
+    print("\n================ TIMINGS (per step) ================")
+    print(f"connect        : {timings.get('connect_ms')} ms")
+    print(f"session_check  : {timings.get('session_check_ms')} ms")
+    for idx, lg in enumerate(timings.get("legs") or []):
+        print(f"leg #{idx + 1}:")
+        print(f"  league_page   : {lg.get('league_page_ms')} ms")
+        print(f"  match_page    : {lg.get('match_page_ms')} ms")
+        print(f"  country_menu  : {lg.get('country_menu_ms')} ms")
+        print(f"  hub_scroll    : {lg.get('hub_scroll_ms')} ms")
+        print(f"  click         : {lg.get('click_ms')} ms  (leg_t0 → outcome clicked)")
+        print(f"  slip_settle   : {lg.get('slip_settle_ms')} ms")
+        print(f"  leg_total     : {lg.get('leg_total_ms')} ms")
+    print(f"stake          : {timings.get('stake_ms')} ms")
+    print(f"odds_read      : {timings.get('odds_read_ms')} ms")
+    print(f"place          : {timings.get('place_ms')} ms")
+    print(f"TOTAL          : {timings.get('total_ms')} ms  (wall-clock in _run)")
+    print(f"probe wall-clock: {dur * 1000:.1f} ms  (includes playwright teardown)")
+
     # Full JSON dump (small) at the end
     dump_path = OUT_DIR / f"probe_verify_today_{int(time.time())}.json"
     dump_path.write_text(json.dumps(result, indent=2, default=str))

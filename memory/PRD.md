@@ -7504,3 +7504,17 @@ Applied the V3 Quiet Precision design system (via `/app/frontend/src/components/
 - Diagnostic success + failure messages now explicitly state they check the login FORM only — NOT sessions, credentials, CAPTCHA, or bet placement.
 - Added tests/test_login_failure_303340.py (8 tests) covering all four paths; all 26 Betway-session + session-integration + new regression tests pass.
 
+
+
+## 2026-11-12 (evening) — Speed instrumentation + intl menu-nav fallback (PARTIAL VERIFY)
+- `betway_automation.py`: added `_timings` dict recording `connect_ms`, `session_check_ms`, `stake_ms`, `odds_read_ms`, `place_ms`, `total_ms`, and per-leg `league_page_ms`, `match_page_ms`, `country_menu_ms`, `hub_scroll_ms`, `click_ms`, `slip_settle_ms`, `leg_total_ms`. Dumped in logs and surfaced via result["timings"].
+- `tests/probe_verify_today.py`: prints a formatted TIMINGS table.
+- Wait cuts applied: `_wait_slip_settle` 0.8s → 0.25s; calendar reload + 32-scroll sweep skipped when `cached_event_loaded`; `betway_availability.py` refresh paused while `is_placement_in_progress()` is true.
+- **Issue 4 partial fix** (`_navigate_via_intl_menu` → `_navigate_via_country_menu`): when the intl menu nav returns `league_not_found`/`country_not_found` for a `World`/confederation country, no longer hard-skips the leg — now falls through to the existing search-box + hub-browse path so team-name search can still resolve the fixture; records `result["intl_menu_fallback"]`.
+- **Probe result (2026-11-12 21:03 UTC)**: Today's auto-slip (Albania-Finland, San Marino-Belarus, Montenegro-Latvia, all tagged UEFA Nations League, kickoff 19:45 UTC) could not be verified because kickoff was ~1h18m BEFORE the probe. Betway's pre-match calendar no longer lists the fixtures, so they fall back to `candidate_games` dump (CONCACAF Nations League matches 22:00+ UTC visible, no European qualifiers / Nations League listed).
+- Diagnostic finding: Betway's `/sports/cat/soccer/all` hub exposes ~19 Popular-League links; UEFA Nations League URL `/grp/soccer/europe/nations-league` returns HTTP 200 but body_len=1354 with zero events (off-season / no upcoming listings).
+- **60s target not yet measured** — needs a pre-kickoff auto-slip. Current measured timings on this (failed) run: connect 3.3s, session_check 4.4s, country_menu 16-26s per leg, hub_scroll 15-35s per leg, total 215s (all time spent in fallbacks because no leg could be placed).
+
+**Open on this task**:
+- Rerun the verify-only probe when the next auto-slip is produced while matches are still pre-kickoff.
+- OR run a synthetic 3-leg from confirmed-on-Betway top-5 league matches (e.g., next evening EPL / La Liga / Ligue 1 / Serie A fixtures) to produce a real 60s-target measurement.

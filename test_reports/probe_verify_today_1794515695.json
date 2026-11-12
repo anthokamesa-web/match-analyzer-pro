@@ -1,0 +1,320 @@
+{
+  "success": false,
+  "stage": "no_selections",
+  "message": "league_not_found | league_not_found | league_not_found",
+  "bet_id": null,
+  "booking_code": null,
+  "dom_probe": {
+    "title": "Soccer Betting | Bet on Soccer Online - Betway",
+    "url": "https://betway.com/g/en-ca/sports/cat/soccer/all",
+    "buttons": [
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "fav-icon",
+        "cls": "CategoryListItem__FavoriteIcon-sc-1bcab253-0 fGnRxZ"
+      },
+      {
+        "text": "",
+        "aria": "Go back to the previous page",
+        "id": null,
+        "testId": "app-nav-bar-back",
+        "cls": "iconButton__StyledIconButton-sc-28594ffe-0 cLFQII"
+      },
+      {
+        "text": "Opt In",
+        "aria": null,
+        "id": null,
+        "testId": "primary-link",
+        "cls": "relative m-0 flex cursor-pointer transition-colors duration-200 appearance-none "
+      },
+      {
+        "text": "Opt In",
+        "aria": null,
+        "id": null,
+        "testId": "primary-link",
+        "cls": "relative m-0 flex cursor-pointer transition-colors duration-200 appearance-none "
+      },
+      {
+        "text": "Opt In",
+        "aria": null,
+        "id": null,
+        "testId": "primary-link",
+        "cls": "relative m-0 flex cursor-pointer transition-colors duration-200 appearance-none "
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "carousel_left",
+        "cls": "infiniteSwiper__NavButton-sc-7f346fb4-8 infiniteSwiper__NavButtonLeft-sc-7f346fb"
+      },
+      {
+        "text": "",
+        "aria": null,
+        "id": null,
+        "testId": "carousel_right",
+        "cls": "infiniteSwiper__NavButton-sc-7f346fb4-8 infiniteSwiper__NavButtonRight-sc-7f346f"
+      }
+    ],
+    "inputs": []
+  },
+  "skipped_selections": [
+    {
+      "home_team": "Albania",
+      "away_team": "Finland",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "reason": "league_not_found",
+      "url": "https://betway.com/g/en-ca/sports/cat/soccer/all"
+    },
+    {
+      "home_team": "San Marino",
+      "away_team": "Belarus",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "reason": "league_not_found",
+      "url": "https://betway.com/g/en-ca/sports/cat/soccer/all"
+    },
+    {
+      "home_team": "Montenegro",
+      "away_team": "Latvia",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "reason": "league_not_found",
+      "url": "https://betway.com/g/en-ca/sports/cat/soccer/all"
+    }
+  ],
+  "slip_odds": null,
+  "probe": null,
+  "timings": {
+    "legs": [],
+    "connect_ms": 2832.7,
+    "session_check_ms": 8923.7,
+    "total_ms": 104781.6
+  },
+  "clicked_outcome_name": null,
+  "clicked_outcome_position": null,
+  "clicked_outcome_label": null,
+  "clicked_button_text": null,
+  "clicked_button_odds": null,
+  "skip_reason": "league_not_found"
+}

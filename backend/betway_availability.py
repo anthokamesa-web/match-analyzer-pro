@@ -1641,6 +1641,22 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                         f"(browser died) -> NOT checked, retry not counted"
                     )
                     return primary, []
+                # 2026-11 (speed) — if a bet placement started mid-pass,
+                # yield to it immediately: future leagues in this pass
+                # would compete for the single Browserless slot with the
+                # live placement. Leftover leagues are picked up on the
+                # next 5-min pass; nothing is dropped from the retry queue.
+                try:
+                    from placement_lock import is_placement_in_progress
+                    if is_placement_in_progress():
+                        _not_attempted.add(primary)
+                        logger.info(
+                            f"[avail] pass#{_pass_no} league={primary!r} "
+                            "skipped — placement in progress; will re-run next pass"
+                        )
+                        return primary, []
+                except Exception:
+                    pass
                 _started[primary] = path
                 _rc = int((_CACHE.get("league_retry_count") or {}).get(primary) or 0)
                 _timeout = (
