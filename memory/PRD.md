@@ -7496,3 +7496,11 @@ Applied the V3 Quiet Precision design system (via `/app/frontend/src/components/
 - Confirmed aliases are now recorded against existing whitelist rows (not just new auto-grown leagues) via a batched `add_league` write.
 - Added tests/test_availability_refresh_loop_303120.py (8 tests): cross-loop handoff, drain-before-exit, slugified name match, alias persist, auto-grow, cache invalidation, exit order.
 
+
+## 2026-11-12 — Ticket 303340: Betway login failure in Daily Autopilot
+- Stale saved sessions now trigger a full browser teardown + fresh relaunch (no storage_state) before the fresh login attempt — previously the contaminated cookies/localStorage carried over and tripped Betway's anti-session-reuse 403.
+- `_safe_click` iterates visible matches when a selector resolves to multiple elements (fixes hidden mobile + visible desktop login buttons matching the same selector).
+- After a failed submit, a CAPTCHA iframe check runs BEFORE the fallback — regressed users no longer see a misleading 'regional redirect' message when the real cause is a Cloudflare / hCaptcha challenge.
+- Diagnostic success + failure messages now explicitly state they check the login FORM only — NOT sessions, credentials, CAPTCHA, or bet placement.
+- Added tests/test_login_failure_303340.py (8 tests) covering all four paths; all 26 Betway-session + session-integration + new regression tests pass.
+

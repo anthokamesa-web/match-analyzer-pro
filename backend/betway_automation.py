@@ -1607,6 +1607,29 @@ async def _safe_click(page, options: List[str], timeout: int = 5000) -> bool:
     if not sel:
         return False
     try:
+        # Ticket 303340 — some Betway pages ship BOTH a hidden mobile
+        # login button AND a visible desktop login button that match
+        # the same selector (e.g. `button:has-text('Login')`).  A
+        # plain ``page.click(sel)`` targets the first DOM match, which
+        # is usually the hidden mobile one → "element is not visible"
+        # retries until the timeout expires.  Resolve the locator and
+        # iterate through every match to click the first one that is
+        # actually visible.
+        loc = page.locator(sel)
+        try:
+            n = await loc.count()
+        except Exception:
+            n = 0
+        if n > 1:
+            for i in range(min(n, 10)):
+                cand = loc.nth(i)
+                try:
+                    if await cand.is_visible():
+                        await cand.click(timeout=timeout)
+                        return True
+                except Exception:
+                    continue
+            # None visible — fall through to generic click (last-resort)
         await page.click(sel, timeout=timeout)
         return True
     except Exception as e:
@@ -3877,8 +3900,10 @@ async def _run(
         # entire login block below, sidestepping rate-limits + OneTrust
         # overlays + the slip-rail hydration trap that plague fresh
         # logins after 5/day.  When False (cookies expired server-side
-        # or rejected mid-flow) we clear the stale state and fall back
-        # to a normal fresh login below.
+        # or rejected mid-flow) we clear the stale state, tear the
+        # contaminated browser down (its cookies + localStorage still
+        # carry the rejected session) and relaunch a CLEAN browser
+        # before the fresh login attempt below.
         session_reused = False
         if loaded_state is not None and action != "booking_code":
             # Wait up to ~5s for user-authenticated widgets (deposit CTA /
@@ -3897,8 +3922,47 @@ async def _run(
             if session_reused:
                 logger.info("Betway: session reused — skipping fresh login")
             else:
-                logger.info("Betway: saved session stale — clearing and falling back to fresh login")
-                betway_session.clear_state(username)
+                # Ticket 303340 — close the contaminated browser first,
+                # then relaunch without storage_state.  Previously we
+                # tried to run fresh-login on the SAME context that
+                # still carried the rejected cookies + localStorage,
+                # which Betway's login endpoint rejects with a stale
+                # anti-CSRF token / session-reuse 403.
+                logger.info(
+                    "Betway: saved session stale — tearing down "
+                    "contaminated browser and relaunching clean"
+                )
+                try:
+                    betway_session.clear_state(username)
+                except Exception as _clr_err:
+                    logger.warning(
+                        f"Betway: clear_state failed — {_clr_err}"
+                    )
+                try:
+                    await _tear_down(pw, browser)
+                except Exception as _td_err:
+                    logger.warning(
+                        f"Betway: contaminated-browser teardown failed — {_td_err}"
+                    )
+                pw = browser = page = None
+                loaded_state = None
+                pw, browser, page = await _launch(
+                    headless, slowmo_ms, storage_state=None
+                )
+                result["stage"] = "navigate_clean"
+                await page.goto(
+                    target_url, wait_until="domcontentloaded", timeout=45000
+                )
+                await asyncio.sleep(0.8)
+                for _ in range(2):
+                    clicked = await _safe_click(
+                        page, SELECTORS["cookie_accept"], timeout=1200
+                    )
+                    if clicked:
+                        await asyncio.sleep(0.4)
+                        break
+                    await asyncio.sleep(0.3)
+                await _scrub_overlays(page)
 
         # 2) Open login (optional — on some regional Betway sites the login
         # form is already on the homepage, so we only click if the username
@@ -4111,16 +4175,39 @@ async def _run(
             # header AND no authenticated widget is visible, login didn't
             # take effect even though Betway didn't explicitly error.
             if login_state.get("signup") and login_state.get("login"):
+                # Ticket 303340 — before blaming a regional redirect,
+                # check whether Betway served a CAPTCHA mid-flow.
+                # Cloudflare / hCaptcha / reCAPTCHA iframes commonly
+                # appear AFTER submit when the login flow is throttled,
+                # and misdiagnosing them as a geo-block is misleading.
+                captcha_hit = await _find_first(
+                    page, SELECTORS["captcha_iframe"], timeout=1500
+                )
+                if captcha_hit:
+                    result["stage"] = "captcha_after_submit"
+                    result["message"] = (
+                        "CAPTCHA detected after submit — Betway served a "
+                        "Cloudflare / hCaptcha / reCAPTCHA challenge and the "
+                        "automated login cannot clear it.  Log in manually "
+                        "once from this IP (the challenge then whitelists "
+                        "the session for a window) and retry, or switch to "
+                        "action='booking_code' which stays as a guest and "
+                        "does not need to pass a login CAPTCHA."
+                    )
+                    result["captcha_detected"] = True
+                    result["screenshot_b64"] = await _screenshot_b64(page)
+                    result["dom_probe"] = await _dom_probe(page)
+                    betway_session.clear_state(username)
+                    return result
                 result["stage"] = "invalid_credentials"
                 result["message"] = (
                     "Betway still shows Sign Up / Log In in the header after "
-                    "submit — login did not succeed. Re-check the saved "
-                    "username/password on /account. If the creds are correct, "
-                    "Betway may be silently blocking this IP (common for "
-                    "regional products like Betway.ca when accessed from "
-                    "outside Canada). Tip: switch to action='booking_code' — "
-                    "the bot builds the slip as a guest and returns a "
-                    "shareable code you enter on Betway from your own device."
+                    "submit — login did not succeed.  Re-check the saved "
+                    "username/password on /account.  No CAPTCHA was detected, "
+                    "so this is most likely wrong credentials or a locked "
+                    "account.  Tip: switch to action='booking_code' — the bot "
+                    "builds the slip as a guest and returns a shareable code "
+                    "you enter on Betway from your own device."
                 )
                 result["screenshot_b64"] = await _screenshot_b64(page)
                 result["dom_probe"] = await _dom_probe(page)
@@ -7313,9 +7400,20 @@ async def run_betway_diagnostic(
                 report["password_input_found"],
                 report["submit_button_found"],
             ]):
+                # Ticket 303340 — be explicit about what this check
+                # does and does NOT prove.  Operators have mistaken a
+                # green diagnostic for a working Autopilot, which it
+                # isn't: it only verifies the login form is reachable
+                # and the selectors still match.
                 report["message"] = (
-                    "All login-flow selectors found. Betway automation should work "
-                    "from this network."
+                    "Betway login form reachable and all input/button "
+                    "selectors match.  This check verifies only that the "
+                    "login FORM renders on this network — it does NOT "
+                    "exercise saved sessions, submit any credentials, "
+                    "clear a CAPTCHA, or place a bet.  Running a real "
+                    "Autopilot bet still requires valid credentials on "
+                    "/account, a passing CAPTCHA challenge, and an IP in "
+                    "the account's licensed region."
                 )
             else:
                 missing = [
@@ -7328,7 +7426,9 @@ async def run_betway_diagnostic(
                 ]
                 report["message"] = (
                     f"Missing selectors: {', '.join(missing)}. "
-                    "Use the dom_probe payload below to pick new selectors."
+                    "Use the dom_probe payload below to pick new selectors. "
+                    "Note: this diagnostic checks the login FORM only — it "
+                    "does not test saved sessions, credentials, or bet placement."
                 )
 
         report["dom_probe"] = await _dom_probe(page)
