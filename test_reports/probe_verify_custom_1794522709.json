@@ -1,0 +1,146 @@
+{
+  "success": true,
+  "stage": "verified_pre_place",
+  "message": "Parlay slip assembled with 3 selection(s). No stake entered and no Place Bet pressed \u2014 verify_only mode.",
+  "bet_id": null,
+  "booking_code": null,
+  "dom_probe": null,
+  "skipped_selections": [],
+  "slip_odds": {
+    "legs": [],
+    "combined_decimal": null,
+    "method": null,
+    "slip_html_hint": ""
+  },
+  "probe": null,
+  "timings": {
+    "legs": [
+      {
+        "country_menu_ms": 13568.5,
+        "hub_scroll_ms": 12080.2,
+        "click_ms": 41018.4,
+        "slip_settle_ms": 263.7,
+        "leg_total_ms": 41282.3
+      },
+      {
+        "country_menu_ms": 13537.7,
+        "hub_scroll_ms": 11157.7,
+        "click_ms": 36787.1,
+        "slip_settle_ms": 243.4,
+        "leg_total_ms": 37030.7
+      },
+      {
+        "country_menu_ms": 13317.5,
+        "hub_scroll_ms": 10628.4,
+        "click_ms": 35560.9,
+        "slip_settle_ms": 251.1,
+        "leg_total_ms": 35812.2
+      }
+    ],
+    "connect_ms": 1875.6,
+    "session_check_ms": 3792.8,
+    "odds_read_ms": 90.6,
+    "total_ms": 133145.3
+  },
+  "clicked_outcome_name": null,
+  "clicked_outcome_position": null,
+  "clicked_outcome_label": null,
+  "clicked_button_text": null,
+  "clicked_button_odds": "-450",
+  "intl_menu_fallback": "league_not_found",
+  "placed_selections": [
+    {
+      "idx": 0,
+      "home_team": "Scotland",
+      "away_team": "FYR Macedonia",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462619",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-550",
+      "slip_count_after_click": 1,
+      "slip_names_after_click": [
+        "Over1.5"
+      ],
+      "slip_kind_after_click": "single",
+      "slip_combined_american": "-550"
+    },
+    {
+      "idx": 1,
+      "home_team": "Serbia",
+      "away_team": "Germany",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462614",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-900",
+      "slip_count_after_click": 2,
+      "slip_names_after_click": [
+        "Over",
+        "Over"
+      ],
+      "slip_kind_after_click": "parlay",
+      "slip_combined_american": "-320"
+    },
+    {
+      "idx": 2,
+      "home_team": "Slovakia",
+      "away_team": "Faroe Islands",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462631",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-450",
+      "slip_count_after_click": 3,
+      "slip_names_after_click": [
+        "Over",
+        "Over",
+        "Over"
+      ],
+      "slip_kind_after_click": "parlay",
+      "slip_combined_american": "-166"
+    }
+  ],
+  "pre_place_slip_state": {
+    "count": 3,
+    "selection_names": [
+      "Over",
+      "Over",
+      "Over"
+    ],
+    "mode": "betslip",
+    "kind": "parlay",
+    "combined_american": "-166",
+    "raw_text": "3 Pick Parlay\n@\n-166\nOver, Over, Over\nView All\nWager (x1)\n$\n0.00\nPlace Bet\nTotal Returns\n$0.00\nAccept all future odds & line changes?",
+    "diag": {
+      "wager_field": true,
+      "root": "MAIN[quickbet]",
+      "card_testid": "treble_1_0_2699158279_2699166209_2699178229"
+    }
+  },
+  "pre_place_odds": {
+    "per_leg_decimal": [
+      1.1818181818181819,
+      1.1111111111111112,
+      1.2222222222222223
+    ],
+    "expected_combined_decimal": 1.6049382716049385,
+    "slip_combined_decimal": 1.6024096385542168,
+    "diff_pct": 0.15755329008342941
+  }
+}
