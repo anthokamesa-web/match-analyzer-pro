@@ -166,6 +166,108 @@ def attach_db(db):
     _db = db
 
 
+# 2026-11-12 (ticket 303120) — cross-event-loop DB handoff.
+# The scheduled refresh runs in its OWN threading.Thread with its own
+# asyncio loop (so Playwright's heavy page loads never starve the
+# FastAPI loop).  But the Motor `_db` handle was created on the main
+# FastAPI loop, so `await _db.coll.find_one()` from the refresh loop
+# raises "attached to a different loop".  This helper routes any DB
+# coroutine back to the loop Motor is actually bound to, waits for the
+# result asynchronously (non-blocking for the current thread's loop),
+# and keeps a list of pending write futures so a caller can wait for
+# them to finish before the refresh exits.
+
+def _get_db_loop():
+    """Return the asyncio loop Motor is bound to (the main FastAPI
+    loop captured at startup), or None when no loop has been
+    registered yet (e.g. in unit tests)."""
+    try:
+        import server  # pylint: disable=import-outside-toplevel
+        return getattr(server, "_MAIN_LOOP", None)
+    except Exception:
+        return None
+
+
+_PENDING_DB_WRITES: List[asyncio.Future] = []
+
+
+async def _db_call(coro):
+    """Run a DB coroutine on the loop Motor is bound to.
+
+    * If we're already on that loop (or no main loop was registered —
+      typical in unit tests) we just ``await`` the coroutine.
+    * Otherwise we schedule it on the main loop via
+      ``run_coroutine_threadsafe`` and await the resulting concurrent
+      future with ``asyncio.wrap_future`` so the current loop keeps
+      pumping while we wait.
+    """
+    db_loop = _get_db_loop()
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    if db_loop is None or db_loop is cur_loop:
+        return await coro
+    fut = asyncio.run_coroutine_threadsafe(coro, db_loop)
+    return await asyncio.wrap_future(fut)
+
+
+def _schedule_db_write(coro) -> Optional[asyncio.Future]:
+    """Schedule a DB write on the main loop without awaiting it; store
+    the resulting future so the refresh caller can ``await`` the whole
+    batch later (see ``_drain_pending_db_writes``).  Returns the
+    future, or ``None`` if the main loop isn't available (in which case
+    the coroutine must be awaited directly)."""
+    db_loop = _get_db_loop()
+    if db_loop is None:
+        return None
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    if cur_loop is db_loop:
+        # Same loop — turn it into an asyncio Task instead.
+        t = asyncio.ensure_future(coro)
+        _PENDING_DB_WRITES.append(t)
+        return t
+    fut = asyncio.run_coroutine_threadsafe(coro, db_loop)
+    _PENDING_DB_WRITES.append(fut)
+    return fut
+
+
+async def _drain_pending_db_writes(timeout: float = 30.0) -> Dict[str, int]:
+    """Wait for every scheduled DB write to complete.  Called by the
+    refresh thread right before it exits so all whitelist / last-seen
+    writes land before the cache-invalidation hook fires."""
+    if not _PENDING_DB_WRITES:
+        return {"total": 0, "ok": 0, "failed": 0}
+    pending = list(_PENDING_DB_WRITES)
+    _PENDING_DB_WRITES.clear()
+    ok = failed = 0
+    for fut in pending:
+        try:
+            if isinstance(fut, asyncio.Future) and fut.get_loop() is asyncio.get_event_loop():
+                await asyncio.wait_for(fut, timeout=timeout)
+            else:
+                # concurrent.futures.Future from run_coroutine_threadsafe
+                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout)
+            ok += 1
+        except Exception as e:
+            failed += 1
+            logger.warning(f"[avail] pending DB write failed: {e}")
+    return {"total": len(pending), "ok": ok, "failed": failed}
+
+
+def _invalidate_supported_leagues_cache() -> None:
+    """Pop the cached whitelist/mnf/seen snapshot so the next consumer
+    reloads fresh data after a refresh wrote new rows / aliases."""
+    try:
+        import betway_supported_leagues as _bsl
+        _bsl._cache.pop("data", None)
+    except Exception as e:
+        logger.warning(f"[avail] supported-leagues cache invalidate failed: {e}")
+
+
 async def load_persisted_cache():
     """Re-hydrate the in-memory `_CACHE` from the last persisted
     snapshot.  Idempotent — fast no-op if there's nothing stored yet
@@ -173,7 +275,7 @@ async def load_persisted_cache():
     if _db is None or _CACHE["updated_at"] > 0 or _CACHE.get("leagues"):
         return
     try:
-        doc = await _db[_PERSIST_COLLECTION].find_one({"_id": "latest"})
+        doc = await _db_call(_db[_PERSIST_COLLECTION].find_one({"_id": "latest"}))
     except Exception as e:
         logger.warning(f"availability persisted-load failed: {e}")
         return
@@ -1258,7 +1360,9 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             if _db is not None:
                 try:
                     from betway_supported_leagues import _load_whitelist as _wl_load
-                    wl_dict = await _wl_load(_db)
+                    # Ticket 303120 — route whitelist read to the loop
+                    # Motor is bound to (we're in a background thread).
+                    wl_dict = await _db_call(_wl_load(_db))
                 except Exception as _wlerr:
                     logger.warning(
                         f"[avail] hybrid: whitelist load failed: {_wlerr}"
@@ -1270,12 +1374,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 # sequential captures hit 100+ events reliably.  Betway
                 # or the proxy throttle duplicate concurrent sessions.
                 try:
-                    _cal_stats = await _cap_cal(context, wl_dict, db=_db)
+                    _cal_stats = await _cap_cal(context, wl_dict, db=_db, db_call=_db_call)
                 except Exception as _cal_err:
                     logger.warning(f"[avail] hybrid: Calendar crashed: {_cal_err}")
                     _cal_stats = {"error": f"calendar crashed: {_cal_err}"}
                 try:
-                    _all_stats = await _cap_all(context, wl_dict, db=_db)
+                    _all_stats = await _cap_all(context, wl_dict, db=_db, db_call=_db_call)
                 except Exception as _at_err:
                     logger.warning(f"[avail] hybrid: /all crashed: {_at_err}")
                     _all_stats = {"error": f"/all crashed: {_at_err}"}
@@ -1878,7 +1982,11 @@ async def refresh_once() -> Dict[str, Any]:
                 # Rehydrate display-case names from the whitelist rather
                 # than the lower-case bw_name_lower the capture stores.
                 from betway_supported_leagues import _load_whitelist as _wl_load_a
-                _wl_a = await _wl_load_a(_db)
+                # Ticket 303120 — whitelist read and last-seen write
+                # both run on the Motor loop.  The write is scheduled
+                # with _schedule_db_write so its future is drained
+                # before the refresh exits.
+                _wl_a = await _db_call(_wl_load_a(_db))
                 _by_country_a = _wl_a.get("by_country") or {}
                 _intl_a = _wl_a.get("intl") or {}
                 _pairs_out: List[Tuple[str, str]] = []
@@ -1891,20 +1999,16 @@ async def refresh_once() -> Dict[str, Any]:
                     )
                 if _pairs_out:
                     try:
-                        _loop_a = asyncio.get_event_loop()
-                        if _loop_a.is_running():
-                            asyncio.ensure_future(_lls_alltab.touch_many(
-                                _db, _pairs_out, source="availability_all_tab"))
-                        else:
-                            await _lls_alltab.touch_many(
-                                _db, _pairs_out, source="availability_all_tab")
+                        _schedule_db_write(_lls_alltab.touch_many(
+                            _db, _pairs_out, source="availability_all_tab"))
                         logger.info(
-                            f"availability: stamped {len(_pairs_out)} league(s) "
-                            f"as seen from /all tab (FixturesCount>0)"
+                            f"availability: queued {len(_pairs_out)} league(s) "
+                            f"last-seen stamps from /all tab (FixturesCount>0) "
+                            f"— will be drained before refresh exits"
                         )
                     except Exception as _lls_a_err:
                         logger.warning(
-                            f"availability: /all tab last_seen touch failed: {_lls_a_err}"
+                            f"availability: /all tab last_seen schedule failed: {_lls_a_err}"
                         )
         except Exception as _alltab_err:
             logger.warning(
@@ -1935,49 +2039,17 @@ async def refresh_once() -> Dict[str, Any]:
                     league_name = _BETTING_SUFFIX_RE.sub("", key).strip() or key
                     pairs.append((country_slug, league_name))
                 if pairs:
-                    import asyncio as _asyncio
+                    # Ticket 303120 — single path: schedule the write
+                    # on Motor's loop and let `_drain_pending_db_writes`
+                    # block the refresh exit until it's acknowledged.
                     try:
-                        _loop = _asyncio.get_event_loop()
-                        if _loop.is_running():
-                            _asyncio.ensure_future(_lls.touch_many(
-                                _db, pairs, source="availability_refresh"))
-                        else:
-                            await _lls.touch_many(
-                                _db, pairs, source="availability_refresh")
-                    except RuntimeError:
-                        import os as _os
-                        from pymongo import MongoClient as _MC
-                        _url = _os.environ.get("MONGO_URL")
-                        _dbn = _os.environ.get("DB_NAME")
-                        if _url and _dbn:
-                            _c = _MC(_url, serverSelectionTimeoutMS=5000)
-                            try:
-                                _coll = _c[_dbn][_lls.COLLECTION]
-                                from datetime import datetime as _dt, timezone as _tz
-                                _now_dt = _dt.now(_tz.utc)
-                                for country, name in pairs:
-                                    nk = _lls._norm(name)
-                                    if not nk:
-                                        continue
-                                    ck = _lls._norm(country)
-                                    _coll.update_one(
-                                        {"country_normalized": ck,
-                                         "normalized": nk},
-                                        {"$set": {
-                                            "last_seen_at": _now_dt,
-                                            "display_country": country or "",
-                                            "display_name": name or "",
-                                            "source": "availability_refresh",
-                                        },
-                                         "$setOnInsert": {
-                                            "country_normalized": ck,
-                                            "normalized": nk,
-                                            "first_seen_at": _now_dt,
-                                        }},
-                                        upsert=True,
-                                    )
-                            finally:
-                                _c.close()
+                        _schedule_db_write(_lls.touch_many(
+                            _db, pairs, source="availability_refresh"))
+                    except Exception as _sd_err:
+                        logger.warning(
+                            f"availability: discovery last_seen schedule "
+                            f"failed: {_sd_err}"
+                        )
         except Exception as _lls_err:
             logger.warning(f"availability: last_seen stamping failed: {_lls_err}")
 
@@ -2007,7 +2079,8 @@ async def refresh_once() -> Dict[str, Any]:
                 wl_intl: Dict[str, Dict[str, Any]] = {}
                 if _wl_load is not None:
                     try:
-                        _wl = await _wl_load(_db)
+                        # Ticket 303120 — whitelist read on Motor's loop.
+                        _wl = await _db_call(_wl_load(_db))
                         wl_by_country = _wl.get("by_country") or {}
                         wl_intl = _wl.get("intl") or {}
                     except Exception as _wlerr:
@@ -2098,62 +2171,21 @@ async def refresh_once() -> Dict[str, Any]:
 
                 if fx_pairs:
                     try:
-                        _loop = asyncio.get_event_loop()
-                        if _loop.is_running():
-                            asyncio.ensure_future(_lls_fx.touch_many(
-                                _db, fx_pairs, source="availability_fixtures"))
-                        else:
-                            await _lls_fx.touch_many(
-                                _db, fx_pairs, source="availability_fixtures")
+                        # Ticket 303120 — schedule on Motor's loop so
+                        # we can await the batch via
+                        # _drain_pending_db_writes at refresh exit.
+                        _schedule_db_write(_lls_fx.touch_many(
+                            _db, fx_pairs, source="availability_fixtures"))
                         logger.info(
-                            f"availability: stamped {len(fx_pairs)} league(s) "
-                            f"as seen from fixture scrape"
+                            f"availability: queued {len(fx_pairs)} league(s) "
+                            f"last-seen stamps from fixture scrape "
+                            f"— will be drained before refresh exits"
                         )
-                        # Invalidate the betway-supported history cache
-                        # so verdict() picks up the fresh seen set on
-                        # the next autopilot tick, not 60s from now.
-                        try:
-                            from betway_supported_leagues import _cache as _bsl_cache
-                            _bsl_cache.pop("data", None)
-                            _bsl_cache["at"] = 0.0
-                        except Exception:
-                            pass
-                    except RuntimeError:
-                        # No running loop fallback — mirror the
-                        # discovered-touch sync writer above.
-                        import os as _os2
-                        from pymongo import MongoClient as _MC2
-                        _url2 = _os2.environ.get("MONGO_URL")
-                        _dbn2 = _os2.environ.get("DB_NAME")
-                        if _url2 and _dbn2:
-                            _c2 = _MC2(_url2, serverSelectionTimeoutMS=5000)
-                            try:
-                                _coll2 = _c2[_dbn2][_lls_fx.COLLECTION]
-                                from datetime import datetime as _dt2, timezone as _tz2
-                                _now_dt2 = _dt2.now(_tz2.utc)
-                                for _ctry, _nm in fx_pairs:
-                                    _nk2 = _lls_fx._norm(_nm)
-                                    if not _nk2:
-                                        continue
-                                    _ck2 = _lls_fx._country_norm(_ctry)
-                                    _coll2.update_one(
-                                        {"country_normalized": _ck2,
-                                         "normalized": _nk2},
-                                        {"$set": {
-                                            "last_seen_at": _now_dt2,
-                                            "display_country": _ctry or "",
-                                            "display_name": _nm or "",
-                                            "source": "availability_fixtures",
-                                        },
-                                         "$setOnInsert": {
-                                            "country_normalized": _ck2,
-                                            "normalized": _nk2,
-                                            "first_seen_at": _now_dt2,
-                                        }},
-                                        upsert=True,
-                                    )
-                            finally:
-                                _c2.close()
+                    except Exception as _sched_err:
+                        logger.warning(
+                            f"availability: fixture last_seen schedule "
+                            f"failed: {_sched_err}"
+                        )
         except Exception as _lls_fx_err:
             logger.warning(
                 f"availability: fixture-based last_seen stamping "
@@ -2267,6 +2299,13 @@ def _refresh_thread_body(reason: str = "scheduled") -> None:
     cancellation runs refresh_once's `finally`, which closes the remote
     browser, so an abandoned pass can't keep holding a Browserless slot.
     Progress made before the timeout is already saved league-by-league.
+
+    Ticket 303120 — DB writes scheduled during the pass (last-seen
+    stamps for discovery, /all tab, and fixture scrape) are routed
+    onto Motor's loop via ``_schedule_db_write`` and drained via
+    ``_drain_pending_db_writes`` here before the thread exits, so the
+    supported-leagues cache invalidation that follows observes the
+    fresh writes.
     """
     t_begin = time.time()
     logger.info(
@@ -2274,8 +2313,28 @@ def _refresh_thread_body(reason: str = "scheduled") -> None:
         f"(trigger={reason}) — running in background thread "
         f"{__import__('threading').current_thread().name!r} with own asyncio loop"
     )
+
+    async def _run_and_drain():
+        try:
+            await asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S)
+        finally:
+            # Always drain even on timeout/crash so writes that
+            # already made it onto the main loop land before we exit.
+            try:
+                drain_report = await _drain_pending_db_writes(timeout=30.0)
+                if drain_report["total"]:
+                    logger.info(
+                        f"[avail] drained {drain_report['ok']}/"
+                        f"{drain_report['total']} pending DB writes "
+                        f"(failed={drain_report['failed']})"
+                    )
+            except Exception as _drain_err:
+                logger.warning(
+                    f"[avail] pending DB write drain failed: {_drain_err}"
+                )
+
     try:
-        asyncio.run(asyncio.wait_for(refresh_once(), timeout=_REFRESH_HARD_BUDGET_S))
+        asyncio.run(_run_and_drain())
     except asyncio.TimeoutError:
         logger.warning(
             f"availability refresh exceeded {_REFRESH_HARD_BUDGET_S}s — "
@@ -2285,6 +2344,15 @@ def _refresh_thread_body(reason: str = "scheduled") -> None:
     except Exception:
         logger.exception("refresh thread crashed")
     finally:
+        # Invalidate the supported-leagues cache AFTER writes have
+        # been drained so the next consumer sees the fresh
+        # aliases/last-seen rows this refresh just wrote.
+        try:
+            _invalidate_supported_leagues_cache()
+        except Exception as _inv_err:
+            logger.warning(
+                f"[avail] cache invalidation after refresh failed: {_inv_err}"
+            )
         elapsed = int((time.time() - t_begin) * 1000)
         _lg = _CACHE.get("leagues", {}) or {}
         logger.info(

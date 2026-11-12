@@ -258,6 +258,7 @@ async def capture_calendar_feed(
     context: BrowserContext,
     whitelist: Dict[str, Any],
     db=None,
+    db_call=None,
 ) -> Dict[str, Any]:
     """Visit the soccer /calendar page, capture getUpcoming + getEvents,
     stitch them, whitelist-filter and group by the whitelist row's
@@ -641,13 +642,21 @@ async def capture_calendar_feed(
         try:
             from betway_supported_leagues import add_league as _add_league
             for (_, _), synth_row in pending_additions.items():
-                await _add_league(
+                # Ticket 303120 — route the write to the Motor loop
+                # when running in the refresh thread; fall back to a
+                # direct await when caller didn't provide db_call
+                # (unit tests, standalone probes).
+                coro = _add_league(
                     db,
                     betway_name=synth_row["betway_name"],
                     country=synth_row.get("country"),
                     is_international=bool(synth_row.get("is_international")),
                     app_aliases=synth_row.get("app_aliases"),
                 )
+                if db_call is not None:
+                    await db_call(coro)
+                else:
+                    await coro
                 stats["auto_grown_leagues"].append(
                     (synth_row.get("country"), synth_row["betway_name"])
                 )
@@ -670,6 +679,7 @@ async def capture_all_tab_feed(
     context: BrowserContext,
     whitelist: Dict[str, Any],
     db=None,
+    db_call=None,
 ) -> Dict[str, Any]:
     """Visit the soccer /all page, parse getCategoryDetails, return the
     whitelisted (country, league) pairs with ``FixturesCount > 0``.
@@ -695,6 +705,7 @@ async def capture_all_tab_feed(
         "error": None,
         "fixture_counts_by_league": {},       # (country, bw_name_lower) -> fx
         "auto_grown_leagues": [],
+        "confirmed_aliases": {},              # canonical_bw_name -> {raw_variants}
         "dom_fallback": None,
     }
     t0 = time.monotonic()
@@ -846,13 +857,44 @@ async def capture_all_tab_feed(
                 stats["fixture_counts_by_league"][(ck, bw)] = fx
     else:
         # SSR/DOM fallback path — same whitelist/auto-grow treatment.
+        # Ticket 303120 — normalise the raw league name BEFORE the
+        # whitelist lookup.  Betway renders anchor text like
+        # "Premier League Betting (12)" / "Premier League  Betting"
+        # (double spaces) / "premier-league" from slugified hrefs —
+        # none of which match the whitelist's "Premier League" key.
+        # Also normalise the country slug ("saudi-arabia" ->
+        # "Saudi Arabia") so by_country[(country_key, league_key)]
+        # resolves.
+        import re as _re_norm
+        _BETTING_RE = _re_norm.compile(r"\s+betting\s*(?:\(\d+\))?\s*$", _re_norm.IGNORECASE)
+        _COUNT_RE = _re_norm.compile(r"\s*\(\d+\)\s*$")
+        _WS_RE_LOC = _re_norm.compile(r"\s+")
+
+        def _clean_league(raw: str) -> str:
+            s = raw or ""
+            s = _BETTING_RE.sub("", s)
+            s = _COUNT_RE.sub("", s)
+            s = s.replace("-", " ").replace("_", " ")
+            s = _WS_RE_LOC.sub(" ", s).strip()
+            return s
+
+        def _clean_country(raw: str) -> str:
+            s = (raw or "").replace("-", " ").replace("_", " ")
+            s = _WS_RE_LOC.sub(" ", s).strip()
+            # Title-case country slugs so they match the whitelist's
+            # human-readable country column.
+            return " ".join(w.capitalize() for w in s.split(" ") if w)
+
         for g in dom_groups:
             fx = int(g.get("fixturesCount") or 0)
             if fx <= 0:
                 continue
             stats["total_leagues_in_feed"] += 1
-            country = g.get("country") or ""
-            league = g.get("league") or ""
+            country = _clean_country(g.get("country") or "")
+            league = _clean_league(g.get("league") or "")
+            if not league:
+                stats["filtered_out_league_count"] += 1
+                continue
             row = _match_whitelist(country, league, whitelist,
                                    pending_additions=pending_additions)
             if row is None:
@@ -862,6 +904,17 @@ async def capture_all_tab_feed(
             ck = _norm_key(row.get("country"))
             stats["seen_pairs"].add((ck, bw))
             stats["seen_bw_names"].add(bw)
+            # Track the human-readable alias that confirmed the row so
+            # the last-seen writer can stamp both betway_name AND this
+            # alias — the next whitelist consumer then resolves either
+            # the Betway spelling or the one API-Sports uses.
+            alias_variants = stats.setdefault("confirmed_aliases", {})
+            canon = row.get("betway_name") or league
+            variants = alias_variants.setdefault(canon, set())
+            if league and league != canon:
+                variants.add(league)
+            if g.get("league") and g["league"] != canon:
+                variants.add(g["league"].strip())
             stats["fixture_counts_by_league"][(ck, bw)] = fx
 
     stats["seen_league_count"] = len(stats["seen_pairs"])
@@ -869,13 +922,19 @@ async def capture_all_tab_feed(
         try:
             from betway_supported_leagues import add_league as _add_league
             for (_, _), synth_row in pending_additions.items():
-                await _add_league(
+                # Ticket 303120 — route the write to the Motor loop
+                # when running in the refresh thread.
+                coro = _add_league(
                     db,
                     betway_name=synth_row["betway_name"],
                     country=synth_row.get("country"),
                     is_international=bool(synth_row.get("is_international")),
                     app_aliases=synth_row.get("app_aliases"),
                 )
+                if db_call is not None:
+                    await db_call(coro)
+                else:
+                    await coro
                 stats["auto_grown_leagues"].append(
                     (synth_row.get("country"), synth_row["betway_name"])
                 )
@@ -887,5 +946,70 @@ async def capture_all_tab_feed(
                 )
         except Exception as e:
             logger.warning(f"[all-tab-feed] auto-grow persist failed: {e}")
+
+    # Ticket 303120 — persist confirmed aliases onto whitelisted rows
+    # we DID match (not just newly auto-grown ones) so future lookups
+    # resolve either the Betway spelling, the API-Sports spelling, or
+    # the slugified anchor-text variant.  Writes go through db_call so
+    # they land on Motor's loop.
+    if db is not None and stats.get("confirmed_aliases"):
+        try:
+            from betway_supported_leagues import add_league as _add_league_a
+            from betway_supported_leagues import _load_whitelist as _wl_a
+            # Build a quick index of (country, betway_name) -> row from
+            # the whitelist handed to us (avoids an extra read).
+            idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for (ck, _), row in (whitelist.get("by_country") or {}).items():
+                key = (ck, (row.get("betway_name") or "").strip().lower())
+                idx.setdefault(key, row)
+            for _, row in (whitelist.get("intl") or {}).items():
+                key = ("", (row.get("betway_name") or "").strip().lower())
+                idx.setdefault(key, row)
+            persisted_aliases = 0
+            for canon, variants in stats["confirmed_aliases"].items():
+                if not variants:
+                    continue
+                canon_lower = (canon or "").strip().lower()
+                target_row = None
+                for key, r in idx.items():
+                    if key[1] == canon_lower:
+                        target_row = r
+                        break
+                if target_row is None:
+                    continue
+                existing_aliases = set(target_row.get("app_aliases") or [])
+                new_aliases = sorted(
+                    {v for v in variants if v and v not in existing_aliases}
+                )
+                if not new_aliases:
+                    continue
+                coro = _add_league_a(
+                    db,
+                    betway_name=target_row.get("betway_name") or canon,
+                    country=target_row.get("country"),
+                    is_international=bool(target_row.get("is_international")),
+                    app_aliases=sorted(existing_aliases | set(new_aliases)),
+                )
+                if db_call is not None:
+                    await db_call(coro)
+                else:
+                    await coro
+                persisted_aliases += len(new_aliases)
+                stats.setdefault("alias_updates", []).append({
+                    "betway_name": target_row.get("betway_name"),
+                    "country": target_row.get("country"),
+                    "new_aliases": new_aliases,
+                })
+            if persisted_aliases:
+                logger.info(
+                    f"[all-tab-feed] recorded {persisted_aliases} new "
+                    f"alias(es) across "
+                    f"{len(stats.get('alias_updates') or [])} existing league(s)"
+                )
+        except Exception as _alias_err:
+            logger.warning(
+                f"[all-tab-feed] alias persist failed: {_alias_err}"
+            )
+
     stats["took_s"] = time.monotonic() - t0
     return stats

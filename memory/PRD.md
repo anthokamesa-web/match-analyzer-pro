@@ -7485,3 +7485,14 @@ Applied the V3 Quiet Precision design system (via `/app/frontend/src/components/
 - P0 Phase H: live monitoring + auto cash-out logic.
 - P1 SSE for live fixtures (replace 20s polling).
 - P1 Walk-forward backtesting harness.
+
+
+## 2026-11-12 — Ticket 303120: Daily Autopilot Betway refresh cross-loop DB fix
+- Scheduled refresh runs in its own threading.Thread with a fresh asyncio loop; Motor was bound to the main FastAPI loop so direct awaits were silently failing.
+- Added `_db_call(coro)` + `_schedule_db_write` + `_drain_pending_db_writes` in betway_availability.py to route whitelist reads and last-seen writes to Motor's loop via `run_coroutine_threadsafe` + `asyncio.wrap_future`.
+- `_refresh_thread_body` now runs refresh_once, drains all pending DB writes, then invalidates the supported-leagues cache in that order.
+- All three sources (Calendar, /all, per-league/fixture) use the new handoff.  Removed the sync-pymongo fallback (dead code after routing).
+- /all DOM fallback now normalises league names (strips "Betting" suffix, fixture counts in parens, hyphens to spaces, title-cases country slugs) before whitelist lookup.
+- Confirmed aliases are now recorded against existing whitelist rows (not just new auto-grown leagues) via a batched `add_league` write.
+- Added tests/test_availability_refresh_loop_303120.py (8 tests): cross-loop handoff, drain-before-exit, slugified name match, alias persist, auto-grow, cache invalidation, exit order.
+
