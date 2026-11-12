@@ -69,14 +69,15 @@ _CONFEDERATION_PREFIX_RE = re.compile(
 # regardless of what aliases exist.  Specific named competitions
 # ("UEFA Youth League", "UEFA U21 Championship", "CONMEBOL U20
 # Championship") survive via the confederation-prefix carve-out.
-_GENERIC_YOUTH_RESERVE_RE = re.compile(
+# 2026-11-12 (ticket 298874) — only esports is a hard, unconditional
+# drop now.  Youth and reserve leagues are real ndakubet-covered
+# competitions and must flow through the normal whitelist/auto-grow
+# path below instead of being discarded up front.
+_ESPORTS_RE = re.compile(
     r"""
     (?:
-          \bu\d{1,2}\s+(?:matches|league|internationals?|cup|championship)\b
-        | \breserves?\s+(?:matches|league|internationals?)?\s*$
-        | \breserves?\s*$
-        | \byouth\s+(?:matches|friendlies?|league)\b
-        | \besoccer\b
+          \besoccer\b
+        | \be-?sports?\b
         | \bgt\s+leagues?\s*$
     )
     """,
@@ -85,32 +86,42 @@ _GENERIC_YOUTH_RESERVE_RE = re.compile(
 
 
 def _is_generic_youth_or_reserve(league: str) -> bool:
-    """True when the league name is a generic Betway youth/reserve/
-    esports bucket; False for named confederation competitions."""
+    """True only for esports buckets now (name kept for call-site
+    compatibility).  Youth/reserve leagues are no longer blocked here —
+    see ticket 298874: ndakubet covers those, so they're left to the
+    whitelist/auto-grow match below instead of being dropped outright."""
     s = league.strip()
     if _CONFEDERATION_PREFIX_RE.search(s):
         return False
-    return bool(_GENERIC_YOUTH_RESERVE_RE.search(s))
+    return bool(_ESPORTS_RE.search(s))
 
 
 def _match_whitelist(
     country: Optional[str],
     league: Optional[str],
     whitelist: Dict[str, Any],
+    *,
+    pending_additions: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return the whitelist row for (country, league) matching either
     the Betway name or any app alias.  International competitions
     ignore the country dimension.  When ``country`` is missing or
     doesn't resolve, fall back to a league-only lookup across all
     rows — matches only when the league key is unambiguous.
-    Returns ``None`` when no match (or when the match would be
-    ambiguous without a country).
+
+    2026-11-12 (ticket 298874) — the whitelist is no longer a hard
+    gate.  Esports is still dropped outright (``None``, no addition).
+    Everything else that doesn't match an existing row is auto-grown:
+    a synthetic row is returned immediately so this capture keeps the
+    fixture, and the (country, league) pair is recorded into
+    ``pending_additions`` so the caller can persist it to
+    ``betway_supported_leagues`` once per capture (not once per
+    fixture).  Returns ``None`` only for esports or when ``league`` is
+    empty.
     """
     if not league:
         return None
-    # 2026-11 — drop Betway-feed generic buckets (eSoccer, U\d+ Matches,
-    # *Reserves) before any whitelist lookup.  Confederation-prefixed
-    # competitions (e.g. "UEFA Youth League") survive via carve-out.
+    # Esports is the only hard, unconditional drop now — ticket 298874.
     if _is_generic_youth_or_reserve(league):
         return None
     nk = _norm_key(league)
@@ -131,21 +142,40 @@ def _match_whitelist(
     # accept when the league key maps unambiguously to one betway
     # name (reject esports/youth collisions silently).
     candidates = [row for (_, lk), row in by_country.items() if lk == nk]
-    if not candidates:
-        return None
-    # Dedup candidates by (country, betway_name) — multi-alias rows
-    # resolve to the same canonical row.
-    seen = set()
-    uniq = []
-    for row in candidates:
-        key = (_norm_key(row.get("country")), _norm_key(row.get("betway_name")))
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(row)
-    if len(uniq) == 1:
-        return uniq[0]
-    return None  # ambiguous — reject
+    if candidates:
+        # Dedup candidates by (country, betway_name) — multi-alias rows
+        # resolve to the same canonical row.
+        seen = set()
+        uniq = []
+        for row in candidates:
+            key = (_norm_key(row.get("country")), _norm_key(row.get("betway_name")))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(row)
+        if len(uniq) == 1:
+            return uniq[0]
+        return None  # ambiguous across countries — reject, don't guess
+
+    # 2026-11-12 (ticket 298874) — genuinely new league Betway is
+    # showing us that nothing in the whitelist (hand-seeded or already
+    # auto-grown) recognises.  Auto-grow instead of dropping: return a
+    # synthetic row so this capture keeps the fixture, and queue the
+    # pair for persistence so future runs see it as a known row too.
+    display_league = league.strip()
+    display_country = (country or "").strip() or None
+    synth_row = {
+        "betway_name": display_league,
+        "country": display_country,
+        "is_international": not ck,
+        "app_aliases": [display_league],
+        "source": "auto_grown",
+    }
+    if pending_additions is not None:
+        add_key = (ck or "", nk)
+        if add_key not in pending_additions:
+            pending_additions[add_key] = synth_row
+    return synth_row
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +257,7 @@ def _build_card(home: str, away: str,
 async def capture_calendar_feed(
     context: BrowserContext,
     whitelist: Dict[str, Any],
+    db=None,
 ) -> Dict[str, Any]:
     """Visit the soccer /calendar page, capture getUpcoming + getEvents,
     stitch them, whitelist-filter and group by the whitelist row's
@@ -235,9 +266,16 @@ async def capture_calendar_feed(
     Opens a FRESH BrowserContext on the same browser (inheriting the
     proxy + UA kwargs) so cookies / state from the scraper's shared
     session can't suppress Betway's Upcoming API.
+
+    ``db`` (ticket 298874, 2026-11-12): when given, any league Betway
+    shows that isn't on the whitelist yet (and isn't esports) is
+    auto-added to ``betway_supported_leagues`` once per call, instead
+    of being silently dropped.
     """
+    pending_additions: Dict[Tuple[str, str], Dict[str, Any]] = {}
     stats: Dict[str, Any] = {
         "events_by_league": {},    # betway_name_lower -> [card, ...]
+        "auto_grown_leagues": [],  # [(country, betway_name), ...] persisted this run
         "raw_event_count": 0,
         "whitelisted_event_count": 0,
         "filtered_out_event_count": 0,
@@ -528,7 +566,8 @@ async def capture_calendar_feed(
         tbl = tables.get(key) or {}
         country = tbl.get("Header") or ""
         league = tbl.get("SubHeader") or ""
-        row = _match_whitelist(country, league, whitelist)
+        row = _match_whitelist(country, league, whitelist,
+                               pending_additions=pending_additions)
         if row is None:
             stats["filtered_out_event_count"] += 1
             continue
@@ -598,6 +637,28 @@ async def capture_calendar_feed(
         for bw_name in stats["events_by_league"]
         for row in [_match_whitelist(None, bw_name, whitelist)] if row
     })
+    if pending_additions and db is not None:
+        try:
+            from betway_supported_leagues import add_league as _add_league
+            for (_, _), synth_row in pending_additions.items():
+                await _add_league(
+                    db,
+                    betway_name=synth_row["betway_name"],
+                    country=synth_row.get("country"),
+                    is_international=bool(synth_row.get("is_international")),
+                    app_aliases=synth_row.get("app_aliases"),
+                )
+                stats["auto_grown_leagues"].append(
+                    (synth_row.get("country"), synth_row["betway_name"])
+                )
+            if stats["auto_grown_leagues"]:
+                logger.info(
+                    f"[calendar-feed] auto-grew whitelist with "
+                    f"{len(stats['auto_grown_leagues'])} new league(s): "
+                    f"{stats['auto_grown_leagues']}"
+                )
+        except Exception as e:
+            logger.warning(f"[calendar-feed] auto-grow persist failed: {e}")
     stats["took_s"] = time.monotonic() - t0
     return stats
 
@@ -608,9 +669,22 @@ async def capture_calendar_feed(
 async def capture_all_tab_feed(
     context: BrowserContext,
     whitelist: Dict[str, Any],
+    db=None,
 ) -> Dict[str, Any]:
     """Visit the soccer /all page, parse getCategoryDetails, return the
-    whitelisted (country, league) pairs with ``FixturesCount > 0``."""
+    whitelisted (country, league) pairs with ``FixturesCount > 0``.
+
+    2026-11-12 (ticket 298874) — some proxy exit points get served an
+    SSR page variant that never fires the ``getCategoryDetails`` XHR.
+    When that happens, fall back to parsing the accordion/category
+    headers directly out of the rendered DOM so Source B still
+    contributes instead of going 0/0.
+
+    ``db``: when given, any league seen here that isn't on the
+    whitelist yet (and isn't esports) is auto-added to
+    ``betway_supported_leagues`` once per call.
+    """
+    pending_additions: Dict[Tuple[str, str], Dict[str, Any]] = {}
     stats: Dict[str, Any] = {
         "seen_pairs": set(),                  # (country_norm, bw_name_lower)
         "seen_bw_names": set(),               # just the betway_name_lower
@@ -620,9 +694,12 @@ async def capture_all_tab_feed(
         "took_s": 0.0,
         "error": None,
         "fixture_counts_by_league": {},       # (country, bw_name_lower) -> fx
+        "auto_grown_leagues": [],
+        "dom_fallback": None,
     }
     t0 = time.monotonic()
     details: Optional[Dict[str, Any]] = None
+    dom_groups: List[Dict[str, Any]] = []
 
     fresh_ctx = None
     page = None
@@ -656,6 +733,78 @@ async def capture_all_tab_feed(
             return stats
         await asyncio.sleep(10)
         details = nonlocal_ptr.get("payload")
+
+        # 2026-11-12 (ticket 298874) — SSR fallback: no XHR fired on
+        # this proxy exit, so harvest (country, league, fixture-count)
+        # straight out of the rendered /all page.  Betway's /all page
+        # uses collapsible country accordions — each header is
+        # <span data-testid='table-header-title'>Country</span>; clicking
+        # it expands a block of <a href='/grp/soccer/<country>/<league>'>
+        # links.  We click every header then collect all grp links.
+        if not details:
+            try:
+                dom = await page.evaluate(r"""
+                    async () => {
+                        const sleep = ms => new Promise(r => setTimeout(r, ms));
+                        const headers = Array.from(document.querySelectorAll(
+                            "span[data-testid='table-header-title']"
+                        ));
+                        // Click each country header to expand it.
+                        for (const h of headers) {
+                            try {
+                                const txt = (h.innerText || '').trim();
+                                if (!txt || txt.length > 40) continue;
+                                // Walk up to a clickable parent if needed.
+                                let clickable = h;
+                                for (let i = 0; i < 4; i++) {
+                                    if (clickable.onclick || clickable.getAttribute('role') === 'button') break;
+                                    if (!clickable.parentElement) break;
+                                    clickable = clickable.parentElement;
+                                }
+                                clickable.click();
+                            } catch (e) {}
+                        }
+                        await sleep(800);
+                        // Collect every /grp/soccer/<country>/<league>
+                        const out = [];
+                        const anchors = document.querySelectorAll(
+                            "a[href*='/grp/soccer/']"
+                        );
+                        for (const a of anchors) {
+                            const href = a.getAttribute('href') || '';
+                            const parts = href.split('/grp/soccer/')[1];
+                            if (!parts) continue;
+                            const seg = parts.split('/');
+                            if (seg.length < 2) continue;
+                            const text = (a.innerText || a.textContent || '').trim();
+                            const league = text.replace(/\s+Betting\s*$/i, '')
+                                               .replace(/\s*\(\d+\)\s*$/, '')
+                                               .trim();
+                            // Country slug: "england", "uefa-club-competitions"
+                            // Humanise it: slugs with dashes use title case,
+                            // matching the whitelist's canonical names.
+                            const countrySlug = seg[0].replace(/-/g, ' ');
+                            const country = countrySlug.split(' ')
+                                .map(w => w ? (w[0].toUpperCase() + w.slice(1)) : '')
+                                .join(' ');
+                            // No visible FixturesCount in SSR -> assume 1
+                            // (presence in /all implies Betway lists it).
+                            out.push({ country, league, fixturesCount: 1 });
+                        }
+                        // Deduplicate by (country, league)
+                        const seen = new Set();
+                        return out.filter(x => {
+                            const k = x.country + '|' + x.league;
+                            if (seen.has(k)) return false;
+                            seen.add(k);
+                            return true;
+                        });
+                    }
+                """)
+                dom_groups = dom or []
+                stats["dom_fallback"] = {"rows": len(dom_groups)}
+            except Exception as e:
+                stats["dom_fallback"] = {"rows": 0, "error": str(e)}
     except Exception as e:
         stats["error"] = f"capture crashed: {e}"
     finally:
@@ -670,21 +819,42 @@ async def capture_all_tab_feed(
             except Exception:
                 pass
 
-    if not details or not isinstance(details, dict):
+    if (not details or not isinstance(details, dict)) and not dom_groups:
         if stats["error"] is None:
             stats["error"] = "no getCategoryDetails payload captured"
         stats["took_s"] = time.monotonic() - t0
         return stats
 
-    for sub in (details.get("SubCategories") or []):
-        country = sub.get("SubCategoryName") or ""
-        for group in (sub.get("Groups") or []):
-            fx = int(group.get("FixturesCount") or 0)
+    if details and isinstance(details, dict):
+        for sub in (details.get("SubCategories") or []):
+            country = sub.get("SubCategoryName") or ""
+            for group in (sub.get("Groups") or []):
+                fx = int(group.get("FixturesCount") or 0)
+                if fx <= 0:
+                    continue
+                stats["total_leagues_in_feed"] += 1
+                league = group.get("GroupName") or ""
+                row = _match_whitelist(country, league, whitelist,
+                                       pending_additions=pending_additions)
+                if row is None:
+                    stats["filtered_out_league_count"] += 1
+                    continue
+                bw = (row.get("betway_name") or league).strip().lower()
+                ck = _norm_key(row.get("country"))
+                stats["seen_pairs"].add((ck, bw))
+                stats["seen_bw_names"].add(bw)
+                stats["fixture_counts_by_league"][(ck, bw)] = fx
+    else:
+        # SSR/DOM fallback path — same whitelist/auto-grow treatment.
+        for g in dom_groups:
+            fx = int(g.get("fixturesCount") or 0)
             if fx <= 0:
                 continue
             stats["total_leagues_in_feed"] += 1
-            league = group.get("GroupName") or ""
-            row = _match_whitelist(country, league, whitelist)
+            country = g.get("country") or ""
+            league = g.get("league") or ""
+            row = _match_whitelist(country, league, whitelist,
+                                   pending_additions=pending_additions)
             if row is None:
                 stats["filtered_out_league_count"] += 1
                 continue
@@ -693,6 +863,29 @@ async def capture_all_tab_feed(
             stats["seen_pairs"].add((ck, bw))
             stats["seen_bw_names"].add(bw)
             stats["fixture_counts_by_league"][(ck, bw)] = fx
+
     stats["seen_league_count"] = len(stats["seen_pairs"])
+    if pending_additions and db is not None:
+        try:
+            from betway_supported_leagues import add_league as _add_league
+            for (_, _), synth_row in pending_additions.items():
+                await _add_league(
+                    db,
+                    betway_name=synth_row["betway_name"],
+                    country=synth_row.get("country"),
+                    is_international=bool(synth_row.get("is_international")),
+                    app_aliases=synth_row.get("app_aliases"),
+                )
+                stats["auto_grown_leagues"].append(
+                    (synth_row.get("country"), synth_row["betway_name"])
+                )
+            if stats["auto_grown_leagues"]:
+                logger.info(
+                    f"[all-tab-feed] auto-grew whitelist with "
+                    f"{len(stats['auto_grown_leagues'])} new league(s): "
+                    f"{stats['auto_grown_leagues']}"
+                )
+        except Exception as e:
+            logger.warning(f"[all-tab-feed] auto-grow persist failed: {e}")
     stats["took_s"] = time.monotonic() - t0
     return stats

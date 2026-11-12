@@ -1270,12 +1270,12 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 # sequential captures hit 100+ events reliably.  Betway
                 # or the proxy throttle duplicate concurrent sessions.
                 try:
-                    _cal_stats = await _cap_cal(context, wl_dict)
+                    _cal_stats = await _cap_cal(context, wl_dict, db=_db)
                 except Exception as _cal_err:
                     logger.warning(f"[avail] hybrid: Calendar crashed: {_cal_err}")
                     _cal_stats = {"error": f"calendar crashed: {_cal_err}"}
                 try:
-                    _all_stats = await _cap_all(context, wl_dict)
+                    _all_stats = await _cap_all(context, wl_dict, db=_db)
                 except Exception as _at_err:
                     logger.warning(f"[avail] hybrid: /all crashed: {_at_err}")
                     _all_stats = {"error": f"/all crashed: {_at_err}"}
