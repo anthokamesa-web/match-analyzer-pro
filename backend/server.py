@@ -7061,8 +7061,17 @@ async def startup_seed_betway_leagues():
     """Ticket 288530 â€” seed the Betway supported-leagues whitelist when the
     collection is empty (fresh production DB), so Single / X5 / Top-20
     don't filter out every game."""
-    from betway_supported_leagues import seed_on_startup
-    _bg(lambda: seed_on_startup(db), "seed_betway_leagues")
+    from betway_supported_leagues import seed_on_startup, cleanup_whitelist
+    async def _seed_and_cleanup():
+        await seed_on_startup(db)
+        # 2026-11 (whitelist-cleanup) — idempotent sweep on every boot.
+        try:
+            stats = await cleanup_whitelist(db)
+            if any(stats.values()):
+                logger.info(f"[startup] betway whitelist cleanup: {stats}")
+        except Exception as e:
+            logger.warning(f"[startup] betway whitelist cleanup failed: {e}")
+    _bg(_seed_and_cleanup, "seed_betway_leagues")
 
 
 @app.on_event("startup")

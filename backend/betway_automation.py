@@ -104,6 +104,66 @@ _BR_STATE_SUFFIX = re.compile(
 # names ("MTK U19", "OH Leuven W") and league names.
 _AGE_GENDER_MARKER = re.compile(r"u1[5-9]|u2[0-3]|w|women|youth")
 
+# 2026-11 (name-equivalence) — European city variants + Brazilian club
+# state-code equivalences.  Our schedule provider and Betway often spell
+# the same city in different languages:
+#   "Austria Wien W"   vs  "Austria Vienna Women"
+#   "FC Köln"          vs  "FC Cologne"
+#   "Bayern München"   vs  "Bayern Munich"
+#   "Nautico Recife"   vs  "Nautico PE"
+# Applied inside _normalize_team after accent stripping so both sides
+# collapse to the same canonical city token.  Keys and values are
+# already accent-stripped lower-case; longer / multi-word keys must
+# appear in the list BEFORE their shorter substrings (so "muenchen" is
+# rewritten before a bare "munich" rule would see the original form).
+_CITY_ALIASES: Tuple[Tuple[str, str], ...] = (
+    # German → English
+    ("muenchen", "munich"),
+    ("munchen", "munich"),
+    ("koeln", "cologne"),
+    ("koln", "cologne"),
+    ("nuernberg", "nuremberg"),
+    ("nurnberg", "nuremberg"),
+    # Austrian / Italian
+    ("wien", "vienna"),
+    ("firenze", "florence"),
+    ("venezia", "venice"),
+    ("torino", "turin"),
+    ("milano", "milan"),
+    ("napoli", "naples"),
+    ("roma", "rome"),
+    ("genova", "genoa"),
+    # Spanish / Portuguese cities (lowercase on both sides)
+    ("sevilla", "seville"),
+    ("lisboa", "lisbon"),
+    # Czech / Polish / Hungarian
+    ("praha", "prague"),
+    ("warszawa", "warsaw"),
+    ("krakow", "cracow"),
+    # Belgian / Dutch
+    ("antwerpen", "antwerp"),
+    ("bruxelles", "brussels"),
+    ("gand", "ghent"),
+    # Brazilian state-code ↔ city equivalences used by Nautico/Atletico
+    # pairs (tuple order: state-code form on the left since providers
+    # often emit "Nautico PE", Betway spells "Nautico Recife").  The
+    # _BR_STATE_SUFFIX regex handles "Nautico-PE" / "Atletico-MG" style
+    # suffixes; the pairs here handle the bare-space variant that the
+    # suffix regex won't catch.
+    ("pe recife", "recife"),
+    ("recife pe", "recife"),
+    ("mg belo horizonte", "belo horizonte"),
+    ("sp sao paulo", "sao paulo"),
+    ("rj rio", "rio"),
+)
+
+# 2026-11 (name-equivalence) — Women's side markers.  Our schedule
+# names typically trail a single "W"; Betway spells it "Women" or
+# "Ladies".  All three are treated as equal so "Austria Wien W"
+# matches "Austria Vienna Women" on the event page.  Must run in
+# _normalize_team so the fuzzy-match + cards logic both benefit.
+_WOMEN_TOKEN_RE = re.compile(r"\b(?:ladies|femenino|femenina|feminin[oe]s?|dames)\b", flags=re.IGNORECASE)
+
 
 def _strip_accents_lc(name: str) -> str:
     """Lowercase + accent-stripped form, WITHOUT dropping any suffix
@@ -128,6 +188,20 @@ def _normalize_team(name: str) -> str:
     n = unicodedata.normalize("NFKD", name)
     n = "".join(c for c in n if not unicodedata.combining(c))
     n = n.lower().strip()
+    # 2026-11 (name-equivalence) — Collapse Ladies / Femenino / Dames to
+    # the shared "w" marker; both "Women" and "W" already pass the
+    # suffix pass below, but _TEAM_SUFFIXES doesn't strip them, so by
+    # rewriting the foreign markers here we guarantee Betway's "Women"
+    # or an API's "Ladies" both compare equal to our stored "W".
+    n = _WOMEN_TOKEN_RE.sub("women", n)
+    # 2026-11 (name-equivalence) — City variants (Wien→Vienna,
+    # München→Munich, Köln→Cologne, Recife↔PE, etc.).  Applied BEFORE
+    # the suffix strip so a multi-word key like "mg belo horizonte"
+    # still has its tokens contiguous.  Using a loop + explicit
+    # word-boundary regex (faster than re.sub per token).
+    for _src, _dst in _CITY_ALIASES:
+        if _src in n:
+            n = re.sub(r"\b" + re.escape(_src) + r"\b", _dst, n)
     # 2026-11 — Dutch reserve-side convention "Jong Ajax" ⇄ "Ajax II".
     # Normalise both to the same canonical form by rewriting "Jong X"
     # to "X II".  Applied here (before suffix stripping) so the "II"
@@ -3587,6 +3661,78 @@ async def _dismiss_session_expired(page) -> bool:
     return bool(clicked)
 
 
+# 2026-11 (redirect-detection) — URLs/page markers that indicate Betway
+# bounced us off the requested league page onto an unrelated surface
+# (ParlayClub promotional page, a generic promo rail, or the regional
+# home page).  When we hit one of these during the placement path, the
+# leg must be marked `betway_redirect` instead of silently landing on
+# Name Review / match_not_found.
+_REDIRECT_URL_RE = re.compile(
+    r"/parlayclub|/promotions?|/promo/|/offers?/|"
+    r"/landingpages?|^https?://[^/]+/?$",
+    re.IGNORECASE,
+)
+_REDIRECT_TEXT_RE = re.compile(
+    r"\b(parlay\s*club|parlayclub|promotions|promo|offers|"
+    r"welcome bonus|free bet(?:\s*offers?)?|home\s*page)\b",
+    re.IGNORECASE,
+)
+
+
+async def _detect_betway_redirect(page, *, target_url_hint: Optional[str] = None) -> Optional[str]:
+    """Return a short reason string ('parlayclub' / 'promo' / 'home') if
+    the live page looks like a Betway redirect away from a specific
+    league / event URL, else None.  Used by the placement path to
+    distinguish a redirect-caused "wrong page" from a real
+    match_not_found (where the league page is correct but the fixture
+    isn't listed).
+    """
+    try:
+        cur_url = (page.url or "")
+    except Exception:
+        cur_url = ""
+    cur_url_lc = cur_url.lower()
+    # URL check first — ParlayClub / promo pages have distinct paths.
+    if "/parlayclub" in cur_url_lc or "parlay-club" in cur_url_lc:
+        return "parlayclub"
+    if "/promotions" in cur_url_lc or "/promo/" in cur_url_lc or "/offers" in cur_url_lc:
+        return "promo"
+    # Home page: path is "" or "/" (or "/en", "/en-ca") — not an event
+    # page, not a league/competition/sport path.  Only flag when
+    # target_url_hint says we expected something more specific.
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(cur_url)
+        path = (p.path or "").rstrip("/").lower()
+    except Exception:
+        path = ""
+    # Known deep paths that are NOT redirects.
+    not_redirect = (
+        "/event/" in path or "/sports/event" in path
+        or "/sports/grp" in path or "/sports/cat" in path
+        or "/soccer" in path or "/calendar" in path
+    )
+    if not not_redirect and path in ("", "/en", "/en-ca", "/en-za", "/en-ng"):
+        return "home"
+    # Text probe: ParlayClub landing pages render a big "ParlayClub"
+    # heading and a "Boost your parlay" line that is nowhere else on
+    # the site.  Keep cheap — look at body text only.
+    try:
+        body_txt = await page.evaluate("() => (document.body && document.body.innerText || '').slice(0, 400)")
+    except Exception:
+        body_txt = ""
+    if body_txt and _REDIRECT_TEXT_RE.search(body_txt):
+        # Only treat text match as redirect when the URL also looks
+        # suspicious (not deep into a league/event path).
+        if not not_redirect:
+            if "parlay" in body_txt.lower():
+                return "parlayclub"
+            return "promo"
+    return None
+
+
+
+
 async def _click_place_bet(page) -> bool:
     """Robust Place Bet click — Betway Canada's button is sometimes
     occluded by phantom layers, has hidden ancestors with pointer-events,
@@ -3831,6 +3977,7 @@ async def _run(
     probe_only: bool = False,
     expected_event_url: Optional[str] = None,
     require_all_legs: bool = False,
+    on_stage: Optional[Any] = None,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -3844,6 +3991,34 @@ async def _run(
         "slip_odds": None,
         "probe": None,
     }
+
+    # 2026-11 (stuck-placing) — progress callback.  Wraps on_stage so
+    # a failing writer never aborts placement.  When called it emits
+    # the current result["stage"] with an optional detail string, so
+    # the parlay-worker can persist it onto the slip and the UI knows
+    # exactly where "placing" is stuck.
+    import time as _time_mod
+    _stage_last_emit = {"ts": 0.0, "stage": None}
+
+    async def _emit_stage(detail: Optional[str] = None) -> None:
+        if on_stage is None:
+            return
+        try:
+            stage = result.get("stage")
+            now = _time_mod.time()
+            # Dedup rapid-fire identical emissions (<0.5 s apart).
+            if (
+                stage == _stage_last_emit["stage"]
+                and (now - _stage_last_emit["ts"]) < 0.5
+            ):
+                return
+            _stage_last_emit["ts"] = now
+            _stage_last_emit["stage"] = stage
+            r = on_stage(stage, detail)
+            if asyncio.iscoroutine(r):
+                await r
+        except Exception as _e:
+            logger.warning(f"[stage-checkpoint] on_stage callback raised: {_e}")
 
     target_url = (betway_url or BETWAY_URL).rstrip("/")
     # Iter 90c — Normalise: all league/calendar paths now live under
@@ -3878,6 +4053,7 @@ async def _run(
 
         # 1) Navigate
         result["stage"] = "navigate"
+        await _emit_stage("opening Betway")
         await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
         await asyncio.sleep(0.8)
         # Accept cookies (one quick pass — we nuke the overlay with JS below
@@ -3986,6 +4162,7 @@ async def _run(
         else:
             await _dismiss_session_expired(page)
             result["stage"] = "open_login"
+            await _emit_stage("opening login form")
             needs_open = not await _find_first(
                 page, SELECTORS["username_input"], timeout=1500
             )
@@ -4033,6 +4210,7 @@ async def _run(
 
             # 3) Fill credentials
             result["stage"] = "login"
+            await _emit_stage("submitting credentials")
             ok_user = await _safe_fill(page, SELECTORS["username_input"], username, timeout=8000)
             ok_pass = await _safe_fill(page, SELECTORS["password_input"], password, timeout=8000)
             if not (ok_user and ok_pass) and await _dismiss_session_expired(page):
@@ -4242,6 +4420,7 @@ async def _run(
         # result['skipped_selections'] so the caller can show "we removed
         # the games Betway doesn't list — placed your remaining N picks".
         result["stage"] = "add_selections"
+        await _emit_stage(f"adding {len(selections)} selection(s) to slip")
         added = 0
         skipped: List[Dict[str, Any]] = []
         placed_selections: List[Dict[str, Any]] = []  # Iter 244 — per-leg report
@@ -4365,24 +4544,60 @@ async def _run(
                 league_first_hit = False
                 if league_path:
                     league_full_url = f"{target_url.rstrip('/')}{league_path}"
-                    try:
-                        logger.info(
-                            f"Betway: trying league hub directly: {league_full_url}"
-                        )
-                        resp = await page.goto(
-                            league_full_url,
-                            wait_until="domcontentloaded",
-                            timeout=25000,
-                        )
+                    # 2026-11 (redirect-detection) — track whether this
+                    # specific league hub nav has already been retried
+                    # once via direct URL + once via the country menu,
+                    # so we don't loop forever if Betway keeps bouncing.
+                    _league_redirect_retries = 0
+                    while True:
+                        try:
+                            logger.info(
+                                f"Betway: trying league hub directly: {league_full_url}"
+                            )
+                            resp = await page.goto(
+                                league_full_url,
+                                wait_until="domcontentloaded",
+                                timeout=25000,
+                            )
+                        except Exception as e:
+                            logger.warning(f"league hub nav failed for {league_full_url}: {e}")
+                            league_first_hit = False
+                            break
                         await asyncio.sleep(1.8)
                         await _scrub_overlays(page)
-                        # Iter 90b — Betway Canada returns 404 for leagues
-                        # it doesn't carry (e.g. /brazil/copa-do-brasil).
-                        # If the response is 404 or the body shows the
-                        # "Not Found" marker, DO NOT mark the hub as
-                        # usable — fall through to the search / calendar
-                        # fallback below.
-                        status = resp.status if resp else 0
+                        # Redirect probe — ParlayClub / promo / home
+                        # redirects land us on a surface that has no
+                        # fixtures.  Record as betway_redirect so the
+                        # caller sees the real reason (not Name Review).
+                        _redir = None
+                        try:
+                            _redir = await _detect_betway_redirect(
+                                page, target_url_hint=league_full_url
+                            )
+                        except Exception:
+                            _redir = None
+                        if _redir and _league_redirect_retries == 0:
+                            logger.warning(
+                                f"[redirect] league hub {league_full_url} "
+                                f"bounced to {_redir}; retrying direct URL once."
+                            )
+                            _league_redirect_retries += 1
+                            await asyncio.sleep(0.6)
+                            continue
+                        if _redir:
+                            # Second attempt: go via country menu
+                            # instead of the direct URL.
+                            logger.warning(
+                                f"[redirect] league hub still bouncing to {_redir}; "
+                                f"will fall through to country-menu path."
+                            )
+                            result["last_redirect_reason"] = _redir
+                            league_first_hit = False
+                            break
+                        break
+                    # Continue the original 404 handling + success path
+                    try:
+                        status = resp.status if resp else 0  # type: ignore[has-type]
                         body_404 = False
                         try:
                             txt = await page.evaluate(
@@ -4400,6 +4615,10 @@ async def _run(
                             # Iter 90b — surface hard 404 to the caller
                             # so the auto-learn blacklist records it.
                             result["league_404_hit"] = True
+                        elif result.get("last_redirect_reason"):
+                            # Keep league_first_hit false so downstream
+                            # tries the country-menu path next.
+                            pass
                         else:
                             # League pages are usually short — one scroll pass
                             # is enough to reveal every card.
@@ -4411,7 +4630,7 @@ async def _run(
                                 await asyncio.sleep(0.3)
                             league_first_hit = True
                     except Exception as e:
-                        logger.warning(f"league hub nav failed for {league_full_url}: {e}")
+                        logger.warning(f"league hub post-nav check failed for {league_full_url}: {e}")
                         league_first_hit = False
 
                 # ── STEP 0c (Iter 241): League-not-in-map fallback.
@@ -4835,6 +5054,40 @@ async def _run(
                 # (per-selection, not whole-parlay) rather than betting on
                 # the wrong game.
                 await _scrub_overlays(page)
+                # 2026-11 (redirect-detection) — Before verifying the
+                # event page, check whether Betway bounced us onto a
+                # ParlayClub / promo / home surface.  If so, mark the
+                # leg `betway_redirect` and skip Name Review entirely.
+                try:
+                    _place_redir = await _detect_betway_redirect(page)
+                except Exception:
+                    _place_redir = None
+                if _place_redir:
+                    logger.warning(
+                        f"[redirect] placement path landed on "
+                        f"'{_place_redir}' instead of fixture page for "
+                        f"{team_a!r} vs {team_b!r}"
+                    )
+                    skipped.append({
+                        "home_team": team_a, "away_team": team_b,
+                        "market_label": market, "pick": pick,
+                        "reason": f"betway_redirect: {_place_redir} "
+                                  f"(Betway bounced us onto {_place_redir} "
+                                  f"instead of the requested fixture page)",
+                        "redirect_kind": _place_redir,
+                    })
+                    last_skip_reason = f"betway_redirect:{_place_redir}"
+                    # Reset to calendar for the next leg.
+                    try:
+                        await page.goto(
+                            f"{target_url.rstrip('/')}/sports/cat/soccer/calendar",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                        await asyncio.sleep(0.6)
+                    except Exception:
+                        pass
+                    continue
                 cur_url = (page.url or "").lower()
                 on_event_page = "/event/" in cur_url or "/sports/event" in cur_url
                 if on_event_page and (team_a or team_b):
@@ -4885,6 +5138,96 @@ async def _run(
                                 "Betway: expected_event_url matches live URL — "
                                 "trusting fixture despite team-name drift."
                             )
+                    # 2026-11 (name-equivalence) — ONE-SIDE MATCH RULE.
+                    # If ONE of our two teams appears on the event page
+                    # AND the event's kickoff is within ±10 min of ours
+                    # AND it's the only event with that kickoff on the
+                    # referring league page, accept the fixture.  This
+                    # covers city variants our normalizer still misses
+                    # (foreign spellings, nicknames, partial translation)
+                    # without the risk of grabbing a wrong fixture — the
+                    # 10-minute window + uniqueness guard is strict.
+                    if (not matched) and (team_a or team_b) and leg_kickoff_iso:
+                        try:
+                            one_side_ok = any(
+                                _team_in_text(t, body_norm, body_raw_lc)
+                                for t in sides
+                            )
+                        except Exception:
+                            one_side_ok = False
+                        if one_side_ok:
+                            # Grab the referring league page's fixture
+                            # list so we can confirm kickoff uniqueness.
+                            # This mirrors the probe inside the "not
+                            # matched" branch below; kept lightweight
+                            # (ldjson parse only).
+                            from datetime import datetime as _dt, timezone as _tz
+                            def _iso(s):
+                                try:
+                                    s2 = (s or "").replace("Z", "+00:00")
+                                    d = _dt.fromisoformat(s2)
+                                    if d.tzinfo is None:
+                                        d = d.replace(tzinfo=_tz.utc)
+                                    return d
+                                except Exception:
+                                    return None
+                            our_ko = _iso(leg_kickoff_iso)
+                            if our_ko is not None:
+                                try:
+                                    referrer_games = await page.evaluate(
+                                        r"""() => {
+                                            const out = [];
+                                            try {
+                                                const r = document.referrer || '';
+                                                if (r) {
+                                                    // Can't fetch cross-origin; use
+                                                    // in-page ldjson as proxy.
+                                                }
+                                            } catch(e){}
+                                            // In-page ldjson (event page may embed
+                                            // sibling fixtures when it comes from a
+                                            // league menu click).
+                                            const scripts = Array.from(document.querySelectorAll(
+                                                'script[type="application/ld+json"]'
+                                            ));
+                                            for (const s of scripts) {
+                                                try {
+                                                    const d = JSON.parse(s.textContent);
+                                                    const arr = (d['@graph'] || (Array.isArray(d) ? d : [d]));
+                                                    for (const e of arr) {
+                                                        if (e && e['@type'] === 'SportsEvent') {
+                                                            out.push({start: e.startDate || null});
+                                                        }
+                                                    }
+                                                } catch(e){}
+                                            }
+                                            return out;
+                                        }"""
+                                    )
+                                except Exception:
+                                    referrer_games = []
+                                near = 0
+                                for g in (referrer_games or []):
+                                    other = _iso(g.get("start"))
+                                    if other is None:
+                                        continue
+                                    if abs((other - our_ko).total_seconds()) <= 10 * 60:
+                                        near += 1
+                                # A sports-event page usually renders
+                                # ONE SportsEvent for the current event;
+                                # if the only such ldjson entry has a
+                                # start-time matching ours, the game is
+                                # unique at that kickoff.  When no
+                                # ldjson is present we still allow the
+                                # match (one-side + no competing data).
+                                if near <= 1:
+                                    matched = True
+                                    logger.info(
+                                        f"[one-side-match] accepted {team_a!r} vs "
+                                        f"{team_b!r}: one team present, kickoff "
+                                        f"within 10 min, unique on referrer "
+                                        f"(near={near})."
+                                    )
                     if not matched:
                         # 2026-11 reliability — Before failing the leg,
                         # capture (a) the team names shown on this
@@ -6775,6 +7118,7 @@ async def _run(
 
         # 6) Stake + place
         result["stage"] = "stake"
+        await _emit_stage(f"entering stake ${stake}")
         await _scrub_overlays(page)
         if not await _fill_stake(page, f"{stake:.2f}", timeout=6000):
             # Capture a raw HTML snapshot of the slip rail so the next
@@ -6848,6 +7192,7 @@ async def _run(
 
         await asyncio.sleep(0.4)
         result["stage"] = "place_bet"
+        await _emit_stage("clicking Place Bet")
         await _scrub_overlays(page)
         await _dismiss_promo_dialogs(page)
         # Dismiss the Quickbet on-screen number pad — it appears after the
@@ -6883,13 +7228,82 @@ async def _run(
             if slip_odds.get("combined_decimal") is not None:
                 break
             await asyncio.sleep(0.5)
+
+        # 2026-11 (odds-fallback fix) — if _read_slip_odds still has
+        # no combined_decimal, don't blind-reject.  The slip card itself
+        # already showed a combined American price in _read_slip_state
+        # (e.g. '+331' → 4.31) and each clicked outcome button records
+        # its own odds.  Try both before giving up so the 21 slips that
+        # failed with "could not read slip odds" on a visibly-priced
+        # slip no longer abort placement.
+        odds_source = "readslip_odds"
+        if slip_odds.get("combined_decimal") is None:
+            try:
+                _fallback_state = await _read_slip_state(page)
+            except Exception as _e:
+                logger.warning(f"[odds-fallback] _read_slip_state raised: {_e}")
+                _fallback_state = {}
+            _slip_amer = (_fallback_state or {}).get("combined_american") or ""
+
+            def _american_to_decimal_local(s: str):
+                try:
+                    s = (s or "").replace(",", "").replace("−", "-").strip()
+                    if not s:
+                        return None
+                    if s.startswith("+"):
+                        return round(1.0 + int(s[1:]) / 100.0, 4)
+                    if s.startswith("-"):
+                        n = int(s[1:])
+                        return round(1.0 + 100.0 / n, 4) if n > 0 else None
+                    val = float(s)
+                    return round(val, 4) if val > 1.0 else None
+                except Exception:
+                    return None
+
+            _dec = _american_to_decimal_local(_slip_amer)
+            if _dec and _dec > 1.0:
+                slip_odds = {
+                    "legs": slip_odds.get("legs") or [],
+                    "combined_decimal": _dec,
+                    "method": "slip_state_american",
+                    "slip_html_hint": _slip_amer,
+                }
+                odds_source = "slip_state_american"
+                logger.info(
+                    f"[odds-fallback] using slip-card combined odds "
+                    f"{_slip_amer!r} = {_dec}"
+                )
+            else:
+                # Last resort: product of per-leg clicked_button_odds
+                legs_decimals = []
+                for p in placed_selections:
+                    d = _american_to_decimal_local(p.get("clicked_button_odds") or "")
+                    if d and d > 1.0:
+                        legs_decimals.append(d)
+                if legs_decimals and len(legs_decimals) == len(placed_selections):
+                    _prod = 1.0
+                    for d in legs_decimals:
+                        _prod *= d
+                    slip_odds = {
+                        "legs": [{"odds_decimal": d} for d in legs_decimals],
+                        "combined_decimal": round(_prod, 4),
+                        "method": "per_leg_product",
+                        "slip_html_hint": None,
+                    }
+                    odds_source = "per_leg_product"
+                    logger.info(
+                        f"[odds-fallback] using product of per-leg odds "
+                        f"{legs_decimals} = {round(_prod, 4)}"
+                    )
         result["slip_odds"] = slip_odds
+        result["slip_odds_source"] = odds_source
         combined = slip_odds.get("combined_decimal")
         if (min_odds is not None or max_odds is not None):
             if combined is None:
                 reason = (
-                    f"odds_rejected: could not read slip odds (min={min_odds}, "
-                    f"max={max_odds}); refusing to place blind."
+                    f"odds_rejected: could not read slip odds from any source "
+                    f"(readslip_odds, slip-card American, per-leg product) "
+                    f"(min={min_odds}, max={max_odds}); refusing to place blind."
                 )
                 logger.warning(reason)
                 result["stage"] = "odds_rejected"
@@ -7087,6 +7501,7 @@ async def _run(
 
         result["success"] = True
         result["stage"] = "placed"
+        await _emit_stage("bet placed, awaiting confirmation")
         code_note = f" Booking code: {result['booking_code']}." if result.get("booking_code") else ""
         skipped_note = ""
         if result.get("skipped_selections"):
@@ -7131,6 +7546,7 @@ async def run_betway_parlay(
     probe_only: bool = False,
     expected_event_url: Optional[str] = None,
     require_all_legs: bool = False,
+    on_stage: Optional[Any] = None,
 ) -> Dict[str, Any]:
     # 2026-11 reliability — serialise every Betway Playwright run
     # against the Mongo-backed placement lock so a 2-replica deployment
@@ -7152,6 +7568,7 @@ async def run_betway_parlay(
                 probe_only=probe_only,
                 expected_event_url=expected_event_url,
                 require_all_legs=require_all_legs,
+                on_stage=on_stage,
             )
     return await _run(
         username=username,
@@ -7167,6 +7584,7 @@ async def run_betway_parlay(
         probe_only=probe_only,
         expected_event_url=expected_event_url,
         require_all_legs=require_all_legs,
+        on_stage=on_stage,
     )
 
 

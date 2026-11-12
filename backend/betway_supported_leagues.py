@@ -82,6 +82,30 @@ def _country_key(value: Optional[str]) -> str:
     return _COUNTRY_KEY_ALIASES.get(ck, ck)
 
 
+# 2026-11 (whitelist-cleanup) — hard-drop rows whose country OR league
+# name matches the esports pattern.  Applied at load-time so the
+# runtime filter never sees them.  Same regex the capture layer uses
+# in betway_calendar_feed._is_generic_youth_or_reserve.
+_WHITELIST_ESPORTS_RE = re.compile(
+    r"(?:\besoccer\b|\be-?sports?\b|\bgt\s+leagues?\s*$|\bvalhalla\s+cup\b|\bvalkyrie\s+cup\b|\badriatic\s*league\b)",
+    re.IGNORECASE,
+)
+
+
+def _row_is_esports(row: Dict[str, Any]) -> bool:
+    """A whitelist row is esports if EITHER its country or its name
+    matches the esports pattern.  The country check is new in 2026-11
+    (same pattern applied to the league name in capture)."""
+    if _WHITELIST_ESPORTS_RE.search(row.get("country") or ""):
+        return True
+    if _WHITELIST_ESPORTS_RE.search(row.get("betway_name") or ""):
+        return True
+    for alias in (row.get("app_aliases") or []):
+        if _WHITELIST_ESPORTS_RE.search(alias or ""):
+            return True
+    return False
+
+
 def _intl_keys() -> Set[str]:
     try:
         import betway_automation as ba
@@ -109,6 +133,11 @@ async def _load_whitelist(db) -> Dict[str, Any]:
     intl: Dict[str, Dict[str, Any]] = {}
     cursor = db[COLLECTION].find({}, {"_id": 0})
     async for row in cursor:
+        # 2026-11 (whitelist-cleanup) — skip any esports rows regardless
+        # of whether the esports marker lives in the country column or
+        # the league-name column (previously only checked the name).
+        if _row_is_esports(row):
+            continue
         country_key = _country_key(row.get("country"))
         for name in [row.get("betway_name"), *(row.get("app_aliases") or [])]:
             if not name:
@@ -357,6 +386,107 @@ async def seed_on_startup(db) -> Dict[str, Any]:
     res = await seed_if_empty(db)
     logger.info(f"[betway-supported] seeded empty whitelist on startup: {res}")
     return res
+
+
+async def cleanup_whitelist(db) -> Dict[str, Any]:
+    """2026-11 (whitelist-cleanup) — one-shot migration applied at
+    startup after seeding.  Three cleanups:
+
+      1. Delete every esports row (country OR league name match).
+      2. Merge any duplicate Friendlies rows into a single
+         international row with the union of app_aliases.
+      3. Drop auto-grown rows that have no country (country-less
+         rows that aren't international shouldn't exist; they came
+         from early auto-grow bugs and pollute the lookup).
+
+    Returns a stats dict for logging.  Idempotent — safe to re-run.
+    """
+    stats = {
+        "esports_deleted": 0,
+        "friendlies_merged": 0,
+        "country_less_deleted": 0,
+    }
+    # 1) Esports deletion
+    esports_rows: List[Dict[str, Any]] = []
+    async for row in db[COLLECTION].find({}, {"_id": 1, "betway_name": 1,
+                                               "country": 1, "app_aliases": 1}):
+        if _row_is_esports(row):
+            esports_rows.append(row)
+    if esports_rows:
+        ids = [r["_id"] for r in esports_rows]
+        res = await db[COLLECTION].delete_many({"_id": {"$in": ids}})
+        stats["esports_deleted"] = res.deleted_count
+        logger.info(
+            f"[betway-supported] cleanup: deleted {res.deleted_count} "
+            f"esports row(s): {[r.get('betway_name') for r in esports_rows]}"
+        )
+
+    # 2) Friendlies merge — collect every row whose name key is
+    # 'friendlies' (case/whitespace/alias-insensitive) and merge their
+    # app_aliases into a single international row.  The canonical row
+    # is the one with country=None and is_international=True; others
+    # are deleted.
+    friendlies_rows: List[Dict[str, Any]] = []
+    async for row in db[COLLECTION].find({}, {"_id": 0, "betway_name": 1,
+                                               "country": 1, "app_aliases": 1,
+                                               "is_international": 1}):
+        nk = _key(row.get("betway_name"))
+        if nk == "friendlies":
+            friendlies_rows.append(row)
+    if len(friendlies_rows) > 1:
+        # Merge union of aliases, prefer the intl row as canonical
+        union_aliases: Set[str] = set()
+        for r in friendlies_rows:
+            union_aliases.add(r.get("betway_name") or "")
+            for a in (r.get("app_aliases") or []):
+                if a:
+                    union_aliases.add(a)
+        union_aliases = {a for a in union_aliases if a}
+        now = datetime.now(timezone.utc).isoformat()
+        # Keep one canonical intl row
+        await db[COLLECTION].delete_many({
+            "$or": [{"betway_name": r.get("betway_name"),
+                     "country": r.get("country")} for r in friendlies_rows],
+        })
+        canonical = {
+            "betway_name": "Friendlies",
+            "country": None,
+            "is_international": True,
+            "app_aliases": sorted(union_aliases),
+            "manually_disabled": False,
+            "auto_disabled": False,
+            "auto_disabled_reason": None,
+            "auto_disabled_at": None,
+            "created_at": now,
+            "updated_at": now,
+            "source": "merged",
+        }
+        await db[COLLECTION].insert_one(canonical)
+        stats["friendlies_merged"] = len(friendlies_rows)
+        logger.info(
+            f"[betway-supported] cleanup: merged {len(friendlies_rows)} "
+            f"Friendlies row(s) into one intl row with {len(union_aliases)} aliases"
+        )
+
+    # 3) Country-less non-international rows — auto-grown garbage.
+    res2 = await db[COLLECTION].delete_many({
+        "$and": [
+            {"$or": [{"country": None}, {"country": ""}]},
+            {"is_international": {"$ne": True}},
+        ],
+    })
+    stats["country_less_deleted"] = res2.deleted_count
+    if res2.deleted_count:
+        logger.info(
+            f"[betway-supported] cleanup: deleted {res2.deleted_count} "
+            f"country-less non-intl row(s) (auto-grow garbage)"
+        )
+
+    if any(stats.values()):
+        _cache.pop("data", None)
+    return stats
+
+
 
 
 async def list_whitelist(db) -> List[Dict[str, Any]]:

@@ -1,3 +1,56 @@
+## 2026-11-12 — Autopilot placement hardening (Fixes 1–6) + verify-only probe
+
+**Status**: Code changes for the six requested placement hardening fixes are
+committed. Saved Betway session was cleared; a fresh login succeeded on the
+verify-only probe run (25 cookies saved by `betway_session`).
+
+### Code changes (from the earlier agent in this job)
+1. **Odds read fallback** — `betway_automation.py`: if `_read_slip_odds` yields
+   nothing, fall back to combined decimal / product-of-per-leg decimals.
+2. **Event-page name check** — `betway_automation.py`: accept when one team
+   matches + kickoff within 10 min + page-unique; added city variants
+   (Wien↔Vienna, München↔Munich, …) and Women/W/Ladies equivalences.
+3. **Betway redirect detection** — `betway_automation.py`: new `_is_redirected`
+   check during placement, retry once, mapped reason to `betway_redirect`.
+4. **Fresh login** — Cleared `/app/backend/.cache/betway/*.enc`, re-auth
+   succeeded on 2026-11-12 20:17 UTC.
+5. **Stuck placing** — `autopilot_scheduler.py` stale-parlay reaper reduced to
+   6 min; `_emit_stage` writes stage checkpoints to each slip after every step.
+6. **Whitelist clean-up** — `betway_supported_leagues.py`, `server.py`,
+   `betway_calendar_feed.py`: esports filter applied to country bucket,
+   removed `Esoccer` rows, no auto-grow without a country, merged duplicate
+   `Friendlies`, added national-team Friendlies row.
+
+### Verify-only probe (2026-11-12 20:17 UTC, preview, NO real bets)
+Picks loaded from `auto_parlay_slips` (most recent slip, 3 legs, kickoff
+19:45 UTC on 2026-11-12):
+
+| Leg | Match                     | Market / Pick     | Page reached | Team names seen | Matched? | Slip odds |
+|-----|---------------------------|-------------------|--------------|-----------------|----------|-----------|
+| 1   | Albania vs Finland        | Over/Under 1.5 / Over | soccer A–Z hub `…/sports/cat/soccer/all` | — (never reached event page) | NO (`league_not_found`) | — |
+| 2   | San Marino vs Belarus     | Over/Under 1.5 / Over | soccer A–Z hub | — | NO (`league_not_found`) | — |
+| 3   | Montenegro vs Latvia      | Over/Under 1.5 / Over | soccer A–Z hub | — | NO (`league_not_found`) | — |
+
+Combined slip odds: `{}` (slip empty; nothing added).
+Overall: `success=False stage=no_selections` (no bet placed, as expected).
+Screenshot: `/app/test_reports/probe_verify_today_1794514742.png`
+Full JSON: `/app/test_reports/probe_verify_today_1794514742.json`
+
+### Root cause exposed by the probe (new, upstream of Fixes 1–3)
+Betway's A–Z menu returned section headers:
+`['UEFA', 'UEFA Club Competitions', 'Europe', 'International', 'World']`.
+"UEFA Nations League" is a *league inside* one of these sections, not a
+section header, so `intl menu nav` never finds it and all three legs fall
+back to `league_not_found` before the event page is ever opened. Fixes 1–3
+only kick in *after* the event page is reached, so the probe can't
+demonstrate them on today's picks until this nav miss is fixed. Not a
+whitelist problem — the whitelist has no `UEFA Nations League` row either.
+
+### Operational note
+Only one encrypted session file remains in `/app/backend/.cache/betway/`
+(created by the fresh login at 20:17 UTC); the old cached session is gone.
+
+
 ## 2026-10-23 — Iter 247 · $10 2-leg parlay placed live on Betway CA
 
 **Status**: PARLAY ACCUMULATION BLOCKER RESOLVED. User-requested $10 verify

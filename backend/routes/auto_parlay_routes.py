@@ -304,11 +304,31 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
 
         doc["state"] = AutoBetState.PLACING.value
         doc["placing_at"] = _iso_now()
+        doc["placing_stage"] = "launching"
+        doc["placing_stage_at"] = doc["placing_at"]
         doc["timeline"].append({"state": AutoBetState.PLACING.value, "note": "launching Betway automation", "at": doc["placing_at"]})
         await db.auto_parlay_slips.update_one({"id": slip_id}, {"$set": doc})
 
         from betway_automation import run_betway_parlay
         from placement_lock import placement_lock
+
+        # 2026-11 (stuck-placing) — stage checkpoint callback so the
+        # "placing" state in the UI always shows WHERE it is.  Writes
+        # are fire-and-forget (we log and continue on failure).
+        async def _on_stage(stage: Optional[str], detail: Optional[str]) -> None:
+            if not stage:
+                return
+            try:
+                await db.auto_parlay_slips.update_one(
+                    {"id": slip_id},
+                    {"$set": {
+                        "placing_stage": stage,
+                        "placing_stage_detail": detail or "",
+                        "placing_stage_at": _iso_now(),
+                    }},
+                )
+            except Exception as _e:
+                logger.warning(f"[stage-checkpoint] slip={slip_id} write failed: {_e}")
         selections = doc.get("selections") or []
         require_all_legs = bool(doc.get("require_all_legs", False))
         # Phase A6 — forward the configured combined-odds band into the
@@ -344,6 +364,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                             # combined-odds band at Betway placement.
                             min_odds=_parlay_cfg.min_combined_odds,
                             max_odds=_parlay_cfg.max_combined_odds,
+                            on_stage=_on_stage,
                         ),
                         timeout=240,
                     )

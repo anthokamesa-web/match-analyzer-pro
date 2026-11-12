@@ -162,12 +162,22 @@ def _match_whitelist(
     # auto-grown) recognises.  Auto-grow instead of dropping: return a
     # synthetic row so this capture keeps the fixture, and queue the
     # pair for persistence so future runs see it as a known row too.
+    #
+    # 2026-11 (whitelist-cleanup) — REFUSE to auto-grow when the country
+    # column is empty.  A country-less non-international row is noise
+    # (the auto-grower emitted a lot of these when upstream capture
+    # didn't carry a country) and the new country-bucket esports check
+    # can't filter esports out of a bare league name reliably.  The
+    # row is dropped (returns None) so the capture excludes the fixture
+    # rather than polluting the whitelist.
     display_league = league.strip()
     display_country = (country or "").strip() or None
+    if not display_country:
+        return None
     synth_row = {
         "betway_name": display_league,
         "country": display_country,
-        "is_international": not ck,
+        "is_international": False,
         "app_aliases": [display_league],
         "source": "auto_grown",
     }

@@ -57,19 +57,25 @@ async def reap_stale_placing(db) -> int:
                 f"placing bets to needs_review"
             )
         # Parlay slips live in a separate collection and were never reaped,
-        # so a slip whose worker died stayed in `placing` forever.  A parlay
-        # can legitimately wait 10 min for the placement lock plus 4 min for
-        # Betway, so use a 15 min window measured from when it entered
-        # `placing` (falls back to created_at for older slips).  Same rule
-        # as above: needs_review, never failed, to avoid a double stake.
-        parlay_cutoff = (now - _td(minutes=15)).isoformat()
+        # so a slip whose worker died stayed in `placing` forever.
+        # 2026-11 (stuck-placing) — reduce the stale-placing window to 6
+        # minutes so "placing" doesn't hang for 15 min before being
+        # reaped.  Betway's slowest legitimate path (lock wait + 4 min
+        # Betway budget) still beats this guard because the stage
+        # checkpoint keeps placing_at advancing via placing_stage_at
+        # (when present). Rule: NEEDS_REVIEW, never FAILED, to avoid a
+        # double stake.
+        parlay_cutoff = (now - _td(minutes=6)).isoformat()
         parlay_reaped = await db.auto_parlay_slips.update_many(
             {
                 "state": "placing",
                 "$or": [
-                    {"placing_at": {"$lt": parlay_cutoff}},
-                    {"placing_at": {"$exists": False}, "created_at": {"$lt": parlay_cutoff}},
-                    {"placing_at": None, "created_at": {"$lt": parlay_cutoff}},
+                    {"placing_stage_at": {"$lt": parlay_cutoff}},
+                    {"placing_stage_at": {"$exists": False},
+                     "placing_at": {"$lt": parlay_cutoff}},
+                    {"placing_stage_at": {"$exists": False},
+                     "placing_at": {"$exists": False},
+                     "created_at": {"$lt": parlay_cutoff}},
                 ],
             },
             {"$set": {
