@@ -1,0 +1,134 @@
+{
+  "success": false,
+  "stage": "slip_leg_missing",
+  "message": "Parlay aborted: after adding leg #3 Betway's slip holds 1 of 3 expected leg(s). Slip cleared; no bet placed.",
+  "bet_id": null,
+  "booking_code": null,
+  "dom_probe": null,
+  "skipped_selections": [
+    {
+      "home_team": "Slovakia",
+      "away_team": "Faroe Islands",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "reason": "slip_leg_missing_after_add",
+      "slip_state": {
+        "count": 1,
+        "selection_names": [
+          "Over1.5"
+        ],
+        "mode": "quick_bet",
+        "kind": "single",
+        "combined_american": "-450",
+        "raw_text": "Over1.5\nTotal Goals\n-450\nSlovakia vs. Faroe Islands\nTomorrow 2:45 PM\nWager (x1)\n$\n0.00\nPlace Bet\nTotal Returns\n$0.00\nAccept all future odds & line changes?",
+        "diag": {
+          "wager_field": true,
+          "root": "MAIN[quickbet]",
+          "card_testid": "single_1_0_2699178229"
+        }
+      }
+    }
+  ],
+  "slip_odds": null,
+  "probe": null,
+  "timings": {
+    "legs": [
+      {
+        "country_menu_ms": 16811.8,
+        "hub_scroll_ms": 13639.9,
+        "click_ms": 42962.4,
+        "slip_settle_ms": 259.3,
+        "leg_total_ms": 43222.0
+      },
+      {
+        "country_menu_ms": 13844.7,
+        "hub_scroll_ms": 18653.9,
+        "click_ms": 46241.9,
+        "slip_settle_ms": 262.6,
+        "leg_total_ms": 46504.7
+      },
+      {
+        "country_menu_ms": 14297.0,
+        "hub_scroll_ms": 14106.9,
+        "click_ms": 40747.9,
+        "slip_settle_ms": 10030.9
+      }
+    ],
+    "connect_ms": 1840.0,
+    "session_check_ms": 3419.4,
+    "total_ms": 157629.6
+  },
+  "clicked_outcome_name": null,
+  "clicked_outcome_position": null,
+  "clicked_outcome_label": null,
+  "clicked_button_text": null,
+  "clicked_button_odds": "-450",
+  "intl_menu_fallback": "league_not_found",
+  "skip_reason": "slip_leg_missing_after_add",
+  "placed_selections": [
+    {
+      "idx": 0,
+      "home_team": "Scotland",
+      "away_team": "FYR Macedonia",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462619",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-550",
+      "slip_count_after_click": 1,
+      "slip_names_after_click": [
+        "Over1.5"
+      ],
+      "slip_kind_after_click": "single",
+      "slip_combined_american": "-550"
+    },
+    {
+      "idx": 1,
+      "home_team": "Serbia",
+      "away_team": "Germany",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462614",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-900",
+      "slip_count_after_click": 2,
+      "slip_names_after_click": [
+        "Over",
+        "Over"
+      ],
+      "slip_kind_after_click": "parlay",
+      "slip_combined_american": "-320"
+    },
+    {
+      "idx": 2,
+      "home_team": "Slovakia",
+      "away_team": "Faroe Islands",
+      "league": "UEFA Nations League",
+      "country": "World",
+      "market_label": "Over/Under 1.5",
+      "pick": "Over",
+      "event_url": "https://betway.com/g/en-ca/sports/event/17462631",
+      "clicked_outcome_name": null,
+      "clicked_outcome_position": null,
+      "clicked_outcome_label": null,
+      "clicked_button_text": null,
+      "clicked_button_odds": "-450",
+      "slip_count_after_click": 1,
+      "slip_names_after_click": [
+        "Over1.5"
+      ],
+      "slip_kind_after_click": "single",
+      "slip_combined_american": "-450"
+    }
+  ]
+}

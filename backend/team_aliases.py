@@ -460,6 +460,24 @@ SEED_ALIASES: Dict[str, List[str]] = {
     "cska sofia": ["pfc cska sofia"],
     "ludogorets": ["ludogorets razgrad", "pfc ludogorets"],
     "crvena zvezda u18": ["red star u18", "red star belgrade u18"],
+
+    # ── International national teams (aliases Betway uses vs our feed) ──
+    # Betway lists the ISO/UEFA current name "North Macedonia"; feeds
+    # (API-Sports, Sportradar) still ship the pre-2019 "FYR Macedonia"
+    # / "Macedonia" strings for the same country.
+    "north macedonia": [
+        "fyr macedonia", "f.y.r. macedonia", "f.y.r.o.m.", "fyrom",
+        "macedonia", "republic of macedonia", "northern macedonia",
+    ],
+    # Variants we see from different feeds for the same national side.
+    "czechia": ["czech republic", "cz"],
+    "turkiye": ["turkey", "türkiye"],
+    "ivory coast": ["cote d'ivoire", "côte d'ivoire"],
+    "south korea": ["korea republic", "republic of korea", "korea south"],
+    "north korea": ["korea dpr", "dpr korea", "korea north"],
+    "iran": ["ir iran", "islamic republic of iran"],
+    "usa": ["united states", "united states of america", "us"],
+    "republic of ireland": ["ireland", "eire"],
 }
 
 # ──────────────────────────────────────────────────────────────────────
