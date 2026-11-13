@@ -458,24 +458,41 @@ async def _run_parlay_tick(
     local_fps = set(parlay_fps)
     used_matches = {k.split("|", 1)[0] for k in combined_used}
     seen_match_ids_in_slip: set = set(used_matches)
+    # 2026-11-13 — Per-reason accounting so a "fewer than N" skip can
+    # distinguish between (a) two legs that collided on the same
+    # fixture, (b) a leg that duplicated a fingerprint from earlier
+    # today, (c) a leg that pushed combined odds past ``parlay_max``
+    # and (d) a leg already used today.  Previously every one of
+    # those was invisible inside the aggregate ``used=`` figure, so
+    # diagnostics couldn't say WHY the slip stopped short.
+    dropped_same_fixture = 0
+    dropped_fingerprint = 0
+    dropped_odds_ceiling = 0
+    dropped_already_used = 0
+    unique_fixtures_seen = 0
     for c in ranked_for_pick:
         if c.dedup_key in local_used:
+            dropped_already_used += 1
             continue
         if c.match_id in seen_match_ids_in_slip:
             # Blocks both (a) another leg on the SAME fixture inside
             # THIS slip and (b) any fixture already used today via a
             # previously-placed single or parlay.
+            dropped_same_fixture += 1
             continue
         fp = _match_fingerprint(c)
         if fp in local_fps:
+            dropped_fingerprint += 1
             continue
         # Simulate adding this leg.
         trial_combined = running_combined * max(1.0001, float(c.estimated_odds or 1.0))
         if trial_combined > parlay_max:
             # Would blow past the safety ceiling.  Skip this candidate
             # and keep looking (a shorter-odds leg may still fit).
+            dropped_odds_ceiling += 1
             continue
         picks.append(c)
+        unique_fixtures_seen += 1
         local_used.add(c.dedup_key)
         local_fps.add(fp)
         seen_match_ids_in_slip.add(c.match_id)
@@ -485,6 +502,23 @@ async def _run_parlay_tick(
             break
         if len(picks) >= PARLAY_HARD_CAP_LEGS:
             break
+
+    # Expose the per-reason counters on the envelope so
+    # ``/parlay-diagnose`` (and the skip reason below) can report
+    # the actual blocker instead of lumping everything into ``used``.
+    envelope["parlay_build_counters"] = {
+        "ranked_for_pick": len(ranked_for_pick),
+        "picks": len(picks),
+        "unique_fixtures_in_slip": unique_fixtures_seen,
+        "dropped_same_fixture": dropped_same_fixture,
+        "dropped_fingerprint": dropped_fingerprint,
+        "dropped_already_used": dropped_already_used,
+        "dropped_odds_ceiling": dropped_odds_ceiling,
+        "running_combined": round(running_combined, 4),
+        "parlay_min_legs": parlay_min_legs,
+        "parlay_target": parlay_target,
+        "parlay_max": parlay_max,
+    }
 
     confirmed_true_count = sum(1 for c in picks if c in available_true)
     # Case (c) — not enough legs even reach the minimum.
@@ -498,14 +532,31 @@ async def _run_parlay_tick(
             f"dropped_unknown_league={dropped_unknown_league}, "
             f"dropped_unavailable_on_betway={dropped_unavailable})"
         )
-        # 2026-11 — surface the "only Betway-eligible leagues" filter's
+        # 2026-11-13 — surface the parlay-build per-reason counters so
+        # "two survivors, three candidates" is immediately decodable
+        # as duplicate-fixture vs fingerprint vs odds-ceiling instead
+        # of invisible inside ``used``.
+        counters = envelope.get("parlay_build_counters") or {}
+        build_reasons = {
+            k: counters.get(k, 0) for k in (
+                "dropped_same_fixture", "dropped_fingerprint",
+                "dropped_already_used", "dropped_odds_ceiling",
+            ) if counters.get(k, 0)
+        }
+        if build_reasons:
+            reason += f" — parlay-build dropped {build_reasons}"
+        # Surface the "only Betway-eligible leagues" filter's
         # contribution so the user can see WHY their ranked pool shrank.
+        # (``betway_filter_removed`` is populated by a league-level
+        # pre-rank filter upstream of this function — the wording below
+        # now says "pre-rank" to disambiguate from the post-rank
+        # availability loop above, which uses ``dropped_*``.)
         bfr = envelope.get("betway_filter_removed_count") or 0
         bfr_reasons = envelope.get("betway_filter_removed") or {}
         if bfr:
             reason += (
-                f" — betway-eligible-leagues filter removed {bfr} candidate(s) "
-                f"before ranking ({bfr_reasons})"
+                f" — betway-eligible-leagues pre-rank filter removed "
+                f"{bfr} candidate(s) ({bfr_reasons})"
             )
         if not ranked:
             hint = _stake_floor_hint(cfg)
@@ -1137,8 +1188,8 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         bfr_reasons = envelope.get("betway_filter_removed") or {}
         if bfr:
             reason += (
-                f" — betway-eligible-leagues filter removed {bfr} candidate(s) "
-                f"before ranking ({bfr_reasons})"
+                f" — betway-eligible-leagues pre-rank filter removed "
+                f"{bfr} candidate(s) ({bfr_reasons})"
             )
         if not ranked:
             hint = _stake_floor_hint(cfg)
@@ -1610,22 +1661,148 @@ def build_autopilot_router(db) -> APIRouter:
             })
 
         kept_items: List[Dict[str, Any]] = []
+        # 2026-11-13 — extend diagnose with the post-rank Betway
+        # availability verdicts AND a simulation of the parlay-build
+        # loop so operators can see which specific stage dropped each
+        # candidate instead of guessing from the aggregate ``used=``.
+        try:
+            from betway_availability import (
+                is_match_available, is_market_line_available,
+                cache_status,
+            )
+        except Exception:  # pragma: no cover
+            is_match_available = None
+            is_market_line_available = None
+            cache_status = None
         for c in kept:
             stake = kelly_stake(
                 c.confidence, c.estimated_odds, cfg.bankroll, cfg.kelly_fraction,
                 cfg.min_stake, cfg.max_stake,
             )
+            # Fixture-level cache check (country-scoped).
+            fixture_v: Optional[bool] = None
+            if is_match_available is not None:
+                try:
+                    fixture_v = is_match_available(
+                        c.home_team, c.away_team, c.league, c.country,
+                    )
+                except Exception:
+                    fixture_v = None
+            # Market-line check (exact 1X2 outcome when verifiable).
+            market_v: Optional[bool] = None
+            if is_market_line_available is not None:
+                try:
+                    market_v = is_market_line_available(
+                        c.home_team, c.away_team, c.league,
+                        market_type=c.market_type, pick=c.pick_label,
+                        country=c.country,
+                    )
+                except Exception:
+                    market_v = None
             kept_items.append({
+                "match_id": c.match_id,
                 "home_team": c.home_team,
                 "away_team": c.away_team,
                 "country": c.country,
                 "league": c.league,
                 "pick": c.pick_label,
+                "market_type": c.market_type,
                 "confidence_pct": round(c.confidence, 2),
                 "odds": round(c.estimated_odds, 2),
                 "kelly_stake_usd": round(stake, 2),
                 "passes_25_min": stake >= MIN_STAKE_FLOOR,
+                # None = couldn't verify; True / False = confirmed.
+                "fixture_available_on_betway": fixture_v,
+                "market_line_available_on_betway": market_v,
             })
+
+        # ── Dry-run of the parlay-build selection loop ────────────
+        # Pure replay of the exact dedup / fingerprint / odds-ceiling
+        # checks ``_run_parlay_tick`` applies.  Mirrors the per-reason
+        # counters introduced in the same patch.
+        parlay_sim: Optional[Dict[str, Any]] = None
+        if cfg.parlay_mode_enabled and kept:
+            try:
+                from autopilot_engine import _match_fingerprint, _dedup_key
+                parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
+                parlay_target = float(cfg.parlay_target_odds or 2.0)
+                parlay_max = float(cfg.parlay_max_odds or 100.0)
+
+                # Replay the availability filter so sim matches live.
+                survivors = [k for k in kept_items
+                             if k["fixture_available_on_betway"] is True
+                             and k["market_line_available_on_betway"] is not False]
+                # Map back to Candidate objects by match_id.
+                by_mid = {c.match_id: c for c in kept}
+                picks_sim: List[Dict[str, Any]] = []
+                dropped_same_fixture = 0
+                dropped_fingerprint = 0
+                dropped_already_used = 0
+                dropped_odds_ceiling = 0
+                running = 1.0
+                local_used: set = set()
+                local_fps: set = set()
+                seen_ids: set = set()
+                for s in survivors:
+                    c = by_mid.get(s["match_id"])
+                    if c is None:
+                        continue
+                    try:
+                        dk = _dedup_key(c)  # type: ignore[attr-defined]
+                    except Exception:
+                        dk = f"{c.match_id}|{c.market_type}|{c.pick_label}"
+                    if dk in local_used:
+                        dropped_already_used += 1
+                        continue
+                    if c.match_id in seen_ids:
+                        dropped_same_fixture += 1
+                        continue
+                    fp = _match_fingerprint(c)
+                    if fp in local_fps:
+                        dropped_fingerprint += 1
+                        continue
+                    trial = running * max(1.0001, float(c.estimated_odds or 1.0))
+                    if trial > parlay_max:
+                        dropped_odds_ceiling += 1
+                        continue
+                    picks_sim.append({
+                        "match_id": c.match_id,
+                        "home_team": c.home_team, "away_team": c.away_team,
+                        "league": c.league, "country": c.country,
+                        "pick": c.pick_label, "odds": round(float(c.estimated_odds or 0), 3),
+                        "cumulative_combined": round(trial, 4),
+                    })
+                    local_used.add(dk)
+                    local_fps.add(fp)
+                    seen_ids.add(c.match_id)
+                    running = trial
+                    if len(picks_sim) >= parlay_min_legs and running >= parlay_target:
+                        break
+
+                would_place = (
+                    len(picks_sim) >= parlay_min_legs
+                    and running >= parlay_target
+                )
+                parlay_sim = {
+                    "candidates_entering": len(survivors),
+                    "parlay_min_legs": parlay_min_legs,
+                    "parlay_target": parlay_target,
+                    "parlay_max": parlay_max,
+                    "picks_chosen": picks_sim,
+                    "unique_fixtures_in_slip": len({p["match_id"] for p in picks_sim}),
+                    "dropped_same_fixture": dropped_same_fixture,
+                    "dropped_fingerprint": dropped_fingerprint,
+                    "dropped_already_used": dropped_already_used,
+                    "dropped_odds_ceiling": dropped_odds_ceiling,
+                    "running_combined": round(running, 4),
+                    "would_place": would_place,
+                    "block_reason": None if would_place else (
+                        "not_enough_legs" if len(picks_sim) < parlay_min_legs
+                        else "target_not_reached"
+                    ),
+                }
+            except Exception as _e:  # pragma: no cover
+                parlay_sim = {"error": f"simulation_failed: {_e}"}
 
         # Country-key mapping audit — flag any provider-side country that
         # has no row at all in the whitelist (same shape as USA fix).
@@ -1644,6 +1821,21 @@ def build_autopilot_router(db) -> APIRouter:
             })
 
         slip_stake = float(cfg.parlay_stake) if cfg.parlay_mode_enabled else None
+        # 2026-11-13 — surface cache freshness so operators can tell
+        # a "missing_capture_evidence" from a legitimate absence.
+        cache_info: Optional[Dict[str, Any]] = None
+        try:
+            if cache_status is not None:
+                cs = cache_status()
+                cache_info = {
+                    "updated_at": cs.get("updated_at"),
+                    "age_s": cs.get("age_s"),
+                    "is_stale": cs.get("is_stale"),
+                    "leagues_cached": len(cs.get("leagues") or {}),
+                    "errors": cs.get("errors") or cs.get("last_errors") or [],
+                }
+        except Exception:
+            cache_info = None
         return {
             "date": today,
             "config": {
@@ -1661,9 +1853,18 @@ def build_autopilot_router(db) -> APIRouter:
                 "kept": len(kept),
                 "dropped_total": len(dropped_items),
                 "dropped_by_reason": bucket,
+                # Unique fixtures surfaced separately — a "ranked=11"
+                # may represent far fewer distinct matches once same-
+                # fixture dedup is applied.
+                "unique_fixtures_after_blacklist": len({
+                    c.match_id for c in ranked_after_bl
+                }),
+                "unique_fixtures_kept": len({c.match_id for c in kept}),
             },
+            "availability_cache": cache_info,
             "dropped": dropped_items,
             "kept": kept_items,
+            "parlay_sim": parlay_sim,
             "parlay_slip": {
                 "slip_stake_usd": slip_stake,
                 "passes_25_min": (slip_stake is not None and slip_stake >= MIN_STAKE_FLOOR),

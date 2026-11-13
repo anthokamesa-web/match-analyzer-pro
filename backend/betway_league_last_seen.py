@@ -35,6 +35,18 @@ _INDEX_CREATED = False
 # up with.  Without this alias, an MLS fixture would be stored under
 # country_normalized="usa" but queried as "unitedstates", so the 48h
 # seen-guard would permanently reject an actively-listed league.
+# Keep in sync with betway_supported_leagues._COUNTRY_KEY_ALIASES so the
+# normalized country keys we store here match what ``verdict()`` looks
+# up with.  Without this alias, an MLS fixture would be stored under
+# country_normalized="usa" but queried as "unitedstates", so the 48h
+# seen-guard would permanently reject an actively-listed league.
+#
+# 2026-11 (identity integration) — kept as a bootstrap fallback only;
+# the primary path is through
+# :func:`betway_league_identity.country_match_key`, which also handles
+# Türkiye/Turkey, South Korea/Korea Republic, FYR/North Macedonia,
+# Côte d'Ivoire/Ivory Coast and other variants that used to fail the
+# recency gate silently.
 _COUNTRY_KEY_ALIASES = {
     "usa": "unitedstates",
 }
@@ -46,14 +58,30 @@ def _strip_accents(s: str) -> str:
 
 
 def _norm(value: Optional[str]) -> str:
-    """Lowercase alnum-only (matches betway_supported_leagues._key)."""
-    return re.sub(r"[^a-z0-9]+", "", _strip_accents((value or "").lower())).strip()
+    """Lowercase alnum-only (matches betway_supported_leagues._key).
+
+    Delegates to :func:`betway_league_identity.league_match_key` so
+    every writer and reader of this ledger converges on one
+    normalisation.
+    """
+    try:
+        from betway_league_identity import league_match_key
+        return league_match_key(value)
+    except Exception:
+        return re.sub(r"[^a-z0-9]+", "", _strip_accents((value or "").lower())).strip()
 
 
 def _country_norm(value: Optional[str]) -> str:
-    """Country-aware norm — alnum-only + the same alias map
+    """Country-aware norm — same alias map
     ``betway_supported_leagues._country_key`` applies, so the stored
     key matches what ``verdict()`` queries with."""
+    try:
+        from betway_league_identity import country_match_key
+        ck = country_match_key(value)
+        if ck:
+            return ck
+    except Exception:
+        pass
     ck = _norm(value)
     return _COUNTRY_KEY_ALIASES.get(ck, ck)
 

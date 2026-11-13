@@ -62,8 +62,21 @@ def _norm(value: Optional[str]) -> str:
 
 
 def _key(value: Optional[str]) -> str:
-    """Match-key: lowercase alnum-only. "NB I" → "nbi"."""
-    return _NON_ALNUM_RE.sub("", _norm(value))
+    """Match-key: lowercase alnum-only. "NB I" → "nbi".
+
+    Thin wrapper around :func:`betway_league_identity.league_match_key`
+    so every reader/writer (whitelist, last-seen ledger, extensions,
+    availability discovery, catalog sync) agrees on the same
+    normalisation.  Kept as a module-local name so the many existing
+    call sites don't need to be rewritten.
+    """
+    try:
+        from betway_league_identity import league_match_key
+        return league_match_key(value)
+    except Exception:
+        # Never let the identity module's import failure brick the
+        # whitelist — fall through to the legacy inline form.
+        return _NON_ALNUM_RE.sub("", _norm(value))
 
 
 # Ticket 288530 — the live-schedule provider (API-Sports) and the
@@ -72,12 +85,28 @@ def _key(value: Optional[str]) -> str:
 # "United States"). Map the provider's key onto the whitelist's key so
 # a correctly-whitelisted league isn't dropped as "country not
 # verified" purely over a naming mismatch.
+#
+# 2026-11 (identity integration) — the historical hand-maintained
+# ``_COUNTRY_KEY_ALIASES`` map only covered "usa".  Türkiye vs Turkey,
+# South Korea vs Korea Republic, Macedonia vs North Macedonia and
+# Ivory Coast vs Côte d'Ivoire all silently failed the recency gate
+# because the whitelist row and the seen-ledger normalised to
+# different keys.  ``betway_league_identity.country_match_key`` is
+# now the single source of truth — the local dict is retained only
+# as a bootstrap fallback when the shared module isn't importable.
 _COUNTRY_KEY_ALIASES = {
     "usa": "unitedstates",
 }
 
 
 def _country_key(value: Optional[str]) -> str:
+    try:
+        from betway_league_identity import country_match_key
+        ck = country_match_key(value)
+        if ck:
+            return ck
+    except Exception:
+        pass
     ck = _key(value)
     return _COUNTRY_KEY_ALIASES.get(ck, ck)
 
@@ -286,10 +315,35 @@ def verdict(history: Dict[str, Any], league: Optional[str],
     # everything).  Intl rows exempt — Betway menus them under
     # /world or /uefa-club-competitions, which don't always map 1:1
     # to our stored (country, league) pair.
+    #
+    # 2026-11-13 (Bug A — canonical-vs-alias recency) — once
+    # ``_lookup`` resolved the whitelist row (via canonical name OR
+    # an app-side alias), fresh-evidence MUST be checked against the
+    # ROW's canonical identity, not the incoming alias key.
+    # Previously, feeding "Carabao Cup" / "SPFL Premiership" /
+    # "Copa Argentina" (all configured as aliases of their rows'
+    # canonical ``betway_name``) was correctly resolved to the row
+    # but then rejected as ``league_not_recently_seen_on_betway``
+    # because the ledger stored the canonical pair and the recency
+    # test used ``_key(league)`` of the alias.  10 production rows
+    # across Argentina / Australia / Croatia / Denmark / England /
+    # Northern Ireland / Scotland / Wales were affected on this
+    # pod.  Fix: resolve the row's canonical ``(country, name)``
+    # once and reuse it for both the recency AND the mnf account.
     seen: set = history.get("seen") or set()
     if seen and not row.get("is_international"):
-        if (ck, nk) not in seen:
-            return False, "league_not_recently_seen_on_betway"
+        canonical_ck = _country_key(row.get("country"))
+        canonical_nk = _key(row.get("betway_name"))
+        # Primary check — canonical pair.  Aliases are considered
+        # fresh evidence TOO, but the ledger writer stores the
+        # canonical shape so this is the authoritative lookup.
+        if (canonical_ck, canonical_nk) not in seen:
+            # Fall back to the alias-level check so a ledger that
+            # only recorded the alias form is still accepted (the
+            # cleanup direction is "row first"; the writer path is
+            # being tightened separately in catalog-sync / refresh).
+            if (ck, nk) not in seen:
+                return False, "league_not_recently_seen_on_betway"
     if row.get("is_international"):
         return True, "international_competition"
     return True, "reached_whitelist"
