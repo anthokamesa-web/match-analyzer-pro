@@ -1944,57 +1944,57 @@ async def refresh_once() -> Dict[str, Any]:
         # write.  Calendar is authoritative for kickoffs < 24h away
         # when the per-league scraper either didn't run (hybrid filter
         # skipped it) or produced zero cards for that league.
+        #
+        # 2026-02 (scoped-identity fix) — Preserve the FULL
+        # ``(country_key, league_key)`` identity through storage via
+        # :func:`identity_cache_key` (versioned string form that Mongo
+        # can also accept as a dict key).  Previously the key was
+        # flattened to ``betway_name.lower()`` which collapsed
+        # Italy/Serie A and Brazil/Serie A into a single bucket and
+        # erased the country distinction.  Fixtures are deduplicated
+        # purely by authoritative ``betway_event_id`` — never by team
+        # names alone — so legitimate repeat fixtures across windows
+        # survive and genuine duplicates merge correctly.
         cal_stats = (_CACHE.get("pass_progress") or {}).get("calendar_stats") or {}
         calendar_added_leagues = 0
         calendar_added_events = 0
         if isinstance(cal_stats, dict):
-            # 2026-11-13 (Task 2) — ``events_by_league`` is now keyed
-            # by the scoped identity ``(country_key, league_key)``,
-            # not by the league-name string.  The downstream
-            # ``new_leagues`` / ``summary`` dicts are still
-            # name-keyed (that's the cache contract many consumers
-            # depend on), so we flatten HERE while preserving the
-            # scoped identity for logging + per-league resolution.
             for scoped_key, cards in (cal_stats.get("events_by_league") or {}).items():
                 if not cards:
                     continue
-                # Accept legacy name-only keys too (older snapshot).
-                if isinstance(scoped_key, tuple):
-                    _ck, _lk = scoped_key
-                    # Reconstruct a display-ish key from the first
-                    # card's league label; the league_key is the
-                    # alnum form so it's not UI-friendly.
-                    bw_name = (
-                        (cards[0] or {}).get("betway_league")
-                        or (cards[0] or {}).get("league")
-                        or _lk
-                    ).strip().lower()
-                else:
-                    bw_name = str(scoped_key).strip().lower()
-                if not bw_name:
+                # Compute composite identity key preserving country +
+                # league distinction.  Accept both tuple keys (new
+                # format) and legacy string keys (old snapshots).
+                cache_key = _scoped_cache_key_from_scoped(scoped_key, cards)
+                if not cache_key:
                     continue
-                existing = new_leagues.get(bw_name) or []
+                existing = new_leagues.get(cache_key) or []
                 if not existing:
-                    new_leagues[bw_name] = list(cards)
-                    summary[bw_name] = len(cards)
+                    new_leagues[cache_key] = list(cards)
+                    summary[cache_key] = len(cards)
                     calendar_added_leagues += 1
                     calendar_added_events += len(cards)
                 else:
-                    # Scraper got cards for this league too — merge by
-                    # (home, away) to avoid duplicating fixtures.
-                    seen_pairs = {
-                        (c.get("home", "").lower().strip(),
-                         c.get("away", "").lower().strip())
-                        for c in existing
+                    # Dedupe by authoritative Betway event ID only.
+                    # Team-name dedupe is explicitly rejected because
+                    # two matches with identical team labels (e.g.
+                    # reverse fixtures, re-schedules) are DIFFERENT
+                    # authoritative events and must both survive.
+                    seen_ids = {
+                        c.get("betway_event_id") for c in existing
+                        if c.get("betway_event_id") is not None
                     }
-                    new_cards = [
-                        c for c in cards
-                        if (c.get("home", "").lower().strip(),
-                            c.get("away", "").lower().strip()) not in seen_pairs
-                    ]
+                    new_cards = []
+                    for c in cards:
+                        eid = c.get("betway_event_id")
+                        if eid is not None and eid in seen_ids:
+                            continue
+                        new_cards.append(c)
+                        if eid is not None:
+                            seen_ids.add(eid)
                     if new_cards:
-                        new_leagues[bw_name] = existing + new_cards
-                        summary[bw_name] = len(new_leagues[bw_name])
+                        new_leagues[cache_key] = existing + new_cards
+                        summary[cache_key] = len(new_leagues[cache_key])
                         calendar_added_events += len(new_cards)
         if calendar_added_events:
             logger.info(
@@ -2184,15 +2184,42 @@ async def refresh_once() -> Dict[str, Any]:
                 for _league_key, _cards in (new_leagues or {}).items():
                     if not _cards:
                         continue
-                    _clean = _BETTING_SUFFIX_RE2.sub("", _league_key).strip() or _league_key
-                    _path = _path_lookup.get(_league_key) or ""
-                    _m = _re2.search(r"/grp/soccer/([^/?#]+)/", _path or "")
-                    _country_slug = _m.group(1) if _m else ""
+                    # 2026-02 (scoped-identity fix) — Calendar-source
+                    # cards land under composite identity keys like
+                    # ``"v1::d::italy::seriea"``.  For last-seen
+                    # stamping we lift the country + league display
+                    # names off the first card's metadata so the
+                    # ledger still gets the Betway-faithful strings.
+                    _first = _cards[0] if isinstance(_cards[0], dict) else {}
+                    _is_scoped = isinstance(_league_key, str) and _league_key.startswith("v")
+                    try:
+                        from betway_league_identity import parse_cache_key as _parse_ck
+                    except Exception:
+                        _parse_ck = None  # type: ignore
+                    if _is_scoped and _parse_ck is not None and _parse_ck(_league_key):
+                        _bw_country = _first.get("betway_country") or ""
+                        _bw_league = _first.get("betway_league") or ""
+                        _clean = _BETTING_SUFFIX_RE2.sub(
+                            "", _bw_league
+                        ).strip() or _bw_league
+                        _country_slug = ""
+                    else:
+                        _clean = _BETTING_SUFFIX_RE2.sub(
+                            "", _league_key
+                        ).strip() or _league_key
+                        _path = _path_lookup.get(_league_key) or ""
+                        _m = _re2.search(r"/grp/soccer/([^/?#]+)/", _path or "")
+                        _country_slug = _m.group(1) if _m else ""
+                        _bw_country = ""
 
                     _row = None
                     if _wl_key is not None and _wl_country_key is not None:
                         _nk = _wl_key(_clean)
-                        _ck_path = _wl_country_key(_country_slug.replace("-", " "))
+                        _ck_path = ""
+                        if _is_scoped and _bw_country:
+                            _ck_path = _wl_country_key(_bw_country)
+                        if not _ck_path:
+                            _ck_path = _wl_country_key(_country_slug.replace("-", " "))
                         if _ck_path and _nk:
                             _row = wl_by_country.get((_ck_path, _nk))
                         # Intl fallback — Champions League etc. don't
@@ -2227,7 +2254,13 @@ async def refresh_once() -> Dict[str, Any]:
                         # extension not yet mapped).  Still stamp seen
                         # using URL-slug country so the catalog-sync /
                         # admin page shows it under the right header.
-                        _country_out = _country_slug.replace("-", " ") if _country_slug else ""
+                        if _is_scoped and _bw_country:
+                            _country_out = _bw_country
+                        else:
+                            _country_out = (
+                                _country_slug.replace("-", " ")
+                                if _country_slug else ""
+                            )
                         _name_out = _clean
 
                     # Dedupe on normalized keys (what we'd actually write)
@@ -2593,6 +2626,123 @@ def _country_scoped_league_key(
     return None
 
 
+def _scoped_identity_cache_key(
+    league_name: Optional[str], country: Optional[str]
+) -> Optional[str]:
+    """2026-02 (scoped-identity fix) — Return the stable composite
+    identity cache key (``v{N}::{d|i}::{country_key}::{league_key}``)
+    for lookups when both the league and country are known.
+
+    Mirrors :func:`betway_league_identity.identity_cache_key` so that
+    writes done by the calendar merge and reads done by
+    ``is_match_available`` / ``get_match_href`` land on the same bucket
+    even when Italy's and Brazil's "Serie A" share display names.
+
+    Returns ``None`` when either input is missing so the caller can
+    fall through to legacy name/path-based lookup.
+    """
+    if not league_name:
+        return None
+    try:
+        from betway_league_identity import (
+            country_match_key, league_match_key,
+            is_international_country, identity_cache_key,
+        )
+    except Exception:
+        return None
+    lk = league_match_key(league_name)
+    if not lk:
+        return None
+    intl = is_international_country(country) if country else False
+    ck = country_match_key(country) if country and not intl else ""
+    if intl:
+        # International competitions collapse to ("", league_key) so a
+        # confederation competition doesn't inherit another country's
+        # bucket (mirrors the capture-side rule in calendar_feed).
+        ck = ""
+    return identity_cache_key(
+        country_key=ck, league_key=lk, international=intl,
+    )
+
+
+def _scoped_cache_key_from_scoped(
+    scoped_key: Any, cards: List[Dict[str, Any]]
+) -> Optional[str]:
+    """2026-02 (scoped-identity fix) — Convert a calendar-source
+    scoped key (a ``(country_key, league_key)`` tuple or legacy
+    ``betway_name.lower()`` string) into the composite identity cache
+    key used by :data:`_CACHE["leagues"]`.
+
+    * Tuple keys use :func:`identity_cache_key` so Italy/Serie A and
+      Brazil/Serie A never collide.  A blank country_key means the
+      event lives in an international bucket (UEFA / FIFA / CONMEBOL
+      competitions).
+    * Legacy string keys resolve to ``country=`` taken from the first
+      card's ``betway_country`` metadata when available — this keeps
+      restored snapshots from flattening on reload.
+    * Returns ``None`` only when every attempt yields an empty
+      league_key (nothing to key on).
+    """
+    try:
+        from betway_league_identity import (
+            country_match_key, league_match_key,
+            is_international_country, identity_cache_key,
+        )
+    except Exception:
+        return None
+
+    first = (cards[0] if cards else {}) or {}
+    if isinstance(scoped_key, tuple) and len(scoped_key) == 2:
+        ck, lk = scoped_key
+        ck = str(ck or "")
+        lk = str(lk or "")
+        if not lk:
+            lk = league_match_key(
+                first.get("betway_league") or first.get("league") or ""
+            )
+        intl = not bool(ck)
+        if intl and first.get("betway_country"):
+            # If the card carries a real country string yet the scoped
+            # key stripped it (shouldn't happen for domestic), treat
+            # as domestic so disambiguation still works.
+            resolved_ck = country_match_key(first.get("betway_country"))
+            if resolved_ck and not is_international_country(
+                first.get("betway_country")
+            ):
+                ck, intl = resolved_ck, False
+        if not lk:
+            return None
+        return identity_cache_key(
+            country_key=ck, league_key=lk, international=intl,
+        )
+
+    # Legacy string key: pull country metadata off the first card.
+    country = first.get("betway_country")
+    league = first.get("betway_league") or str(scoped_key or "")
+    return _scoped_identity_cache_key(league, country)
+
+
+def _lookup_scoped_cards(
+    league_name: Optional[str], country: Optional[str]
+) -> Optional[List[Dict[str, Any]]]:
+    """Return cards from ``_CACHE["leagues"]`` for the scoped
+    (league, country) identity, or ``None`` when no entry exists.
+
+    Tries the composite identity cache key FIRST (preserves country
+    distinction for same-named leagues) and falls back to the legacy
+    URL-based reverse lookup used by ``_country_scoped_league_key``.
+    """
+    ck = _scoped_identity_cache_key(league_name, country)
+    if ck:
+        cards = _CACHE["leagues"].get(ck)
+        if cards is not None:
+            return cards
+    legacy = _country_scoped_league_key(league_name, country)
+    if legacy:
+        return _CACHE["leagues"].get(legacy)
+    return None
+
+
 # Words common across many Betway league keys that don't help disambiguate.
 _LEAGUE_STOPWORDS = {
     "league", "competitions", "competition", "betting", "uefa", "soccer",
@@ -2658,6 +2808,12 @@ def is_league_available(league_name: Optional[str], country: Optional[str] = Non
     norm_league = None
     country_scoped = False
     if country:
+        # 2026-02 (scoped-identity fix) — try the composite identity
+        # cache key first (preserves Italy vs Brazil Serie A split),
+        # then fall back to the legacy URL-based key resolution.
+        scoped_cards = _lookup_scoped_cards(league_name, country)
+        if scoped_cards is not None:
+            return bool(scoped_cards)
         norm_league = _country_scoped_league_key(league_name, country)
         if norm_league:
             country_scoped = True
@@ -2820,6 +2976,10 @@ def is_match_available(
         return None
 
     # Resolve which league key (if any) we'd use for lookup.
+    # 2026-02 (scoped-identity fix) — probe the composite identity
+    # cache key first so Italy/Serie A and Brazil/Serie A route to
+    # the correct (country-distinct) bucket.
+    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
     country_scoped = False
     if country:
@@ -2829,7 +2989,7 @@ def is_match_available(
     if not norm_league:
         norm_league = _normalize_team(league_name)
 
-    cards = _CACHE["leagues"].get(norm_league)
+    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
     if cards is None and not country_scoped:
         for k, v in _CACHE["leagues"].items():
             if norm_league in k or k in norm_league:
@@ -2858,12 +3018,14 @@ def _find_card(home_team: str, away_team: str,
     age = time.time() - _CACHE["updated_at"]
     if age > STALENESS_UNKNOWN_S:
         return None
+    # 2026-02 (scoped-identity fix) — probe composite identity first.
+    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
     if country:
         norm_league = _country_scoped_league_key(league_name, country)
     if not norm_league:
         norm_league = _normalize_team(league_name)
-    cards = _CACHE["leagues"].get(norm_league)
+    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
     if cards is None:
         for k, v in _CACHE["leagues"].items():
             if norm_league in k or k in norm_league:
@@ -2974,6 +3136,8 @@ def get_match_href(
     # Otherwise — when the country is generic ("World") or the league
     # isn't in the country map — fall through to the plain normalised
     # key with substring fallback enabled.
+    # 2026-02 (scoped-identity fix) — probe composite identity first.
+    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
     country_scoped = False
     if country:
@@ -2982,7 +3146,7 @@ def get_match_href(
             country_scoped = True
     if not norm_league:
         norm_league = _normalize_team(league_name)
-    cards = _CACHE["leagues"].get(norm_league)
+    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
     if cards is None:
         # Substring fallback — only skipped when we DID get a real
         # country-scoped key (so disambiguation actually mattered).
@@ -3019,6 +3183,8 @@ def get_match_odds(
     age = time.time() - (_CACHE["updated_at"] or 0)
     if _CACHE["updated_at"] == 0 or age > STALENESS_UNKNOWN_S:
         return None
+    # 2026-02 (scoped-identity fix) — probe composite identity first.
+    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
     country_scoped = False
     if country:
@@ -3027,7 +3193,7 @@ def get_match_odds(
             country_scoped = True
     if not norm_league:
         norm_league = _normalize_team(league_name)
-    cards = _CACHE["leagues"].get(norm_league)
+    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
     if cards is None:
         if not country_scoped:
             for k, v in _CACHE["leagues"].items():

@@ -1,3 +1,37 @@
+## 2026-02 — Scoped (country, league) identity preservation in `betway_availability.py`
+
+**Status**: P0 fix shipped; 5 new integration tests pass (83 total green in targeted suite).
+
+### What changed
+- Replaced the Calendar-merge flattening in `_run_pass` that collapsed
+  `(country_key, league_key)` tuples to `betway_name.lower()`. The
+  merge now writes to composite identity cache keys via
+  `betway_league_identity.identity_cache_key()` so Italy/Serie A and
+  Brazil/Serie A never share a bucket.
+- Fixture dedupe is keyed strictly by authoritative `betway_event_id`
+  (team-name dedupe removed).
+- Added `_scoped_identity_cache_key`, `_scoped_cache_key_from_scoped`,
+  and `_lookup_scoped_cards` helpers in `betway_availability.py`.
+- `is_league_available`, `is_match_available`, `_find_card`,
+  `get_match_href`, `get_match_odds` now probe the composite identity
+  cache key FIRST when a country is provided, then fall back to the
+  legacy URL-based reverse lookup.
+- The fixture-based `last_seen` stamping block parses composite keys
+  via `parse_cache_key` and lifts the country/league display strings
+  off the first card so the Mongo ledger continues to get
+  Betway-faithful names.
+
+### New tests — `backend/tests/test_availability_scoped_identity.py`
+- Italy/Serie A and Brazil/Serie A resolve to distinct cache keys.
+- Calendar merge keeps both country buckets live.
+- `is_match_available` / `get_match_href` never cross country
+  boundaries for same-named leagues.
+- Fixture dedupe drops duplicate `betway_event_id` entries while
+  keeping fixtures that share team labels but distinct event IDs.
+- International competitions collapse to `("", league_key)` with
+  `international=True`.
+
+
 ## 2026-02 — Unresolved metadata tightening in `betway_calendar_feed.py`
 
 **Status**: Two policy tightenings committed; 102 targeted tests
