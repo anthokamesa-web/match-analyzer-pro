@@ -1123,11 +1123,83 @@ async def capture_calendar_feed(
         page.on("response", _spawn_response_task)
 
         try:
-            await page.goto(CALENDAR_URL, wait_until="domcontentloaded",
-                            timeout=_GOTO_TIMEOUT_MS)
+            _goto_response = await page.goto(
+                CALENDAR_URL, wait_until="domcontentloaded",
+                timeout=_GOTO_TIMEOUT_MS,
+            )
         except Exception as e:
             stats["error"] = f"goto failed: {e}"
             return stats
+
+        # 2026-02 — Canadian response source verification.  The
+        # CALENDAR_URL carries an ``/en-ca/`` locale slug, but Betway
+        # may redirect based on proxy geo or serve a generic UK/ZA
+        # payload when the IP is non-CA.  Record what we actually
+        # landed on (final URL, HTTP status, Content-Language +
+        # Content-Type) and flag what remains UNVERIFIED so
+        # downstream auditors can tell inferred-from-URL from
+        # confirmed-by-response.
+        src_info: Dict[str, Any] = {
+            "requested_url": CALENDAR_URL,
+            "final_url": None,
+            "status": None,
+            "content_language": None,
+            "content_type": None,
+            "server": None,
+            "set_cookie_hints": [],
+            "locale_slug": "en-ca",
+            "locale_slug_in_final_url": None,
+            "unverified": [],
+        }
+        try:
+            if _goto_response is not None:
+                src_info["final_url"] = _goto_response.url
+                src_info["status"] = _goto_response.status
+                try:
+                    headers = await _goto_response.all_headers()
+                except Exception:
+                    try:
+                        headers = _goto_response.headers
+                    except Exception:
+                        headers = {}
+                headers = {k.lower(): v for k, v in (headers or {}).items()}
+                src_info["content_language"] = headers.get("content-language")
+                src_info["content_type"] = headers.get("content-type")
+                src_info["server"] = headers.get("server")
+                sc = headers.get("set-cookie") or ""
+                for token in ("country=", "geo=", "region=", "locale="):
+                    idx = sc.lower().find(token)
+                    if idx >= 0:
+                        src_info["set_cookie_hints"].append(
+                            sc[idx:idx + 60]
+                        )
+                final_url = (src_info["final_url"] or "").lower()
+                src_info["locale_slug_in_final_url"] = (
+                    "/en-ca/" in final_url
+                )
+        except Exception as e:  # pragma: no cover — diagnostic only
+            src_info["probe_error"] = str(e)
+        # Mark the explicit unverified axes — these need live-pod
+        # confirmation, not static code analysis.
+        if not src_info.get("content_language"):
+            src_info["unverified"].append(
+                "content_language header not present — Canadian locale "
+                "inferred from URL slug only"
+            )
+        if src_info.get("locale_slug_in_final_url") is False:
+            src_info["unverified"].append(
+                "final_url does NOT contain /en-ca/ — Betway may have "
+                "redirected to a non-Canadian locale based on proxy geo"
+            )
+        if src_info.get("status") and int(src_info["status"]) >= 400:
+            src_info["unverified"].append(
+                f"non-2xx response status={src_info['status']!r}"
+            )
+        src_info["unverified"].append(
+            "pricing currency (CAD) and odds-format (American default) "
+            "NOT asserted in capture — inferred from URL locale only"
+        )
+        stats["response_source"] = src_info
         # Initial idle — lets the first getUpcoming XHR fire so the
         # upstream TotalCount is available before we start scrolling.
         await asyncio.sleep(_IDLE_WAIT_S)
@@ -1173,187 +1245,217 @@ async def capture_calendar_feed(
         # Snapshot the authoritative total once scrolling finishes.
         stats["upstream_total"] = upstream_total_container.get("value")
 
-        # 2026-11 — DOM/ldjson fallback: when the proxy IP is served
-        # the SSR variant of /calendar (``getEventMarkets`` only, no
-        # ``getUpcoming`` XHR), harvest the embedded SportsEvent graph
-        # plus table-section headers so Calendar still contributes.
-        if not upcoming:
-            try:
-                dom = await page.evaluate(
-                    r"""() => {
-                        const norm = s => (s || '').toLowerCase()
-                            .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-                            .replace(/[^a-z0-9]+/g, ' ').trim();
-                        function pickTeam(raw){
-                            if(!raw) return '';
-                            if(typeof raw==='string') return raw.trim();
-                            if(typeof raw==='object' && typeof raw.name==='string')
-                                return raw.name.trim();
-                            return '';
-                        }
-                        function teamsFromEvent(ev){
-                            let home = pickTeam(ev.homeTeam) || pickTeam(ev.home);
-                            let away = pickTeam(ev.awayTeam) || pickTeam(ev.away);
-                            if ((!home || !away) && Array.isArray(ev.competitor)) {
-                                const names = ev.competitor.map(pickTeam).filter(Boolean);
-                                if (names.length >= 2) {
-                                    home = home || names[0];
-                                    away = away || names[1];
-                                }
-                            }
-                            if ((!home || !away) && typeof ev.name==='string') {
-                                const m = ev.name.match(
-                                    /^\s*(.+?)\s+(?:vs\.?|v|vs|-|—|@)\s+(.+?)\s*$/i);
-                                if (m) { home = home || m[1].trim();
-                                         away = away || m[2].trim(); }
-                            }
-                            return [home, away];
-                        }
-
-                        // Collect SportsEvents from every ldjson script
-                        // on the page (calendar may ship one per section).
-                        const events = [];
-                        document.querySelectorAll(
-                            "script[type='application/ld+json'], " +
-                            "script[data-testid='ldjson-events']"
-                        ).forEach(s => {
-                            let data = null;
-                            try { data = JSON.parse(s.textContent); } catch(e){}
-                            if (!data) return;
-                            let raw = (data && data['@graph']) || data;
-                            if (!Array.isArray(raw)) raw = [raw];
-                            for (const x of raw) {
-                                if (x && x['@type'] === 'SportsEvent') events.push(x);
-                            }
-                        });
-
-                        // Build table-sections: {header, event_wrappers, odds}
-                        const sections = [];
-                        // Betway renders league headers as
-                        // <div class='tableSubHeader__MainHeaderContent-...'>
-                        // sitting BEFORE a group of table-sections, each
-                        // of which carries exactly one event.  Walk the
-                        // document in order and attach the last-seen
-                        // header to every following section.
-                        const nodeList = document.querySelectorAll(
-                            "[class*='tableSubHeader__MainHeaderContent'], " +
-                            "[data-testid='table-section']"
-                        );
-                        let currentHeader = '';
-                        for (const n of nodeList) {
-                            const cls = (n.className || '').toString();
-                            if (cls.indexOf('tableSubHeader__MainHeaderContent') >= 0) {
-                                currentHeader = (n.innerText || n.textContent || '').trim();
-                                continue;
-                            }
-                            // table-section — may carry one wrapper + odds
-                            const wrapper = n.querySelector(
-                                "[data-testid='event-info-wrapper']"
-                            );
-                            if (!wrapper) continue;
-                            const text = ' ' + norm(wrapper.innerText ||
-                                                     wrapper.textContent) + ' ';
-                            const odds = Array.from(n.querySelectorAll(
-                                "[data-testid='outcome']"
-                            )).map(b => {
-                                const pv = b.querySelector(
-                                    "[data-testid='outcome-price-value']");
-                                return ((pv || b).innerText ||
-                                        (pv || b).textContent || '').trim();
-                            }).filter(Boolean);
-                            sections.push({ header: currentHeader,
-                                            items: [{ text, odds }] });
-                        }
-
-                        // Emit one record per SportsEvent, attaching the
-                        // first section header that mentions both teams.
-                        const out = [];
-                        for (const ev of events) {
-                            const [home, away] = teamsFromEvent(ev);
-                            if (!home || !away) continue;
-                            const nh = ' ' + norm(home) + ' ';
-                            const na = ' ' + norm(away) + ' ';
-                            // Primary: ldjson location.name carries the
-                            // league name directly (e.g. "Copa Del Rey",
-                            // "Nations League").  This survives even
-                            // when the section header is collapsed.
-                            let league = '';
-                            let country = '';
-                            const locName = (ev.location && ev.location.name) || '';
-                            if (locName) league = String(locName).trim();
-                            let odds = [];
-                            for (const s of sections) {
-                                const hit = s.items.find(it =>
-                                    it.text.includes(nh) && it.text.includes(na));
-                                if (hit) {
-                                    // Section header is usually "Country, League".
-                                    const h = s.header || '';
-                                    const parts = h.split(/,\s*/);
-                                    if (parts.length >= 2) {
-                                        country = parts[0].trim();
-                                        if (!league) league = parts.slice(1).join(', ').trim();
-                                    } else if (!league) {
-                                        league = h.trim();
-                                    }
-                                    odds = hit.odds.slice(0, 3);
-                                    break;
-                                }
-                            }
-                            out.push({
-                                id: ev.identifier || ev['@id'] || '',
-                                home, away,
-                                start: ev.startDate || '',
-                                league, country, odds,
-                            });
-                        }
-                        return { events: out, ldjson_count: events.length,
-                                 section_count: sections.length };
-                    }"""
-                )
-                stats["dom_fallback"] = {
-                    "events": len((dom or {}).get("events") or []),
-                    "ldjson_count": (dom or {}).get("ldjson_count", 0),
-                    "section_count": (dom or {}).get("section_count", 0),
-                }
-                # Map DOM events into the same ``upcoming`` + ``tables``
-                # + ``events_detail`` shape so the stitching loop below
-                # processes both XHR + DOM uniformly.
-                for i, r in enumerate((dom or {}).get("events") or []):
-                    eid = int(hash((r["home"], r["away"], r["start"])) & 0x7FFFFFFF)
-                    key = f"dom-{i}"
-                    upcoming.append({
-                        "EventId": eid, "EventTableKey": key,
-                        "StartTime": r.get("start") or "",
-                        "IsOutright": False,
-                    })
-                    tables[key] = {"Header": r.get("country") or "",
-                                   "SubHeader": r.get("league") or ""}
-                    # Parse odds — cards come in American format like "+325"
-                    def _am_to_dec(s):
-                        try:
-                            s = (s or "").strip().replace("−", "-")
-                            if not s:
-                                return None
-                            if s.startswith("+"):
-                                return 1 + int(s[1:]) / 100.0
-                            if s.startswith("-"):
-                                n = int(s[1:])
-                                return 1 + 100.0 / n if n else None
-                            # Decimal-format fallback
-                            return float(s)
-                        except Exception:
-                            return None
-                    h_dec = _am_to_dec(r["odds"][0]) if len(r["odds"]) > 0 else None
-                    d_dec = _am_to_dec(r["odds"][1]) if len(r["odds"]) > 1 else None
-                    a_dec = _am_to_dec(r["odds"][2]) if len(r["odds"]) > 2 else None
-                    events_detail[eid] = {
-                        "HomeTeamName": r["home"], "AwayTeamName": r["away"],
-                        "Date": r.get("start") or "",
-                        "_dom_odds_decimal": (h_dec, d_dec, a_dec),
+        # 2026-02 — DOM/ldjson harvest: SUPPLEMENT the legacy XHR
+        # stitch rather than replace it.  The previous gate (``if not
+        # upcoming``) only ran DOM harvest when the proxy IP got the
+        # SSR variant of /calendar with zero ``getUpcoming`` XHRs.
+        # In mixed deployments where the XHR path returned a partial
+        # list the DOM-only remainder was silently discarded.  We now
+        # always run the DOM extractor and merge rows that are not
+        # already captured by the XHR path (dedup key = normalized
+        # ``(home, away, start)``).
+        try:
+            dom = await page.evaluate(
+                r"""() => {
+                    const norm = s => (s || '').toLowerCase()
+                        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                        .replace(/[^a-z0-9]+/g, ' ').trim();
+                    function pickTeam(raw){
+                        if(!raw) return '';
+                        if(typeof raw==='string') return raw.trim();
+                        if(typeof raw==='object' && typeof raw.name==='string')
+                            return raw.name.trim();
+                        return '';
                     }
+                    function teamsFromEvent(ev){
+                        let home = pickTeam(ev.homeTeam) || pickTeam(ev.home);
+                        let away = pickTeam(ev.awayTeam) || pickTeam(ev.away);
+                        if ((!home || !away) && Array.isArray(ev.competitor)) {
+                            const names = ev.competitor.map(pickTeam).filter(Boolean);
+                            if (names.length >= 2) {
+                                home = home || names[0];
+                                away = away || names[1];
+                            }
+                        }
+                        if ((!home || !away) && typeof ev.name==='string') {
+                            const m = ev.name.match(
+                                /^\s*(.+?)\s+(?:vs\.?|v|vs|-|—|@)\s+(.+?)\s*$/i);
+                            if (m) { home = home || m[1].trim();
+                                     away = away || m[2].trim(); }
+                        }
+                        return [home, away];
+                    }
+
+                    // Collect SportsEvents from every ldjson script
+                    // on the page (calendar may ship one per section).
+                    const events = [];
+                    document.querySelectorAll(
+                        "script[type='application/ld+json'], " +
+                        "script[data-testid='ldjson-events']"
+                    ).forEach(s => {
+                        let data = null;
+                        try { data = JSON.parse(s.textContent); } catch(e){}
+                        if (!data) return;
+                        let raw = (data && data['@graph']) || data;
+                        if (!Array.isArray(raw)) raw = [raw];
+                        for (const x of raw) {
+                            if (x && x['@type'] === 'SportsEvent') events.push(x);
+                        }
+                    });
+
+                    // Build table-sections: {header, event_wrappers, odds}
+                    const sections = [];
+                    // Betway renders league headers as
+                    // <div class='tableSubHeader__MainHeaderContent-...'>
+                    // sitting BEFORE a group of table-sections, each
+                    // of which carries exactly one event.  Walk the
+                    // document in order and attach the last-seen
+                    // header to every following section.
+                    const nodeList = document.querySelectorAll(
+                        "[class*='tableSubHeader__MainHeaderContent'], " +
+                        "[data-testid='table-section']"
+                    );
+                    let currentHeader = '';
+                    for (const n of nodeList) {
+                        const cls = (n.className || '').toString();
+                        if (cls.indexOf('tableSubHeader__MainHeaderContent') >= 0) {
+                            currentHeader = (n.innerText || n.textContent || '').trim();
+                            continue;
+                        }
+                        // table-section — may carry one wrapper + odds
+                        const wrapper = n.querySelector(
+                            "[data-testid='event-info-wrapper']"
+                        );
+                        if (!wrapper) continue;
+                        const text = ' ' + norm(wrapper.innerText ||
+                                                 wrapper.textContent) + ' ';
+                        const odds = Array.from(n.querySelectorAll(
+                            "[data-testid='outcome']"
+                        )).map(b => {
+                            const pv = b.querySelector(
+                                "[data-testid='outcome-price-value']");
+                            return ((pv || b).innerText ||
+                                    (pv || b).textContent || '').trim();
+                        }).filter(Boolean);
+                        sections.push({ header: currentHeader,
+                                        items: [{ text, odds }] });
+                    }
+
+                    // Emit one record per SportsEvent, attaching the
+                    // first section header that mentions both teams.
+                    const out = [];
+                    for (const ev of events) {
+                        const [home, away] = teamsFromEvent(ev);
+                        if (!home || !away) continue;
+                        const nh = ' ' + norm(home) + ' ';
+                        const na = ' ' + norm(away) + ' ';
+                        // Primary: ldjson location.name carries the
+                        // league name directly (e.g. "Copa Del Rey",
+                        // "Nations League").  This survives even
+                        // when the section header is collapsed.
+                        let league = '';
+                        let country = '';
+                        const locName = (ev.location && ev.location.name) || '';
+                        if (locName) league = String(locName).trim();
+                        let odds = [];
+                        for (const s of sections) {
+                            const hit = s.items.find(it =>
+                                it.text.includes(nh) && it.text.includes(na));
+                            if (hit) {
+                                // Section header is usually "Country, League".
+                                const h = s.header || '';
+                                const parts = h.split(/,\s*/);
+                                if (parts.length >= 2) {
+                                    country = parts[0].trim();
+                                    if (!league) league = parts.slice(1).join(', ').trim();
+                                } else if (!league) {
+                                    league = h.trim();
+                                }
+                                odds = hit.odds.slice(0, 3);
+                                break;
+                            }
+                        }
+                        out.push({
+                            id: ev.identifier || ev['@id'] || '',
+                            home, away,
+                            start: ev.startDate || '',
+                            league, country, odds,
+                        });
+                    }
+                    return { events: out, ldjson_count: events.length,
+                             section_count: sections.length };
+                }"""
+            )
+            dom_events = (dom or {}).get("events") or []
+            # Build dedup index from XHR-captured events so the DOM
+            # harvest only ADDS fixtures the XHR path missed.
+            def _dedup_team(s: str) -> str:
+                import re as _re
+                s = (s or "").lower()
+                return _re.sub(r"[^a-z0-9]+", " ", s).strip()
+            def _dedup_date(s: str) -> str:
+                return (s or "").strip()[:10]
+            seen_xhr: Set[Tuple[str, str, str]] = set()
+            for _eid_x, _det_x in events_detail.items():
+                h = _dedup_team(_det_x.get("HomeTeamName") or "")
+                a = _dedup_team(_det_x.get("AwayTeamName") or "")
+                d = _dedup_date(_det_x.get("Date") or "")
+                if h and a:
+                    seen_xhr.add((h, a, d))
+            dom_added = 0
+            dom_deduped = 0
+            for i, r in enumerate(dom_events):
+                dk = (_dedup_team(r["home"]), _dedup_team(r["away"]),
+                      _dedup_date(r.get("start") or ""))
+                if dk in seen_xhr:
+                    dom_deduped += 1
+                    continue
+                eid = int(hash((r["home"], r["away"], r["start"])) & 0x7FFFFFFF)
+                key = f"dom-{i}"
+                upcoming.append({
+                    "EventId": eid, "EventTableKey": key,
+                    "StartTime": r.get("start") or "",
+                    "IsOutright": False,
+                })
+                tables[key] = {"Header": r.get("country") or "",
+                               "SubHeader": r.get("league") or ""}
+                # Parse odds — cards come in American format like "+325"
+                def _am_to_dec(s):
+                    try:
+                        s = (s or "").strip().replace("−", "-")
+                        if not s:
+                            return None
+                        if s.startswith("+"):
+                            return 1 + int(s[1:]) / 100.0
+                        if s.startswith("-"):
+                            n = int(s[1:])
+                            return 1 + 100.0 / n if n else None
+                        # Decimal-format fallback
+                        return float(s)
+                    except Exception:
+                        return None
+                h_dec = _am_to_dec(r["odds"][0]) if len(r["odds"]) > 0 else None
+                d_dec = _am_to_dec(r["odds"][1]) if len(r["odds"]) > 1 else None
+                a_dec = _am_to_dec(r["odds"][2]) if len(r["odds"]) > 2 else None
+                events_detail[eid] = {
+                    "HomeTeamName": r["home"], "AwayTeamName": r["away"],
+                    "Date": r.get("start") or "",
+                    "_dom_odds_decimal": (h_dec, d_dec, a_dec),
+                }
+                seen_xhr.add(dk)
+                dom_added += 1
+            stats["dom_fallback"] = {
+                "events": len(dom_events),
+                "ldjson_count": (dom or {}).get("ldjson_count", 0),
+                "section_count": (dom or {}).get("section_count", 0),
+                "added_supplementing_xhr": dom_added,
+                "deduped_against_xhr": dom_deduped,
+                "xhr_events_present": len(events_detail) - dom_added,
+            }
+            if dom_added:
                 stats["endpoints_seen"].append("dom_fallback")
-            except Exception as e:
-                stats["error"] = (stats.get("error") or "") + f"; dom_fallback: {e}"
+        except Exception as e:
+            stats["error"] = (stats.get("error") or "") + f"; dom_fallback: {e}"
     except Exception as e:
         stats["error"] = f"capture crashed: {e}"
     finally:
@@ -1432,6 +1534,30 @@ async def capture_calendar_feed(
                 h_dec, d_dec, a_dec = dom_odds
 
         kickoff = summary.get("StartTime") or detail.get("Date")
+
+        # 2026-02 — reject past / invalid / out-of-window events BEFORE
+        # they land in ``events_by_league``.  The window is the same
+        # ``[_window_start, _window_end)`` range the stats envelope
+        # advertises, so what we report captured is what the consumer
+        # is allowed to see.  Half-open interval: lower bound
+        # inclusive, upper bound exclusive.
+        try:
+            if not isinstance(kickoff, str) or len(kickoff) < 16:
+                stats.setdefault("filtered_out_window_count", 0)
+                stats["filtered_out_window_count"] += 1
+                continue
+            _ko = datetime.fromisoformat(
+                kickoff.replace("Z", "").split("+")[0]
+            ).replace(tzinfo=timezone.utc)
+        except Exception:
+            stats.setdefault("filtered_out_window_count", 0)
+            stats["filtered_out_window_count"] += 1
+            continue
+        if _ko < _window_start or _ko >= _window_end:
+            stats.setdefault("filtered_out_window_count", 0)
+            stats["filtered_out_window_count"] += 1
+            continue
+
         card = _build_card(
             home.strip(), away.strip(), h_dec, d_dec, a_dec,
             kickoff, eid,
@@ -1483,17 +1609,8 @@ async def capture_calendar_feed(
             "complete": False,
             "source": "calendar_feed",
         })
-        try:
-            if isinstance(kickoff, str) and len(kickoff) >= 16:
-                ko = datetime.fromisoformat(kickoff.replace("Z", "")).replace(
-                    tzinfo=timezone.utc,
-                ).timestamp()
-                if _window_start.timestamp() <= ko <= _window_end.timestamp():
-                    cov_rec["in_window_count"] += 1
-                else:
-                    cov_rec["out_of_window_count"] += 1
-        except Exception:
-            pass
+        # Event is guaranteed in-window by the pre-filter above.
+        cov_rec["in_window_count"] += 1
 
     stats["league_count"] = len(stats["events_by_league"])
     # 2026-11-13 (Task 1) — fold v2 groupName-schema events into the
@@ -1514,17 +1631,16 @@ async def capture_calendar_feed(
                 eid = c.get("betway_event_id")
                 if isinstance(eid, int):
                     seen_ids_legacy.add(eid)
-        # Date window = "roughly the next 24h" — matches the
-        # calendar's cutoff above (``cutoff_24h``).  Start = now so
-        # we don't pick up stale/in-play events the SPA may still be
-        # showing.
-        now_dt = datetime.now(timezone.utc)
-        from datetime import timedelta as _td
-        window_end = now_dt + _td(hours=48)
+        # 2026-02 — pass the ACTUAL requested window (same bounds
+        # advertised on ``stats``) so the adapter rejects past,
+        # invalid and out-of-window raw v2 events for us.  The
+        # previous ``date_window_start_utc=None`` left the lower
+        # bound open, so stale/in-play events from before
+        # ``_window_start`` still surfaced in ``events_by_league``.
         adapted = adapt_group_name_events(
             raw_v2_events,
-            date_window_start_utc=None,   # soft lower bound; see note
-            date_window_end_utc=window_end,
+            date_window_start_utc=_window_start,
+            date_window_end_utc=_window_end,
         )
         for ev in adapted:
             eid = ev["betway_event_id"]

@@ -4,6 +4,9 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
+## 2026-02 — Current status: Calendar feed window + DOM supplement + Canadian source verification COMPLETE (see CHANGELOG)
+- Issue 9 (`betway_calendar_feed.py` must pass real window bounds to the v2 adapter, reject past/invalid/out-of-window events, SUPPLEMENT the legacy stitch with DOM harvest instead of only running it when XHR returned zero, and surface Canadian response-source verification) — SHIPPED. 102/102 calendar tests green. Unverified axes (content-language, final_url locale slug, CAD/American odds) are now stamped on `stats["response_source"]["unverified"]` for live-pod auditing.
+
 ## 2026-02 — Current status: recover_from_backup exact-state restore COMPLETE (see CHANGELOG)
 - Issue 8 (recover_from_backup must not leave a canonical duplicate; must preserve `_id`s and verify write results) — SHIPPED. 10/10 apply-safety tests green; 2 new regression tests pin the rename-no-duplicate and merge-exact-restore invariants.
 

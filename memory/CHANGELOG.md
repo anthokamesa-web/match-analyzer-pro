@@ -1,3 +1,28 @@
+## 2026-02 — Calendar feed window + DOM supplement + Canadian source verification
+
+**Status**: Shipped. 102/102 calendar tests green (`test_calendar_*.py`). No production capture invoked.
+
+### What changed in `backend/betway_calendar_feed.py`
+1. **Canadian response source verification** — `page.goto` now captures the response object; `stats["response_source"]` records `final_url`, `status`, `content-language`, `content-type`, `server`, `set-cookie` locale/country/geo hints, and a `locale_slug_in_final_url` flag. Explicit `unverified` axes are surfaced (missing `content-language`, `/en-ca/` absent from `final_url`, non-2xx status, and the standing "CAD pricing + American odds inferred from URL only" caveat). Static code can't assert Canadian payload — these have to be checked live.
+2. **DOM/ldjson harvest now supplements (not replaces) XHR** — the `if not upcoming:` gate was removed. The DOM extractor always runs; its rows are deduped against XHR-captured `events_detail` via a normalised `(home, away, YYYY-MM-DD)` key. `stats["dom_fallback"]` now reports `added_supplementing_xhr`, `deduped_against_xhr`, and `xhr_events_present`. `endpoints_seen` only appends `dom_fallback` when something was actually added.
+3. **Legacy stitch rejects past / invalid / out-of-window events** — before building a card, kickoff is parsed and checked against `[_window_start, _window_end)` (half-open, lower inclusive, upper exclusive). Rejections bump `stats["filtered_out_window_count"]`. The old post-hoc in-window / out-of-window tally on `cov_rec` was replaced with a straight `in_window_count += 1` since the pre-filter guarantees in-window.
+4. **v2 adapter receives the real window bounds** — `adapt_group_name_events(...)` now gets `date_window_start_utc=_window_start, date_window_end_utc=_window_end` (previously the lower bound was `None` and the upper bound was an ad-hoc `now + 48h`). Stale / in-play / pre-window v2 fixtures no longer leak into `events_by_league`.
+
+### Verification
+```
+$ python -m pytest backend/tests/test_calendar_*.py --tb=short
+102 passed in 67.80s
+```
+Covers: adapter + esports bypass, availability/calendar scoping, capture completeness, coverage decision, v2 adapter wiring, metadata-unresolved and window-bound tests.
+
+### Unverified (needs live-pod confirmation, flagged in `stats["response_source"]["unverified"]`)
+- Whether Betway's upstream actually serves the Canadian payload or redirects by proxy geo — only confirmable at runtime via the stamped `final_url`, `content-language`, and set-cookie locale hints.
+- CAD pricing + American-odds format — inferred from URL locale only, not asserted anywhere in the capture.
+
+---
+
+
+
 ## 2026-02 — recover_from_backup rebuilt: exact-state restore, no canonical duplicate
 
 **Status**: Shipped. 10/10 apply-safety tests green (18/18 including migration-plan suite). No production `--apply` or recover invoked.
