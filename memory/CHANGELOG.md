@@ -1,3 +1,62 @@
+## 2026-02 — Calendar v2 adapter wired into `capture_calendar_feed`
+
+**Status**: The strict `groupName`/`subcategoryName` adapter
+(`adapt_group_name_event`) is now integrated into the production
+Calendar capture path. 13 new tests + 146 regression tests all pass.
+
+**Changes (`backend/betway_calendar_feed.py`)**:
+- New `extract_group_name_schema_events(payload)` — strict walker
+  that collects dicts carrying ALL of `groupName`, `subcategoryName`,
+  `id`, `startsAt` and `categoryCName`. Walker does NOT recurse into
+  a matched node so nested market/competitor objects can never be
+  double-counted.
+- New `_teams_from_raw_v2(raw)` — best-effort home/away extraction
+  from v2 events (`homeTeamName`/`awayTeamName` or `eventName`
+  split by ` - `, ` vs `, ` v `, ` @ `).
+- `capture_calendar_feed.on_response` now collects v2 raw events
+  from any captured /api/sports/content JSON response in addition
+  to the legacy `getUpcoming`/`getEvents` stitch path.
+- After the legacy stitch, a new secondary loop:
+  1. Dedups v2 events by authoritative `betway_event_id` against
+     cards already emitted by the legacy path.
+  2. Adapts each via `adapt_group_name_events` with a 48h window.
+  3. Runs `_match_whitelist` using the display strings so
+     auto-grow + alias resolution behave identically.
+  4. Resolves teams/odds from legacy `events_detail` / `markets`
+     when available, else from the raw v2 payload.
+  5. Inserts into `events_by_league` under the SCOPED
+     `(country_key, league_key)` identity from the adapter.
+     International competitions collapse to `("", league_key)`.
+- Stats additions: `v2_raw_count`, `v2_added_count`,
+  `v2_dedup_count`, `v2_filtered_count`, `v2_whitelist_rejected`.
+- Fixed a shadowing bug: removed the inline
+  `from datetime import datetime` inside the legacy loop that had
+  masked the module-level import and raised `UnboundLocalError`
+  when v2-wiring also referenced `datetime`.
+
+**New tests (`backend/tests/test_calendar_feed_v2_adapter_wiring.py`)**:
+- Strict-walker tests: only full-schema nodes are collected;
+  nested dupes inside a matched event are ignored.
+- Team extraction tests across all supported raw shapes.
+- End-to-end capture tests exercising the production
+  `capture_calendar_feed` with a fake Playwright page that queues
+  JSON responses delivered during the first `goto` await:
+  - v2 events land in `events_by_league` under scoped identity.
+  - Legacy-captured event IDs dedupe their v2 duplicates.
+  - Adapter rejects esports buckets before whitelist matching.
+  - Italy/Serie A and Brazil/Serie A occupy separate buckets.
+  - International competitions use `("", league_key)` scoping.
+  - Events with no team information are dropped (`v2_filtered`).
+
+**Impact**: The new schema is now live in the production Calendar
+capture path with authoritative Betway event IDs and scoped
+identity. Issue 1 of the previous handoff is complete. Issue 2
+(Calendar DOM scrolling / pagination rewrite) remains open and
+requires live-browser DOM observation.
+
+---
+
+
 ## 2026-11-12 — Autopilot placement hardening (Fixes 1–6) + verify-only probe
 
 **Status**: Code changes for the six requested placement hardening fixes are

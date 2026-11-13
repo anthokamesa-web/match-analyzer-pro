@@ -3,6 +3,18 @@
 ## Original Problem Statement
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
+
+## 2026-02 — Current status: Calendar v2 adapter wired (see CHANGELOG)
+Issue 1 from previous handoff — connecting the shared identity
+adapter `adapt_group_name_event` into the production
+`capture_calendar_feed` path — is complete and fully tested
+(13 new + 146 regression tests passing). Calendar metadata now
+uses authoritative Betway event IDs and the scoped
+`(country_key, league_key)` identity. Issue 2 (Calendar DOM
+scrolling + pagination rewrite) is next but is blocked on
+live-browser DOM observation.
+
+
 risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).
 
 ## Architecture

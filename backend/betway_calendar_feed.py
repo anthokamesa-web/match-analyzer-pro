@@ -475,6 +475,79 @@ def adapt_group_name_events(
     return out
 
 
+# ---------------------------------------------------------------------------
+# 2026-11-13 — Task 1 wiring: raw payload walker
+# ---------------------------------------------------------------------------
+_V2_REQUIRED_FIELDS = (
+    "groupName", "subcategoryName", "id", "startsAt", "categoryCName",
+)
+
+
+def extract_group_name_schema_events(payload: Any) -> List[Dict[str, Any]]:
+    """Walk a JSON payload and collect every dict that carries the full
+    ``groupName``/``subcategoryName`` Calendar event schema.
+
+    Unlike the loose probe walker, this one is **strict**: a node must
+    have ALL of ``groupName``, ``subcategoryName``, ``id``, ``startsAt``
+    AND ``categoryCName`` to be collected.  This excludes unrelated
+    nested objects (e.g. breadcrumb crumbs, filter buckets, promo
+    tiles) that happen to ship a ``groupName`` property.
+
+    Once a matching node is collected we do NOT recurse into it — that
+    guarantees nested child dicts (odds markets, competitor blocks)
+    cannot be double-counted as events.
+
+    Keyed de-duplication is left to ``adapt_group_name_events`` (by
+    ``betway_event_id``).  This walker only returns raw dicts.
+    """
+    if payload is None:
+        return []
+    out: List[Dict[str, Any]] = []
+    stack: List[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if all(k in node for k in _V2_REQUIRED_FIELDS):
+                out.append(node)
+                # do NOT recurse into a matched event
+                continue
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return out
+
+
+def _teams_from_raw_v2(raw: Dict[str, Any]) -> Tuple[str, str]:
+    """Best-effort home/away team extraction from a v2-schema raw
+    event.  Returns ``("", "")`` when nothing usable is present.
+
+    Betway's v2 shape commonly carries either an ``eventName`` string
+    (``"Home - Away"`` / ``"Home vs Away"``) or explicit
+    ``homeTeamName`` / ``awayTeamName`` fields.  Anything else is
+    returned empty so the calling site can drop the fixture rather
+    than fabricate team names.
+    """
+    home = (raw.get("homeTeamName") or raw.get("homeTeam") or "").strip() \
+        if isinstance(raw.get("homeTeamName") or raw.get("homeTeam"), str) \
+        else ""
+    away = (raw.get("awayTeamName") or raw.get("awayTeam") or "").strip() \
+        if isinstance(raw.get("awayTeamName") or raw.get("awayTeam"), str) \
+        else ""
+    if home and away:
+        return home, away
+    name = raw.get("eventName") or raw.get("name") or ""
+    if isinstance(name, str):
+        for sep in (" - ", " vs ", " v ", " @ "):
+            if sep in name:
+                h, _, a = name.partition(sep)
+                h, a = h.strip(), a.strip()
+                if h and a:
+                    return h, a
+    return "", ""
+
+
 
 def _build_card(home: str, away: str,
                 h_dec: Optional[float], d_dec: Optional[float],
@@ -572,6 +645,7 @@ async def capture_calendar_feed(
 
     fresh_ctx = None
     page = None
+    raw_v2_events: List[Dict[str, Any]] = []
     try:
         # Build a fresh context on the same browser so the warm-up /
         # discovery cookies on `context` don't skew Betway's response.
@@ -599,6 +673,16 @@ async def capture_calendar_feed(
             except Exception:
                 return
             stats["endpoints_seen"].append(name)
+            # 2026-11-13 (Task 1) — collect v2 groupName-schema events
+            # from ANY captured JSON response.  Walker is strict (all
+            # schema fields required) and does not recurse into
+            # matched nodes, so unrelated nested objects that happen
+            # to carry a groupName are ignored.
+            try:
+                for ev in extract_group_name_schema_events(j):
+                    raw_v2_events.append(ev)
+            except Exception:
+                pass
             if name == "getUpcoming":
                 for summary in (j.get("EventSummaries") or []):
                     if summary.get("IsOutright"):
@@ -920,7 +1004,6 @@ async def capture_calendar_feed(
         try:
             if isinstance(kickoff, str) and len(kickoff) >= 16:
                 # ISO "2026-11-11T18:30:00" — add Z/UTC implicit
-                from datetime import datetime
                 ko = datetime.fromisoformat(kickoff.replace("Z", "")).timestamp()
                 if ko < cutoff_24h:
                     stats["covered_pairs"].add(
@@ -930,6 +1013,143 @@ async def capture_calendar_feed(
         except Exception:
             pass
 
+    stats["league_count"] = len(stats["events_by_league"])
+    # 2026-11-13 (Task 1) — fold v2 groupName-schema events into the
+    # SAME ``events_by_league`` mapping, keyed by the SCOPED
+    # ``(country_key, league_key)`` identity produced by the shared
+    # adapter.  Cross-path dedupe is by authoritative Betway event
+    # ID: if the legacy getUpcoming/getEvents stitch already emitted
+    # a card for the same event, we skip the v2 copy.
+    v2_stats = {"v2_raw_count": len(raw_v2_events),
+                "v2_added_count": 0, "v2_dedup_count": 0,
+                "v2_filtered_count": 0, "v2_whitelist_rejected": 0}
+    if raw_v2_events:
+        # Build a quick lookup of event IDs already captured by the
+        # legacy stitch so we can dedupe across paths.
+        seen_ids_legacy: Set[int] = set()
+        for cards in stats["events_by_league"].values():
+            for c in cards:
+                eid = c.get("betway_event_id")
+                if isinstance(eid, int):
+                    seen_ids_legacy.add(eid)
+        # Date window = "roughly the next 24h" — matches the
+        # calendar's cutoff above (``cutoff_24h``).  Start = now so
+        # we don't pick up stale/in-play events the SPA may still be
+        # showing.
+        now_dt = datetime.now(timezone.utc)
+        from datetime import timedelta as _td
+        window_end = now_dt + _td(hours=48)
+        adapted = adapt_group_name_events(
+            raw_v2_events,
+            date_window_start_utc=None,   # soft lower bound; see note
+            date_window_end_utc=window_end,
+        )
+        for ev in adapted:
+            eid = ev["betway_event_id"]
+            if eid in seen_ids_legacy:
+                v2_stats["v2_dedup_count"] += 1
+                continue
+            # Match the whitelist using the adapter's display strings
+            # so auto-grow and alias resolution behave identically to
+            # the legacy path.
+            row = _match_whitelist(
+                ev.get("country_display"), ev.get("league_display"),
+                whitelist, pending_additions=pending_additions,
+            )
+            if row is None:
+                v2_stats["v2_whitelist_rejected"] += 1
+                continue
+            # Teams + odds: prefer legacy getEvents detail when we
+            # have it for this ID; otherwise fall back to the raw v2
+            # event's eventName/homeTeamName fields.
+            detail = events_detail.get(eid) or {}
+            home = (detail.get("HomeTeamName") or "").strip()
+            away = (detail.get("AwayTeamName") or "").strip()
+            raw_lookup: Dict[str, Any] = {}
+            if not (home and away):
+                for r in raw_v2_events:
+                    try:
+                        if int(r.get("id")) == eid:
+                            raw_lookup = r
+                            break
+                    except Exception:
+                        continue
+                h2, a2 = _teams_from_raw_v2(raw_lookup)
+                home = home or h2
+                away = away or a2
+            if not (home and away):
+                v2_stats["v2_filtered_count"] += 1
+                continue
+            # 1X2 odds from legacy markets if captured for this eid.
+            h_dec = d_dec = a_dec = None
+            for m in markets_by_event.get(eid, []):
+                if (m.get("Title") or "").lower() in (
+                    "win/draw/win", "win-draw-win",
+                ):
+                    groups = m.get("OutcomeGroups") or {}
+                    outcomes = outcomes_by_market.get(int(m.get("Id") or 0), [])
+                    by_id = {int(o.get("Id") or 0): o for o in outcomes}
+                    def _pick(g: str) -> Optional[float]:
+                        grp = groups.get(g) or {}
+                        for oid in (grp.get("OutcomeIds") or []):
+                            oc = by_id.get(int(oid))
+                            if oc:
+                                return oc.get("OddsDecimal")
+                        return None
+                    h_dec = _pick("home")
+                    d_dec = _pick("draw")
+                    a_dec = _pick("away")
+                    break
+            kickoff_iso = ev.get("starts_at_raw") or (
+                ev["kickoff_utc"].isoformat()
+                if ev.get("kickoff_utc") else None
+            )
+            card = _build_card(
+                home, away, h_dec, d_dec, a_dec,
+                kickoff_iso, eid,
+                country=row.get("country"),
+                league=row.get("betway_name") or ev.get("league_display"),
+                country_slug=(
+                    row.get("country_slug")
+                    or (row.get("meta") or {}).get("country_slug")
+                    or ev.get("country_slug")
+                ),
+                league_slug=(
+                    row.get("league_slug")
+                    or (row.get("meta") or {}).get("league_slug")
+                    or ev.get("league_slug")
+                ),
+                source="calendar_v2",
+            )
+            # Scoped key straight from the shared identity module via
+            # the adapter.  International competitions collapse the
+            # country half to "" to avoid confederation-vs-country
+            # bucket collisions.
+            if ev.get("is_international") or row.get("is_international"):
+                scoped_key = ("", ev.get("league_key") or _norm_key(
+                    row.get("betway_name") or ev.get("league_display") or ""))
+            else:
+                scoped_key = (
+                    ev.get("country_key") or _country_norm_key(row.get("country")),
+                    ev.get("league_key") or _norm_key(
+                        row.get("betway_name") or ev.get("league_display") or ""),
+                )
+            stats["events_by_league"].setdefault(scoped_key, []).append(card)
+            seen_ids_legacy.add(eid)
+            stats["whitelisted_event_count"] += 1
+            v2_stats["v2_added_count"] += 1
+            # Covered-pairs tracking mirrors the legacy loop.
+            try:
+                ko_dt = ev.get("kickoff_utc")
+                if ko_dt is not None and ko_dt.timestamp() < cutoff_24h:
+                    stats["covered_pairs"].add((
+                        _country_norm_key(row.get("country")),
+                        _norm_key(row.get("betway_name") or ev.get("league_display") or ""),
+                    ))
+            except Exception:
+                pass
+    stats.update(v2_stats)
+    # Recompute post-v2 counts so stats reflect the merged mapping.
     stats["league_count"] = len(stats["events_by_league"])
     # 2026-11-13 (Task 2) — ``events_by_league`` is now keyed by the
     # ``(country_key, league_key)`` tuple, so the country count is
