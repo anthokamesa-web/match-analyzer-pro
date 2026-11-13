@@ -237,23 +237,18 @@ def _match_whitelist(
         # which records a pending-addition keyed by (country,
         # league), preserving the scoped identity.
     else:
-        # Country is truly absent — the league-only lookup is only
-        # used when the caller has no better information.  Accepts
-        # unambiguous hits only (same behaviour as before).
-        candidates = [row for (_, lk), row in by_country.items() if lk == nk]
-        if candidates:
-            seen = set()
-            uniq = []
-            for row in candidates:
-                key = (_country_norm_key(row.get("country")),
-                       _norm_key(row.get("betway_name")))
-                if key in seen:
-                    continue
-                seen.add(key)
-                uniq.append(row)
-            if len(uniq) == 1:
-                return uniq[0]
-            return None  # ambiguous across countries — reject, don't guess
+        # 2026-02 — Country is truly absent for a DOMESTIC-looking
+        # fixture.  The previous league-only fallback returned the
+        # single matching whitelist row (``Ligue 1`` → France when
+        # France was the only candidate).  That is "guess from the
+        # whitelist's uniqueness" which the shared-identity policy
+        # forbids: a bare Algerian "Ligue 1" fixture must not be
+        # silently promoted to France merely because no Algeria row
+        # exists yet.  Only international competitions (matched via
+        # the ``intl`` dict above on league-key alone) resolve
+        # without a country.  Anything else is UNRESOLVED and
+        # excluded from confirmed country-specific availability.
+        return None
 
     # 2026-11-12 (ticket 298874) — genuinely new league Betway is
     # showing us that nothing in the whitelist (hand-seeded or already
@@ -395,20 +390,56 @@ def adapt_group_name_event(
 
     starts_at = raw.get("startsAt")
     kickoff_dt: Optional[datetime] = None
-    if isinstance(starts_at, str):
+    if isinstance(starts_at, str) and starts_at.strip():
         try:
-            s = starts_at.replace("Z", "+00:00")
-            kickoff_dt = datetime.fromisoformat(s)
-            if kickoff_dt.tzinfo is None:
-                kickoff_dt = kickoff_dt.replace(tzinfo=timezone.utc)
+            s = starts_at.strip().replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(s)
         except Exception:
-            kickoff_dt = None
+            parsed = None
+        if parsed is not None:
+            # Attach UTC when no tz-info is present so downstream
+            # comparisons are always tz-aware.
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            kickoff_dt = parsed
 
-    if kickoff_dt is not None and date_window_start_utc is not None:
-        if kickoff_dt < date_window_start_utc:
+    window_requested = (
+        date_window_start_utc is not None
+        or date_window_end_utc is not None
+    )
+    if window_requested:
+        # 2026-02 — if a window is requested, a VALID tz-aware kickoff
+        # is required.  Missing or unparseable ``startsAt`` can no
+        # longer silently survive the filter.  The bounds themselves
+        # must also be tz-aware so the comparison is unambiguous.
+        if kickoff_dt is None:
             return None
-    if kickoff_dt is not None and date_window_end_utc is not None:
-        if kickoff_dt >= date_window_end_utc:
+        if (
+            date_window_start_utc is not None
+            and date_window_start_utc.tzinfo is None
+        ):
+            date_window_start_utc = date_window_start_utc.replace(
+                tzinfo=timezone.utc,
+            )
+        if (
+            date_window_end_utc is not None
+            and date_window_end_utc.tzinfo is None
+        ):
+            date_window_end_utc = date_window_end_utc.replace(
+                tzinfo=timezone.utc,
+            )
+        # Half-open interval [start, end).  Lower bound inclusive,
+        # upper bound exclusive — matches the legacy stitch's cutoff
+        # semantics.
+        if (
+            date_window_start_utc is not None
+            and kickoff_dt < date_window_start_utc
+        ):
+            return None
+        if (
+            date_window_end_utc is not None
+            and kickoff_dt >= date_window_end_utc
+        ):
             return None
 
     try:

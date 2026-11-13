@@ -1,3 +1,56 @@
+## 2026-02 — Unresolved metadata tightening in `betway_calendar_feed.py`
+
+**Status**: Two policy tightenings committed; 102 targeted tests
+(14 new) + full downstream regression green.
+
+**Fix 1 — remove countryless uniqueness-guess in `_match_whitelist`**:
+- The old countryless branch returned the single matching whitelist
+  row when exactly one country had a league with that name (so a
+  bare "Ligue 1" → France whenever France was the only candidate).
+- That is "guess from the whitelist's uniqueness", which the
+  shared-identity policy forbids: an Algerian "Ligue 1" fixture
+  must not be silently promoted to France.
+- Domestic fixtures with no / unresolvable country now return
+  `None` (UNRESOLVED) — excluded from confirmed country-specific
+  availability.
+- International competitions still resolve on league-key alone via
+  the `intl` dict (confederation competitions legitimately have no
+  sovereign country). Policy preserved.
+
+**Fix 2 — strict kickoff + window handling in `adapt_group_name_event`**:
+- When ANY window bound (`date_window_start_utc` or
+  `date_window_end_utc`) is supplied, a valid parseable `startsAt`
+  is now REQUIRED. Missing / empty / non-string / unparseable
+  `startsAt` returns `None` under a window request (previously
+  slipped through silently).
+- Window bounds supplied as tz-naive datetimes are coerced to UTC
+  so comparisons are always tz-aware (no
+  `offset-naive vs offset-aware` TypeError).
+- Interval is explicit half-open `[start, end)` — lower bound
+  inclusive, upper bound exclusive.
+- When no window is requested, missing kickoff is still allowed
+  (pre-existing contract — identity itself is valid).
+
+**New tests (`tests/test_calendar_metadata_unresolved_and_window.py`)**:
+- Missing country + single whitelist candidate → `None`.
+- Missing country + ambiguous whitelist candidates → `None`.
+- Missing country + international row → still resolves.
+- Authoritative country still maps correctly to the right row.
+- Invalid `startsAt` + any window bound → `None`.
+- Missing `startsAt` + any window bound → `None`.
+- Missing `startsAt` with NO window → still accepted.
+- Lower bound inclusive; upper bound exclusive (boundary tests).
+- Tz-naive window bounds coerced to UTC (no TypeError).
+- Tz-naive ISO kickoff interpreted as UTC.
+
+**Also updated**: One pre-existing test in
+`tests/test_calendar_and_availability_scoping.py` that encoded the
+old guess-from-uniqueness behaviour was replaced by two tests
+reflecting the new policy (domestic → unresolved, intl → resolves).
+
+---
+
+
 ## 2026-02 — Calendar v2 adapter wired into `capture_calendar_feed`
 
 **Status**: The strict `groupName`/`subcategoryName` adapter

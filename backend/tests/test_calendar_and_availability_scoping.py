@@ -74,17 +74,33 @@ def test_match_whitelist_does_not_bounce_to_another_country():
     assert ("algeria", "ligue1") in pending
 
 
-def test_match_whitelist_countryless_input_still_allows_unambiguous_hit():
-    """When the caller supplies no country at all, the league-only
-    fallback is still used — matches only when exactly one row
-    carries the name."""
+def test_match_whitelist_countryless_domestic_is_unresolved():
+    """2026-02 — Countryless DOMESTIC input is UNRESOLVED and must
+    return None, even when the whitelist has exactly one matching
+    row.  Guessing country from the whitelist's uniqueness is
+    forbidden: a bare Algerian "Ligue 1" would be silently promoted
+    to France merely because France is the only candidate, which
+    corrupts country-specific availability.
+    """
     wl = _wl([
         {"country": "England", "betway_name": "EFL Trophy", "app_aliases": [],
          "is_international": False},
     ])
-    row = _match_whitelist(None, "EFL Trophy", wl)
+    assert _match_whitelist(None, "EFL Trophy", wl) is None
+
+
+def test_match_whitelist_countryless_international_still_resolves():
+    """2026-02 — International competitions legitimately have no
+    sovereign country, so countryless input against an ``intl`` row
+    still resolves (via the league-key dict).  Preserves existing
+    international policy."""
+    wl = _wl([
+        {"country": None, "betway_name": "UEFA Champions League",
+         "app_aliases": [], "is_international": True},
+    ])
+    row = _match_whitelist(None, "UEFA Champions League", wl)
     assert row is not None
-    assert _norm_key(row.get("country")) == "england"
+    assert row.get("is_international") is True
 
 
 def test_match_whitelist_countryless_input_rejects_ambiguous_hit():
