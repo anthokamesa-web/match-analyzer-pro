@@ -969,6 +969,98 @@ def extract_group_name_schema_events(payload: Any) -> List[Dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# 2026-02 — Next.js RSC (``text/x-component``) flight-stream extractor
+# ---------------------------------------------------------------------------
+# The verified live source for the Canadian Calendar is NOT the legacy
+# ``/api/sports/content/getUpcoming`` XHR (that endpoint is not called
+# on en-ca).  The data is embedded in a Next.js RSC flight stream
+# served from ``/g/en-ca/sports/cat/soccer/calendar/matches`` as
+# ``Content-Type: text/x-component``.  Flight streams are NOT valid
+# JSON; they are a sequence of annotated chunks like::
+#
+#     0:["$","$L1",null,{"nested":{"events":{"17457121":{"id":17457121,
+#         "version":6,"name":"Real Valladolid - Castellon","outright":false,
+#         "groupName":"La Liga 2","subcategoryName":"Spain",...}}}}]
+#
+# Each event is a leaf object with every field we rely on
+# (``id``, ``groupName``, ``subcategoryName``, ``categoryCName``,
+# ``startsAt``).  To pull them out we anchor on the canonical shape
+# ``"id":<digits>,"version":<digits>`` (every Betway catalogue event
+# carries both), brace-balance from the opening ``{`` immediately
+# preceding the anchor, and ``json.loads`` the resulting blob.
+# Anything that doesn't parse or doesn't carry all five required
+# fields is discarded — so unrelated inner objects (markets, promo
+# tiles) can never be mistaken for events.
+_FLIGHT_EVENT_ANCHOR = re.compile(r'"id":\d+,"version":\d+')
+
+
+def extract_group_name_schema_events_from_flight(
+    text: str,
+) -> List[Dict[str, Any]]:
+    """Pull every full-schema event out of a Next.js RSC flight stream.
+
+    Returns raw event dicts; de-duplication by ``id`` is left to
+    :func:`adapt_group_name_events`.
+    """
+    if not text:
+        return []
+    out: List[Dict[str, Any]] = []
+    required = set(_V2_REQUIRED_FIELDS)
+    for m in _FLIGHT_EVENT_ANCHOR.finditer(text):
+        anchor = m.start()
+        # Walk back to the opening ``{`` of the enclosing event.  Be
+        # string-aware so ``"name":"foo { bar"}`` cannot confuse us.
+        i = anchor
+        depth = 0
+        while i >= 0:
+            c = text[i]
+            if c == '}':
+                depth += 1
+            elif c == '{':
+                if depth == 0:
+                    break
+                depth -= 1
+            i -= 1
+        if i < 0:
+            continue
+        start = i
+        # Forward string-aware brace balance.
+        j = start
+        depth = 0
+        in_str = False
+        esc = False
+        while j < len(text):
+            c = text[j]
+            if esc:
+                esc = False
+            elif c == '\\':
+                esc = True
+            elif c == '"':
+                in_str = not in_str
+            elif not in_str:
+                if c == '{':
+                    depth += 1
+                elif c == '}':
+                    depth -= 1
+                    if depth == 0:
+                        break
+            j += 1
+        if j >= len(text):
+            continue
+        blob = text[start:j + 1]
+        try:
+            ev = json.loads(blob)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if not required.issubset(ev.keys()):
+            continue
+        out.append(ev)
+    return out
+
+
 def _teams_from_raw_v2(raw: Dict[str, Any]) -> Tuple[str, str]:
     """Best-effort home/away team extraction from a v2-schema raw
     event.  Returns ``("", "")`` when nothing usable is present.
@@ -1144,6 +1236,33 @@ async def capture_calendar_feed(
 
         async def on_response(resp):
             u = resp.url
+            # 2026-02 — Canadian calendar is served as a Next.js RSC
+            # flight stream from ``/sports/cat/soccer/calendar/matches``
+            # (``Content-Type: text/x-component``).  The legacy XHR
+            # endpoints below may not fire on en-ca; we parse the
+            # flight stream for the authoritative groupName schema
+            # independently of the legacy path, so Calendar
+            # membership is preserved on both response variants.
+            if "/sports/cat/soccer/calendar/matches" in u:
+                try:
+                    body = await resp.body()
+                except Exception:
+                    return
+                if not body:
+                    return
+                try:
+                    text = body.decode("utf-8", errors="ignore")
+                except Exception:
+                    return
+                stats["endpoints_seen"].append("rsc:calendar/matches")
+                try:
+                    for ev in extract_group_name_schema_events_from_flight(
+                        text,
+                    ):
+                        raw_v2_events.append(ev)
+                except Exception:
+                    pass
+                return
             if "/api/sports/content/" not in u:
                 return
             name_m = re.search(r"content/(\w+)", u)

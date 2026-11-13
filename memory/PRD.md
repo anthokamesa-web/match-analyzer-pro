@@ -5,6 +5,10 @@ NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
 
+## 2026-02 — Current status: Canadian Calendar response verified + RSC flight-stream extractor COMPLETE (see CHANGELOG)
+- Live response verified Canadian via Browserless CDP + proxy (`CF-Ray=*-YUL`=Montreal, `goto_status=200`, `/en-ca/` preserved in final_url). Authoritative event data NOT in legacy `/api/sports/content/getUpcoming` XHR on en-ca — it is embedded in a Next.js RSC flight stream at `/g/en-ca/sports/cat/soccer/calendar/matches` (`text/x-component`). New `extract_group_name_schema_events_from_flight` brace-balances every full-schema event out of the stream; `capture_calendar_feed.on_response` now listens for that path and feeds results into existing `raw_v2_events` so adapter + whitelist + card-builder are unchanged. Calendar membership preserved on both response variants. 6/6 new tests green in `tests/test_calendar_ca_fixture_integration.py`; 113 pre-existing calendar tests + 20 autopilot tests still green. Sanitized fixture (232KB, no PII) at `tests/fixtures/calendar_ca_matches_rsc_sanitized.json`. Esports (`eSoccer`) excluded; unresolved countries kept explicit.
+
+
 ## 2026-02 — Current status: Autopilot eligibility reporting split COMPLETE (see CHANGELOG)
 - `routes/autopilot_routes.py`: whitelist before/after/removed counts now derived from `ranked_after_blacklist` → `kept`; blacklist Stage 1 drops reported separately as `blacklist_removed_count`. Invariant `betway_filter_removed_count == len(betway_filter_removed_items) == sum(betway_filter_removed.values())` now holds whenever Stage 2 ran. 3/3 new tests green in `tests/test_autopilot_eligibility_reporting_split.py` (both-drops + whitelist-only + blacklist-only), 47 adjacent autopilot/betway tests still green. Placement boundary stubbed; no bets placed.
 

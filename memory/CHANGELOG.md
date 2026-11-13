@@ -1,3 +1,23 @@
+## 2026-02 — Canadian Calendar response verified; RSC flight-stream extractor wired
+
+**Status**: Shipped. Live-captured through Browserless CDP + proxy with locale `en-CA` + tz `America/Toronto`. Response verified Canadian: `CF-Ray=*-YUL` (Montreal PoP), `goto_status=200`, `/en-ca/` preserved in final_url. 6/6 new tests green in `tests/test_calendar_ca_fixture_integration.py`; 113 pre-existing calendar tests still green; 20 autopilot tests still green.
+
+**Key finding**: The authoritative Calendar event data on en-ca is NOT served through the legacy `/api/sports/content/getUpcoming` XHR — that endpoint is not called on the Canadian path. The data is embedded in a Next.js RSC flight stream at `/g/en-ca/sports/cat/soccer/calendar/matches` (`Content-Type: text/x-component`). Each event is a flat JSON dict carrying `id`, `groupName`, `subcategoryName`, `categoryCName`, `groupCName`, `subcategoryCName`, `startsAt`, `outright`, `name`.
+
+**What changed**:
+- `betway_calendar_feed.extract_group_name_schema_events_from_flight(text)` — brace-balances every full-schema event out of an RSC flight stream using the `"id":<digits>,"version":<digits>` anchor. Non-JSON-parseable nodes and nodes missing any of the 5 required fields are discarded.
+- `capture_calendar_feed.on_response` now also listens for `/sports/cat/soccer/calendar/matches` and feeds the body through the new extractor into the existing `raw_v2_events` list, so adapter + whitelist + card-builder path is unchanged. Calendar membership preserved on both response variants.
+
+**Fixture & tooling (sanitized, PII-free)**:
+- `tests/fixtures/calendar_ca_matches_rsc_sanitized.json` — 232 KB; stores verification axes (`cf_ray`, `goto_status`, `final_url`, `locale_slug_in_final_url`, `content_type`, `content_language`) + 353 event dicts. No cookies, no auth headers, no query strings, no PII.
+- `tools/probe_calendar_ca_fixture.py` — live-fetches the CA Calendar through the configured Browserless + proxy, redacts `Set-Cookie`/`Authorization`/session headers, strips URL query strings.
+- `tools/sanitize_calendar_ca_fixture.py` — produces the committed fixture from a probe run.
+
+**Esports exclusion & unresolved-country honesty**: `eSoccer` subcategory IS present in CA Calendar (14 events in the capture) — the adapter drops all of them via `is_esports_identity`. Unresolved countries (not on whitelist) return `None` from `_match_whitelist` — no silent promotion to a different country's row.
+
+---
+
+
 ## 2026-02 — Autopilot eligibility reporting split (blacklist vs whitelist)
 
 **Status**: Shipped. 3/3 new tests green in
