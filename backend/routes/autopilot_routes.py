@@ -1794,6 +1794,14 @@ def build_autopilot_router(db) -> APIRouter:
                 parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
                 parlay_target = float(cfg.parlay_target_odds or 2.0)
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
+                # 2026-12 — mirror the live tick's 8-leg hard cap
+                # (`_run_parlay_tick` line ~437: PARLAY_HARD_CAP_LEGS = 8).
+                # Without this break the diagnostic would keep stacking
+                # legs past 8 and report `would_place=True` for slips the
+                # live builder refuses to place.  Nine 1.10 legs at target
+                # 2.30 is the canonical repro: 1.1**8 = 2.144 < 2.30, so
+                # both paths must stop at 8 and emit target_not_reached.
+                PARLAY_HARD_CAP_LEGS = 8
 
                 # Replay the availability filter so sim matches live.
                 # 2026-11-13 (Task 4) — Carry the Candidate objects by
@@ -1858,6 +1866,8 @@ def build_autopilot_router(db) -> APIRouter:
                     running = trial
                     if len(picks_sim) >= parlay_min_legs and running >= parlay_target:
                         break
+                    if len(picks_sim) >= PARLAY_HARD_CAP_LEGS:
+                        break
 
                 parlay_sim = {
                     "candidates_entering": len(survivors),
@@ -1868,6 +1878,7 @@ def build_autopilot_router(db) -> APIRouter:
                     "parlay_min_legs": parlay_min_legs,
                     "parlay_target": parlay_target,
                     "parlay_max": parlay_max,
+                    "hard_cap_legs": PARLAY_HARD_CAP_LEGS,
                     "picks_chosen": picks_sim,
                     "unique_fixtures_in_slip": len({p["match_id"] for p in picks_sim}),
                     "dropped_same_fixture": dropped_same_fixture,
