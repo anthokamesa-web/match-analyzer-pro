@@ -1750,6 +1750,38 @@ def build_autopilot_router(db) -> APIRouter:
         aliases_in = (payload or {}).get("aliases") or []
         if not isinstance(aliases_in, list) or not aliases_in:
             raise HTTPException(400, "aliases list required")
+        # 2026-11 — Refuse betway_name values that fail the shared
+        # sanity rule (scoreboard rows / clocks / LIVE markers /
+        # esoccer feeds); the slip stays in NAME_REVIEW so the user
+        # can pick a real team name.  Rule lives in
+        # :func:`team_name_aliases.is_real_team_name` — same helper
+        # the live-scrape path uses to filter candidate_games.
+        from team_name_aliases import is_real_team_name
+        refused: List[Dict[str, str]] = []
+        for a in aliases_in:
+            on = ((a or {}).get("our_name") or "").strip()
+            bn = ((a or {}).get("betway_name") or "").strip()
+            if not on or not bn:
+                continue
+            if on.lower() == bn.lower():
+                continue  # "same" path doesn't persist anything anyway
+            if not is_real_team_name(bn):
+                refused.append({"our_name": on, "betway_name": bn})
+        if refused:
+            raise HTTPException(
+                400,
+                {
+                    "error": "invalid_betway_name",
+                    "message": (
+                        "One or more betway_name values look like "
+                        "scoreboard rows (scores / match clocks / "
+                        "LIVE / HT / FT / esoccer) rather than real "
+                        "team names. Pick a real team name from the "
+                        "list and resubmit."
+                    ),
+                    "refused": refused,
+                },
+            )
         user_id = user["id"]
         now = _iso_now()
 

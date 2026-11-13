@@ -167,7 +167,16 @@ async def main():
     slip_odds = result.get("slip_odds") or {}
     print("\n================ SLIP ODDS ================")
     print(json.dumps(slip_odds, indent=2, default=str))
-    if not slip_odds or (slip_odds.get("decimal") in (None, 0) and slip_odds.get("american") in (None, 0)):
+    # 2026-11 — the slip reader returns `combined_decimal` (and
+    # `method`/`legs`).  Treat the odds as "read" when either the
+    # Betway slip DOM gave us a combined price OR the verify_only
+    # per-leg product fallback populated one.
+    _cd = slip_odds.get("combined_decimal")
+    try:
+        _cd_ok = _cd is not None and float(_cd) > 1.0
+    except (TypeError, ValueError):
+        _cd_ok = False
+    if not _cd_ok:
         all_odds_read = False
 
     print("\n================ OVERALL RESULT ================")

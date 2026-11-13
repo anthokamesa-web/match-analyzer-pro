@@ -27,7 +27,7 @@ import sys
 import re
 import unicodedata
 import uuid
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Set
 
 import betway_session
 
@@ -594,6 +594,13 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "primera division":              "/sports/grp/soccer/argentina/primera-division",
     "argentina primera division":    "/sports/grp/soccer/argentina/primera-division",
     "copa america":        "/sports/grp/soccer/international/copa-america",
+    # International national-team friendlies (country="World" in our
+    # feed).  Separate from the `clubfriendlies` segment used for club
+    # friendlies — those live on a different Betway surface.
+    "friendlies":                "/sports/grp/soccer/international/friendlies",
+    "international friendlies":  "/sports/grp/soccer/international/friendlies",
+    "friendly":                  "/sports/grp/soccer/international/friendlies",
+    "friendlies international":  "/sports/grp/soccer/international/friendlies",
     # FIFA World Cup 2026 — Betway uses a year-suffixed slug
     # under /sports/grp/soccer (NOT /international/) and the full
     # URL requires /sports prefix + /matches suffix.
@@ -890,6 +897,67 @@ def _league_url_path(
     if _fits(m):
         return m
     return None
+
+
+def _filter_candidate_games(
+    games: List[Dict[str, Any]],
+    *,
+    page_url: Optional[str] = None,
+    our_kickoff_iso: Optional[str] = None,
+    kickoff_window_hours: float = 3.0,
+) -> List[Dict[str, Any]]:
+    """Reject junk rows the live scoreboard leaks into candidate lists.
+
+    Rules (shared with
+    :func:`team_name_aliases.is_real_team_name`, see that module for
+    the character-level checks):
+
+      * Drop everything if the candidate list was scraped from
+        Betway's in-play surface (URL contains ``/sports/live``) —
+        in-play cards show clocks + scores, not real pre-match team
+        labels.
+      * Both ``home`` AND ``away`` must pass
+        ``is_real_team_name`` (≥ 3 letters, not a number / score /
+        clock, not LIVE/HT/FT, no ``esoccer``).
+      * When we have a kickoff for both our leg and the card,
+        keep only cards within ``kickoff_window_hours`` of ours
+        (default 3 h — tight enough to drop next-day fixtures that
+        happen to share a stadium / team-name token, loose enough to
+        keep the genuine match we're hunting for).
+    """
+    from team_name_aliases import is_real_team_name  # local import — avoids
+    #                                                # a module-load cycle.
+
+    if page_url and "/sports/live" in page_url.lower():
+        return []
+
+    from datetime import datetime, timezone
+    def _parse_iso(ts: Optional[str]):
+        if not ts:
+            return None
+        try:
+            s = str(ts).replace("Z", "+00:00")
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except Exception:
+            return None
+
+    our_ko = _parse_iso(our_kickoff_iso)
+    window_s = float(kickoff_window_hours) * 3600.0
+    out: List[Dict[str, Any]] = []
+    for g in games or []:
+        h = (g.get("home") or "").strip()
+        a = (g.get("away") or "").strip()
+        if not (is_real_team_name(h) and is_real_team_name(a)):
+            continue
+        if our_ko is not None:
+            other = _parse_iso(g.get("start"))
+            if other is not None and abs((other - our_ko).total_seconds()) > window_s:
+                continue
+        out.append(g)
+    return out
 
 
 async def _click_back_arrow_and_find(page, team_a: str, team_b: str) -> Dict[str, Any]:
@@ -3704,6 +3772,13 @@ async def _detect_betway_redirect(page, *, target_url_hint: Optional[str] = None
         return "parlayclub"
     if "/promotions" in cur_url_lc or "/promo/" in cur_url_lc or "/offers" in cur_url_lc:
         return "promo"
+    # In-play surface: when the search box empties into Betway's live
+    # page (`/sports/live?categoryFilter=soccer`), the "fixtures" the
+    # bot would otherwise scrape are match clocks + scores, not real
+    # pre-match cards.  Treat it as a redirect so the caller skips
+    # Name Review and falls through to the calendar browse path.
+    if "/sports/live" in cur_url_lc:
+        return "live"
     # Home page: path is "" or "/" (or "/en", "/en-ca") — not an event
     # page, not a league/competition/sport path.  Only flag when
     # target_url_hint says we expected something more specific.
@@ -4006,6 +4081,31 @@ async def _run(
     import time as _time_mod
     _timings: Dict[str, Any] = {"legs": []}
     _run_t0 = _time_mod.monotonic()
+
+    # 2026-11 (speed-fix1) — per-run memos shared across legs of the same
+    # parlay.  `_run_url_hints` maps (home_norm, away_norm, league_norm) →
+    # event_url discovered in an earlier leg (or scraped in bulk from the
+    # calendar during the first hub_scroll); subsequent legs hit the
+    # cache and go straight to direct-nav, skipping country_menu and
+    # hub_scroll.  `_run_menu_fails` memoises (country, league) tuples
+    # whose country_menu lookup already failed once in this run so the
+    # second and third leg don't repeat the 13 s DOM poll.
+    _run_url_hints: Dict[Tuple[str, str, str], str] = {}
+    _run_menu_fails: Set[Tuple[str, str]] = set()
+    _run_menu_fails_last_status: Dict[Tuple[str, str], str] = {}
+
+    def _url_hint_key(home: str, away: str, league: str) -> Tuple[str, str, str]:
+        a = _normalize_team(home or "")
+        b = _normalize_team(away or "")
+        lg = _normalize_team(league or "")
+        # Symmetric — away/home swap is still the same fixture.
+        return (a, b, lg) if a <= b else (b, a, lg)
+
+    def _menu_fail_key(country: str, league: str) -> Tuple[str, str]:
+        return (
+            (country or "").strip().lower(),
+            (league or "").strip().lower(),
+        )
 
     def _tmark(key: str, start_ts: float) -> float:
         dt_ms = round((_time_mod.monotonic() - start_ts) * 1000.0, 1)
@@ -4530,11 +4630,25 @@ async def _run(
                     clicked_event = True
                     event_url = page.url or ""
                 else:
-                    try:
-                        from betway_availability import get_match_href
-                        cached_href = get_match_href(team_a, team_b, league_name)
-                    except Exception:
-                        cached_href = None
+                    # 2026-11 (speed-fix1) — in-parlay URL cache first.
+                    # A prior leg (or the bulk calendar sweep below) may
+                    # have already discovered the event URL for this
+                    # team-pair; use it and skip the country_menu +
+                    # hub_scroll dance entirely.
+                    _hint_key = _url_hint_key(team_a, team_b, league_name)
+                    _run_hint = _run_url_hints.get(_hint_key)
+                    if _run_hint:
+                        logger.info(
+                            f"[speed] per-run url-hint hit for "
+                            f"{team_a!r} vs {team_b!r} → {_run_hint}"
+                        )
+                        cached_href = _run_hint
+                    else:
+                        try:
+                            from betway_availability import get_match_href
+                            cached_href = get_match_href(team_a, team_b, league_name)
+                        except Exception:
+                            cached_href = None
                 # Iter 238 — caller-supplied `expected_event_url` beats
                 # the alias cache so the harness can direct-nav straight
                 # to the probed event.
@@ -4566,6 +4680,12 @@ async def _run(
                         # Mark that we've already landed on an event page
                         # so the verification + market-expand steps run.
                         cached_event_loaded = True
+                        # 2026-11 (speed-fix1) — remember the resolved
+                        # event URL for other legs of this parlay.
+                        try:
+                            _run_url_hints[_url_hint_key(team_a, team_b, league_name)] = event_url
+                        except Exception:
+                            pass
                     except Exception as e:
                         logger.warning(f"cache-href nav failed: {e}")
                         cached_event_loaded = False
@@ -4688,9 +4808,25 @@ async def _run(
                     and (league_name or "").strip()
                 ):
                     _cmenu_t0 = _time_mod.monotonic()
-                    status, league_hub_url = await _navigate_via_country_menu(
-                        page, target_url, country, league_name
-                    )
+                    _menu_key = _menu_fail_key(country, league_name)
+                    if _menu_key in _run_menu_fails:
+                        # 2026-11 (speed-fix1) — earlier leg already
+                        # confirmed this (country, league) pair has no
+                        # entry in the A-Z menu; skip the 13 s DOM poll
+                        # and fall through to the team-name search.
+                        logger.info(
+                            f"[speed] skipping country_menu — prior "
+                            f"'{_run_menu_fails_last_status.get(_menu_key, 'fail')}' "
+                            f"cached for {_menu_key}"
+                        )
+                        status, league_hub_url = (
+                            _run_menu_fails_last_status.get(_menu_key, "league_not_found"),
+                            None,
+                        )
+                    else:
+                        status, league_hub_url = await _navigate_via_country_menu(
+                            page, target_url, country, league_name
+                        )
                     _tmark_leg(i, "country_menu_ms", _cmenu_t0)
                     if status == "ok":
                         menu_nav_used = True
@@ -4707,6 +4843,10 @@ async def _run(
                         last_skip_reason = "menu_load_failed"
                         continue
                     elif status in ("country_not_found", "league_not_found"):
+                        # 2026-11 (speed-fix1) — remember the failure so
+                        # legs 2+ of the same parlay don't re-poll.
+                        _run_menu_fails.add(_menu_key)
+                        _run_menu_fails_last_status[_menu_key] = status
                         # Iter 2026-11 — for international ("World"/
                         # confederation) buckets the menu nav only sees the
                         # 'Popular Leagues' rail (~19 links), so legitimate
@@ -4797,6 +4937,20 @@ async def _run(
                             needs_hub = True
                     except Exception:
                         pass
+                    # 2026-11 (live-page guard) — the Enter-submit fallback
+                    # above sometimes drops the bot on
+                    # `/sports/live?categoryFilter=soccer`.  Scraping
+                    # fixtures off that page returns scoreboard rows
+                    # (scores, 46' clocks, LIVE / HT / FT, Esoccer
+                    # Battle feeds) which are useless as candidate team
+                    # names.  Treat it like an empty search so the hub
+                    # browse path runs instead.
+                    if not needs_hub:
+                        try:
+                            if "/sports/live" in (page.url or "").lower():
+                                needs_hub = True
+                        except Exception:
+                            pass
                     if not needs_hub:
                         has_event = await page.locator(
                             "a[href*='/sports/event/'], a[href*='/sports/events/'], a[href*='/event/']"
@@ -4860,6 +5014,100 @@ async def _run(
                         except Exception as e:
                             logger.warning(f"hub nav failed for {hub_url}: {e}")
                     _tmark_leg(i, "hub_scroll_ms", _hub_t0)
+
+                    # 2026-11 (speed-fix1) — Bulk calendar sweep.  While
+                    # we're on /sports/cat/soccer/calendar anyway, scrape
+                    # ALL visible fixtures and memoise their href by
+                    # team-pair, keyed by the current leg's league.
+                    # This lets legs 2+ in the same parlay (same league
+                    # whitelist) go direct-nav and skip both the
+                    # country_menu poll and this hub_scroll entirely —
+                    # saving ~24 s per subsequent leg in the worst case.
+                    try:
+                        _sweep = await page.evaluate(
+                            """() => {
+                                const norm = (s) => (s || '')
+                                    .normalize('NFKD')
+                                    .replace(/[\\u0300-\\u036f]/g, '')
+                                    .toLowerCase()
+                                    .replace(/[^a-z0-9]+/g, ' ')
+                                    .trim();
+                                const out = [];
+                                const links = Array.from(
+                                    document.querySelectorAll("a[href*='/event/']")
+                                );
+                                const seen = new Set();
+                                for (const a of links) {
+                                    const href = a.getAttribute('href') || '';
+                                    if (!href || seen.has(href)) continue;
+                                    seen.add(href);
+                                    // Walk up 6 ancestors for a card-sized
+                                    // chunk of text that contains both
+                                    // team names.
+                                    let p = a;
+                                    let raw = '';
+                                    for (let i = 0; i < 6; i++) {
+                                        p = p.parentElement;
+                                        if (!p) break;
+                                        const t = (p.innerText || '').slice(0, 400);
+                                        if (t.length > 30) { raw = t; break; }
+                                    }
+                                    if (!raw) continue;
+                                    // Heuristic: Betway cards show
+                                    // "Home\\nAway\\n..." or "Home v Away".
+                                    // Pull the first two non-empty lines
+                                    // that look like team names.
+                                    const lines = raw.split('\\n')
+                                        .map(l => l.trim())
+                                        .filter(l => l && l.length > 1
+                                                 && !/^[+\\-]?\\d+(\\.\\d+)?$/.test(l)
+                                                 && !/^\\$/.test(l)
+                                                 && !/^(today|tomorrow|live|more bets|\\d+\\s*mins?)$/i.test(l));
+                                    if (lines.length < 2) continue;
+                                    out.push({
+                                        href: href,
+                                        a_norm: norm(lines[0]),
+                                        b_norm: norm(lines[1]),
+                                    });
+                                    if (out.length >= 200) break;
+                                }
+                                return out;
+                            }"""
+                        )
+                    except Exception as _sw_err:
+                        logger.warning(f"[speed] calendar bulk sweep failed: {_sw_err}")
+                        _sweep = None
+                    if _sweep:
+                        _lg_norm = _normalize_team(league_name or "")
+                        _added = 0
+                        for card in _sweep:
+                            _a = (card.get("a_norm") or "").strip()
+                            _b = (card.get("b_norm") or "").strip()
+                            _h = (card.get("href") or "").strip()
+                            if not (_a and _b and _h):
+                                continue
+                            # Symmetric key — same team-pair order as
+                            # `_url_hint_key`.
+                            _k = (_a, _b, _lg_norm) if _a <= _b else (_b, _a, _lg_norm)
+                            if _k in _run_url_hints:
+                                continue
+                            # Absolute URL — downstream direct-nav handles
+                            # leading '/' already, but we normalise here
+                            # so the log message is friendlier.
+                            _abs = _h
+                            if _abs.startswith("/"):
+                                from urllib.parse import urlparse as _up
+                                _root = _up(target_url)
+                                _abs = f"{_root.scheme}://{_root.netloc}{_h}"
+                            _run_url_hints[_k] = _abs
+                            _added += 1
+                        if _added:
+                            logger.info(
+                                f"[speed] calendar bulk sweep: cached "
+                                f"{_added} event URL(s) for league "
+                                f"{_lg_norm!r} — subsequent legs will "
+                                f"direct-nav"
+                            )
 
                 if cached_event_loaded or league_first_hit or not searched or needs_hub:
                     # When we already loaded the event page from the
@@ -5117,6 +5365,14 @@ async def _run(
                             )
                             await asyncio.sleep(1.4)
                             clicked_event = True
+                            # 2026-11 (speed-fix1) — also record the
+                            # team-pair → URL mapping discovered via the
+                            # JS event-finder so other legs of this
+                            # parlay (same league) can direct-nav.
+                            try:
+                                _run_url_hints[_url_hint_key(team_a, team_b, league_name)] = event_url
+                            except Exception:
+                                pass
                         except Exception as e:
                             logger.warning(f"event nav failed: {e}")
                     # NOTE: NO blind fall-through to "first event link" — that
@@ -5452,10 +5708,30 @@ async def _run(
                         if not similar_game and not our_ko and candidate_games:
                             similar_game = True
 
+                        # 2026-11 — Filter out live-page junk (scores,
+                        # clocks, LIVE/HT/FT labels, esoccer rows) and
+                        # cards whose kickoff is >3 h from ours; also
+                        # drop the whole list when the scrape came
+                        # from Betway's `/sports/live` surface.  If
+                        # nothing survives, fail the leg with the
+                        # pre-match-only reason instead of opening a
+                        # Name Review the user can't action.
+                        candidate_games = _filter_candidate_games(
+                            candidate_games,
+                            page_url=candidate_url,
+                            our_kickoff_iso=leg_kickoff_iso,
+                        )
+                        if not candidate_games:
+                            similar_game = False
+
                         if similar_game and candidate_games:
                             reason = (
                                 f"Betway is showing a different team pair on this page. "
                                 f"Confirm {team_a!r} vs {team_b!r} in Name Review."
+                            )
+                        elif not candidate_games:
+                            reason = (
+                                "no pre-match fixtures found on Betway for this competition"
                             )
                         elif menu_nav_used:
                             reason = "match_not_found"
@@ -5556,7 +5832,18 @@ async def _run(
                             f"Betway match-not-found: {team_a!r} vs {team_b!r} "
                             f"— and league-page fixture dump failed: {_dump_err}"
                         )
-                    if menu_nav_used:
+                    # 2026-11 — Drop scoreboard junk / off-window cards
+                    # before we offer these as Name-review candidates.
+                    candidate_games = _filter_candidate_games(
+                        candidate_games,
+                        page_url=candidate_url,
+                        our_kickoff_iso=leg_kickoff_iso,
+                    )
+                    if not candidate_games:
+                        reason = (
+                            "no pre-match fixtures found on Betway for this competition"
+                        )
+                    elif menu_nav_used:
                         reason = "match_not_found"
                     else:
                         reason = (
@@ -7108,6 +7395,58 @@ async def _run(
                 logger.warning(f"[verify_only] _read_slip_odds raised: {_e}")
                 verify_slip_odds = {"legs": [], "combined_decimal": None}
             _tmark("odds_read_ms", _vodds_t0)
+            # 2026-11 (odds-fix2) — Promote per-leg American-odds product
+            # to `combined_decimal` when the slip DOM returns no price
+            # (verify_only never types a stake so "Total Returns $0.00"
+            # makes strategy-2 return 0/0).  This gives the publish
+            # decision a valid combined price and matches the behaviour
+            # already used by the real-place path a few blocks down.
+            if not verify_slip_odds.get("combined_decimal"):
+                def _am_to_dec(s: str) -> Optional[float]:
+                    try:
+                        s = (s or "").replace(",", "").strip()
+                        if not s:
+                            return None
+                        if s.startswith("+"):
+                            return 1.0 + int(s[1:]) / 100.0
+                        if s.startswith("-"):
+                            n = int(s[1:])
+                            return 1.0 + 100.0 / n if n > 0 else None
+                        return float(s)
+                    except Exception:
+                        return None
+                _fallback_legs: List[Dict[str, Any]] = []
+                _prod = 1.0
+                _all_ok = True
+                for _ps in placed_selections:
+                    _raw = _ps.get("clicked_button_odds") or ""
+                    _d = _am_to_dec(_raw)
+                    if not _d or _d <= 1.0:
+                        _all_ok = False
+                        break
+                    _fallback_legs.append({
+                        "text": (
+                            f"{_ps.get('home_team', '?')} vs "
+                            f"{_ps.get('away_team', '?')}: "
+                            f"{_ps.get('clicked_outcome_name') or _ps.get('clicked_outcome_label') or _ps.get('market_label', '')}"
+                        ),
+                        "odds_raw": _raw,
+                        "odds_decimal": _d,
+                    })
+                    _prod *= _d
+                if _all_ok and _fallback_legs:
+                    verify_slip_odds["legs"] = _fallback_legs
+                    verify_slip_odds["combined_decimal"] = round(_prod, 4)
+                    verify_slip_odds["method"] = "per_leg_product_fallback"
+                    logger.info(
+                        f"[slip-odds] verify_only fallback: per-leg product "
+                        f"= {_prod:.4f} ({len(_fallback_legs)} legs)"
+                    )
+                else:
+                    logger.info(
+                        "[slip-odds] verify_only fallback skipped — "
+                        "per-leg American odds missing or invalid"
+                    )
             result["slip_odds"] = verify_slip_odds
             # Iter 247 — resize viewport to desktop so the slip rail is
             # visible, dismiss promo overlays, locate the slip bounding

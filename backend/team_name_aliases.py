@@ -46,6 +46,60 @@ def _norm(s: str) -> str:
     return s
 
 
+# ───────────── Candidate-name sanity (shared) ─────────────
+#
+# Used by:
+#   * backend/betway_automation.py — filters `candidate_games` before
+#     they land on the slip as Name-review options, so the live page's
+#     scoreboard (scores, match clocks, LIVE/HT/FT, esoccer rows)
+#     never gets offered as a "team name".
+#   * backend/routes/autopilot_routes.py `resolve_name_review` —
+#     refuses any `betway_name` that fails the same rules so a user
+#     can't persist a bad alias into Mongo.
+#
+# One helper, one source of truth.
+_CLOCK_RE = re.compile(r"^\d{1,3}['’:+]\s*(\d+)?$")  # 46', 90+2', 23:45
+_SCORE_RE = re.compile(r"^\d+\s*[-:]\s*\d+$")          # 1-0, 2 : 1
+_PURE_NUM_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?$")    # 0, 12, -3, 1.5
+_LIVE_LABELS = {
+    "live", "ht", "ft", "full time", "half time",
+    "half-time", "full-time", "1h", "2h", "et", "pen", "pens",
+    "aet", "finished", "postponed", "pos", "pp", "abandoned",
+    "today", "tomorrow", "yesterday", "more bets",
+}
+
+
+def is_real_team_name(name: Optional[str]) -> bool:
+    """Return True when ``name`` could plausibly be a football team.
+
+    False for everything the Betway in-play page tends to leak when the
+    bot lands on `/sports/live` by mistake — scores, match clocks
+    (e.g. ``46'``), ``LIVE`` / ``HT`` / ``FT`` labels, esoccer rows
+    (``Esoccer Battle…``) and bare numbers.  The rules intentionally
+    sit alongside the alias cache so both the live-scrape path and the
+    user-side resolve path reject identical garbage.
+    """
+    if not name:
+        return False
+    s = str(name).strip()
+    if len(s) < 3:
+        return False
+    # Pure scores / numbers / clocks.
+    if _PURE_NUM_RE.match(s) or _SCORE_RE.match(s) or _CLOCK_RE.match(s):
+        return False
+    # LIVE / HT / FT / "More Bets" markers.
+    if s.lower() in _LIVE_LABELS:
+        return False
+    # esoccer rows (any form — virtual / battle / H2H / 10 mins play).
+    if "esoccer" in s.lower():
+        return False
+    # Must contain at least 3 alphabetic chars somewhere.
+    letters = sum(1 for c in s if c.isalpha())
+    if letters < 3:
+        return False
+    return True
+
+
 def _get_sync_db():
     global _pymongo_db
     if _pymongo_db is not None:
