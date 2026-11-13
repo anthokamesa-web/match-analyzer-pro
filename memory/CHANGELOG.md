@@ -1,3 +1,23 @@
+## 2026-02 — Explicit-country fallback fix in Betway availability cache
+
+**Status**: Shipped. 11/11 scoped-identity tests green (including 5 new cross-country Nigeria vs England tests). Pre-existing unrelated failures in `test_availability_fixture_last_seen.py::test_parlay_skip_surface_includes_filter_counts` and two `test_availability_resume.py` cases confirmed to also fail on `main` without this change (verified via `git stash`).
+
+### What changed
+- `backend/betway_availability.py` — 4 lookup helpers (`is_league_available`, `is_match_available`, `get_match_href`, `find_card`, `is_market_line_available`) no longer fall back to a name-only cache entry when the caller supplied an explicit country. Scoped lookup miss now returns `unknown`/`None`.
+- `backend/tests/test_availability_scoped_identity.py` — 5 new tests pin the behaviour by caching only England's Premier League and asserting that Nigeria's NPFL query returns `unknown`/`None`; a sixth test confirms a countryless query still hits the name-only cache (no regression on international-bucket flows).
+
+### Why it matters
+Stops false-positive availability signals across different countries that share a league name (e.g. "Premier League" in England vs Nigeria), closing the last cross-country bleed in the cache after the scoped-identity migration.
+
+### Verification
+```
+$ python -m pytest tests/test_availability_scoped_identity.py -v
+11 passed in 0.07s
+```
+
+---
+
+
 ## 2026-02 — 10-Invariant integration-coverage audit (Calendar + Coverage + Migration)
 
 **Status**: Shipped. 205/205 affected + neighbouring Betway tests

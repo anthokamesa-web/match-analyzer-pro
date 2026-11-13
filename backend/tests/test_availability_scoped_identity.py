@@ -253,3 +253,118 @@ def test_international_identity_key_has_blank_country():
     # scoped lookup resolves via identity_cache_key for intl.
     found = ba._lookup_scoped_cards("Champions League", "UEFA")
     assert found == uefa_cards
+
+
+
+# ────────── 2026-02 explicit-country cross-country leak guard ──────────
+#
+# An England-only "Premier League" cache MUST NOT answer True for a
+# Nigeria/Premier League availability query.  Before the fix, a
+# country=\"Nigeria\" caller fell through the scoped identity lookup,
+# fell through _country_scoped_league_key (Nigeria has no entry in
+# _COUNTRY_LEAGUE_URL_MAP), then hit the plain _normalize_team key
+# \"premier league\" — matching England's bucket and reporting a
+# false-positive True.  The functions must now return None/False with
+# the leak closed.
+#
+def _england_only_premier_league_cache():
+    """Seed the cache with an England-only Premier League bucket under
+    the composite identity key so nothing hints that \"premier league\"
+    applies to Nigeria."""
+    cards = [_card("Arsenal", "Chelsea", 7001, "England", "Premier League")]
+    england_key = identity_cache_key(
+        country_key="england", league_key="premierleague",
+        international=False,
+    )
+    # Also stamp the legacy plain-name key, which is the cache bucket
+    # the pre-fix fallback would wrongly resolve for Nigeria.
+    plain_key = "premier league"
+    ba._CACHE["leagues"] = {
+        england_key: cards,
+        plain_key: cards,
+    }
+    ba._CACHE["updated_at"] = time.time()
+    return cards
+
+
+def test_is_league_available_nigeria_against_england_only_cache_is_unknown():
+    """Nigeria/Premier League on an England-only cache → Unknown
+    (None).  Must NOT cross-country match England's name-only
+    entry."""
+    _england_only_premier_league_cache()
+    # England itself resolves — sanity.
+    assert ba.is_league_available("Premier League", country="England") is True
+    # Nigeria MUST be unknown — no Nigeria-scoped bucket exists and
+    # the name-only plain-key bucket belongs to England.
+    assert ba.is_league_available("Premier League", country="Nigeria") is None, (
+        "Nigeria query leaked into England's Premier League bucket"
+    )
+
+
+def test_is_match_available_nigeria_against_england_only_cache_is_unknown():
+    """`is_match_available` must not resolve a Nigeria-country query
+    through the England-only name-only cache entry."""
+    _england_only_premier_league_cache()
+    # England sanity — the fixture resolves within its own country.
+    assert ba.is_match_available(
+        "Arsenal", "Chelsea", "Premier League", country="England",
+    ) is True
+    # Nigeria cross-country lookup must return None (unknown), not
+    # True (leak from England bucket) and not False (which would
+    # imply we definitively know Nigeria has no such fixture).
+    assert ba.is_match_available(
+        "Arsenal", "Chelsea", "Premier League", country="Nigeria",
+    ) is None, (
+        "Nigeria/Premier League leaked into England's cards via the "
+        "name-only cache bucket"
+    )
+
+
+def test_get_match_href_nigeria_against_england_only_cache_is_none():
+    """`get_match_href` must return None for a Nigeria query — not an
+    England event URL."""
+    _england_only_premier_league_cache()
+    # England sanity — href resolves (score may be 0 with the
+    # synthetic card, but the function's cross-country gate is what
+    # we care about here; either None or an England href is fine for
+    # England.  Nigeria MUST be None.)
+    _ = ba.get_match_href("Arsenal", "Chelsea", "Premier League",
+                          country="England")
+    assert ba.get_match_href(
+        "Arsenal", "Chelsea", "Premier League", country="Nigeria",
+    ) is None, "Nigeria href leaked from England's bucket"
+
+
+def test_find_card_nigeria_against_england_only_cache_is_none():
+    """The private `_find_card` helper (used by
+    `is_market_line_available`) must also respect the country
+    boundary."""
+    _england_only_premier_league_cache()
+    assert ba._find_card(
+        "Arsenal", "Chelsea", "Premier League", country="Nigeria",
+    ) is None
+
+
+def test_is_market_line_available_nigeria_against_england_only_cache_is_none():
+    """End-to-end — the pre-slip market-line checker must NOT
+    greenlight a Nigeria/Premier League 1X2 pick off England's
+    cache."""
+    _england_only_premier_league_cache()
+    assert ba.is_market_line_available(
+        "Arsenal", "Chelsea", "Premier League",
+        market_type="1X2", pick="home", country="Nigeria",
+    ) is None
+
+
+def test_countryless_premier_league_still_hits_name_only_cache():
+    """The guard only applies when an EXPLICIT country is supplied.
+    A countryless caller (``country=None``) must retain the
+    pre-existing name-only lookup behaviour — otherwise we would
+    regress the many engine paths that don't yet carry country."""
+    _england_only_premier_league_cache()
+    assert ba.is_league_available("Premier League", country=None) is True
+    # Match-level — the synthetic card's norm is "arsenal chelsea".
+    # Without a country, the name-only cache is a legitimate hit.
+    assert ba.is_match_available(
+        "Arsenal", "Chelsea", "Premier League", country=None,
+    ) is True

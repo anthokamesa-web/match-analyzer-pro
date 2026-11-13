@@ -4,7 +4,10 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
-## 2026-02 — Current status: 10-invariant integration-coverage audit COMPLETE (see CHANGELOG)
+## 2026-02 — Current status: Explicit-country fallback fix COMPLETE (see CHANGELOG)
+- Issue 7 (Explicit country must never fall back to a different country's name-only cache) — SHIPPED. 11/11 scoped-identity tests green including 5 new Nigeria vs England cross-country tests.
+
+## 2026-02 — 10-invariant integration-coverage audit COMPLETE (see CHANGELOG)
 - Issue 1 (shared identity adapter wiring) — DONE.
 - Issue 2 (Calendar DOM scrolling + pagination + response-task
   drainage) — SHIPPED and tested (15 completeness + 13 adapter regression).

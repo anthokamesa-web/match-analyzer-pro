@@ -3006,6 +3006,21 @@ def is_league_available(league_name: Optional[str], country: Optional[str] = Non
         norm_league = _country_scoped_league_key(league_name, country)
         if norm_league:
             country_scoped = True
+        # 2026-02 scoping hardening — an EXPLICIT country must never
+        # resolve from the name-only cache that could belong to a
+        # different country.  If both scoped lookups missed, answer
+        # "unknown" (None) rather than fall through to the plain
+        # ``_normalize_team(league_name)`` key, which would cross
+        # countries (e.g. Nigeria/Premier League resolving to an
+        # England-only "premier league" cache bucket).
+        if not country_scoped:
+            if _CACHE["updated_at"] > 0 and _CACHE.get("leagues"):
+                age = time.time() - _CACHE["updated_at"]
+                if age <= STALENESS_UNKNOWN_S:
+                    return None
+            # Cache is cold/stale — fall through to the seed/catalog
+            # fallback below, which is itself country-aware.
+            norm_league = _normalize_team(league_name)
     if not norm_league:
         norm_league = _normalize_team(league_name)
 
@@ -3014,7 +3029,7 @@ def is_league_available(league_name: Optional[str], country: Optional[str] = Non
         age = time.time() - _CACHE["updated_at"]
         if age <= STALENESS_UNKNOWN_S:
             cards = _CACHE["leagues"].get(norm_league)
-            if cards is None and not country_scoped:
+            if cards is None and not country_scoped and not country:
                 for k, v in _CACHE["leagues"].items():
                     if norm_league in k or k in norm_league:
                         cards = v
@@ -3175,11 +3190,20 @@ def is_match_available(
         norm_league = _country_scoped_league_key(league_name, country)
         if norm_league:
             country_scoped = True
+    # 2026-02 scoping hardening — with an EXPLICIT country supplied,
+    # we must never resolve from the name-only cache that could
+    # belong to a different country.  If both scoped identity lookup
+    # and the legacy URL-based scoped key missed, answer "unknown"
+    # rather than fall through to ``_normalize_team(league_name)``
+    # which would cross-country match (e.g. Nigeria/Premier League →
+    # England-only "premier league" cache bucket).
+    if country and scoped_cards is None and not country_scoped:
+        return None
     if not norm_league:
         norm_league = _normalize_team(league_name)
 
     cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None and not country_scoped:
+    if cards is None and not country:
         for k, v in _CACHE["leagues"].items():
             if norm_league in k or k in norm_league:
                 cards = v
@@ -3210,12 +3234,19 @@ def _find_card(home_team: str, away_team: str,
     # 2026-02 (scoped-identity fix) — probe composite identity first.
     scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
+    country_scoped = False
     if country:
         norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    # 2026-02 scoping hardening — explicit country must not leak
+    # through the plain name-only cache key when scoped lookups miss.
+    if country and scoped_cards is None and not country_scoped:
+        return None
     if not norm_league:
         norm_league = _normalize_team(league_name)
     cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None:
+    if cards is None and not country:
         for k, v in _CACHE["leagues"].items():
             if norm_league in k or k in norm_league:
                 cards = v
@@ -3333,13 +3364,20 @@ def get_match_href(
         norm_league = _country_scoped_league_key(league_name, country)
         if norm_league:
             country_scoped = True
+    # 2026-02 scoping hardening — an explicit country must never
+    # resolve through the plain normalised league-name key, which
+    # would cross countries (e.g. Nigeria/Premier League hitting an
+    # England-only "premier league" bucket).
+    if country and scoped_cards is None and not country_scoped:
+        return None
     if not norm_league:
         norm_league = _normalize_team(league_name)
     cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
     if cards is None:
-        # Substring fallback — only skipped when we DID get a real
-        # country-scoped key (so disambiguation actually mattered).
-        if not country_scoped:
+        # Substring fallback — only runs when NO country was supplied.
+        # With an explicit country we would otherwise cross-country
+        # match the name-only cache entries above.
+        if not country_scoped and not country:
             for k, v in _CACHE["leagues"].items():
                 if norm_league in k or k in norm_league:
                     cards = v
