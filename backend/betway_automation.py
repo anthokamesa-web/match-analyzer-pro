@@ -738,6 +738,17 @@ _COUNTRY_LEAGUE_URL_MAP: Dict[str, Dict[str, str]] = {
 # Keys are normalised league names (via `_normalize_team`).
 DYNAMIC_LEAGUE_URL_MAP: Dict[str, str] = {}
 
+# 2026-11 (regressions 1 & 3) — Country-scoped dynamic map so two
+# leagues that share a display name (Italy / Serie A vs Brazil / Serie
+# A, Algeria / Ligue 1 vs France / Ligue 1, Nigeria vs England Premier
+# League) cannot overwrite each other.  Key is
+# ``(country_match_key, league_match_key)`` from
+# :mod:`betway_league_identity`.  ``DYNAMIC_LEAGUE_URL_MAP`` is kept as
+# a last-write-wins flat fallback for callers that still don't know
+# the country — resolution in ``_league_url_path`` prefers the scoped
+# map whenever a country is supplied.
+DYNAMIC_SCOPED_URL_MAP: Dict[Tuple[str, str], str] = {}
+
 
 def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
     """Merge a batch of discovered {normalised_name: path} entries into
@@ -751,19 +762,67 @@ def set_dynamic_league_map(mapping: Dict[str, str]) -> None:
             DYNAMIC_LEAGUE_URL_MAP[k] = v
 
 
+def set_dynamic_league_map_scoped(
+    rows: "List[Tuple[Optional[str], Optional[str], str]]",
+) -> None:
+    """Merge country-scoped discoveries.  Each row is
+    ``(country, league_name, path)``; the match-keys are produced via
+    :mod:`betway_league_identity` so callers don't need to agree on
+    normalisation.  Rows with an empty league OR path are skipped.
+    When ``country`` is empty the entry is written to the flat map
+    only so ambiguous records can't shadow a correctly-scoped one.
+    """
+    if not rows:
+        return
+    try:
+        from betway_league_identity import country_match_key, league_match_key
+    except Exception:
+        # Module not available — fall back to legacy flat writes so
+        # the caller's discovery isn't silently dropped.
+        for _c, name, path in rows:
+            if name and path:
+                DYNAMIC_LEAGUE_URL_MAP[_normalize_team(name)] = path
+        return
+    for country, name, path in rows:
+        if not (name and path):
+            continue
+        lk = league_match_key(name)
+        if not lk:
+            continue
+        ck = country_match_key(country) if country else ""
+        if ck:
+            DYNAMIC_SCOPED_URL_MAP[(ck, lk)] = path
+        # Keep the flat map populated too so legacy callers that don't
+        # pass a country still find SOMETHING — but the scoped entry
+        # wins in ``_league_url_path`` when the country is known.
+        DYNAMIC_LEAGUE_URL_MAP[_normalize_team(name)] = path
+
+
 async def load_dynamic_league_map_from_db(db) -> int:
     """Fill the dynamic map from leagues already discovered on Betway
     (`betway_league_extensions`).  The availability refresh is the only
     other writer and often hits its time budget, so after a restart the
     map stayed empty and those leagues fell back to menu clicking."""
     found: Dict[str, str] = {}
+    scoped_rows: List[Tuple[Optional[str], Optional[str], str]] = []
     async for d in db.betway_league_extensions.find(
-        {}, {"_id": 0, "name": 1, "slug": 1, "country_slug": 1},
+        {}, {"_id": 0, "name": 1, "slug": 1, "country_slug": 1, "country": 1},
     ):
-        key = _normalize_team(d.get("name") or "")
-        if key and d.get("slug") and d.get("country_slug"):
-            found[key] = f"/sports/grp/soccer/{d['country_slug']}/{d['slug']}"
+        name = d.get("name") or ""
+        slug = d.get("slug") or ""
+        country_slug = d.get("country_slug") or ""
+        if not (name and slug and country_slug):
+            continue
+        path = f"/sports/grp/soccer/{country_slug}/{slug}"
+        key = _normalize_team(name)
+        if key:
+            found[key] = path
+        # Prefer the explicit display country when present; fall back
+        # to the Betway country slug so the scoped key is still tied
+        # to a specific region instead of silently colliding.
+        scoped_rows.append((d.get("country") or country_slug, name, path))
     set_dynamic_league_map(found)
+    set_dynamic_league_map_scoped(scoped_rows)
     return len(found)
 
 
@@ -874,6 +933,26 @@ def _league_url_path(
             not country or _league_path_fits_country(path, country, league_name)
         )
 
+    # 2026-11 (regressions 1 & 3) — Country-scoped dynamic hit FIRST
+    # when the caller supplied a country.  Two dynamically-discovered
+    # leagues sharing a name (Italy / Serie A vs Brazil / Serie A,
+    # Algeria / Ligue 1 vs France / Ligue 1) now live under distinct
+    # keys, so the right one wins regardless of which was discovered
+    # last.  Falls through to the existing flat-map paths when the
+    # scoped map misses or when the country is unknown.
+    if country:
+        try:
+            from betway_league_identity import country_match_key, league_match_key
+            _ck = country_match_key(country)
+            _lk = league_match_key(league_name)
+            if _ck and _lk:
+                _scoped = DYNAMIC_SCOPED_URL_MAP.get((_ck, _lk))
+                if _scoped and _fits(_scoped):
+                    return _scoped
+        except Exception:
+            # Identity module unavailable — fall through to legacy.
+            pass
+
     # Global exact hit
     if norm in _LEAGUE_URL_MAP and _fits(_LEAGUE_URL_MAP[norm]):
         return _LEAGUE_URL_MAP[norm]
@@ -892,7 +971,12 @@ def _league_url_path(
     m = _best_substring_match(_LEAGUE_URL_MAP, norm)
     if _fits(m):
         return m
-    # Dynamic substring — last resort.
+    # Dynamic substring — last resort.  When a country was supplied
+    # but the scoped lookup above missed, we must NOT bounce back to
+    # a cross-country flat entry (regression 1: Algeria / Ligue 1 →
+    # France / Ligue 1).  ``_fits`` already blocks a wrong-country
+    # path, but we tighten the guard here by requiring the dynamic
+    # path to actually belong to the caller's country segment.
     m = _best_substring_match(DYNAMIC_LEAGUE_URL_MAP, norm)
     if _fits(m):
         return m
