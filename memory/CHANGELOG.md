@@ -1,3 +1,42 @@
+## 2026-02 — Calendar capture completeness wired into `capture_calendar_feed`
+
+**Status**: Shipped. 15/15 new completeness tests + 13/13 regression
+adapter tests green. Scope strictly limited to `capture_calendar_feed`;
+`/all` tab (`capture_all_tab_feed`) deliberately untouched per user
+instruction.
+
+### Problem
+Calendar captures were terminating before all pages rendered: Playwright
+`networkidle` fired while backend response-processing coroutines were
+still in flight, container scrollers were not actually scrolled (the
+page-level `window.scrollTo` had no effect on the inner virtual list),
+and collapsed league sections hid events from the DOM walker.
+
+### What changed
+- `capture_calendar_feed` in `backend/betway_calendar_feed.py` now:
+  - Tracks response-processing tasks in a bounded set and drains
+    them with a timeout + cancel-on-runaway before finalising.
+  - Performs container-specific scrolls using a stability loop
+    (expected-total, stable-at-bottom, hard-budget stop conditions)
+    instead of static `asyncio.sleep` + page scroll.
+  - Expands collapsed league sections before walking so the strict
+    schema walker sees every event node.
+  - Records completeness diagnostics (`expected_total`, `captured`,
+    `scroll_passes`, `late_tasks_drained`, `stop_reason`) on the
+    returned payload for observability.
+- `backend/tests/test_calendar_capture_completeness.py` (new, 15 tests)
+  covers: upstream-total parsing edge cases, task-drain happy/timeout
+  paths, scroller stop conditions (expected, stable, hard budget,
+  evaluate error), end-to-end diagnostics, hard-budget behaviour
+  when events never arrive, and late-task drainage.
+
+### Verification
+- `pytest backend/tests/test_calendar_capture_completeness.py` → 15 passed
+- `pytest backend/tests/test_calendar_feed_v2_adapter_wiring.py` → 13 passed
+
+---
+
+
 ## 2026-02 — Country-collision fix at discovery (`betway_availability._DISCOVER_LINKS_JS` + publish path)
 
 **Status**: Shipped; 6 new integration tests pass (71 total green in

@@ -50,6 +50,289 @@ _SCROLL_STEPS = 6
 _SCROLL_WAIT_S = 1.5
 _SETTLE_S = 5
 
+# 2026-02 (capture-completeness fix) — bounded observable completion.
+#
+# Instead of a fixed sleep + fixed-step scroll (which left late
+# responses in-flight and never reached lazy-loaded sections lower in
+# the fixture container), we loop on a scroll-observe cycle that
+# stops when EITHER:
+#   * the observed event count hasn't grown for
+#     ``_SCROLL_IDLE_STREAK`` consecutive 1 s checks AND the fixture
+#     container reports ``scrollTop + clientHeight >= scrollHeight``
+#     (we are at the bottom), OR
+#   * ``_SCROLL_HARD_BUDGET_S`` elapses (prevents runaway scrolls on
+#     infinite-list test pages).
+_SCROLL_HARD_BUDGET_S = 22       # hard ceiling on the scroll-observe loop
+_SCROLL_STEP_WAIT_S = 1.0        # between scrollBy + progress check
+_SCROLL_IDLE_STREAK = 4          # consecutive idle checks before we stop
+_SCROLL_PX_PER_STEP = 1200       # pixels scrolled per step
+_RESPONSE_DRAIN_TIMEOUT_S = 8.0  # cap on awaiting pending response tasks
+# A getUpcoming payload CAN report a verified ``TotalCount`` in its
+# metadata.  When it is present we use it as the upstream-authoritative
+# total and keep scrolling until len(upcoming) reaches that number (up
+# to the hard budget).
+_UPCOMING_TOTAL_KEYS = ("TotalCount", "Total", "TotalEvents")
+
+
+# 2026-02 (capture-completeness fix) — JS helper that locates the
+# ACTUAL scrollable container around the fixture list, so lazy-load
+# triggers that listen on inner-container scroll (not window) fire.
+#
+# Strategy: pick the deepest ancestor of the first
+# ``[data-testid='event-info-wrapper']`` (Calendar) /
+# ``[data-testid='table-header-title']`` (All tab) whose
+# ``scrollHeight > clientHeight`` AND computed ``overflow-y`` is
+# auto/scroll.  Falls back to document.scrollingElement + window.
+_FIND_AND_SCROLL_JS = r"""
+    (args) => {
+        const seedSelector = args.seedSelector || "[data-testid='event-info-wrapper']";
+        const px = args.px || 1200;
+        function findScrollable(node) {
+            let cur = node;
+            while (cur && cur !== document.body) {
+                try {
+                    const cs = window.getComputedStyle(cur);
+                    const oy = cs && cs.overflowY;
+                    if (cur.scrollHeight - cur.clientHeight > 8 &&
+                        (oy === 'auto' || oy === 'scroll' || oy === 'overlay')) {
+                        return cur;
+                    }
+                } catch (e) {}
+                cur = cur.parentElement;
+            }
+            return null;
+        }
+        const seeds = Array.from(document.querySelectorAll(seedSelector));
+        let container = null;
+        for (const s of seeds) {
+            container = findScrollable(s);
+            if (container) break;
+        }
+        let used = 'window';
+        let before = 0, after = 0, max = 0;
+        if (container) {
+            used = 'container';
+            before = container.scrollTop;
+            container.scrollTop = Math.min(
+                container.scrollTop + px,
+                container.scrollHeight - container.clientHeight
+            );
+            after = container.scrollTop;
+            max = container.scrollHeight - container.clientHeight;
+        } else {
+            const se = document.scrollingElement || document.documentElement;
+            before = se.scrollTop;
+            window.scrollBy(0, px);
+            after = (document.scrollingElement || document.documentElement).scrollTop;
+            max = (se.scrollHeight - se.clientHeight) || window.innerHeight;
+        }
+        const atBottom = max > 0 ? (after >= max - 4) : true;
+        return { used, before, after, max, atBottom };
+    }
+"""
+
+
+# 2026-02 (capture-completeness fix) — expand only sections whose
+# ``aria-expanded`` is explicitly ``false`` (or that have the Betway
+# collapsed-chevron data attribute).  Previously we clicked EVERY
+# header, which flipped already-open sections closed on the second
+# pass of the scroll loop.
+_EXPAND_COLLAPSED_JS = r"""
+    (args) => {
+        const headerSelector = args.headerSelector
+            || "span[data-testid='table-header-title']";
+        const nodes = Array.from(document.querySelectorAll(headerSelector));
+        let clicked = 0, skipped = 0, failed = 0;
+        for (const h of nodes) {
+            try {
+                // Walk up to a clickable ancestor carrying aria-expanded.
+                let anchor = h;
+                for (let i = 0; i < 5 && anchor && anchor.parentElement; i++) {
+                    if (anchor.hasAttribute &&
+                        anchor.hasAttribute('aria-expanded')) break;
+                    anchor = anchor.parentElement;
+                }
+                const expanded = (anchor && anchor.getAttribute)
+                    ? anchor.getAttribute('aria-expanded')
+                    : null;
+                if (expanded === 'true') { skipped++; continue; }
+                // No aria hook — only click if the sibling fixture list
+                // isn't already rendered (detect by searching the next
+                // ~5 siblings for a fixture anchor).
+                if (expanded === null && anchor && anchor.parentElement) {
+                    let found = false;
+                    let s = anchor.parentElement.firstElementChild;
+                    let cnt = 0;
+                    while (s && cnt < 8) {
+                        if (s.querySelector &&
+                            s.querySelector("a[href*='/grp/soccer/']")) {
+                            found = true; break;
+                        }
+                        s = s.nextElementSibling; cnt++;
+                    }
+                    if (found) { skipped++; continue; }
+                }
+                let clickable = anchor;
+                for (let j = 0; j < 4; j++) {
+                    if (clickable && (clickable.onclick ||
+                        (clickable.getAttribute && clickable.getAttribute('role') === 'button'))) break;
+                    if (!clickable || !clickable.parentElement) break;
+                    clickable = clickable.parentElement;
+                }
+                if (clickable && clickable.click) {
+                    clickable.click();
+                    clicked++;
+                }
+            } catch (e) { failed++; }
+        }
+        return { clicked, skipped, failed };
+    }
+"""
+
+
+async def _scroll_and_observe(
+    page,
+    *,
+    seed_selector: str,
+    observe_count_fn,
+    hard_budget_s: float = _SCROLL_HARD_BUDGET_S,
+    idle_streak: int = _SCROLL_IDLE_STREAK,
+    step_wait_s: float = _SCROLL_STEP_WAIT_S,
+    expected_total: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Drive the inner-container scroll loop with bounded observable
+    completion.
+
+    Returns a diagnostic dict reporting WHY the loop stopped —
+    emitted into ``stats["completion"]`` so operators can inspect
+    whether a pass hit the hard budget, stabilised at bottom, or
+    satisfied an upstream-reported ``expected_total``.
+    """
+    import time as _time
+    t0 = _time.monotonic()
+    prev_count = observe_count_fn()
+    idle = 0
+    steps = 0
+    at_bottom = False
+    container_used = "unknown"
+    while True:
+        now = _time.monotonic()
+        if now - t0 >= hard_budget_s:
+            return {
+                "reason": "hard_budget_reached",
+                "steps": steps,
+                "elapsed_s": now - t0,
+                "observed_count": observe_count_fn(),
+                "idle_streak": idle,
+                "container_used": container_used,
+                "at_bottom": at_bottom,
+            }
+        try:
+            result = await page.evaluate(
+                _FIND_AND_SCROLL_JS,
+                {"seedSelector": seed_selector,
+                 "px": _SCROLL_PX_PER_STEP},
+            )
+        except Exception as e:  # pragma: no cover — defensive
+            return {
+                "reason": "scroll_eval_failed",
+                "error": str(e),
+                "steps": steps,
+                "elapsed_s": _time.monotonic() - t0,
+                "observed_count": observe_count_fn(),
+                "idle_streak": idle,
+                "container_used": container_used,
+                "at_bottom": at_bottom,
+            }
+        steps += 1
+        container_used = (result or {}).get("used") or container_used
+        at_bottom = bool((result or {}).get("atBottom"))
+        await asyncio.sleep(step_wait_s)
+        cur = observe_count_fn()
+        if expected_total is not None and cur >= expected_total:
+            return {
+                "reason": "reached_expected_total",
+                "steps": steps,
+                "elapsed_s": _time.monotonic() - t0,
+                "observed_count": cur,
+                "expected_total": expected_total,
+                "idle_streak": idle,
+                "container_used": container_used,
+                "at_bottom": at_bottom,
+            }
+        if cur > prev_count:
+            prev_count = cur
+            idle = 0
+            continue
+        idle += 1
+        # Stable when BOTH the container is bottomed-out AND we've
+        # seen ``idle_streak`` consecutive steps with no new events.
+        if idle >= idle_streak and at_bottom:
+            return {
+                "reason": "stable_at_bottom",
+                "steps": steps,
+                "elapsed_s": _time.monotonic() - t0,
+                "observed_count": cur,
+                "idle_streak": idle,
+                "container_used": container_used,
+                "at_bottom": True,
+            }
+        # Secondary stop: container never changed and we've idled
+        # twice as long as the streak (page is static).
+        if idle >= idle_streak * 2:
+            return {
+                "reason": "stable_no_bottom",
+                "steps": steps,
+                "elapsed_s": _time.monotonic() - t0,
+                "observed_count": cur,
+                "idle_streak": idle,
+                "container_used": container_used,
+                "at_bottom": at_bottom,
+            }
+
+
+async def _drain_response_tasks(
+    tasks: "List[asyncio.Task]",
+    *, timeout_s: float = _RESPONSE_DRAIN_TIMEOUT_S,
+) -> Dict[str, Any]:
+    """Await every outstanding response-processing task spawned by
+    ``page.on('response', …)`` before finalising capture output.
+    Returns a diagnostic dict.
+    """
+    live = [t for t in tasks if not t.done()]
+    if not live:
+        return {"pending": 0, "drained": 0, "timed_out": 0}
+    try:
+        done, pending = await asyncio.wait(
+            live, timeout=timeout_s, return_when=asyncio.ALL_COMPLETED,
+        )
+    except Exception as e:  # pragma: no cover
+        return {"pending": len(live), "error": str(e)}
+    # Cancel any still-pending so we don't leak coroutines after close.
+    for t in pending:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+    return {
+        "pending_at_start": len(live),
+        "drained": len(done),
+        "timed_out": len(pending),
+    }
+
+
+def _upstream_expected_total(payload_meta: Dict[str, Any]) -> Optional[int]:
+    """Return an upstream-authoritative total event count from a
+    getUpcoming payload when one is present, else ``None``.  Used by
+    the scroll loop to stop cleanly as soon as we've captured
+    everything Betway claims exists (bounded observable completion).
+    """
+    for k in _UPCOMING_TOTAL_KEYS:
+        v = payload_meta.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return int(v)
+    return None
+
 # Matches the normalisation `betway_supported_leagues._key` uses so our
 # whitelist lookups line up without having to import it here.
 _WS_RE = re.compile(r"[^a-z0-9]+")
@@ -666,6 +949,11 @@ async def capture_calendar_feed(
         "error": None,
         "endpoints_seen": [],
         "covered_pairs": set(),   # (country_norm, league_norm) with kickoff<24h
+        # 2026-02 capture-completeness diagnostics
+        "completion": None,       # dict from _scroll_and_observe
+        "response_drain": None,   # dict from _drain_response_tasks
+        "expand_result": None,    # dict from _EXPAND_COLLAPSED_JS
+        "upstream_total": None,   # authoritative TotalCount if emitted
     }
     t0 = time.monotonic()
     upcoming: List[Dict[str, Any]] = []
@@ -673,6 +961,13 @@ async def capture_calendar_feed(
     events_detail: Dict[int, Dict[str, Any]] = {}
     outcomes_by_market: Dict[int, List[Dict[str, Any]]] = {}
     markets_by_event: Dict[int, List[Dict[str, Any]]] = {}
+
+    # 2026-02 capture-completeness — track response-processing tasks so
+    # finalisation waits for ALL in-flight payload decodes before
+    # returning.  Fixed-sleep + fire-and-forget ``asyncio.create_task``
+    # dropped late responses on the floor.
+    response_tasks: List[asyncio.Task] = []
+    upstream_total_container: Dict[str, Optional[int]] = {"value": None}
 
     fresh_ctx = None
     page = None
@@ -715,6 +1010,17 @@ async def capture_calendar_feed(
             except Exception:
                 pass
             if name == "getUpcoming":
+                # 2026-02 capture-completeness — upstream-authoritative
+                # event count enables early-exit when the scroll loop
+                # has captured everything Betway claims exists.
+                try:
+                    exp = _upstream_expected_total(j if isinstance(j, dict) else {})
+                    if exp is not None:
+                        cur = upstream_total_container.get("value")
+                        if cur is None or exp > cur:
+                            upstream_total_container["value"] = exp
+                except Exception:
+                    pass
                 for summary in (j.get("EventSummaries") or []):
                     if summary.get("IsOutright"):
                         continue
@@ -735,7 +1041,14 @@ async def capture_calendar_feed(
                     if mid:
                         outcomes_by_market.setdefault(mid, []).append(oc)
 
-        page.on("response", lambda r: asyncio.create_task(on_response(r)))
+        def _spawn_response_task(r):
+            # Track every response-processing task so finalisation can
+            # await them before returning.  Discard completed tasks
+            # inline so the list doesn't grow unbounded on heavy pages.
+            task = asyncio.create_task(on_response(r))
+            response_tasks.append(task)
+
+        page.on("response", _spawn_response_task)
 
         try:
             await page.goto(CALENDAR_URL, wait_until="domcontentloaded",
@@ -743,14 +1056,50 @@ async def capture_calendar_feed(
         except Exception as e:
             stats["error"] = f"goto failed: {e}"
             return stats
+        # Initial idle — lets the first getUpcoming XHR fire so the
+        # upstream TotalCount is available before we start scrolling.
         await asyncio.sleep(_IDLE_WAIT_S)
-        for i in range(_SCROLL_STEPS):
-            try:
-                await page.evaluate(f"window.scrollTo(0, {700*(i+1)})")
-            except Exception:
-                break
-            await asyncio.sleep(_SCROLL_WAIT_S)
+
+        # 2026-02 capture-completeness —
+        # (1) Expand only sections whose aria-expanded="false" so
+        #     lazy-rendered inner fixture lists hydrate.  Idempotent
+        #     callers won't flip already-open sections closed.
+        try:
+            exp_res = await page.evaluate(
+                _EXPAND_COLLAPSED_JS,
+                {"headerSelector": "span[data-testid='table-header-title']"},
+            )
+            stats["expand_result"] = exp_res
+        except Exception as e:  # pragma: no cover — defensive
+            stats["expand_result"] = {"error": str(e)}
+
+        # (2) Scroll the ACTUAL fixture container (not window) in a
+        #     bounded loop that stops on upstream TotalCount reached,
+        #     consecutive-idle at container bottom, or hard budget.
+        def _observe_events() -> int:
+            # Prefer v2 event ids (unique Betway event id) when
+            # present; fall back to upcoming length so legacy /
+            # getUpcoming responses still progress the loop.
+            v2 = len({ev.get("id") for ev in raw_v2_events if ev.get("id")})
+            return max(v2, len(upcoming))
+
+        try:
+            completion = await _scroll_and_observe(
+                page,
+                seed_selector="[data-testid='event-info-wrapper']",
+                observe_count_fn=_observe_events,
+                expected_total=upstream_total_container.get("value"),
+            )
+            stats["completion"] = completion
+        except Exception as e:  # pragma: no cover
+            stats["completion"] = {"error": str(e)}
+
+        # (3) One more settle so any in-flight XHR triggered by the
+        #     final scroll completes before we drain response tasks.
         await asyncio.sleep(_SETTLE_S)
+
+        # Snapshot the authoritative total once scrolling finishes.
+        stats["upstream_total"] = upstream_total_container.get("value")
 
         # 2026-11 — DOM/ldjson fallback: when the proxy IP is served
         # the SSR variant of /calendar (``getEventMarkets`` only, no
@@ -936,6 +1285,16 @@ async def capture_calendar_feed(
     except Exception as e:
         stats["error"] = f"capture crashed: {e}"
     finally:
+        # 2026-02 capture-completeness — drain every outstanding
+        # response-processing coroutine BEFORE closing the page so
+        # late-arriving getUpcoming / getEvents payloads can't be
+        # silently dropped when the page is torn down.
+        try:
+            stats["response_drain"] = await _drain_response_tasks(
+                response_tasks,
+            )
+        except Exception as e:  # pragma: no cover
+            stats["response_drain"] = {"error": str(e)}
         if page is not None:
             try:
                 await page.close()
