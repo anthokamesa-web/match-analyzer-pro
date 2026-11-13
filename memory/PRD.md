@@ -4,16 +4,31 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
-## 2026-02 — Current status: Calendar capture completeness wired + tested (see CHANGELOG)
-Issue 1 (shared identity adapter wiring) remains complete.
-Issue 2 (Calendar DOM scrolling + pagination + response-task
-drainage) is now SHIPPED and tested: 15 targeted completeness
-tests + 13 regression adapter tests all green. `capture_calendar_feed`
-now tracks in-flight response-processing tasks, performs
-container-specific bounded scrolling, expands collapsed sections,
-and records completeness diagnostics. Scope was strictly limited
-to `capture_calendar_feed` per user instruction; `/all` tab
-(`capture_all_tab_feed`) is untouched.
+## 2026-02 — Current status: Identity-reconcile unified migration planner shipped (see CHANGELOG)
+- Issue 1 (shared identity adapter wiring) — DONE.
+- Issue 2 (Calendar DOM scrolling + pagination + response-task
+  drainage) — SHIPPED and tested (15 completeness + 13 adapter regression).
+- Issue 3 (Coverage decisions scoped by `(country, league)` with
+  explicit `is_coverage_proven`) — SHIPPED (17 tests green). Name-only
+  fallback removed; one captured fixture no longer suppresses a league.
+- Issue 4 (Unified migration planner for Betway league-identity
+  reconcile) — SHIPPED. `build_reconcile_plan` + `_write_plan_backup`
+  + `apply_reconcile_plan` share one explicit plan object; dry-run,
+  backup and apply cannot drift. 8/8 mongomock-motor synthetic tests
+  green. Production `--apply` deliberately NOT run (user directive).
+
+### Backlog priority (next pickup)
+- P1: Walk-forward backtesting harness for veto/hardening confidence.
+- P1: SSE for live fixtures (1s push, replace 20s poll).
+- P1: Phase C2 — portfolio-aware parlay construction.
+- P2: Timezone display (America/Toronto vs UTC) — BLOCKED on user
+  architectural decision.
+- P2: Hot-reload race condition in `autopilot_engine.py` (`re`
+  NameError during WatchFiles partial reloads).
+- P2: Investigate empty corners/cards/referee returns in lower-league
+  historical ingest (API-Sports coverage).
+- P3: Inject dummy `FERNET_KEY` / `MONGO_URL` in `conftest.py` so the
+  full pytest suite runs locally without env plumbing.
 
 
 risk levels and downloadable outputs (CSV / XLSX / JSON / PDF).

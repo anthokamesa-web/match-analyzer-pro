@@ -1,3 +1,56 @@
+## 2026-02 — Betway league-identity reconcile: unified migration planner (dry-run + backup + apply)
+
+**Status**: Shipped. 8/8 synthetic-local tests green on
+`backend/tests/test_identity_reconcile_migration_plan.py`. Production
+`--apply` NOT run per user directive.
+
+### Problem
+`tools/reconcile_betway_league_identity.py` previously generated the
+dry-run report from one query, the backup from a second, and the
+apply mutations from a third pass. A legacy `country_normalized='usa'`
+ledger row that produced no whitelist duplicate would be rewritten by
+apply but never appeared in the dry-run report nor the backup — so
+mutations happened without a rollback path.
+
+### What changed
+- `betway_league_last_seen.py` / `betway_catalog_sync.py`
+  - `build_reconcile_plan(db)` returns one list of explicit plan
+    entries (`source_doc`, `destination_doc`, `proposed_update`,
+    `delete_source`, `reason`, `kind`). Covers legacy rows even when
+    no whitelist duplicate exists.
+  - `apply_reconcile_plan(db, plan, is_backed_up=...)` executes only
+    the entries that pass the `is_backed_up` predicate and reports
+    `{migrated, merged, skipped}`.
+- `tools/reconcile_betway_league_identity.py`
+  - Dry-run, backup and apply all consume the SAME plan object.
+  - `_write_plan_backup` writes a full snapshot (source + destination
+    + proposed update + delete flag + reason) per entry and returns
+    the set of plan keys that were successfully backed up.
+  - `_plan_entry_key` gives one canonical key used by backup writes
+    AND the apply-time `is_backed_up` check — short backups cause
+    the corresponding apply to skip, not corrupt.
+
+### Tests
+`backend/tests/test_identity_reconcile_migration_plan.py` (mongomock-motor,
+synthetic data only):
+  1. Legacy ledger row without whitelist duplicate appears in plan.
+  2. It is backed up before apply.
+  3. Merge entries back up both source AND destination.
+  4. Apply skips entries whose backup is missing.
+  5. Rename flow end-to-end (plan → backup → apply → idempotent re-run).
+  6. Merge flow preserves earliest `first_seen_at` and latest
+     `last_seen_at` (mongomock drops tzinfo + truncates to ms, tests
+     normalize both sides).
+  7. Catalog extension plan also covers legacy rows.
+  8. Every plan entry carries every required field.
+
+### Strict constraint honored
+`--apply` was NOT invoked against any real MongoDB. All verification
+ran through `mongomock_motor`.
+
+---
+
+
 ## 2026-02 — Scoped coverage proof in Calendar / Availability (no more one-fixture suppression)
 
 **Status**: Shipped. 17 new coverage tests + 15 completeness regression +

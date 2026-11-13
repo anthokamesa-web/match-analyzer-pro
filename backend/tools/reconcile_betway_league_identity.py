@@ -88,6 +88,73 @@ def _count(d: Dict[str, Any], k: str) -> int:
     return len(v) if isinstance(v, (list, tuple, set)) else 0
 
 
+def _plan_entry_key(entry: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Stable identity for a plan entry — used for backup indexing and
+    the ``is_backed_up`` lookup at apply time.  (collection,
+    legacy country_normalized, normalized).
+    """
+    lf = entry.get("legacy_filter") or {}
+    return (
+        str(entry.get("collection") or ""),
+        str(lf.get("country_normalized") or ""),
+        str(lf.get("normalized") or ""),
+    )
+
+
+async def _write_plan_backup(backup_coll, run_id: str,
+                             plan: List[Dict[str, Any]]):
+    """Persist one backup document per plan entry.  Each document
+    contains BOTH the source (``original_doc``) and, when the plan
+    involves a merge into an existing canonical row, the destination
+    (``canonical_destination_doc``).  Returns the ``set`` of plan
+    entry keys that were successfully persisted, or ``None`` if the
+    read-back count doesn't match the write count (partial backup —
+    the caller MUST refuse to apply).
+    """
+    if not plan:
+        return set()
+    written: set = set()
+    docs: List[Dict[str, Any]] = []
+    for entry in plan:
+        key = _plan_entry_key(entry)
+        docs.append({
+            "run_id": run_id,
+            "plan_key": "|".join(key),
+            "collection": entry.get("collection"),
+            "action": entry.get("action"),
+            "reason": entry.get("reason"),
+            "original_id": entry.get("original_id"),
+            "original_doc": entry.get("original_doc"),
+            "canonical_destination_id": entry.get("canonical_destination_id"),
+            "canonical_destination_doc": entry.get("canonical_destination_doc"),
+            "proposed_update": entry.get("proposed_update"),
+            "intended_deletion": bool(entry.get("intended_deletion")),
+            "legacy_filter": entry.get("legacy_filter"),
+            "canonical_filter": entry.get("canonical_filter"),
+            "backed_up_at": _utc_iso(),
+        })
+        written.add("|".join(key))
+    try:
+        res = await backup_coll.insert_many(docs, ordered=True)
+    except Exception as e:
+        # Any insert failure means we don't have a verified backup of
+        # the whole plan — refuse to proceed.
+        print(f"backup insert_many failed: {e}", file=sys.stderr)
+        return None
+    if len(getattr(res, "inserted_ids", []) or []) != len(docs):
+        # Partial write — must not apply.
+        return None
+    # Read-back verification: count documents for this run_id.
+    try:
+        n_persisted = await backup_coll.count_documents({"run_id": run_id})
+    except Exception as e:
+        print(f"backup readback failed: {e}", file=sys.stderr)
+        return None
+    if n_persisted < len(docs):
+        return None
+    return written
+
+
 async def _collect(db) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {c: [] for c in REPORT_CLASSES}
 
@@ -279,23 +346,23 @@ async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
         _print_report(report)
 
     if apply:
-        # 2026-11-13 (Task 5) — Reconcile is now EXECUTABLE for the
-        # two safest classes: `name_only_cache` (writes nothing;
-        # just reports) and `duplicate_scoped_pair` (defers to
-        # ``betway_league_last_seen.reconcile_stored_keys`` and
-        # ``betway_catalog_sync.reconcile_stored_keys``, which:
-        #   * preserve observation timestamps (never stamp
-        #     migration time as last_seen_at),
-        #   * preserve disable preferences on merge,
-        #   * refuse to delete a legacy row unless the canonical
-        #     merge write succeeded,
-        #   * are idempotent (re-run safely).
+        # 2026-02 (migration integrity fix) — the previous flow backed
+        # up ONLY the whitelist rows reported as duplicate_scoped_pair,
+        # but the apply path then rewrote ledger + extension records
+        # whose scope might never have been flagged as a whitelist
+        # duplicate.  Those rows could be rewritten without a backup.
         #
-        # Backup is written to ``betway_identity_reconcile_backups``
-        # BEFORE any merge so recovery is a straight copy-back.
-        # Process caches (betway_supported_leagues._cache) are
-        # invalidated on exit so the next verdict() reload picks
-        # up the migrated keys.
+        # New flow:
+        #   1. Build ONE explicit migration plan from the ledger
+        #      (``betway_league_last_seen.build_reconcile_plan``) and
+        #      the catalog (``betway_catalog_sync.build_reconcile_plan``).
+        #   2. Write a backup document for every source AND destination
+        #      document touched by the plan BEFORE applying anything.
+        #   3. If backup writing fails or the readback count doesn't
+        #      match, abort — never execute a plan whose backup is
+        #      incomplete.
+        #   4. Apply each half of the plan with a backup-verification
+        #      callback so a per-entry backup gap skips that entry.
         print(
             f"\n# --apply received for class={cls!r} approved_by={approved_by!r}",
             file=sys.stderr,
@@ -305,38 +372,76 @@ async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
         applied: Dict[str, Any] = {"run_id": run_id, "approved_by": approved_by,
                                    "class": cls, "backup_collection": backup_coll.name}
         if cls == "duplicate_scoped_pair":
-            # Back up every row flagged as duplicate first.
             try:
-                flagged = report.get("duplicate_scoped_pair") or []
-                for entry in flagged:
-                    for r in entry.get("rows") or []:
-                        await backup_coll.insert_one({
-                            "run_id": run_id,
-                            "source": entry.get("source"),
-                            "row": r,
-                        })
-                print(f"# backup: {len(flagged)} duplicate_scoped_pair entries "
-                      f"archived to {backup_coll.name!r}", file=sys.stderr)
+                from betway_league_last_seen import (
+                    build_reconcile_plan as _ls_plan,
+                    apply_reconcile_plan as _ls_apply,
+                )
+                from betway_catalog_sync import (
+                    build_reconcile_plan as _cat_plan,
+                    apply_reconcile_plan as _cat_apply,
+                )
+            except Exception as e:
+                print(f"# could not import reconcile helpers: {e}",
+                      file=sys.stderr)
+                return 3
+
+            # 1) Build the explicit migration plan.
+            ls_plan = await _ls_plan(db)
+            cat_plan = await _cat_plan(db)
+            plan = list(ls_plan) + list(cat_plan)
+            applied["plan_size"] = len(plan)
+            applied["plan_ls_size"] = len(ls_plan)
+            applied["plan_cat_size"] = len(cat_plan)
+            print(
+                f"# migration plan: {len(ls_plan)} ledger entry(ies), "
+                f"{len(cat_plan)} extension entry(ies), "
+                f"total={len(plan)}",
+                file=sys.stderr,
+            )
+
+            # 2) Back up every source AND destination document that
+            #    the plan would touch.  A single failure here aborts
+            #    the apply.  Readback is counted so we KNOW the
+            #    backup persisted.
+            try:
+                plan_keys = await _write_plan_backup(
+                    backup_coll, run_id, plan,
+                )
             except Exception as e:
                 print(f"backup failed: {e} — refusing to proceed",
                       file=sys.stderr)
                 return 4
-            # Run the two reconciliation helpers.
+            if plan_keys is None:
+                # Partial-backup case — _write_plan_backup detected
+                # a short write.  Must not apply.
+                print("backup incomplete — refusing to apply any plan",
+                      file=sys.stderr)
+                return 4
+            applied["backup_entries_written"] = len(plan_keys)
+            print(
+                f"# backup: {len(plan_keys)} plan entry(ies) archived "
+                f"to {backup_coll.name!r}",
+                file=sys.stderr,
+            )
+
+            # 3) Apply with a per-entry backup-verification callback.
+            def _is_backed_up(entry: Dict[str, Any]) -> bool:
+                return "|".join(_plan_entry_key(entry)) in plan_keys
+
             try:
-                from betway_league_last_seen import (
-                    reconcile_stored_keys as _ls_reconcile,
+                ls_result = await _ls_apply(
+                    db, ls_plan, is_backed_up=_is_backed_up,
                 )
-                ls_result = await _ls_reconcile(db)
                 applied["last_seen_result"] = ls_result
                 print(f"# last_seen reconcile: {ls_result}", file=sys.stderr)
             except Exception as e:
                 applied["last_seen_error"] = str(e)
                 print(f"# last_seen reconcile FAILED: {e}", file=sys.stderr)
             try:
-                from betway_catalog_sync import (
-                    reconcile_stored_keys as _cat_reconcile,
+                cat_result = await _cat_apply(
+                    db, cat_plan, is_backed_up=_is_backed_up,
                 )
-                cat_result = await _cat_reconcile(db)
                 applied["catalog_result"] = cat_result
                 print(f"# catalog reconcile:   {cat_result}", file=sys.stderr)
             except Exception as e:

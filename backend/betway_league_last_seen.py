@@ -242,68 +242,63 @@ async def leagues_seen_for_country(
     return out
 
 
-async def reconcile_stored_keys(db) -> Dict[str, int]:
-    """Merge rows whose stored ``country_normalized`` key disagrees with
-    the shared identity's ``country_match_key`` into the identity-key
-    row.  Preserves the EARLIEST ``first_seen_at`` and the LATEST
-    ``last_seen_at`` so freshness evidence isn't silently refreshed
-    (violating the "missing capture data must not become proof of
-    availability" invariant).  Never mutates rows whose stored key
-    already matches the identity key.  Returns a counter dict useful
-    for the reconciliation CLI / tests.
+async def build_reconcile_plan(db) -> List[Dict[str, Any]]:
+    """Return the explicit migration plan for this ledger.
 
-    Legacy rows this handles:
+    Every entry is a dict with the full shape required by the
+    reconciliation CLI (collection, original ``_id``, complete
+    original document, proposed update, canonical destination, intended
+    deletion, reason).  The plan is the single source of truth: the
+    dry-run report, the backup and ``apply_reconcile_plan`` must all
+    consume the SAME plan.  Legacy rows that produce no whitelist
+    duplicate still appear here as long as their stored
+    ``country_normalized`` disagrees with the shared-identity key.
 
-      * ``country_normalized == 'usa'`` → ``'unitedstates'`` (was the
-        only hand-coded alias before the identity module).
-      * ``country_normalized == 'turkiye'`` → ``'turkey'``.
-      * ``country_normalized == 'korearepublic'`` → ``'southkorea'``.
-      * ``country_normalized == 'fyrmacedonia'`` / ``'macedonia'``
-        → ``'northmacedonia'``.
-      * ``country_normalized == 'cotedivoire'`` → ``'ivorycoast'``.
-      * Any other legacy spelling that normalises to a different
-        identity key.
+    Plan entry shape::
 
-    Idempotent — re-running the reconcile on an already-reconciled
-    ledger reports ``migrated=0``.
+        {
+          "collection":               "betway_league_last_seen",
+          "original_id":              <_id>,
+          "original_doc":             {...full doc...},
+          "action":                   "merge_delete" | "rename",
+          "proposed_update":          {<$set payload>},
+          "canonical_destination_id": <_id> | None,
+          "canonical_destination_doc":{...} | None,
+          "intended_deletion":        True | False,
+          "reason":                   "legacy_country_key=... → ...",
+          "legacy_filter":            {"country_normalized": ..., "normalized": ...},
+          "canonical_filter":         {"country_normalized": ..., "normalized": ...},
+        }
     """
     try:
         from betway_league_identity import country_match_key
     except Exception:
-        return {"scanned": 0, "migrated": 0, "merged": 0, "skipped": 0}
+        return []
     await ensure_indexes(db)
-
-    scanned = migrated = merged = skipped = 0
+    plan: List[Dict[str, Any]] = []
     try:
-        cursor = db[COLLECTION].find(
-            {},
-            {"_id": 0, "country_normalized": 1, "normalized": 1,
-             "display_country": 1, "display_name": 1,
-             "first_seen_at": 1, "last_seen_at": 1, "source": 1},
-        )
+        cursor = db[COLLECTION].find({})
         async for row in cursor:
-            scanned += 1
             legacy_ck = row.get("country_normalized") or ""
-            canonical_ck = country_match_key(row.get("display_country") or legacy_ck)
+            canonical_ck = country_match_key(
+                row.get("display_country") or legacy_ck,
+            )
             if not canonical_ck or canonical_ck == legacy_ck:
-                skipped += 1
                 continue
             nk = row.get("normalized") or ""
             if not nk:
-                skipped += 1
                 continue
-            # Does the canonical row already exist?
+            legacy_filter = {"country_normalized": legacy_ck, "normalized": nk}
+            canonical_filter = {
+                "country_normalized": canonical_ck, "normalized": nk,
+            }
             try:
-                existing = await db[COLLECTION].find_one(
-                    {"country_normalized": canonical_ck, "normalized": nk},
-                    {"_id": 0, "first_seen_at": 1, "last_seen_at": 1},
-                )
+                existing = await db[COLLECTION].find_one(canonical_filter)
             except Exception:
                 existing = None
             if existing is not None:
-                # Merge — keep the EARLIER first_seen_at and the
-                # LATER last_seen_at.  No last_seen bumps are made
-                # here (observation-data integrity invariant).
+                # Merge — preserve earliest first_seen_at and latest
+                # last_seen_at, then delete the legacy row.
                 set_doc: Dict[str, Any] = {}
                 fs_old = existing.get("first_seen_at")
                 fs_new = row.get("first_seen_at")
@@ -317,40 +312,117 @@ async def reconcile_stored_keys(db) -> Dict[str, int]:
                     set_doc["last_seen_at"] = ls_new
                 elif not ls_old and ls_new:
                     set_doc["last_seen_at"] = ls_new
-                try:
-                    if set_doc:
-                        await db[COLLECTION].update_one(
-                            {"country_normalized": canonical_ck, "normalized": nk},
-                            {"$set": set_doc},
-                        )
-                    await db[COLLECTION].delete_one(
-                        {"country_normalized": legacy_ck, "normalized": nk},
-                    )
-                    merged += 1
-                except Exception as e:
-                    logger.warning(
-                        f"[league_last_seen] merge failed "
-                        f"{(legacy_ck, nk)}→{(canonical_ck, nk)}: {e}"
-                    )
+                plan.append({
+                    "collection": COLLECTION,
+                    "original_id": row.get("_id"),
+                    "original_doc": {k: v for k, v in row.items()},
+                    "action": "merge_delete",
+                    "proposed_update": {"$set": set_doc} if set_doc else {},
+                    "canonical_destination_id": existing.get("_id"),
+                    "canonical_destination_doc": {
+                        k: v for k, v in existing.items()
+                    },
+                    "intended_deletion": True,
+                    "reason": (
+                        f"country_normalized={legacy_ck!r}→{canonical_ck!r}: "
+                        "canonical row exists, merge timestamps then delete legacy"
+                    ),
+                    "legacy_filter": legacy_filter,
+                    "canonical_filter": canonical_filter,
+                })
             else:
-                # Rename in-place by rewriting the key.  Preserves
-                # every other field, so disabled-preference / source
-                # provenance are untouched.
-                try:
-                    await db[COLLECTION].update_one(
-                        {"country_normalized": legacy_ck, "normalized": nk},
-                        {"$set": {"country_normalized": canonical_ck}},
-                    )
-                    migrated += 1
-                except Exception as e:
-                    logger.warning(
-                        f"[league_last_seen] rename failed "
-                        f"{(legacy_ck, nk)}→{(canonical_ck, nk)}: {e}"
-                    )
+                plan.append({
+                    "collection": COLLECTION,
+                    "original_id": row.get("_id"),
+                    "original_doc": {k: v for k, v in row.items()},
+                    "action": "rename",
+                    "proposed_update": {
+                        "$set": {"country_normalized": canonical_ck},
+                    },
+                    "canonical_destination_id": None,
+                    "canonical_destination_doc": None,
+                    "intended_deletion": False,
+                    "reason": (
+                        f"country_normalized={legacy_ck!r}→{canonical_ck!r}: "
+                        "no canonical row yet, rename in place"
+                    ),
+                    "legacy_filter": legacy_filter,
+                    "canonical_filter": canonical_filter,
+                })
     except Exception as e:
-        logger.warning(f"[league_last_seen] reconcile scan failed: {e}")
+        logger.warning(f"[league_last_seen] plan build failed: {e}")
+    return plan
+
+
+async def apply_reconcile_plan(
+    db,
+    plan: List[Dict[str, Any]],
+    *,
+    is_backed_up=None,
+) -> Dict[str, int]:
+    """Apply a plan previously built by :func:`build_reconcile_plan`.
+
+    ``is_backed_up`` (optional callable ``entry -> bool``) is invoked
+    before each entry's write.  If it returns False the entry is
+    skipped and counted as ``skipped``.  A plan whose backup was not
+    persisted must NEVER reach the actual write path.
+
+    Idempotent — re-running against an already-reconciled ledger
+    reports ``migrated=0`` / ``merged=0`` because the legacy filter
+    no longer matches.
+    """
+    scanned = migrated = merged = skipped = 0
+    for entry in plan:
+        if entry.get("collection") != COLLECTION:
+            continue
+        scanned += 1
+        if is_backed_up is not None and not is_backed_up(entry):
+            skipped += 1
+            logger.warning(
+                "[league_last_seen] apply skipped — no backup for %s",
+                entry.get("legacy_filter"),
+            )
+            continue
+        try:
+            if entry.get("action") == "merge_delete":
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                if set_payload:
+                    await db[COLLECTION].update_one(
+                        entry["canonical_filter"],
+                        {"$set": set_payload},
+                    )
+                await db[COLLECTION].delete_one(entry["legacy_filter"])
+                merged += 1
+            elif entry.get("action") == "rename":
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                await db[COLLECTION].update_one(
+                    entry["legacy_filter"],
+                    {"$set": set_payload},
+                )
+                migrated += 1
+            else:
+                skipped += 1
+        except Exception as e:
+            logger.warning(
+                "[league_last_seen] apply failed for %s: %s",
+                entry.get("legacy_filter"), e,
+            )
+            skipped += 1
     return {"scanned": scanned, "migrated": migrated,
             "merged": merged, "skipped": skipped}
+
+
+async def reconcile_stored_keys(db) -> Dict[str, int]:
+    """Legacy entry point — builds a plan, applies it unconditionally.
+
+    New callers MUST go through ``build_reconcile_plan`` →
+    backup → ``apply_reconcile_plan`` so every document that will
+    change is backed up BEFORE the write.  This wrapper exists only
+    for in-process tests and already-safe call sites that don't need
+    a backup round-trip.
+    """
+    plan = await build_reconcile_plan(db)
+    return await apply_reconcile_plan(db, plan)
 
 
 __all__ = [
@@ -363,4 +435,6 @@ __all__ = [
     "recently_seen_keys",
     "leagues_seen_for_country",
     "reconcile_stored_keys",
+    "build_reconcile_plan",
+    "apply_reconcile_plan",
 ]

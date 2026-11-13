@@ -305,100 +305,169 @@ async def sync_betway_catalog(db) -> Dict[str, Any]:
     return summary
 
 
-async def reconcile_stored_keys(db) -> Dict[str, int]:
-    """Migrate extension rows with legacy ``country_normalized`` keys
-    (``usa`` / ``turkiye`` / ``korearepublic`` / ``fyrmacedonia`` /
-    ``cotedivoire``) onto the shared-identity key.
+async def build_reconcile_plan(db) -> List[Dict[str, Any]]:
+    """Return the explicit migration plan for the catalog extensions.
 
-    Preserves every other field on the row — ``disabled``,
-    ``manually_disabled``, ``auto_disabled``, ``disable_reason``,
-    ``first_seen_at``, provenance — so manual settings survive the
-    rename.  Merges onto the canonical row when both exist by
-    keeping the EARLIER ``first_seen_at`` and the LATER
-    ``last_seen_at`` (same invariant as the last-seen ledger
-    reconcile — observation-data integrity).
+    Mirrors :func:`betway_league_last_seen.build_reconcile_plan`:
+    every row whose stored ``country_normalized`` disagrees with the
+    shared-identity key appears as a plan entry — regardless of
+    whether the whitelist shows a duplicate for the same scope.
 
-    Idempotent — re-running on a reconciled catalog reports
-    ``migrated=0``.
+    Plan entry shape::
+
+        {
+          "collection":               EXT_COLLECTION,
+          "original_id":              <_id>,
+          "original_doc":             {...full doc...},
+          "action":                   "merge_delete" | "rename",
+          "proposed_update":          {"$set": {...}},
+          "canonical_destination_id": <_id> | None,
+          "canonical_destination_doc":{...} | None,
+          "intended_deletion":        True | False,
+          "reason":                   "legacy_country_key=... → ...",
+          "legacy_filter":            {"country_normalized": ..., "normalized": ...},
+          "canonical_filter":         {"country_normalized": ..., "normalized": ...},
+        }
     """
     try:
         from betway_league_identity import country_match_key
     except Exception:
-        return {"scanned": 0, "migrated": 0, "merged": 0, "skipped": 0}
-
-    scanned = migrated = merged = skipped = 0
+        return []
+    plan: List[Dict[str, Any]] = []
     try:
-        cursor = db[EXT_COLLECTION].find({}, {"_id": 0})
+        cursor = db[EXT_COLLECTION].find({})
         async for row in cursor:
-            scanned += 1
             legacy_ck = row.get("country_normalized") or ""
-            canonical_ck = country_match_key(row.get("country") or legacy_ck)
+            canonical_ck = country_match_key(
+                row.get("country") or legacy_ck,
+            )
             if not canonical_ck or canonical_ck == legacy_ck:
-                skipped += 1
                 continue
             ln = row.get("normalized") or ""
             if not ln:
-                skipped += 1
                 continue
+            legacy_filter = {"country_normalized": legacy_ck, "normalized": ln}
+            canonical_filter = {
+                "country_normalized": canonical_ck, "normalized": ln,
+            }
             try:
-                existing = await db[EXT_COLLECTION].find_one(
-                    {"country_normalized": canonical_ck, "normalized": ln},
-                    {"_id": 0},
-                )
+                existing = await db[EXT_COLLECTION].find_one(canonical_filter)
             except Exception:
                 existing = None
             if existing is not None:
                 set_doc: Dict[str, Any] = {}
-                # first_seen_at: keep the earliest.
                 fs_old = existing.get("first_seen_at")
                 fs_new = row.get("first_seen_at")
                 if fs_old and fs_new and fs_new < fs_old:
                     set_doc["first_seen_at"] = fs_new
                 elif not fs_old and fs_new:
                     set_doc["first_seen_at"] = fs_new
-                # last_seen_at: keep the latest.
                 ls_old = existing.get("last_seen_at")
                 ls_new = row.get("last_seen_at")
                 if ls_old and ls_new and ls_new > ls_old:
                     set_doc["last_seen_at"] = ls_new
                 elif not ls_old and ls_new:
                     set_doc["last_seen_at"] = ls_new
-                # Preserve a manual-disable set on EITHER side — a
-                # user who disabled the duplicate copy in the legacy
-                # row must not have that choice lost in the merge.
                 for flag in ("disabled", "manually_disabled", "auto_disabled"):
                     if row.get(flag) and not existing.get(flag):
                         set_doc[flag] = row.get(flag)
                 if row.get("disable_reason") and not existing.get("disable_reason"):
                     set_doc["disable_reason"] = row.get("disable_reason")
-                try:
-                    if set_doc:
-                        await db[EXT_COLLECTION].update_one(
-                            {"country_normalized": canonical_ck, "normalized": ln},
-                            {"$set": set_doc},
-                        )
-                    await db[EXT_COLLECTION].delete_one(
-                        {"country_normalized": legacy_ck, "normalized": ln},
-                    )
-                    merged += 1
-                except Exception as e:
-                    logger.warning(
-                        "[catalog-sync] extension merge failed %s→%s: %s",
-                        (legacy_ck, ln), (canonical_ck, ln), e,
-                    )
+                plan.append({
+                    "collection": EXT_COLLECTION,
+                    "original_id": row.get("_id"),
+                    "original_doc": {k: v for k, v in row.items()},
+                    "action": "merge_delete",
+                    "proposed_update": {"$set": set_doc} if set_doc else {},
+                    "canonical_destination_id": existing.get("_id"),
+                    "canonical_destination_doc": {
+                        k: v for k, v in existing.items()
+                    },
+                    "intended_deletion": True,
+                    "reason": (
+                        f"country_normalized={legacy_ck!r}→{canonical_ck!r}: "
+                        "canonical extension exists, merge flags/timestamps then delete"
+                    ),
+                    "legacy_filter": legacy_filter,
+                    "canonical_filter": canonical_filter,
+                })
             else:
-                try:
-                    await db[EXT_COLLECTION].update_one(
-                        {"country_normalized": legacy_ck, "normalized": ln},
-                        {"$set": {"country_normalized": canonical_ck}},
-                    )
-                    migrated += 1
-                except Exception as e:
-                    logger.warning(
-                        "[catalog-sync] extension rename failed %s→%s: %s",
-                        (legacy_ck, ln), (canonical_ck, ln), e,
-                    )
+                plan.append({
+                    "collection": EXT_COLLECTION,
+                    "original_id": row.get("_id"),
+                    "original_doc": {k: v for k, v in row.items()},
+                    "action": "rename",
+                    "proposed_update": {
+                        "$set": {"country_normalized": canonical_ck},
+                    },
+                    "canonical_destination_id": None,
+                    "canonical_destination_doc": None,
+                    "intended_deletion": False,
+                    "reason": (
+                        f"country_normalized={legacy_ck!r}→{canonical_ck!r}: "
+                        "no canonical extension yet, rename in place"
+                    ),
+                    "legacy_filter": legacy_filter,
+                    "canonical_filter": canonical_filter,
+                })
     except Exception as e:
-        logger.warning("[catalog-sync] reconcile scan failed: %s", e)
+        logger.warning("[catalog-sync] plan build failed: %s", e)
+    return plan
+
+
+async def apply_reconcile_plan(
+    db,
+    plan: List[Dict[str, Any]],
+    *,
+    is_backed_up=None,
+) -> Dict[str, int]:
+    """Apply a plan produced by :func:`build_reconcile_plan`.  If
+    ``is_backed_up`` returns False for an entry it is skipped — a
+    missing backup must never be rewritten through."""
+    scanned = migrated = merged = skipped = 0
+    for entry in plan:
+        if entry.get("collection") != EXT_COLLECTION:
+            continue
+        scanned += 1
+        if is_backed_up is not None and not is_backed_up(entry):
+            skipped += 1
+            logger.warning(
+                "[catalog-sync] apply skipped — no backup for %s",
+                entry.get("legacy_filter"),
+            )
+            continue
+        try:
+            if entry.get("action") == "merge_delete":
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                if set_payload:
+                    await db[EXT_COLLECTION].update_one(
+                        entry["canonical_filter"],
+                        {"$set": set_payload},
+                    )
+                await db[EXT_COLLECTION].delete_one(entry["legacy_filter"])
+                merged += 1
+            elif entry.get("action") == "rename":
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                await db[EXT_COLLECTION].update_one(
+                    entry["legacy_filter"],
+                    {"$set": set_payload},
+                )
+                migrated += 1
+            else:
+                skipped += 1
+        except Exception as e:
+            logger.warning(
+                "[catalog-sync] apply failed for %s: %s",
+                entry.get("legacy_filter"), e,
+            )
+            skipped += 1
     return {"scanned": scanned, "migrated": migrated,
             "merged": merged, "skipped": skipped}
+
+
+async def reconcile_stored_keys(db) -> Dict[str, int]:
+    """Legacy entry point — builds a plan and applies it in one shot.
+    New callers MUST go through build/backup/apply.
+    """
+    plan = await build_reconcile_plan(db)
+    return await apply_reconcile_plan(db, plan)
