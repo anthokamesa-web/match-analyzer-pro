@@ -1,3 +1,69 @@
+## 2026-02 — Calendar feed authoritative ID + fallback identity dedup
+
+**Status**: Shipped. 11/11 new tests green in
+`tests/test_calendar_feed_authoritative_id_dedup.py`; 102/102 pre-
+existing calendar tests still green. No bets placed — capture is
+read-only.
+
+### What was wrong
+`capture_calendar_feed` in `backend/betway_calendar_feed.py` had three
+identity bugs:
+1. The DOM supplement branch minted **Python-`hash`-derived integers**
+   and presented them to downstream consumers as Betway event IDs,
+   which can collide with real Betway IDs and leak into analytics.
+2. DOM dedup against XHR was keyed by `(home, away, date-only)` — a
+   **day-only** key — so two fixtures between the same teams on the
+   same date (different kickoffs) silently collapsed into one card.
+3. There was no separate identity for events that genuinely lack an
+   authoritative ID; unresolved rows were either dropped or merged
+   with ID-bearing rows.
+
+### Fix
+- New helpers:
+  - `_parse_authoritative_event_id(raw)` — coerce bare int, numeric
+    string or ldjson `identifier` / `@id` URL to the trailing integer.
+    Rejects empty strings, UUIDs, hash-shaped tokens, zero/negative
+    values.
+  - `_fallback_identity(country, league, home, away, kickoff_iso)` —
+    stable tuple `(country_key, league_key, home_key, away_key,
+    kickoff_utc_iso)` using the **FULL UTC timestamp** (not a day-only
+    prefix). Returns `None` when any component is missing so
+    ambiguous rows are preserved as-is.
+- `_build_card` carries `fallback_identity` through the pipeline.
+- DOM extractor JS now emits `id_raw` (identifier/@id) so the Python
+  side can parse the authoritative Betway event ID when one is
+  present.
+- DOM processing block rewritten to run AFTER legacy stitch and
+  BEFORE v2:
+  - If `id_raw` parses to an authoritative ID that legacy already
+    emitted → `dom_dedup_id_count++`, skip.
+  - If no authoritative ID → build fallback identity; if it matches
+    a fallback already emitted → `dom_dedup_fallback_count++`, skip.
+  - Otherwise emit a card into `events_by_league` under the scoped
+    `(country_key, league_key)` key with `betway_event_id=eid` or
+    `fallback_identity=fb`.
+- v2 loop inherits the merged `events_by_league`, so v2 dedupes
+  against both legacy AND DOM authoritative IDs.
+- Removed: Python-`hash` integer IDs, day-only `(home, away, date)`
+  dedup key.
+
+### Verified scenarios (user brief)
+- Different countries — Italy/Serie A ≠ Brazil/Serie A.
+- Same date, different kickoffs — two fallback-identity cards kept
+  distinct via full UTC kickoff.
+- Repeated same fallback identity — merged.
+- One event via DOM + v2 — merged by authoritative ID (single card).
+- Esports — excluded by v2 adapter AND by DOM whitelist matcher.
+- Distinct authoritative IDs with identical teams/kickoff — retained
+  as two cards.
+- No Python-`hash` ID ever presented as `betway_event_id`.
+
+### Files touched
+- `backend/betway_calendar_feed.py` — helpers + DOM block.
+- `backend/tests/test_calendar_feed_authoritative_id_dedup.py` — new
+  (11 tests).
+
+
 ## 2026-02 — Autopilot diagnose ↔ live tick eligibility parity (shared selection helper)
 
 **Status**: Shipped. 8/8 new parity tests green in

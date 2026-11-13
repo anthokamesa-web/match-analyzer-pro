@@ -411,6 +411,84 @@ def _norm_key(value: Optional[str]) -> str:
         return _WS_RE.sub("", value.lower())
 
 
+def _parse_authoritative_event_id(raw: Any) -> Optional[int]:
+    """Coerce an authoritative Betway event identifier to ``int``.
+
+    Betway emits the event ID as a bare integer (XHR), an integer-as-string
+    (v2), or embedded in an ldjson ``identifier`` / ``@id`` URL like
+    ``https://betway.com/.../event/17359216``.  Everything else — empty
+    strings, UUIDs, hash-shaped tokens — returns ``None`` so callers can
+    fall back to the stronger fallback-identity tuple rather than invent
+    a fake ID.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, float):
+        return int(raw) if raw > 0 and raw == int(raw) else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        # Bare numeric string.
+        if s.isdigit():
+            try:
+                v = int(s)
+                return v if v > 0 else None
+            except Exception:
+                return None
+        # ldjson URL/URN — take the trailing digit run only.
+        m = re.search(r"(\d{4,})(?!.*\d)", s)
+        if m:
+            try:
+                v = int(m.group(1))
+                return v if v > 0 else None
+            except Exception:
+                return None
+    return None
+
+
+def _fallback_identity(country: Optional[str], league: Optional[str],
+                       home: Optional[str], away: Optional[str],
+                       kickoff_iso: Optional[str]
+                       ) -> Optional[Tuple[str, str, str, str, str]]:
+    """Stable identity for events WITHOUT an authoritative Betway event ID.
+
+    The tuple is ``(country_key, league_key, home_key, away_key,
+    kickoff_utc_iso)`` where the kickoff is the FULL UTC timestamp —
+    NOT a day-only prefix — so two fixtures between the same teams on
+    the same date with different kickoffs stay distinct.  Returns
+    ``None`` when any component is missing so ambiguous rows are
+    preserved as-is instead of being silently merged with other
+    unknown-ID rows.
+    """
+    if not (home and away and kickoff_iso):
+        return None
+    try:
+        s = kickoff_iso.replace("Z", "+00:00") if "Z" in kickoff_iso else kickoff_iso
+        ko = datetime.fromisoformat(s)
+    except Exception:
+        return None
+    if ko.tzinfo is None:
+        ko = ko.replace(tzinfo=timezone.utc)
+    else:
+        ko = ko.astimezone(timezone.utc)
+    hk = _norm_key(home)
+    ak = _norm_key(away)
+    if not (hk and ak):
+        return None
+    return (
+        _country_norm_key(country),
+        _norm_key(league),
+        hk,
+        ak,
+        ko.isoformat(),
+    )
+
+
 def _country_norm_key(value: Optional[str]) -> str:
     """Country match-key with the shared alias map applied —
     ``Türkiye`` → ``turkey``, ``USA`` → ``unitedstates``,
@@ -930,7 +1008,10 @@ def _build_card(home: str, away: str,
                 league: Optional[str] = None,
                 country_slug: Optional[str] = None,
                 league_slug: Optional[str] = None,
-                source: Optional[str] = None) -> Dict[str, Any]:
+                source: Optional[str] = None,
+                fallback_identity: Optional[
+                    Tuple[str, str, str, str, str]
+                ] = None) -> Dict[str, Any]:
     """Build a canonical fixture card.
 
     2026-11-13 (Task 1) — carry country, league and Betway slugs
@@ -961,6 +1042,13 @@ def _build_card(home: str, away: str,
         "away_odds_american": a_am,
         "kickoff_iso": kickoff_iso or "",
         "betway_event_id": event_id,
+        # 2026-02 — when ``event_id`` is None the capture reports the
+        # fallback identity tuple (country_key, league_key, home_key,
+        # away_key, kickoff_utc_iso) so downstream consumers know this
+        # row was NOT identified by an authoritative Betway event ID
+        # and can merge same-identity observations without confusing
+        # them with ID-keyed cards.
+        "fallback_identity": fallback_identity,
         # 2026-11-13 (Task 1) — metadata carried through the card
         # so downstream merging / adapters can key by the SCOPED
         # (country, league) identity.
@@ -1044,6 +1132,10 @@ async def capture_calendar_feed(
     fresh_ctx = None
     page = None
     raw_v2_events: List[Dict[str, Any]] = []
+    # 2026-02 — hoist DOM harvest list to the outer scope so the
+    # post-legacy DOM supplement block (below) can consume it even
+    # though it is populated inside the Playwright try/finally.
+    dom_events: List[Dict[str, Any]] = []
     try:
         # Build a fresh context on the same browser so the warm-up /
         # discovery cookies on `context` don't skew Betway's response.
@@ -1376,7 +1468,7 @@ async def capture_calendar_feed(
                             }
                         }
                         out.push({
-                            id: ev.identifier || ev['@id'] || '',
+                            id_raw: ev.identifier || ev['@id'] || '',
                             home, away,
                             start: ev.startDate || '',
                             league, country, odds,
@@ -1387,73 +1479,12 @@ async def capture_calendar_feed(
                 }"""
             )
             dom_events = (dom or {}).get("events") or []
-            # Build dedup index from XHR-captured events so the DOM
-            # harvest only ADDS fixtures the XHR path missed.
-            def _dedup_team(s: str) -> str:
-                import re as _re
-                s = (s or "").lower()
-                return _re.sub(r"[^a-z0-9]+", " ", s).strip()
-            def _dedup_date(s: str) -> str:
-                return (s or "").strip()[:10]
-            seen_xhr: Set[Tuple[str, str, str]] = set()
-            for _eid_x, _det_x in events_detail.items():
-                h = _dedup_team(_det_x.get("HomeTeamName") or "")
-                a = _dedup_team(_det_x.get("AwayTeamName") or "")
-                d = _dedup_date(_det_x.get("Date") or "")
-                if h and a:
-                    seen_xhr.add((h, a, d))
-            dom_added = 0
-            dom_deduped = 0
-            for i, r in enumerate(dom_events):
-                dk = (_dedup_team(r["home"]), _dedup_team(r["away"]),
-                      _dedup_date(r.get("start") or ""))
-                if dk in seen_xhr:
-                    dom_deduped += 1
-                    continue
-                eid = int(hash((r["home"], r["away"], r["start"])) & 0x7FFFFFFF)
-                key = f"dom-{i}"
-                upcoming.append({
-                    "EventId": eid, "EventTableKey": key,
-                    "StartTime": r.get("start") or "",
-                    "IsOutright": False,
-                })
-                tables[key] = {"Header": r.get("country") or "",
-                               "SubHeader": r.get("league") or ""}
-                # Parse odds — cards come in American format like "+325"
-                def _am_to_dec(s):
-                    try:
-                        s = (s or "").strip().replace("−", "-")
-                        if not s:
-                            return None
-                        if s.startswith("+"):
-                            return 1 + int(s[1:]) / 100.0
-                        if s.startswith("-"):
-                            n = int(s[1:])
-                            return 1 + 100.0 / n if n else None
-                        # Decimal-format fallback
-                        return float(s)
-                    except Exception:
-                        return None
-                h_dec = _am_to_dec(r["odds"][0]) if len(r["odds"]) > 0 else None
-                d_dec = _am_to_dec(r["odds"][1]) if len(r["odds"]) > 1 else None
-                a_dec = _am_to_dec(r["odds"][2]) if len(r["odds"]) > 2 else None
-                events_detail[eid] = {
-                    "HomeTeamName": r["home"], "AwayTeamName": r["away"],
-                    "Date": r.get("start") or "",
-                    "_dom_odds_decimal": (h_dec, d_dec, a_dec),
-                }
-                seen_xhr.add(dk)
-                dom_added += 1
             stats["dom_fallback"] = {
                 "events": len(dom_events),
                 "ldjson_count": (dom or {}).get("ldjson_count", 0),
                 "section_count": (dom or {}).get("section_count", 0),
-                "added_supplementing_xhr": dom_added,
-                "deduped_against_xhr": dom_deduped,
-                "xhr_events_present": len(events_detail) - dom_added,
+                "pending": True,  # processed after legacy stitch below
             }
-            if dom_added:
-                stats["endpoints_seen"].append("dom_fallback")
         except Exception as e:
             stats["error"] = (stats.get("error") or "") + f"; dom_fallback: {e}"
     except Exception as e:
@@ -1613,6 +1644,171 @@ async def capture_calendar_feed(
         cov_rec["in_window_count"] += 1
 
     stats["league_count"] = len(stats["events_by_league"])
+    # 2026-02 — DOM supplement: ldjson events harvested from the
+    # rendered /calendar page.  Keyed by:
+    #   * ``betway_event_id`` when the ldjson ``identifier`` / ``@id``
+    #     carries an authoritative numeric Betway ID that parses
+    #     cleanly.  Repeated observations of the same ID merge with
+    #     any legacy-stitched card for that ID; new IDs are added.
+    #   * ``fallback_identity`` tuple (country_key, league_key,
+    #     home_key, away_key, kickoff_utc_iso) when no authoritative
+    #     ID is available.  Repeated observations of the same
+    #     identity merge; distinct identities (including same-day /
+    #     different-kickoff pairs) stay separate.  Rows where the
+    #     fallback tuple cannot be built (missing teams, missing /
+    #     unparseable kickoff) are preserved as-is (no dedup) so
+    #     unresolved ambiguity is never silently collapsed.
+    dom_stats: Dict[str, Any] = {
+        "dom_raw_count": len(dom_events),
+        "dom_added_count": 0,
+        "dom_dedup_id_count": 0,
+        "dom_dedup_fallback_count": 0,
+        "dom_filtered_count": 0,
+        "dom_whitelist_rejected": 0,
+    }
+    if dom_events:
+        # Build the cross-path dedupe indices from whatever legacy
+        # already emitted into ``events_by_league``.
+        seen_ids_so_far: Set[int] = set()
+        seen_fallbacks_so_far: Set[Tuple[str, str, str, str, str]] = set()
+        for cards in stats["events_by_league"].values():
+            for c in cards:
+                _eid = c.get("betway_event_id")
+                if isinstance(_eid, int):
+                    seen_ids_so_far.add(_eid)
+                _fb = c.get("fallback_identity")
+                if _fb is not None:
+                    try:
+                        seen_fallbacks_so_far.add(tuple(_fb))
+                    except Exception:
+                        pass
+
+        def _am_to_dec(s: Any) -> Optional[float]:
+            try:
+                s = (s or "").strip().replace("−", "-")
+                if not s:
+                    return None
+                if s.startswith("+"):
+                    return 1 + int(s[1:]) / 100.0
+                if s.startswith("-"):
+                    n = int(s[1:])
+                    return 1 + 100.0 / n if n else None
+                return float(s)
+            except Exception:
+                return None
+
+        for r in dom_events:
+            home = (r.get("home") or "").strip()
+            away = (r.get("away") or "").strip()
+            start = r.get("start") or ""
+            if not (home and away):
+                dom_stats["dom_filtered_count"] += 1
+                continue
+            # Window check — same half-open [start, end) semantics
+            # as the legacy stitch.
+            try:
+                _s = start.replace("Z", "+00:00") if "Z" in start else start
+                ko_dt = datetime.fromisoformat(_s)
+                if ko_dt.tzinfo is None:
+                    ko_dt = ko_dt.replace(tzinfo=timezone.utc)
+                else:
+                    ko_dt = ko_dt.astimezone(timezone.utc)
+            except Exception:
+                dom_stats["dom_filtered_count"] += 1
+                continue
+            if ko_dt < _window_start or ko_dt >= _window_end:
+                dom_stats["dom_filtered_count"] += 1
+                continue
+
+            eid = _parse_authoritative_event_id(r.get("id_raw"))
+
+            row = _match_whitelist(
+                r.get("country"), r.get("league"),
+                whitelist, pending_additions=pending_additions,
+            )
+            if row is None:
+                dom_stats["dom_whitelist_rejected"] += 1
+                continue
+
+            kickoff_iso = ko_dt.isoformat()
+            fb: Optional[Tuple[str, str, str, str, str]] = None
+
+            # Dedup: authoritative ID wins when we have one.
+            if eid is not None and eid in seen_ids_so_far:
+                dom_stats["dom_dedup_id_count"] += 1
+                continue
+
+            if eid is None:
+                fb = _fallback_identity(
+                    row.get("country"),
+                    row.get("betway_name") or r.get("league"),
+                    home, away, kickoff_iso,
+                )
+                if fb is not None and fb in seen_fallbacks_so_far:
+                    dom_stats["dom_dedup_fallback_count"] += 1
+                    continue
+
+            odds = r.get("odds") or []
+            h_dec = _am_to_dec(odds[0]) if len(odds) > 0 else None
+            d_dec = _am_to_dec(odds[1]) if len(odds) > 1 else None
+            a_dec = _am_to_dec(odds[2]) if len(odds) > 2 else None
+
+            card = _build_card(
+                home, away, h_dec, d_dec, a_dec,
+                kickoff_iso, eid,
+                country=row.get("country"),
+                league=row.get("betway_name") or r.get("league"),
+                country_slug=row.get("country_slug")
+                    or (row.get("meta") or {}).get("country_slug"),
+                league_slug=row.get("league_slug")
+                    or (row.get("meta") or {}).get("league_slug"),
+                source="calendar_feed_dom",
+                fallback_identity=fb,
+            )
+
+            if row.get("is_international"):
+                scoped_key = (
+                    "", _norm_key(row.get("betway_name") or r.get("league") or ""),
+                )
+            else:
+                scoped_key = (
+                    _country_norm_key(row.get("country")),
+                    _norm_key(row.get("betway_name") or r.get("league") or ""),
+                )
+            stats["events_by_league"].setdefault(scoped_key, []).append(card)
+            stats["whitelisted_event_count"] += 1
+            dom_stats["dom_added_count"] += 1
+            if eid is not None:
+                seen_ids_so_far.add(eid)
+            if fb is not None:
+                seen_fallbacks_so_far.add(fb)
+
+            cov_rec = stats["coverage"].setdefault(scoped_key, {
+                "country_key": scoped_key[0],
+                "league_key": scoped_key[1],
+                "country_slug": row.get("country_slug")
+                    or (row.get("meta") or {}).get("country_slug") or "",
+                "league_slug": row.get("league_slug")
+                    or (row.get("meta") or {}).get("league_slug") or "",
+                "window_start_utc": stats["window_start_utc"],
+                "window_end_utc": stats["window_end_utc"],
+                "in_window_count": 0,
+                "out_of_window_count": 0,
+                "expected_count": None,
+                "complete": False,
+                "source": "calendar_feed_dom",
+            })
+            cov_rec["in_window_count"] += 1
+
+        if stats.get("dom_fallback") is not None:
+            stats["dom_fallback"].update(dom_stats)
+            stats["dom_fallback"]["pending"] = False
+        else:
+            stats["dom_fallback"] = dict(dom_stats, pending=False)
+        if dom_stats["dom_added_count"]:
+            stats["endpoints_seen"].append("dom_fallback")
+        stats["league_count"] = len(stats["events_by_league"])
+
     # 2026-11-13 (Task 1) — fold v2 groupName-schema events into the
     # SAME ``events_by_league`` mapping, keyed by the SCOPED
     # ``(country_key, league_key)`` identity produced by the shared

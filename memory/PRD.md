@@ -4,6 +4,9 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
+## 2026-02 — Current status: Calendar feed authoritative ID + fallback identity dedup COMPLETE (see CHANGELOG)
+- `capture_calendar_feed` now preserves authoritative Betway event IDs across legacy, DOM and v2 capture. Merges repeated observations of the same ID; retains distinct IDs. Day-only team-name dedup and Python-`hash` IDs removed. Where no authoritative ID exists, a separate `fallback_identity` tuple (country_key, league_key, home_key, away_key, kickoff_utc_iso with FULL UTC timestamp) keeps rows distinct; unresolved ambiguity (missing teams / unparseable kickoff) preserved as-is. 11/11 new tests green in `tests/test_calendar_feed_authoritative_id_dedup.py`; 102/102 pre-existing calendar tests green. Esports exclusion verified across all three sources.
+
 ## 2026-02 — Current status: Autopilot diagnose ↔ live tick eligibility parity COMPLETE (see CHANGELOG)
 - Issue 10 (`POST /api/autopilot/parlay-diagnose` must honor `only_betway_eligible_leagues` identically to `_run_parlay_tick`; limits + dedup must share one helper so the two paths can never drift) — SHIPPED. New shared helper `_apply_eligibility_filters(db, cfg, ranked)` in `backend/routes/autopilot_routes.py`; 8/8 parity tests green (`test_autopilot_eligibility_parity.py`); full autopilot-route suite 81/81 green. No bets placed.
 
