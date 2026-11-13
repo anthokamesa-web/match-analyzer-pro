@@ -260,6 +260,171 @@ async def _parlay_leg_fingerprints_today(db, user_id: str,
     return out
 
 
+# ─────────────────────────────────────────────────────────────
+# Shared league-eligibility filter (live tick ↔ parlay-diagnose)
+# ─────────────────────────────────────────────────────────────
+# 2026-02 — Previously the whitelist (``only_betway_eligible_leagues``)
+# filter was inlined at two sites: once inside ``run_tick`` where it
+# was GATED on ``cfg.only_betway_eligible_leagues``, and once inside
+# ``/parlay-diagnose`` where it ran UNCONDITIONALLY.  When a user
+# turned the toggle OFF the diagnose endpoint still reported those
+# candidates as "dropped by Betway-supported filter" even though the
+# live tick would have kept them.  This helper is the single source
+# of truth both paths now share so limits + deduplication can never
+# drift.
+async def _apply_eligibility_filters(
+    db,
+    cfg: "AutopilotConfig",
+    ranked: List[Candidate],
+) -> Dict[str, Any]:
+    """Apply the shared league-eligibility filters to ``ranked``.
+
+    Stage 1 (ALWAYS): auto-blacklisted leagues
+    (``betway_league_blacklist.all_blacklisted_leagues``) are dropped.
+
+    Stage 2 (CONDITIONAL on ``cfg.only_betway_eligible_leagues``):
+    candidates whose ``(country, league)`` fails
+    ``betway_supported_leagues.verdict()`` are dropped and the nearest
+    Betway canonical row is attached to each drop record for
+    operator-visible reporting.
+
+    Returns::
+
+        {
+            "ranked_after_blacklist": List[Candidate],
+            "kept":                   List[Candidate],
+            "whitelist_applied":      bool,
+            "dropped_items":          List[Dict[str, Any]],  # Stage-2 drops only
+            "dropped_by_reason":      Dict[str, int],
+            "wl_rows":                List[Dict[str, Any]],
+            "blacklist_set":          set,
+        }
+    """
+    # ── Stage 1: league blacklist (always on) ────────────────────
+    blacklist_set: set = set()
+    try:
+        from betway_league_blacklist import all_blacklisted_leagues
+        blacklist_set = await all_blacklisted_leagues(db) or set()
+    except Exception as bl_err:  # pragma: no cover
+        logger.warning(f"[eligibility] blacklist load failed: {bl_err}")
+        blacklist_set = set()
+    if blacklist_set:
+        ranked_after_bl = [
+            c for c in ranked
+            if (c.league or "").strip().lower() not in blacklist_set
+        ]
+    else:
+        ranked_after_bl = list(ranked)
+
+    out: Dict[str, Any] = {
+        "ranked_after_blacklist": ranked_after_bl,
+        "kept": ranked_after_bl,
+        "whitelist_applied": False,
+        "dropped_items": [],
+        "dropped_by_reason": {},
+        "wl_rows": [],
+        "blacklist_set": blacklist_set,
+    }
+
+    # ── Stage 2: Betway-supported whitelist (conditional) ────────
+    # Mirrors the exact gating ``run_tick`` applies: Stage 2 runs ONLY
+    # when ``cfg.only_betway_eligible_leagues`` is truthy.  With the
+    # toggle OFF both paths return every candidate that survived the
+    # blacklist — the diagnose endpoint used to run Stage 2
+    # unconditionally, which is the bug this helper closes.
+    if not cfg.only_betway_eligible_leagues:
+        return out
+
+    try:
+        from betway_supported_leagues import (
+            get_history, verdict, _key, _country_key,
+        )
+    except Exception as imp_err:  # pragma: no cover
+        logger.warning(f"[eligibility] whitelist import failed: {imp_err}")
+        return out
+
+    try:
+        history = await get_history(db)
+    except Exception as h_err:
+        logger.warning(f"[eligibility] get_history failed: {h_err}")
+        return out
+
+    try:
+        wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
+    except Exception:
+        wl_rows = []
+    out["wl_rows"] = wl_rows
+
+    def _closest(league: str, country: str):
+        lk = _key(league); ck = _country_key(country)
+        # Pass 1: EXACT key match within the same country.
+        for r in wl_rows:
+            if _country_key(r.get("country")) != ck:
+                continue
+            for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                if _key(name) == lk:
+                    return r
+        # Pass 2: same country, substring either direction.
+        for r in wl_rows:
+            if _country_key(r.get("country")) != ck:
+                continue
+            for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                nk = _key(name)
+                if nk and (nk in lk or lk in nk):
+                    return r
+        # Pass 3: intl rows exact → substring.
+        for r in wl_rows:
+            if not r.get("is_international"):
+                continue
+            for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                if _key(name) == lk:
+                    return r
+        for r in wl_rows:
+            if not r.get("is_international"):
+                continue
+            for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                nk = _key(name)
+                if nk and (nk in lk or lk in nk):
+                    return r
+        # Pass 4: any row with name overlap (last resort).
+        for r in wl_rows:
+            for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
+                nk = _key(name)
+                if nk and (nk == lk or nk in lk or lk in nk):
+                    return r
+        return None
+
+    kept: List[Candidate] = []
+    dropped_items: List[Dict[str, Any]] = []
+    bucket: Dict[str, int] = {}
+    for c in ranked_after_bl:
+        ok, why = verdict(history, c.league, c.country)
+        if ok:
+            kept.append(c)
+            continue
+        bucket[why] = bucket.get(why, 0) + 1
+        closest = _closest(c.league or "", c.country or "")
+        dropped_items.append({
+            "reason": why,
+            "app_country": c.country or "",
+            "app_league": c.league or "",
+            "home_team": c.home_team,
+            "away_team": c.away_team,
+            "match_id": c.match_id,
+            "betway_name_closest": (closest or {}).get("betway_name"),
+            "betway_country_closest": (closest or {}).get("country"),
+            "country_key_matched": (
+                _country_key((closest or {}).get("country")) == _country_key(c.country)
+            ) if closest else False,
+        })
+
+    out["kept"] = kept
+    out["whitelist_applied"] = True
+    out["dropped_items"] = dropped_items
+    out["dropped_by_reason"] = bucket
+    return out
+
+
 async def _run_parlay_tick(
     db,
     user_id: str,
@@ -1066,109 +1231,29 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
 
     ranked = rank_candidates(payload, cfg, live_fixture_ids=live_ids)
 
-    # Iter 90b — Drop candidates whose league is auto-blacklisted
-    # (consistently returning "no_selections" from Betway Canada).
-    try:
-        from betway_league_blacklist import all_blacklisted_leagues
-        bl = await all_blacklisted_leagues(db)
-        if bl:
-            before = len(ranked)
-            ranked = [c for c in ranked if (c.league or "").strip().lower() not in bl]
-            if before != len(ranked):
-                logger.info(
-                    f"[autopilot] filtered {before - len(ranked)} candidate(s) from "
-                    f"{len(bl)} blacklisted league(s)"
-                )
-    except Exception as bl_err:
-        logger.warning(f"[autopilot] blacklist filter failed: {bl_err}")
-
-    # Ticket 288530 — keep only leagues the bot can actually reach on
-    # Betway Canada (proven by its own history or a known Betway page).
-    if cfg.only_betway_eligible_leagues:
-        try:
-            from betway_supported_leagues import (
-                get_history, verdict, _key, _country_key,
-            )
-            history = await get_history(db)
-            kept, removed, removed_items = [], {}, []
-            # Load whitelist rows once so each dropped candidate can
-            # carry the Betway canonical name of its closest row, if
-            # any — same shape as /autopilot/parlay-diagnose.
-            try:
-                _wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
-            except Exception:
-                _wl_rows = []
-            def _closest(league: str, country: str):
-                lk = _key(league); ck = _country_key(country)
-                # Pass 1: EXACT key match within the same country (same
-                # rule the real filter uses — so the report never shows
-                # a shorter substring row when a precise one exists).
-                for r in _wl_rows:
-                    if _country_key(r.get("country")) != ck:
-                        continue
-                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                        if _key(name) == lk:
-                            return r
-                # Pass 2: same country, substring either direction.
-                for r in _wl_rows:
-                    if _country_key(r.get("country")) != ck:
-                        continue
-                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                        nk = _key(name)
-                        if nk and (nk in lk or lk in nk):
-                            return r
-                # Pass 3: intl rows exact → substring.
-                for r in _wl_rows:
-                    if not r.get("is_international"):
-                        continue
-                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                        if _key(name) == lk:
-                            return r
-                for r in _wl_rows:
-                    if not r.get("is_international"):
-                        continue
-                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                        nk = _key(name)
-                        if nk and (nk in lk or lk in nk):
-                            return r
-                # Pass 4: any row with name overlap (last-resort, ignore country).
-                for r in _wl_rows:
-                    for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                        nk = _key(name)
-                        if nk and (nk == lk or nk in lk or lk in nk):
-                            return r
-                return None
-
-            for c in ranked:
-                ok, why = verdict(history, c.league, c.country)
-                if ok:
-                    kept.append(c)
-                else:
-                    removed[why] = removed.get(why, 0) + 1
-                    closest = _closest(c.league or "", c.country or "")
-                    removed_items.append({
-                        "reason": why,
-                        "app_country": c.country or "",
-                        "app_league": c.league or "",
-                        "home_team": c.home_team,
-                        "away_team": c.away_team,
-                        "match_id": c.match_id,
-                        "betway_name_closest": (closest or {}).get("betway_name"),
-                        "betway_country_closest": (closest or {}).get("country"),
-                    })
-            envelope["betway_filter_before"] = len(ranked)
-            envelope["betway_filter_after"] = len(kept)
-            if removed:
-                logger.info(
-                    f"[autopilot] betway-supported filter removed "
-                    f"{len(ranked) - len(kept)} of {len(ranked)} candidate(s): {removed}"
-                )
-                envelope["betway_filter_removed"] = removed
-                envelope["betway_filter_removed_count"] = len(ranked) - len(kept)
-                envelope["betway_filter_removed_items"] = removed_items
-            ranked = kept
-        except Exception as sf_err:
-            logger.warning(f"[autopilot] betway-supported filter failed: {sf_err}")
+    # 2026-02 — Shared eligibility filter (blacklist + conditional
+    # Betway whitelist).  Previously inlined here with 100+ lines of
+    # closest-match logic; now shared with ``/parlay-diagnose`` so the
+    # two paths cannot diverge on WHICH candidates they consider.
+    _elig = await _apply_eligibility_filters(db, cfg, ranked)
+    pre_filter_count = len(ranked)
+    ranked = _elig["kept"]
+    if _elig["whitelist_applied"] and _elig["dropped_by_reason"]:
+        logger.info(
+            f"[autopilot] betway-supported filter removed "
+            f"{pre_filter_count - len(ranked)} of {pre_filter_count} "
+            f"candidate(s): {_elig['dropped_by_reason']}"
+        )
+        envelope["betway_filter_before"] = pre_filter_count
+        envelope["betway_filter_after"] = len(ranked)
+        envelope["betway_filter_removed"] = _elig["dropped_by_reason"]
+        envelope["betway_filter_removed_count"] = (
+            pre_filter_count - len(ranked)
+        )
+        envelope["betway_filter_removed_items"] = _elig["dropped_items"]
+    elif _elig["whitelist_applied"]:
+        envelope["betway_filter_before"] = pre_filter_count
+        envelope["betway_filter_after"] = len(ranked)
     used = await _existing_dedup_keys(db, user_id, today)
 
     # ─── Iter 242: Parlay mode branch ────────────────────────
@@ -1575,10 +1660,7 @@ def build_autopilot_router(db) -> APIRouter:
         the $25 bookmaker-minimum floor).
         """
         from autopilot_engine import AutopilotConfig, rank_candidates, kelly_stake
-        from betway_supported_leagues import (
-            get_history, verdict, _key, _country_key,
-        )
-        from betway_league_blacklist import all_blacklisted_leagues
+        from betway_supported_leagues import _country_key
 
         MIN_STAKE_FLOOR = 25.0
         today = _today_utc()
@@ -1590,75 +1672,29 @@ def build_autopilot_router(db) -> APIRouter:
         schedule = await get_day_schedule(db, today, engine="standard")
         payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
         ranked_initial = rank_candidates(payload, cfg)
-        bl = await all_blacklisted_leagues(db) or set()
-        ranked_after_bl = [c for c in ranked_initial
-                           if (c.league or "").strip().lower() not in bl]
 
-        history = await get_history(db)
-        wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
-
-        def _closest_match(league: str, country: str):
-            lk = _key(league)
-            ck = _country_key(country)
-            # exact key match within the same country first
-            for r in wl_rows:
-                if _country_key(r.get("country")) != ck:
-                    continue
-                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                    if _key(name) == lk:
-                        return r
-            # same country, substring
-            for r in wl_rows:
-                if _country_key(r.get("country")) != ck:
-                    continue
-                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                    nk = _key(name)
-                    if nk and (nk in lk or lk in nk):
-                        return r
-            # intl rows exact → substring
-            for r in wl_rows:
-                if not r.get("is_international"):
-                    continue
-                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                    if _key(name) == lk:
-                        return r
-            for r in wl_rows:
-                if not r.get("is_international"):
-                    continue
-                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                    nk = _key(name)
-                    if nk and (nk in lk or lk in nk):
-                        return r
-            # any row with name overlap
-            for r in wl_rows:
-                for name in [r.get("betway_name"), *(r.get("app_aliases") or [])]:
-                    nk = _key(name)
-                    if nk and (nk == lk or nk in lk or lk in nk):
-                        return r
-            return None
-
-        kept: List[Any] = []
-        dropped_items: List[Dict[str, Any]] = []
-        bucket: Dict[str, int] = {}
-        for c in ranked_after_bl:
-            ok, why = verdict(history, c.league, c.country)
-            if ok:
-                kept.append(c)
-                continue
-            bucket[why] = bucket.get(why, 0) + 1
-            closest = _closest_match(c.league or "", c.country or "")
-            dropped_items.append({
-                "reason": why,
-                "app_country": c.country or "",
-                "app_league": c.league or "",
-                "home_team": c.home_team,
-                "away_team": c.away_team,
-                "betway_name_closest": (closest or {}).get("betway_name"),
-                "betway_country_closest": (closest or {}).get("country"),
-                "country_key_matched": (
-                    _country_key((closest or {}).get("country")) == _country_key(c.country)
-                ) if closest else False,
-            })
+        # 2026-02 — Share the exact eligibility pipeline the live tick
+        # runs.  Previously this endpoint ran the Betway-supported
+        # whitelist filter UNCONDITIONALLY — so with
+        # ``only_betway_eligible_leagues=False`` the diagnose output
+        # dropped candidates the live tick would have kept.  The
+        # shared helper gates Stage 2 on the toggle and returns empty
+        # dropped_items / zero bucket when it's OFF, giving the two
+        # paths identical candidate lists.
+        _elig = await _apply_eligibility_filters(db, cfg, ranked_initial)
+        ranked_after_bl = _elig["ranked_after_blacklist"]
+        kept = _elig["kept"]
+        dropped_items = _elig["dropped_items"]
+        bucket = _elig["dropped_by_reason"]
+        wl_rows = _elig["wl_rows"]
+        # Country-key audit still needs whitelist rows even when the
+        # toggle is OFF (surfaces provider countries missing a row);
+        # load them explicitly so the audit survives both modes.
+        if not wl_rows:
+            try:
+                wl_rows = [r async for r in db.betway_supported_leagues.find({}, {"_id": 0})]
+            except Exception:
+                wl_rows = []
 
         kept_items: List[Dict[str, Any]] = []
         # 2026-11-13 (Task 4 — by_mid collision) — preserve the

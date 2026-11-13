@@ -4,6 +4,9 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
+## 2026-02 — Current status: Autopilot diagnose ↔ live tick eligibility parity COMPLETE (see CHANGELOG)
+- Issue 10 (`POST /api/autopilot/parlay-diagnose` must honor `only_betway_eligible_leagues` identically to `_run_parlay_tick`; limits + dedup must share one helper so the two paths can never drift) — SHIPPED. New shared helper `_apply_eligibility_filters(db, cfg, ranked)` in `backend/routes/autopilot_routes.py`; 8/8 parity tests green (`test_autopilot_eligibility_parity.py`); full autopilot-route suite 81/81 green. No bets placed.
+
 ## 2026-02 — Current status: Calendar feed window + DOM supplement + Canadian source verification COMPLETE (see CHANGELOG)
 - Issue 9 (`betway_calendar_feed.py` must pass real window bounds to the v2 adapter, reject past/invalid/out-of-window events, SUPPLEMENT the legacy stitch with DOM harvest instead of only running it when XHR returned zero, and surface Canadian response-source verification) — SHIPPED. 102/102 calendar tests green. Unverified axes (content-language, final_url locale slug, CAD/American odds) are now stamped on `stats["response_source"]["unverified"]` for live-pod auditing.
 

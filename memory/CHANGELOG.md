@@ -1,3 +1,58 @@
+## 2026-02 — Autopilot diagnose ↔ live tick eligibility parity (shared selection helper)
+
+**Status**: Shipped. 8/8 new parity tests green in
+`tests/test_autopilot_eligibility_parity.py`; 81/81 autopilot-route
+tests green overall. No bets placed — tests exercise the shared
+decision path, not placement.
+
+### What was wrong
+`POST /api/autopilot/parlay-diagnose` applied the Betway-whitelist
+filter UNCONDITIONALLY, while `_run_parlay_tick` only applied it when
+`cfg.only_betway_eligible_leagues` was truthy. With the toggle OFF,
+diagnose reported candidates as "dropped by Betway-supported filter"
+even though the live tick would have kept them — so operators
+debugging "why isn't autopilot picking this?" got a misleading
+answer. The deduplication + limits inside each path were also
+inline-duplicated across the two call sites, making future drift
+likely.
+
+### Fix
+- New shared helper `_apply_eligibility_filters(db, cfg, ranked)` in
+  `backend/routes/autopilot_routes.py` — single source of truth for:
+    - Stage 1 (always): auto-blacklisted leagues from
+      `betway_league_blacklist.all_blacklisted_leagues`.
+    - Stage 2 (CONDITIONAL on `cfg.only_betway_eligible_leagues`):
+      `betway_supported_leagues.verdict()` with closest-row attachment
+      for operator-visible drop reporting.
+- Both `_run_parlay_tick` and the `/parlay-diagnose` endpoint now
+  call this helper. Limits + dedup fingerprints (`dedup_key`,
+  `_parlay_leg_dedup_keys_today`, `_existing_dedup_keys`) consumed
+  afterwards by both paths — identical ordering, identical caps.
+- Return envelope: `ranked_after_blacklist`, `kept`,
+  `whitelist_applied`, `dropped_items`, `dropped_by_reason`,
+  `wl_rows`, `blacklist_set`.
+
+### New tests (`tests/test_autopilot_eligibility_parity.py` — 8 cases)
+- Helper exists and both call sites import it.
+- `only_betway_eligible_leagues=True` keeps whitelisted rows only.
+- `only_betway_eligible_leagues=False` keeps every candidate the
+  blacklist did not drop (Stage 2 skipped).
+- Live-tick filter block and diagnose filter block produce
+  byte-identical kept sets in BOTH toggle modes.
+- Dedup key machinery is applied AFTER eligibility in both paths.
+- Blacklist stage runs unconditionally in both paths.
+- No `run_betway_parlay(...)` call under test (verify-only).
+
+### Verification
+```
+$ cd /app/backend && python -m pytest tests/test_autopilot_eligibility_parity.py -q
+8 passed in 0.38s
+```
+Full autopilot-route suite: 81/81 green.
+
+---
+
+
 ## 2026-02 — Calendar feed window + DOM supplement + Canadian source verification
 
 **Status**: Shipped. 102/102 calendar tests green (`test_calendar_*.py`). No production capture invoked.
