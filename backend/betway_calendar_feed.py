@@ -411,43 +411,91 @@ def _norm_key(value: Optional[str]) -> str:
         return _WS_RE.sub("", value.lower())
 
 
+# 2026-02 (hardening) — ONLY these URL shapes are treated as
+# authoritative Betway event-ID carriers.  Any other string — UUIDs,
+# hash tokens, unrelated URLs, free-form text that happens to end in
+# digits — MUST be rejected so the caller falls back to
+# ``_fallback_identity`` instead of inventing a fake ID by scraping
+# trailing digits.  Verified against real captures in
+# ``tests/fixtures/calendar_ca/*`` where ldjson emits
+# ``https://betway.com/.../event/<digits>`` (and the en-ca variant
+# ``https://www.betway.com/en-ca/...``).
+_BETWAY_EVENT_URL_RE = re.compile(
+    r"""^https?://                       # scheme
+        (?:www\.)?betway\.com            # Betway host only
+        (?::\d+)?                        # optional port
+        /[^?\#]*?                        # path prefix (non-greedy)
+        /event/(?P<eid>[1-9]\d{0,17})    # /event/<positive digits>
+        (?:/|\?|\#|$)                    # end-of-segment anchor
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
 def _parse_authoritative_event_id(raw: Any) -> Optional[int]:
     """Coerce an authoritative Betway event identifier to ``int``.
 
-    Betway emits the event ID as a bare integer (XHR), an integer-as-string
-    (v2), or embedded in an ldjson ``identifier`` / ``@id`` URL like
-    ``https://betway.com/.../event/17359216``.  Everything else — empty
-    strings, UUIDs, hash-shaped tokens — returns ``None`` so callers can
-    fall back to the stronger fallback-identity tuple rather than invent
-    a fake ID.
+    Accepted shapes (hardened 2026-02):
+
+    * Positive ``int`` — the native shape of ``EventSummaries[*].EventId``
+      on the legacy XHR payload.
+    * Positive ``int``-valued ``float`` — defensive coercion for JSON
+      decoders that widen integers.
+    * ``str`` that is PURELY digits — ``"17359216"`` — as emitted by
+      the v2 ``groupName`` flight stream's ``id`` field.
+    * ``str`` matching the explicit Betway event URL schema
+      ``https://(www.)?betway.com/.../event/<digits>[/?#]`` — as
+      emitted by ldjson ``identifier`` / ``@id``.  Host MUST be
+      ``betway.com`` (or ``www.betway.com``); the path MUST contain
+      the literal segment ``/event/`` immediately preceding the id.
+
+    Everything else — UUIDs, hash tokens, non-Betway URLs, free-form
+    strings that merely end in digits, negative / zero ints, booleans,
+    ``None`` — returns ``None`` so callers fall back to the
+    ``_fallback_identity`` tuple rather than invent a fake ID by
+    scraping trailing digits.  This is what keeps two distinct
+    fixtures whose raw identifiers happen to end in the same digit
+    run from being deduped into one.
     """
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
+    # Booleans are a subclass of int in Python — guard FIRST.
+    if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, int):
         return raw if raw > 0 else None
     if isinstance(raw, float):
-        return int(raw) if raw > 0 and raw == int(raw) else None
+        # NaN and ±inf reject early — ``int(inf)`` would raise
+        # OverflowError and NaN is false under every comparison.
+        # Integer-valued positive floats only otherwise.
+        if raw != raw or raw in (float("inf"), float("-inf")):
+            return None
+        if raw > 0 and raw == int(raw):
+            return int(raw)
+        return None
     if isinstance(raw, str):
         s = raw.strip()
         if not s:
             return None
-        # Bare numeric string.
+        # Bare numeric string → direct cast.  ``str.isdigit`` rejects
+        # leading '+' / '-' / whitespace so we can't accidentally
+        # accept a negative here.
         if s.isdigit():
             try:
                 v = int(s)
-                return v if v > 0 else None
             except Exception:
                 return None
-        # ldjson URL/URN — take the trailing digit run only.
-        m = re.search(r"(\d{4,})(?!.*\d)", s)
-        if m:
+            return v if v > 0 else None
+        # Explicit Betway event URL — the ONLY accepted non-numeric
+        # string shape.  ``fullmatch`` on the compiled pattern would
+        # over-constrain the trailing anchor; ``match`` is correct
+        # because the regex itself anchors to ``$`` or a delimiter.
+        m = _BETWAY_EVENT_URL_RE.match(s)
+        if m is not None:
             try:
-                v = int(m.group(1))
-                return v if v > 0 else None
+                v = int(m.group("eid"))
             except Exception:
                 return None
+            return v if v > 0 else None
+        return None
     return None
 
 

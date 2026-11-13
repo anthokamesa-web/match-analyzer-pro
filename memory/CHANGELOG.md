@@ -1,3 +1,35 @@
+## 2026-02 — Hardened `_parse_authoritative_event_id` (strict Betway URL acceptance)
+
+**Status**: Shipped. 50/50 new tests in `tests/test_calendar_authoritative_id_hardening.py` green. All 173 pre-existing calendar tests still green (99 + 74 across two shards). Mutation-tested: reverting to the trailing-digit scrape fails 15 strict rejection parametrizations and the headline capture regression (two distinct fixtures merge into one).
+
+**Bug**: The parser's fallback branch `re.search(r"(\d{4,})(?!.*\d)", s)` scraped trailing digits from any string, so arbitrary tokens like `"session-abc-17359216"` and `"xyz-token-17359216"` would BOTH return `17359216` — colliding two distinct DOM-harvested fixtures into one card via `seen_ids_so_far` dedup.
+
+**Fix** (`backend/betway_calendar_feed.py` ~L414-493):
+- Accept only: positive `int`, positive int-valued `float` (NaN/±inf rejected), purely-digit strings, and strings matching the explicit compiled pattern `_BETWAY_EVENT_URL_RE` → `^https?://(www\.)?betway\.com(:port)?/.../event/[1-9]\d{0,17}([/?#]|$)` (case-insensitive).
+- Reject: UUIDs, hash tokens, non-Betway hosts, look-alike hosts (`betway.com.evil.com`), subdomains other than `www`, protocol-relative URIs, `+N`/`-N` signed strings, `event/0`, `event/-5`, URLs where `/event/N` only appears inside the query string, and any arbitrary free-form string ending in digits.
+- Rejected identifiers now flow through `_fallback_identity(country, league, home, away, kickoff_utc_iso)` as designed.
+
+**Files**:
+- `backend/betway_calendar_feed.py` — new `_BETWAY_EVENT_URL_RE`, hardened `_parse_authoritative_event_id`
+- `backend/tests/test_calendar_authoritative_id_hardening.py` NEW (50 tests)
+
+**Tests**:
+| File | Passed | Failed |
+|---|---|---|
+| test_calendar_authoritative_id_hardening.py | 50 | 0 |
+| test_calendar_feed_authoritative_id_dedup.py (pre-existing) | 11 | 0 |
+| test_calendar_adapter_and_esports_bypass.py (pre-existing) | 28 | 0 |
+| test_calendar_feed_v2_adapter_wiring.py (pre-existing) | 13 | 0 |
+| test_calendar_ca_fixture_integration.py (pre-existing) | 6 | 0 |
+| test_calendar_legacy_kickoff_tz_offset.py (pre-existing) | 4 | 0 |
+| test_calendar_capture_completeness.py (pre-existing) | 15 | 0 |
+| test_calendar_coverage_decision.py (pre-existing) | 17 | 0 |
+| test_calendar_and_availability_scoping.py (pre-existing) | 18 | 0 |
+| test_calendar_metadata_unresolved_and_window.py (pre-existing) | 11 | 0 |
+
+Esports exclusion verified still in effect (DOM-side valid Betway `/event/N` URL + v2 esports-shaped event both dropped, 0 cards surfaced).
+
+
 ## 2026-02 — Legacy kickoff timezone-offset parsing fixed + regression tests
 
 **Status**: Shipped. 4/4 new tests in `tests/test_calendar_legacy_kickoff_tz_offset.py` green. All 6 pre-existing CA calendar tests still green. Mutation-tested: reverting the fix fails 2 of the 4 new tests (both offset cases), confirming the tests genuinely catch the bug.
