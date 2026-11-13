@@ -4,6 +4,9 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
+## 2026-02 — Current status: recover_from_backup exact-state restore COMPLETE (see CHANGELOG)
+- Issue 8 (recover_from_backup must not leave a canonical duplicate; must preserve `_id`s and verify write results) — SHIPPED. 10/10 apply-safety tests green; 2 new regression tests pin the rename-no-duplicate and merge-exact-restore invariants.
+
 ## 2026-02 — Current status: Explicit-country fallback fix COMPLETE (see CHANGELOG)
 - Issue 7 (Explicit country must never fall back to a different country's name-only cache) — SHIPPED. 11/11 scoped-identity tests green including 5 new Nigeria vs England cross-country tests.
 

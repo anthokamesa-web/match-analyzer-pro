@@ -364,24 +364,39 @@ async def recover_from_backup(
     backup_coll,
     run_id: str,
 ) -> Dict[str, Any]:
-    """Restore every row the plan with ``run_id`` touched.
+    """Restore every row the plan with ``run_id`` touched to its exact
+    pre-migration state.
 
-    For each backup document:
+    The two write actions apply undoes differently:
 
-      * If ``intended_deletion`` was True (merge_delete) and the legacy
-        row is now absent, re-insert the full ``original_doc``.  The
-        canonical row is restored from ``canonical_destination_doc`` if
-        the live canonical no longer matches the pre-migration snapshot.
-      * If the action was a rename, restore the legacy row by writing
-        back ``original_doc`` under ``legacy_filter`` (upsert).
+      * ``rename`` — apply left the original row under its original
+        ``_id`` but with ``country_normalized`` rewritten to the canonical
+        key (so it now matches ``canonical_filter``, not
+        ``legacy_filter``).  Recovery deletes that row by ``_id`` and
+        re-inserts the full ``original_doc`` verbatim.  **No upsert at
+        the legacy_filter**, because an upsert leaves the renamed row
+        behind at ``canonical_filter`` and creates a second row at
+        ``legacy_filter`` with a fresh ``_id`` — a canonical duplicate.
+      * ``merge_delete`` — apply deleted the legacy row and ``$set``-
+        updated the canonical row with merged timestamps / disable
+        flags.  Recovery re-inserts the legacy row verbatim (preserving
+        its original ``_id``) and ``replace_one``-restores the canonical
+        row to the exact snapshot captured at plan time (preserving its
+        ``_id`` as well).
 
-    Returns ``{run_id, restored_legacy, restored_canonical, missing_backup,
-    errors, status}`` where ``status`` is ``"ok" | "partial" | "failed"``.
+    Every write checks its result (``inserted_id`` / ``matched_count`` /
+    ``upserted_id`` / ``deleted_count``) and records an error when the
+    DB disagrees.
+
+    Returns ``{run_id, restored_legacy, restored_canonical,
+    removed_renamed_duplicate, missing_backup, errors, status}`` where
+    ``status`` is ``"ok" | "partial" | "failed"``.
     """
     stats: Dict[str, Any] = {
         "run_id": run_id,
         "restored_legacy": 0,
         "restored_canonical": 0,
+        "removed_renamed_duplicate": 0,
         "missing_backup": 0,
         "errors": [],
     }
@@ -398,33 +413,120 @@ async def recover_from_backup(
         original_doc = bdoc.get("original_doc") or {}
         canonical_doc = bdoc.get("canonical_destination_doc") or {}
         intended_deletion = bool(bdoc.get("intended_deletion"))
+        action = bdoc.get("action") or (
+            "merge_delete" if intended_deletion else "rename"
+        )
 
         if not coll_name or not legacy_filter or not original_doc:
             stats["missing_backup"] += 1
             status = "partial"
             continue
 
-        # Restore legacy row if it's gone (merge_delete) or was renamed.
+        original_id = original_doc.get("_id")
+        if original_id is None:
+            original_id = bdoc.get("original_id")
+        canonical_id = canonical_doc.get("_id") if canonical_doc else None
+        if canonical_id is None:
+            canonical_id = bdoc.get("canonical_destination_id")
+
+        # ── Restore the legacy row ──────────────────────────────────
         try:
-            live_legacy = await db[coll_name].find_one(legacy_filter)
-            if live_legacy is None:
-                payload = {k: v for k, v in original_doc.items() if k != "_id"}
-                await db[coll_name].update_one(
-                    legacy_filter, {"$set": payload}, upsert=True,
+            if action == "rename":
+                # The renamed row still exists under original_id; drop
+                # it first so re-inserting original_doc (same _id) can
+                # succeed and no duplicate is left behind at
+                # canonical_filter.
+                if original_id is not None:
+                    del_res = await db[coll_name].delete_one(
+                        {"_id": original_id},
+                    )
+                    if getattr(del_res, "deleted_count", 0) >= 1:
+                        stats["removed_renamed_duplicate"] += 1
+                else:
+                    # No _id in the backup — best-effort: drop any live
+                    # row at canonical_filter that carries the legacy
+                    # row's normalized league key (the renamed row's
+                    # only distinguishing field).
+                    live_at_canon = await db[coll_name].find_one(
+                        canonical_filter,
+                    )
+                    if (live_at_canon is not None
+                            and live_at_canon.get("normalized")
+                            == original_doc.get("normalized")):
+                        d = await db[coll_name].delete_one(canonical_filter)
+                        if getattr(d, "deleted_count", 0) >= 1:
+                            stats["removed_renamed_duplicate"] += 1
+
+                ins_res = await db[coll_name].insert_one(dict(original_doc))
+                if getattr(ins_res, "inserted_id", None) is None:
+                    stats["errors"].append(
+                        f"rename restore insert failed {legacy_filter}"
+                    )
+                    status = "partial"
+                else:
+                    stats["restored_legacy"] += 1
+
+            elif action == "merge_delete":
+                # Legacy row was deleted by apply.  Re-insert verbatim
+                # so the original ``_id`` is preserved.  If something
+                # already sits under legacy_filter, replace it by _id.
+                live_legacy = await db[coll_name].find_one(legacy_filter)
+                if live_legacy is None:
+                    ins_res = await db[coll_name].insert_one(
+                        dict(original_doc),
+                    )
+                    if getattr(ins_res, "inserted_id", None) is None:
+                        stats["errors"].append(
+                            f"merge restore insert failed {legacy_filter}"
+                        )
+                        status = "partial"
+                    else:
+                        stats["restored_legacy"] += 1
+                elif original_id is not None:
+                    rep_res = await db[coll_name].replace_one(
+                        {"_id": original_id}, dict(original_doc),
+                        upsert=True,
+                    )
+                    if (getattr(rep_res, "upserted_id", None) is None
+                            and getattr(rep_res, "matched_count", 0) < 1):
+                        stats["errors"].append(
+                            f"merge restore replace failed {legacy_filter}"
+                        )
+                        status = "partial"
+                    else:
+                        stats["restored_legacy"] += 1
+
+            else:
+                stats["errors"].append(
+                    f"unknown action {action!r} for {legacy_filter}"
                 )
-                stats["restored_legacy"] += 1
+                status = "partial"
         except Exception as e:
             stats["errors"].append(f"restore legacy {legacy_filter}: {e}")
             status = "partial"
 
-        # Restore canonical row if we overwrote it during merge.
-        if intended_deletion and canonical_doc and canonical_filter:
+        # ── Restore the canonical row (merge_delete only) ──────────
+        if (action == "merge_delete" and canonical_doc
+                and canonical_filter):
             try:
-                payload = {k: v for k, v in canonical_doc.items() if k != "_id"}
-                await db[coll_name].update_one(
-                    canonical_filter, {"$set": payload}, upsert=True,
-                )
-                stats["restored_canonical"] += 1
+                if canonical_id is not None:
+                    rep_res = await db[coll_name].replace_one(
+                        {"_id": canonical_id}, dict(canonical_doc),
+                        upsert=True,
+                    )
+                else:
+                    rep_res = await db[coll_name].replace_one(
+                        canonical_filter, dict(canonical_doc),
+                        upsert=True,
+                    )
+                if (getattr(rep_res, "upserted_id", None) is None
+                        and getattr(rep_res, "matched_count", 0) < 1):
+                    stats["errors"].append(
+                        f"canonical restore failed {canonical_filter}"
+                    )
+                    status = "partial"
+                else:
+                    stats["restored_canonical"] += 1
             except Exception as e:
                 stats["errors"].append(
                     f"restore canonical {canonical_filter}: {e}",

@@ -1,3 +1,34 @@
+## 2026-02 — recover_from_backup rebuilt: exact-state restore, no canonical duplicate
+
+**Status**: Shipped. 10/10 apply-safety tests green (18/18 including migration-plan suite). No production `--apply` or recover invoked.
+
+### What was wrong
+`recover_from_backup` in `backend/tools/reconcile_betway_league_identity.py` restored legacy rows with `update_one(legacy_filter, $set=payload, upsert=True)`. For a **rename**, that upsert created a fresh row at `legacy_filter` while the renamed row stayed at `canonical_filter` — a cross-country canonical duplicate. For a **merge_delete**, it used `$set` on canonical (so stale disable-flag bleed-through from apply remained) and lost the original `_id` on the re-inserted legacy row.
+
+### Fix
+Branch on `action` (falling back to `intended_deletion`):
+
+- **rename** — `delete_one({_id: original_id})` to drop the renamed row from `canonical_filter`, then `insert_one(original_doc)` to restore it verbatim at `legacy_filter` under the original `_id`. No upsert at the legacy filter means no duplicate is ever created.
+- **merge_delete** — `insert_one(original_doc)` restores the deleted legacy row preserving its `_id`; `replace_one({_id: canonical_id}, canonical_doc, upsert=True)` restores the canonical row to its exact pre-apply snapshot (rolling back every `$set` the merge applied).
+
+Every write checks `inserted_id` / `matched_count` / `upserted_id` / `deleted_count` and surfaces mismatches in the result envelope. A new `removed_renamed_duplicate` counter is reported.
+
+### New tests (`tests/test_identity_reconcile_apply_safety.py`)
+- `test_recover_rename_removes_canonical_duplicate` — pins that after apply renames usa→unitedstates, recover brings back usa/mls under the ORIGINAL `_id`, leaves nothing at unitedstates/mls, and reports `removed_renamed_duplicate=1`. Total row count stays at 1.
+- `test_recover_merge_restores_both_rows_exactly` — pins that after apply merges turkiye→turkey (bleeding `manually_disabled` + `disable_reason` + older `first_seen_at` into canonical), recover re-inserts the legacy row under its ORIGINAL `_id` and replaces the canonical row back to its pre-merge snapshot (disable flag gone, first_seen_at restored, `_id` preserved). Total row count is exactly 2.
+
+### Verification
+```
+$ python -m pytest tests/test_identity_reconcile_apply_safety.py \
+      tests/test_identity_reconcile_migration_plan.py -v
+18 passed in 0.19s
+```
+
+Production `--apply` deliberately NOT invoked. `--recover` only exercised against mongomock.
+
+---
+
+
 ## 2026-02 — Explicit-country fallback fix in Betway availability cache
 
 **Status**: Shipped. 11/11 scoped-identity tests green (including 5 new cross-country Nigeria vs England tests). Pre-existing unrelated failures in `test_availability_fixture_last_seen.py::test_parlay_skip_surface_includes_filter_counts` and two `test_availability_resume.py` cases confirmed to also fail on `main` without this change (verified via `git stash`).

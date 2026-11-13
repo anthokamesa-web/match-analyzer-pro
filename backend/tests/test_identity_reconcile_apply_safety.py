@@ -427,3 +427,186 @@ def test_plan_sha256_is_stable():
     # Different content → different hash.
     plan[0]["legacy_filter"] = {"a": 9}
     assert _plan_sha256(plan) != s1
+
+
+
+# ===========================================================================
+# 9.  Recovery ─ rename does NOT leave a canonical duplicate
+# ===========================================================================
+def test_recover_rename_removes_canonical_duplicate(db):
+    """After apply renames usa→unitedstates/mls (same _id), recover
+    must restore the row at usa/mls under the ORIGINAL _id and leave
+    nothing behind at unitedstates/mls.  The old implementation
+    upserted at legacy_filter and so left the renamed row stranded
+    at canonical_filter, creating a cross-country duplicate.
+    """
+    async def go():
+        now = datetime.now(timezone.utc)
+        await _seed_ledger(db, [
+            {"country_normalized": "usa", "normalized": "mls",
+             "display_country": "USA", "display_name": "MLS",
+             "first_seen_at": now - timedelta(days=10),
+             "last_seen_at": now - timedelta(hours=2),
+             "source": "availability"},
+        ])
+        # Capture the original _id BEFORE any mutation.
+        pre = await db[LS_COLL].find_one(
+            {"country_normalized": "usa", "normalized": "mls"},
+        )
+        assert pre is not None
+        original_id = pre["_id"]
+
+        plan = await build_ls_plan(db)
+        assert len(plan) == 1
+        assert plan[0]["action"] == "rename"
+
+        backup_coll = db["betway_identity_reconcile_backups"]
+        run_id = "run-rename-recover-001"
+        keys = await _write_plan_backup(backup_coll, run_id, plan)
+        res = await apply_ls_plan(
+            db, plan,
+            is_backed_up=lambda e: "|".join(_plan_entry_key(e)) in keys,
+        )
+        assert res["status"] == "ok"
+        assert res["migrated"] == 1
+
+        # After apply: renamed row sits at unitedstates/mls with
+        # SAME _id, nothing at usa/mls.
+        post_rename = await db[LS_COLL].find_one(
+            {"country_normalized": "unitedstates", "normalized": "mls"},
+        )
+        assert post_rename is not None
+        assert post_rename["_id"] == original_id
+        assert await db[LS_COLL].find_one(
+            {"country_normalized": "usa", "normalized": "mls"},
+        ) is None
+
+        # Recover.
+        rec = await recover_from_backup(db, backup_coll, run_id)
+        assert rec["status"] == "ok", rec
+        assert rec["errors"] == []
+        assert rec["restored_legacy"] == 1
+        assert rec["removed_renamed_duplicate"] == 1
+
+        # usa/mls is back — under the ORIGINAL _id.
+        restored = await db[LS_COLL].find_one(
+            {"country_normalized": "usa", "normalized": "mls"},
+        )
+        assert restored is not None
+        assert restored["_id"] == original_id
+        assert restored["source"] == "availability"
+
+        # unitedstates/mls is gone — no canonical duplicate.
+        assert await db[LS_COLL].find_one(
+            {"country_normalized": "unitedstates", "normalized": "mls"},
+        ) is None
+
+        # Total row count = exactly 1 (the restored legacy row).
+        assert await db[LS_COLL].count_documents({"normalized": "mls"}) == 1
+    _run(go())
+
+
+# ===========================================================================
+# 10.  Recovery ─ merge_delete restores both legacy and canonical exactly
+# ===========================================================================
+def test_recover_merge_restores_both_rows_exactly(db):
+    """After apply merges turkiye/superlig into turkey/superlig, recover
+    must re-insert the legacy row under its ORIGINAL _id AND restore
+    the canonical row to its pre-merge snapshot (so any timestamps /
+    disable flags the merge wrote are rolled back).
+    """
+    async def go():
+        now = datetime.now(timezone.utc)
+        # Legacy row — older first_seen_at and a disable flag.
+        legacy_doc = {
+            "country_normalized": "turkiye", "normalized": "superlig",
+            "display_country": "Türkiye", "display_name": "Super Lig",
+            "first_seen_at": now - timedelta(days=100),
+            "last_seen_at": now - timedelta(hours=10),
+            "source": "legacy_import",
+            "manually_disabled": True,
+            "disable_reason": "duplicate alias",
+        }
+        canonical_doc = {
+            "country_normalized": "turkey", "normalized": "superlig",
+            "display_country": "Turkey", "display_name": "Süper Lig",
+            "first_seen_at": now - timedelta(days=5),
+            "last_seen_at": now - timedelta(hours=1),
+            "source": "availability",
+        }
+        await _seed_ledger(db, [legacy_doc, canonical_doc])
+
+        pre_legacy = await db[LS_COLL].find_one(
+            {"country_normalized": "turkiye", "normalized": "superlig"},
+        )
+        pre_canonical = await db[LS_COLL].find_one(
+            {"country_normalized": "turkey", "normalized": "superlig"},
+        )
+        legacy_id = pre_legacy["_id"]
+        canonical_id = pre_canonical["_id"]
+
+        plan = await build_ls_plan(db)
+        assert len(plan) == 1
+        assert plan[0]["action"] == "merge_delete"
+
+        backup_coll = db["betway_identity_reconcile_backups"]
+        run_id = "run-merge-recover-001"
+        keys = await _write_plan_backup(backup_coll, run_id, plan)
+        res = await apply_ls_plan(
+            db, plan,
+            is_backed_up=lambda e: "|".join(_plan_entry_key(e)) in keys,
+        )
+        assert res["status"] == "ok"
+        assert res["merged"] == 1
+        assert res["deleted_legacy"] == 1
+
+        # Legacy row gone; canonical mutated (took the older
+        # first_seen_at and the disable flag).
+        assert await db[LS_COLL].find_one(
+            {"country_normalized": "turkiye", "normalized": "superlig"},
+        ) is None
+        mutated_canonical = await db[LS_COLL].find_one(
+            {"country_normalized": "turkey", "normalized": "superlig"},
+        )
+        assert mutated_canonical["manually_disabled"] is True
+        assert mutated_canonical["disable_reason"] == "duplicate alias"
+        assert _norm_dt(mutated_canonical["first_seen_at"]) == _norm_dt(
+            legacy_doc["first_seen_at"],
+        )
+
+        # Recover.
+        rec = await recover_from_backup(db, backup_coll, run_id)
+        assert rec["status"] == "ok", rec
+        assert rec["errors"] == []
+        assert rec["restored_legacy"] == 1
+        assert rec["restored_canonical"] == 1
+
+        # Legacy row is back — ORIGINAL _id, full fields.
+        restored_legacy = await db[LS_COLL].find_one(
+            {"country_normalized": "turkiye", "normalized": "superlig"},
+        )
+        assert restored_legacy is not None
+        assert restored_legacy["_id"] == legacy_id
+        assert restored_legacy["source"] == "legacy_import"
+        assert restored_legacy["manually_disabled"] is True
+        assert restored_legacy["disable_reason"] == "duplicate alias"
+
+        # Canonical row restored to its PRE-merge state — ORIGINAL _id,
+        # no disable flag bleed-through, original first_seen_at.
+        restored_canonical = await db[LS_COLL].find_one(
+            {"country_normalized": "turkey", "normalized": "superlig"},
+        )
+        assert restored_canonical is not None
+        assert restored_canonical["_id"] == canonical_id
+        assert restored_canonical.get("manually_disabled") in (None, False)
+        assert restored_canonical.get("disable_reason") is None
+        assert _norm_dt(restored_canonical["first_seen_at"]) == _norm_dt(
+            canonical_doc["first_seen_at"],
+        )
+        assert restored_canonical["source"] == "availability"
+
+        # Exactly two rows — no duplicates.
+        assert await db[LS_COLL].count_documents(
+            {"normalized": "superlig"},
+        ) == 2
+    _run(go())
