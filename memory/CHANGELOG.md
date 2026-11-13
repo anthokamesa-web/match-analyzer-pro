@@ -1,3 +1,68 @@
+## 2026-02 — Country-collision fix at discovery (`betway_availability._DISCOVER_LINKS_JS` + publish path)
+
+**Status**: Shipped; 6 new integration tests pass (71 total green in
+targeted suite — availability + discovery + identity).
+
+### Problem
+The discovery scrape in `betway_availability._discover_betway_leagues`
+returned `{anchor_text: path}` from the DOM.  When three countries
+share an identical anchor (England / Nigeria / Ukraine "Premier
+League"), only one path survived (last write wins on anchor text,
+then again on the normalised team-key).  The surviving path fed
+`DYNAMIC_LEAGUE_URL_MAP` without a country axis, so autopilot
+placements for the other two countries fell back to menu-click or
+missed entirely.  `/all` last-seen stamping compounded the leak by
+passing the raw country SLUG (`en-gb`) to `touch_many`, which
+produced `country_normalized="engb"` while the whitelist stored
+`"england"` — the 48h recency guard then permanently rejected the
+league even when discovery had just confirmed it.
+
+### What changed
+- `_DISCOVER_LINKS_JS` now returns a LIST of
+  `{text, path, country_slug, league_slug}` records keyed off the
+  UNIQUE Betway URL path.  Anchor-text collisions no longer drop
+  siblings.
+- `_discover_one_hub_inner` accumulates a parallel
+  `scoped_rows: List[(country_slug, league_slug, path)]` alongside
+  the flat `discovered` map and unions the pre-expand + post-expand
+  passes by path (not anchor text).
+- `_discover_betway_leagues` publishes BOTH maps every pass:
+  `set_dynamic_league_map(discovered)` (legacy flat) and
+  `set_dynamic_league_map_scoped([(country_display, league_display,
+  path), …])`, after routing the Betway country slug through
+  `betway_catalog_sync._country_from_slug` so `country_match_key`
+  canonicalises `en-gb` → England, `south-korea` → South Korea,
+  etc.  Scoped tuples are also stashed on `_CACHE["discovered_scoped"]`.
+- The `/all` discovery last-seen stamping now iterates
+  `_CACHE["discovered_scoped"]` and passes the **display country
+  name** to `betway_league_last_seen.touch_many`, which routes
+  through `country_match_key` — the same function the lookup index
+  (`was_seen_recently`, `verdict()`) queries with.
+- `load_dynamic_league_map_from_db` already called
+  `set_dynamic_league_map_scoped` from the DB reload path — now the
+  refresh path does the same (symmetry pinned by test).
+
+### New tests — `backend/tests/test_discovery_country_scoped.py`
+- Discovery JS payload is keyed by unique path, not anchor text.
+- England / Nigeria / Ukraine Premier League all survive one
+  discovery pass and resolve to their own URL via
+  `betway_automation._league_url_path` (England + Ukraine via
+  hardcoded `_COUNTRY_LEAGUE_URL_MAP`, Nigeria via the SCOPED
+  dynamic map populated by discovery).
+- Scoped dynamic map keys match `(country_match_key, league_match_key)`.
+- Both refresh and DB-reload entry points feed the scoped map.
+- `/all` last-seen stamping normalises country + competition with
+  the SAME functions used by the ledger's lookup index.
+- A populated flat map cannot shadow a different country's URL
+  when the scoped branch is queried with a country hint.
+
+### Files touched
+- `backend/betway_availability.py` (discovery JS + publish + /all
+  last-seen stamping path).
+- `backend/tests/test_discovery_country_scoped.py` (NEW).
+
+
+
 ## 2026-02 — Scoped (country, league) identity preservation in `betway_availability.py`
 
 **Status**: P0 fix shipped; 5 new integration tests pass (83 total green in targeted suite).

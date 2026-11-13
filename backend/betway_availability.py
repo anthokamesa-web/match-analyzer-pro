@@ -959,6 +959,11 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     set).
     """
     discovered: Dict[str, str] = {}
+    # 2026-02 (country-collision fix) — Parallel list of structured
+    # records ``(country_slug, league_slug, path)`` so England,
+    # Nigeria and Ukraine Premier League (identical anchor text) all
+    # reach ``set_dynamic_league_map_scoped`` as distinct entries.
+    scoped_rows: List[Tuple[str, str, str]] = []
     # 2026-11 (discovery URL fix) — try the last hub that worked first,
     # then the rest in priority order.  Stop as soon as one hub returns
     # a real league list; a ParlayClub / promo redirect is an ERROR for
@@ -974,7 +979,8 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
         before = len(discovered)
         try:
             await asyncio.wait_for(
-                _discover_one_hub(page, hub, discovered), timeout=_DISCOVER_HUB_TIMEOUT_S
+                _discover_one_hub(page, hub, discovered, scoped_rows),
+                timeout=_DISCOVER_HUB_TIMEOUT_S,
             )
         except asyncio.TimeoutError:
             errors.append(f"{hub}: timeout")
@@ -1015,8 +1021,54 @@ async def _discover_betway_leagues(page) -> Dict[str, str]:
     if discovered:
         logger.info(f"discovered {len(discovered)} Betway league paths")
         try:
-            from betway_automation import set_dynamic_league_map
+            from betway_automation import (
+                set_dynamic_league_map, set_dynamic_league_map_scoped,
+            )
             set_dynamic_league_map(discovered)
+            # 2026-02 (country-collision fix) — Also feed the SCOPED
+            # dynamic URL map so England / Nigeria / Ukraine Premier
+            # League all resolve to their own path.  ``country_slug``
+            # is translated to a display country name via
+            # ``betway_catalog_sync._country_from_slug`` so the shared
+            # ``country_match_key`` canonicalises Betway's slugs
+            # (``en-gb`` → England, ``south-korea`` → South Korea,
+            # etc.) the same way the catalog + whitelist readers do.
+            try:
+                from betway_catalog_sync import (
+                    _country_from_slug as _csf,
+                    _prettify_league as _pl,
+                )
+            except Exception:
+                _csf = lambda s: s or ""  # noqa: E731
+                _pl = lambda s: s or ""   # noqa: E731
+            scoped_tuples: List[Tuple[Optional[str], Optional[str], str]] = []
+            _seen_scoped: set = set()
+            for country_slug, league_slug, path in scoped_rows:
+                if not (league_slug and path):
+                    continue
+                k = (country_slug, league_slug)
+                if k in _seen_scoped:
+                    continue
+                _seen_scoped.add(k)
+                country_display = _csf(country_slug) if country_slug else ""
+                league_display = _pl(league_slug)
+                scoped_tuples.append((country_display, league_display, path))
+            if scoped_tuples:
+                try:
+                    set_dynamic_league_map_scoped(scoped_tuples)
+                    logger.info(
+                        f"[avail] discovery: published "
+                        f"{len(scoped_tuples)} country-scoped URL(s) "
+                        f"to DYNAMIC_SCOPED_URL_MAP"
+                    )
+                except Exception as _sc_err:
+                    logger.warning(
+                        f"could not publish scoped discoveries: {_sc_err}"
+                    )
+            # Expose on the cache so downstream last-seen stamping
+            # and tests can read the SAME data the URL map was built
+            # from, without re-parsing the URL in a second place.
+            _CACHE["discovered_scoped"] = list(scoped_tuples)
         except Exception as pub_err:
             logger.warning(f"could not publish discovered leagues: {pub_err}")
     # Expose the discovery count to the end-of-pass summary log.
@@ -1062,8 +1114,15 @@ def _looks_like_promo_redirect(url: str, expected_substr: str) -> bool:
 
 
 _DISCOVER_HUB_TIMEOUT_S = 45
+# 2026-02 (country-collision fix) — Discovery previously returned
+# ``{anchor_text: path}`` which flattened England / Nigeria / Ukraine
+# "Premier League" into one bucket (last write wins).  The JS now
+# returns an array of ``{text, path, country_slug, league_slug}``
+# records keyed off the UNIQUE Betway URL path, and the Python caller
+# feeds both the flat and country-scoped dynamic URL maps.
 _DISCOVER_LINKS_JS = """() => {
-                        const out = {};
+                        const seen = {};
+                        const out = [];
                         for (const a of document.querySelectorAll(
                             "a[href*='/grp/soccer/']"
                         )) {
@@ -1072,14 +1131,21 @@ _DISCOVER_LINKS_JS = """() => {
                                 /\\/grp\\/soccer\\/([^/?#]+)\\/([^/?#]+)/
                             );
                             if (!m) continue;
-                            const path = `/sports/grp/soccer/${m[1]}/${m[2]}`;
-                            const txt = (a.innerText || '').trim();
-                            if (txt && txt.length > 1 && txt.length < 80) {
-                                out[txt] = path;
-                            } else {
-                                const slug = m[2].replace(/-/g, ' ');
-                                out[slug] = path;
+                            const country_slug = m[1];
+                            const league_slug = m[2];
+                            const path = `/sports/grp/soccer/${country_slug}/${league_slug}`;
+                            if (seen[path]) continue;
+                            seen[path] = true;
+                            let txt = (a.innerText || '').trim();
+                            if (!txt || txt.length < 2 || txt.length > 80) {
+                                txt = league_slug.replace(/-/g, ' ');
                             }
+                            out.push({
+                                text: txt,
+                                path: path,
+                                country_slug: country_slug,
+                                league_slug: league_slug,
+                            });
                         }
                         return out;
                     }"""
@@ -1100,11 +1166,17 @@ _DISCOVERY_HUBS = (
 _DISCOVERY_MIN_LEAGUES = 15
 
 
-async def _discover_one_hub(page, hub: str, discovered: Dict[str, str]) -> None:
-    await _discover_one_hub_inner(page, hub, discovered)
+async def _discover_one_hub(
+    page, hub: str, discovered: Dict[str, str],
+    scoped_rows: Optional[List[Tuple[str, str, str]]] = None,
+) -> None:
+    await _discover_one_hub_inner(page, hub, discovered, scoped_rows)
 
 
-async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) -> None:
+async def _discover_one_hub_inner(
+    page, hub: str, discovered: Dict[str, str],
+    scoped_rows: Optional[List[Tuple[str, str, str]]] = None,
+) -> None:
     if True:
         if True:
             await page.goto(hub, wait_until="domcontentloaded", timeout=25000)
@@ -1129,7 +1201,7 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             try:
                 links_before = await page.evaluate(_DISCOVER_LINKS_JS)
             except Exception:
-                links_before = {}
+                links_before = []
             # Iter 90c — Aggressive lazy-load: Betway hides most leagues
             # behind country accordions. Scroll 30x then click every
             # country row so its leagues render.
@@ -1184,12 +1256,19 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
             try:
                 links = await page.evaluate(_DISCOVER_LINKS_JS)
             except Exception:
-                links = {}
-            # 2026-11 — union with the links read BEFORE expanding: on the
-            # /all tab sections render open, and the expand-clicks above
-            # can collapse them (26 links before vs 4 after).
-            links = {**(links_before or {}), **(links or {})}
-            if not links:
+                links = []
+            # 2026-02 (country-collision fix) — union the two
+            # discovery passes by UNIQUE path, not anchor text, so
+            # England / Nigeria / Ukraine "Premier League" (identical
+            # anchor text, distinct paths) all survive.
+            _combined: Dict[str, Dict[str, str]] = {}
+            for _rec in list(links_before or []) + list(links or []):
+                if not isinstance(_rec, dict):
+                    continue
+                _p = _rec.get("path") or ""
+                if _p and _p not in _combined:
+                    _combined[_p] = _rec
+            if not _combined:
                 # 2026-11 — ParlayClub can also be served in-page (SPA
                 # route, URL unchanged).  No league links + ParlayClub
                 # content = redirect error, not an empty league list.
@@ -1202,10 +1281,26 @@ async def _discover_one_hub_inner(page, hub: str, discovered: Dict[str, str]) ->
                     txt = ""
                 if "parlayclub" in (txt or "").lower().replace(" ", ""):
                     raise _ParlayClubRedirect(f"{getattr(page, 'url', '')} (ParlayClub page content)")
-            for name, path in (links or {}).items():
-                key = _normalize_team(name)
+            for _path, _rec in _combined.items():
+                _name = (_rec.get("text") or "").strip()
+                if not _name:
+                    continue
+                key = _normalize_team(_name)
                 if key and key not in discovered:
-                    discovered[key] = path
+                    discovered[key] = _path
+                # 2026-02 (country-collision fix) — Always append the
+                # structured record so the caller can publish a
+                # country-SCOPED dynamic map (shared identity module)
+                # even when two anchors flatten to the same team-norm
+                # key.  The scoped map keys off
+                # ``(country_match_key, league_match_key)`` so
+                # England/Nigeria/Ukraine Premier League can coexist.
+                if scoped_rows is not None:
+                    scoped_rows.append((
+                        _rec.get("country_slug") or "",
+                        _rec.get("league_slug") or "",
+                        _path,
+                    ))
 
 
 # Concurrency limit when scraping per-league hubs.  Betway is generally
@@ -2101,14 +2196,48 @@ async def refresh_once() -> Dict[str, Any]:
                 # including ones correctly on the whitelist and actively
                 # confirmed by this very refresh.
                 _BETTING_SUFFIX_RE = _re.compile(r"\s+betting$", _re.IGNORECASE)
-                pairs = []
-                for key, path in discovered.items():
-                    m = _re.search(r"/grp/soccer/([^/?#]+)/([^/?#]+)", path or "")
-                    if not m:
-                        continue
-                    country_slug, _league_slug = m.group(1), m.group(2)
-                    league_name = _BETTING_SUFFIX_RE.sub("", key).strip() or key
-                    pairs.append((country_slug, league_name))
+                # 2026-02 (country-collision fix) — Prefer the SCOPED
+                # discovery list so England, Nigeria and Ukraine
+                # Premier League each get their own last-seen row
+                # (they share anchor text and were collapsed by the
+                # flat ``discovered`` map).  Country is passed as the
+                # display-case name so ``touch_many`` routes through
+                # the shared ``country_match_key`` and lands on the
+                # same bucket ``verdict()`` queries from — the same
+                # normalisation used by this ledger's lookup index.
+                pairs: List[Tuple[str, str]] = []
+                scoped_disc = _CACHE.get("discovered_scoped") or []
+                if scoped_disc:
+                    _seen_pair: set = set()
+                    for country_display, league_display, _path in scoped_disc:
+                        league_name = _BETTING_SUFFIX_RE.sub(
+                            "", (league_display or "")
+                        ).strip() or (league_display or "")
+                        if not league_name:
+                            continue
+                        _pk = ((country_display or "").lower(), league_name.lower())
+                        if _pk in _seen_pair:
+                            continue
+                        _seen_pair.add(_pk)
+                        pairs.append((country_display or "", league_name))
+                else:
+                    # Legacy fallback — only reached when the hub returned
+                    # the old flat shape (shouldn't happen post-fix but
+                    # keeps us safe against partial reloads).
+                    for key, path in discovered.items():
+                        m = _re.search(r"/grp/soccer/([^/?#]+)/([^/?#]+)", path or "")
+                        if not m:
+                            continue
+                        country_slug, _league_slug = m.group(1), m.group(2)
+                        try:
+                            from betway_catalog_sync import (
+                                _country_from_slug as _csf,
+                            )
+                            country_display = _csf(country_slug)
+                        except Exception:
+                            country_display = country_slug
+                        league_name = _BETTING_SUFFIX_RE.sub("", key).strip() or key
+                        pairs.append((country_display, league_name))
                 if pairs:
                     # Ticket 303120 — single path: schedule the write
                     # on Motor's loop and let `_drain_pending_db_writes`
