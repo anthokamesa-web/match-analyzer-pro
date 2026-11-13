@@ -1791,6 +1791,64 @@ def build_autopilot_router(db) -> APIRouter:
                 # same-day limits, not a blank slate.
                 today_combined_used = set(today_used_singles) | set(today_parlay_match_keys)
 
+                # ── Context parity with live tick ─────────────────
+                # ``_run_parlay_tick`` refuses to build a slip when:
+                #   * availability cache is DEGRADED
+                #     (``is_availability_degraded`` → True)
+                #   * availability cache is STALE / EMPTY
+                #     (``cache_status`` → no ``updated_at``,
+                #     ``age_s > 3600``, or no leagues populated)
+                # The diagnostic must record both as
+                # ``context_errors`` so ``would_place`` degrades to
+                # ``None`` and ``block_reason`` becomes
+                # ``context_unavailable`` — never a confident
+                # ``would_place=True`` claim against a pool the live
+                # builder would refuse to trust.
+                try:
+                    from betway_availability import is_availability_degraded
+                    _deg, _deg_reason = is_availability_degraded()
+                except Exception as _e:
+                    _deg, _deg_reason = False, None
+                    context_errors.append(f"availability_degraded_check: {_e}")
+                if _deg:
+                    context_errors.append(
+                        f"availability_degraded: {_deg_reason}"
+                    )
+                cache_ok = False
+                if cache_status is not None:
+                    try:
+                        cs = cache_status() or {}
+                        if (
+                            cs.get("updated_at")
+                            and (cs.get("age_s") is None or cs.get("age_s") <= 3600)
+                            and sum(cs.get("leagues", {}).values()) > 0
+                        ):
+                            cache_ok = True
+                    except Exception as _e:
+                        cache_ok = False
+                        context_errors.append(f"cache_status_check: {_e}")
+                if not cache_ok:
+                    context_errors.append("cache_stale_or_empty")
+
+                # Daily leg blacklist (per game + market + pick) —
+                # parity with ``_run_parlay_tick``.  Previously the
+                # diag only applied the league-level blacklist
+                # (``all_blacklisted_leagues``) via ``ranked_after_bl``
+                # — a FAILED slip's exact market line was invisible
+                # here, so the diag could report ``would_place=True``
+                # for a leg the live tick would drop the moment the
+                # ledger loaded.
+                try:
+                    from daily_leg_blacklist import (
+                        load_today_keys as _bl_load,
+                        is_blacklisted as _bl_hit,
+                    )
+                    _blacklist_keys = await _bl_load(db, user_id)
+                except Exception as _e:
+                    _blacklist_keys = set()
+                    def _bl_hit(*_a, **_k): return False  # type: ignore  # noqa: E301
+                    context_errors.append(f"daily_leg_blacklist: {_e}")
+
                 parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
                 parlay_target = float(cfg.parlay_target_odds or 2.0)
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
@@ -1820,6 +1878,7 @@ def build_autopilot_router(db) -> APIRouter:
                 dropped_fingerprint = 0
                 dropped_already_used = 0
                 dropped_odds_ceiling = 0
+                dropped_daily_blacklist = 0
                 running = 1.0
                 # Seed from the live "already used today" sets so the
                 # sim honours same-day limits, not a blank slate.
@@ -1834,6 +1893,17 @@ def build_autopilot_router(db) -> APIRouter:
 
                 for s in survivors:
                     c = kept_candidates[s["_candidate_index"]]
+                    # Daily leg blacklist (same check the live tick
+                    # applies BEFORE the dedup loop).  A FAILED leg
+                    # from an earlier tick on the SAME game + market
+                    # + pick stays blocked for the rest of the day.
+                    if _blacklist_keys and _bl_hit(
+                        _blacklist_keys,
+                        home=c.home_team, away=c.away_team,
+                        market=c.market_type, pick=c.pick_label,
+                    ):
+                        dropped_daily_blacklist += 1
+                        continue
                     # ``dedup_key`` is a Candidate attribute set by
                     # ``autopilot_engine.build_candidates`` — NOT a
                     # helper on the module; the previous import of
@@ -1885,6 +1955,7 @@ def build_autopilot_router(db) -> APIRouter:
                     "dropped_fingerprint": dropped_fingerprint,
                     "dropped_already_used": dropped_already_used,
                     "dropped_odds_ceiling": dropped_odds_ceiling,
+                    "dropped_daily_blacklist": dropped_daily_blacklist,
                     "running_combined": round(running, 4),
                     # 2026-11-13 (Task 4) — a confident
                     # ``would_place=True`` requires the live-context
