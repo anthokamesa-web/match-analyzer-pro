@@ -1661,6 +1661,16 @@ def build_autopilot_router(db) -> APIRouter:
             })
 
         kept_items: List[Dict[str, Any]] = []
+        # 2026-11-13 (Task 4 — by_mid collision) — preserve the
+        # original ``Candidate`` objects alongside the display dicts
+        # so the sim loop can look each candidate up by index, not
+        # by ``match_id``.  The old ``by_mid = {c.match_id: c}``
+        # dict silently discarded every market after the first when
+        # two picks shared a match_id (Candidate A on BTTS, B on
+        # 1X2 for the same fixture): the dict kept only the LAST
+        # market, so the sim would report A's match_id as picked
+        # but use B's odds.
+        kept_candidates: List[Any] = []  # parallel to kept_items
         # 2026-11-13 — extend diagnose with the post-rank Betway
         # availability verdicts AND a simulation of the parlay-build
         # loop so operators can see which specific stage dropped each
@@ -1714,7 +1724,12 @@ def build_autopilot_router(db) -> APIRouter:
                 # None = couldn't verify; True / False = confirmed.
                 "fixture_available_on_betway": fixture_v,
                 "market_line_available_on_betway": market_v,
+                # Stable ordinal so the sim can look up THIS exact
+                # candidate (and not substitute a different market
+                # for the same fixture).
+                "_candidate_index": len(kept_candidates),
             })
+            kept_candidates.append(c)
 
         # ── Dry-run of the parlay-build selection loop ────────────
         # Pure replay of the exact dedup / fingerprint / odds-ceiling
@@ -1745,22 +1760,32 @@ def build_autopilot_router(db) -> APIRouter:
                 user_id = user["id"]
                 # Pull the live dedup context — same reads the tick
                 # uses — so the sim mirrors "what would happen now".
+                # 2026-11-13 (Task 4) — a failed DB read is reported
+                # as ``context_unavailable`` on the sim, NOT silently
+                # replaced with an empty set.  Otherwise the sim
+                # could claim a parlay was placeable when the live
+                # tick would have seen hundreds of already-used
+                # dedup keys.
+                context_errors: List[str] = []
                 try:
                     today_used_singles = await _existing_dedup_keys(db, user_id, today)
-                except Exception:
+                except Exception as _e:
                     today_used_singles = set()
+                    context_errors.append(f"existing_dedup_keys: {_e}")
                 try:
                     today_parlay_match_keys = await _parlay_leg_dedup_keys_today(
                         db, user_id, today,
                     )
-                except Exception:
+                except Exception as _e:
                     today_parlay_match_keys = set()
+                    context_errors.append(f"parlay_leg_dedup_keys_today: {_e}")
                 try:
                     today_parlay_fps = await _parlay_leg_fingerprints_today(
                         db, user_id, today,
                     )
-                except Exception:
+                except Exception as _e:
                     today_parlay_fps = set()
+                    context_errors.append(f"parlay_leg_fingerprints_today: {_e}")
                 # ``combined_used`` in the live tick = singles ∪ parlay
                 # leg dedup keys.  Mirror that here so the sim honours
                 # same-day limits, not a blank slate.
@@ -1771,10 +1796,16 @@ def build_autopilot_router(db) -> APIRouter:
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
 
                 # Replay the availability filter so sim matches live.
+                # 2026-11-13 (Task 4) — Carry the Candidate objects by
+                # STABLE INDEX, not by ``match_id``.  Two different
+                # markets on the same fixture would collide in a
+                # ``{match_id: Candidate}`` dict and the sim would
+                # report Market A as selected but use Market B's
+                # odds/dedup_key.  The ``_candidate_index`` was
+                # written on the kept_item alongside its Candidate.
                 survivors = [k for k in kept_items
                              if k["fixture_available_on_betway"] is True
                              and k["market_line_available_on_betway"] is not False]
-                by_mid = {c.match_id: c for c in kept}
 
                 picks_sim: List[Dict[str, Any]] = []
                 dropped_same_fixture = 0
@@ -1794,9 +1825,7 @@ def build_autopilot_router(db) -> APIRouter:
                 seen_ids: set = {k.split("|", 1)[0] for k in today_combined_used}
 
                 for s in survivors:
-                    c = by_mid.get(s["match_id"])
-                    if c is None:
-                        continue
+                    c = kept_candidates[s["_candidate_index"]]
                     # ``dedup_key`` is a Candidate attribute set by
                     # ``autopilot_engine.build_candidates`` — NOT a
                     # helper on the module; the previous import of
@@ -1830,14 +1859,12 @@ def build_autopilot_router(db) -> APIRouter:
                     if len(picks_sim) >= parlay_min_legs and running >= parlay_target:
                         break
 
-                would_place = (
-                    len(picks_sim) >= parlay_min_legs
-                    and running >= parlay_target
-                )
                 parlay_sim = {
                     "candidates_entering": len(survivors),
                     "already_used_today": len(today_combined_used),
                     "same_day_slip_fingerprints": len(today_parlay_fps),
+                    "context_errors": context_errors,
+                    "context_available": not context_errors,
                     "parlay_min_legs": parlay_min_legs,
                     "parlay_target": parlay_target,
                     "parlay_max": parlay_max,
@@ -1848,10 +1875,23 @@ def build_autopilot_router(db) -> APIRouter:
                     "dropped_already_used": dropped_already_used,
                     "dropped_odds_ceiling": dropped_odds_ceiling,
                     "running_combined": round(running, 4),
-                    "would_place": would_place,
-                    "block_reason": None if would_place else (
-                        "not_enough_legs" if len(picks_sim) < parlay_min_legs
-                        else "target_not_reached"
+                    # 2026-11-13 (Task 4) — a confident
+                    # ``would_place=True`` requires the live-context
+                    # reads to have succeeded; otherwise the verdict
+                    # degrades to None so operators don't trust it.
+                    "would_place": (
+                        None if context_errors else (
+                            len(picks_sim) >= parlay_min_legs
+                            and running >= parlay_target
+                        )
+                    ),
+                    "block_reason": (
+                        "context_unavailable" if context_errors else (
+                            None if (len(picks_sim) >= parlay_min_legs
+                                     and running >= parlay_target)
+                            else ("not_enough_legs" if len(picks_sim) < parlay_min_legs
+                                  else "target_not_reached")
+                        )
                     ),
                 }
             except Exception as _e:  # pragma: no cover

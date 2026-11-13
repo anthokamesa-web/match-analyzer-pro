@@ -1948,8 +1948,30 @@ async def refresh_once() -> Dict[str, Any]:
         calendar_added_leagues = 0
         calendar_added_events = 0
         if isinstance(cal_stats, dict):
-            for bw_name, cards in (cal_stats.get("events_by_league") or {}).items():
+            # 2026-11-13 (Task 2) — ``events_by_league`` is now keyed
+            # by the scoped identity ``(country_key, league_key)``,
+            # not by the league-name string.  The downstream
+            # ``new_leagues`` / ``summary`` dicts are still
+            # name-keyed (that's the cache contract many consumers
+            # depend on), so we flatten HERE while preserving the
+            # scoped identity for logging + per-league resolution.
+            for scoped_key, cards in (cal_stats.get("events_by_league") or {}).items():
                 if not cards:
+                    continue
+                # Accept legacy name-only keys too (older snapshot).
+                if isinstance(scoped_key, tuple):
+                    _ck, _lk = scoped_key
+                    # Reconstruct a display-ish key from the first
+                    # card's league label; the league_key is the
+                    # alnum form so it's not UI-friendly.
+                    bw_name = (
+                        (cards[0] or {}).get("betway_league")
+                        or (cards[0] or {}).get("league")
+                        or _lk
+                    ).strip().lower()
+                else:
+                    bw_name = str(scoped_key).strip().lower()
+                if not bw_name:
                     continue
                 existing = new_leagues.get(bw_name) or []
                 if not existing:

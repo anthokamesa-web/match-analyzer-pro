@@ -30,7 +30,8 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from playwright.async_api import BrowserContext
 
@@ -139,28 +140,39 @@ def _is_generic_youth_or_reserve(
     layer, whitelist loader, catalog sync and reconciliation CLI all
     agree on one predicate.
 
-    Youth / women / reserve football is NOT caught here (ticket
-    298874) — the confederation-prefix carve-out short-circuits
-    legitimate international youth tournaments before the shared
-    predicate runs.  The function name is retained for call-site
-    compatibility.
+    2026-11-13 — the shared predicate runs **before** the
+    confederation-prefix carve-out so a prefix such as ``UEFA`` can
+    never bypass an esports hit.  Synthetic case that previously
+    passed: ``country='Esoccer'`` + ``league='UEFA Esoccer Cup'``
+    returned False because the prefix early-return fired first; now
+    the esports marker in the league name (and the
+    ``country='Esoccer'`` bucket) trips the predicate first and the
+    carve-out only applies to clean names like ``UEFA Youth League``.
     """
     s = (league or "").strip()
     if not s:
         return False
-    # Confederation-prefixed competitions ("UEFA Youth League",
-    # "CONMEBOL U20 Championship") are explicitly allowed through —
-    # the shared esports predicate only catches genuine esports
-    # markers inside the league text itself.
-    if _CONFEDERATION_PREFIX_RE.search(s):
-        return False
+    # 1. Shared esports predicate — HIGHEST priority.  Looks at the
+    #    country/bucket, the full league text AND any aliases.  This
+    #    covers Valhalla Cup, Valkyrie Cup, AdriaticLeague, Esports
+    #    Battle AND confederation-prefixed esports buckets.
     try:
         from betway_league_identity import is_esports_identity
         if is_esports_identity(country=country, league=s, aliases=aliases):
             return True
     except Exception:
         pass
-    return bool(_ESPORTS_RE.search(s))
+    # 2. Legacy local regex — kept as a bootstrap fallback if the
+    #    identity module can't be imported.
+    if _ESPORTS_RE.search(s):
+        return True
+    # 3. Confederation-prefixed competitions ("UEFA Youth League",
+    #    "CONMEBOL U20 Championship") — ONLY reached after the
+    #    esports predicate has cleared the name.  Reaching this
+    #    branch means the league is NOT esports.
+    if _CONFEDERATION_PREFIX_RE.search(s):
+        return False
+    return False
 
 
 def _match_whitelist(
@@ -320,10 +332,171 @@ def _decimal_to_american(d: Optional[float]) -> str:
     return f"-{int(round(100 / (d - 1)))}"
 
 
+GROUP_NAME_SCHEMA_FIELDS = (
+    "groupName", "subcategoryName", "groupCName", "subcategoryCName",
+    "id", "startsAt", "categoryCName",
+)
+
+
+def adapt_group_name_event(
+    raw: Dict[str, Any],
+    *,
+    date_window_start_utc: Optional[datetime] = None,
+    date_window_end_utc: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Adapt one raw Betway groupName/subcategoryName event into the
+    common event shape used by the rest of the pipeline.
+
+    Verified fields (Task 1 brief):
+
+      * ``groupName``        — competition display name.
+      * ``subcategoryName``  — country OR international bucket.
+      * ``groupCName``       — competition URL slug.
+      * ``subcategoryCName`` — country/bucket URL slug.
+      * ``id``               — authoritative Betway event identity.
+      * ``startsAt``         — ISO kickoff with explicit tz.
+      * ``categoryCName``    — sport (``'soccer'``).
+
+    Returns ``None`` when:
+      * ``categoryCName`` is not ``'soccer'``.
+      * The event is marked ``outright``.
+      * Required fields are missing.
+      * ``startsAt`` falls outside ``[date_window_start_utc,
+        date_window_end_utc)``.
+      * The identity is esports.
+
+    The adapter is deliberate — it does NOT walk every nested object
+    with a ``groupName``; callers are responsible for passing only
+    events belonging to the current Calendar date/window.
+    """
+    try:
+        if raw.get("categoryCName") and str(raw["categoryCName"]).lower() != "soccer":
+            return None
+    except Exception:
+        return None
+    if raw.get("outright") is True:
+        return None
+
+    eid = raw.get("id")
+    if eid is None:
+        return None
+    try:
+        eid = int(eid)
+    except (TypeError, ValueError):
+        return None
+
+    league = (raw.get("groupName") or "").strip() or None
+    country_or_bucket = (raw.get("subcategoryName") or "").strip() or None
+    if not league:
+        return None
+
+    league_slug = raw.get("groupCName") or None
+    country_slug = raw.get("subcategoryCName") or None
+
+    starts_at = raw.get("startsAt")
+    kickoff_dt: Optional[datetime] = None
+    if isinstance(starts_at, str):
+        try:
+            s = starts_at.replace("Z", "+00:00")
+            kickoff_dt = datetime.fromisoformat(s)
+            if kickoff_dt.tzinfo is None:
+                kickoff_dt = kickoff_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            kickoff_dt = None
+
+    if kickoff_dt is not None and date_window_start_utc is not None:
+        if kickoff_dt < date_window_start_utc:
+            return None
+    if kickoff_dt is not None and date_window_end_utc is not None:
+        if kickoff_dt >= date_window_end_utc:
+            return None
+
+    try:
+        from betway_league_identity import (
+            build_identity, is_esports_identity, is_international_country,
+        )
+        if is_esports_identity(country=country_or_bucket, league=league):
+            return None
+        intl = is_international_country(country_or_bucket)
+        ident = build_identity(
+            country=country_or_bucket, league=league,
+            country_slug=country_slug, league_slug=league_slug,
+            betway_event_id=str(eid), source="calendar_v2",
+        )
+        country_key = ident.country_key
+        league_key = ident.league_key
+    except Exception:
+        country_key = _country_norm_key(country_or_bucket)
+        league_key = _norm_key(league)
+        intl = False
+
+    return {
+        "betway_event_id": eid,
+        "country_display": country_or_bucket,
+        "league_display": league,
+        "country_slug": country_slug,
+        "league_slug": league_slug,
+        "country_key": country_key,
+        "league_key": league_key,
+        "is_international": intl,
+        "starts_at_raw": starts_at,
+        "kickoff_utc": kickoff_dt,
+        "source": "calendar_v2",
+    }
+
+
+def adapt_group_name_events(
+    raw_events: Iterable[Dict[str, Any]],
+    *,
+    date_window_start_utc: Optional[datetime] = None,
+    date_window_end_utc: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Batch wrapper that also deduplicates by ``betway_event_id``.
+
+    Regression 6 — identical team/kickoff pairs under DIFFERENT
+    event IDs must be preserved as two events; only repeated copies
+    of the SAME event ID are deduplicated.
+    """
+    out: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    for r in raw_events or []:
+        ev = adapt_group_name_event(
+            r,
+            date_window_start_utc=date_window_start_utc,
+            date_window_end_utc=date_window_end_utc,
+        )
+        if ev is None:
+            continue
+        eid = ev["betway_event_id"]
+        if eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        out.append(ev)
+    return out
+
+
+
 def _build_card(home: str, away: str,
                 h_dec: Optional[float], d_dec: Optional[float],
                 a_dec: Optional[float], kickoff_iso: Optional[str],
-                event_id: Optional[int]) -> Dict[str, Any]:
+                event_id: Optional[int],
+                *,
+                country: Optional[str] = None,
+                league: Optional[str] = None,
+                country_slug: Optional[str] = None,
+                league_slug: Optional[str] = None,
+                source: Optional[str] = None) -> Dict[str, Any]:
+    """Build a canonical fixture card.
+
+    2026-11-13 (Task 1) — carry country, league and Betway slugs
+    through the pipeline so downstream merging / lookup can key by
+    the SCOPED identity rather than guessing from the league label
+    alone.  ``source`` defaults to ``'calendar_feed'`` for back-
+    compat but adapters that consume the new
+    ``groupName``/``subcategoryName`` schema should set
+    ``source='calendar_v2'`` (or similar) so provenance is
+    traceable.
+    """
     h_am = _decimal_to_american(h_dec)
     d_am = _decimal_to_american(d_dec)
     a_am = _decimal_to_american(a_dec)
@@ -343,7 +516,14 @@ def _build_card(home: str, away: str,
         "away_odds_american": a_am,
         "kickoff_iso": kickoff_iso or "",
         "betway_event_id": event_id,
-        "source": "calendar_feed",
+        # 2026-11-13 (Task 1) — metadata carried through the card
+        # so downstream merging / adapters can key by the SCOPED
+        # (country, league) identity.
+        "betway_country": country or None,
+        "betway_league": league or None,
+        "betway_country_slug": country_slug or None,
+        "betway_league_slug": league_slug or None,
+        "source": source or "calendar_feed",
     }
 
 
@@ -706,13 +886,34 @@ async def capture_calendar_feed(
                 h_dec, d_dec, a_dec = dom_odds
 
         kickoff = summary.get("StartTime") or detail.get("Date")
-        card = _build_card(home.strip(), away.strip(), h_dec, d_dec, a_dec,
-                           kickoff, eid)
+        card = _build_card(
+            home.strip(), away.strip(), h_dec, d_dec, a_dec,
+            kickoff, eid,
+            country=row.get("country"),
+            league=row.get("betway_name") or league,
+            country_slug=row.get("country_slug") or (row.get("meta") or {}).get("country_slug"),
+            league_slug=row.get("league_slug") or (row.get("meta") or {}).get("league_slug"),
+            source="calendar_feed",
+        )
 
+        # 2026-11-13 (Task 2) — key fixture groups by the SCOPED
+        # identity ``(country_key, league_key)`` so Italy / Serie A
+        # and Brazil / Serie A (and England vs Nigeria vs Ukraine
+        # "Premier League") can never collide into one bucket.  The
+        # previous ``bw_name.lower()`` key silently merged them.
+        # Keep ``bw_name`` as a cosmetic field on the card only.
         bw_name = (row.get("betway_name") or league or "").strip().lower()
         if not bw_name:
             continue
-        stats["events_by_league"].setdefault(bw_name, []).append(card)
+        # Scoped key.  International competitions (``is_international``
+        # whitelist rows) collapse to ``("", league_key)`` so a
+        # confederation competition with no sovereign country isn't
+        # mis-stamped with another country's bucket.
+        row_ck = ""
+        if not row.get("is_international"):
+            row_ck = _country_norm_key(row.get("country"))
+        scoped_key = (row_ck, _norm_key(row.get("betway_name") or league or ""))
+        stats["events_by_league"].setdefault(scoped_key, []).append(card)
         stats["whitelisted_event_count"] += 1
         # Track pairs with kickoff within the next 24h (used downstream
         # to decide if per-league scraper still needs to open the page).
@@ -723,16 +924,20 @@ async def capture_calendar_feed(
                 ko = datetime.fromisoformat(kickoff.replace("Z", "")).timestamp()
                 if ko < cutoff_24h:
                     stats["covered_pairs"].add(
-                        (_norm_key(row.get("country")), _norm_key(bw_name))
+                        (_country_norm_key(row.get("country")),
+                         _norm_key(row.get("betway_name") or bw_name))
                     )
         except Exception:
             pass
 
     stats["league_count"] = len(stats["events_by_league"])
+    # 2026-11-13 (Task 2) — ``events_by_league`` is now keyed by the
+    # ``(country_key, league_key)`` tuple, so the country count is
+    # just the distinct non-empty country keys in that mapping.
+    # Intl buckets (country_key='') don't contribute to the country
+    # count — they belong to a confederation surface, not a country.
     stats["country_count"] = len({
-        _norm_key(row.get("country"))
-        for bw_name in stats["events_by_league"]
-        for row in [_match_whitelist(None, bw_name, whitelist)] if row
+        ck for (ck, _) in stats["events_by_league"].keys() if ck
     })
     if pending_additions and db is not None:
         try:

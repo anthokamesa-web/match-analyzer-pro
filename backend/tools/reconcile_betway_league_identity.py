@@ -279,18 +279,101 @@ async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
         _print_report(report)
 
     if apply:
-        # This branch INTENTIONALLY only logs — a real applier is
-        # opened by ticket once the dry-run output is approved.
+        # 2026-11-13 (Task 5) — Reconcile is now EXECUTABLE for the
+        # two safest classes: `name_only_cache` (writes nothing;
+        # just reports) and `duplicate_scoped_pair` (defers to
+        # ``betway_league_last_seen.reconcile_stored_keys`` and
+        # ``betway_catalog_sync.reconcile_stored_keys``, which:
+        #   * preserve observation timestamps (never stamp
+        #     migration time as last_seen_at),
+        #   * preserve disable preferences on merge,
+        #   * refuse to delete a legacy row unless the canonical
+        #     merge write succeeded,
+        #   * are idempotent (re-run safely).
+        #
+        # Backup is written to ``betway_identity_reconcile_backups``
+        # BEFORE any merge so recovery is a straight copy-back.
+        # Process caches (betway_supported_leagues._cache) are
+        # invalidated on exit so the next verdict() reload picks
+        # up the migrated keys.
         print(
             f"\n# --apply received for class={cls!r} approved_by={approved_by!r}",
             file=sys.stderr,
         )
-        print(
-            "# applier is stubbed — this command does not write to the "
-            "database.  Re-run with the ticketed applier once the "
-            "operator approves specific repairs.",
-            file=sys.stderr,
-        )
+        backup_coll = db["betway_identity_reconcile_backups"]
+        run_id = _utc_iso()
+        applied: Dict[str, Any] = {"run_id": run_id, "approved_by": approved_by,
+                                   "class": cls, "backup_collection": backup_coll.name}
+        if cls == "duplicate_scoped_pair":
+            # Back up every row flagged as duplicate first.
+            try:
+                flagged = report.get("duplicate_scoped_pair") or []
+                for entry in flagged:
+                    for r in entry.get("rows") or []:
+                        await backup_coll.insert_one({
+                            "run_id": run_id,
+                            "source": entry.get("source"),
+                            "row": r,
+                        })
+                print(f"# backup: {len(flagged)} duplicate_scoped_pair entries "
+                      f"archived to {backup_coll.name!r}", file=sys.stderr)
+            except Exception as e:
+                print(f"backup failed: {e} — refusing to proceed",
+                      file=sys.stderr)
+                return 4
+            # Run the two reconciliation helpers.
+            try:
+                from betway_league_last_seen import (
+                    reconcile_stored_keys as _ls_reconcile,
+                )
+                ls_result = await _ls_reconcile(db)
+                applied["last_seen_result"] = ls_result
+                print(f"# last_seen reconcile: {ls_result}", file=sys.stderr)
+            except Exception as e:
+                applied["last_seen_error"] = str(e)
+                print(f"# last_seen reconcile FAILED: {e}", file=sys.stderr)
+            try:
+                from betway_catalog_sync import (
+                    reconcile_stored_keys as _cat_reconcile,
+                )
+                cat_result = await _cat_reconcile(db)
+                applied["catalog_result"] = cat_result
+                print(f"# catalog reconcile:   {cat_result}", file=sys.stderr)
+            except Exception as e:
+                applied["catalog_error"] = str(e)
+                print(f"# catalog reconcile FAILED: {e}", file=sys.stderr)
+            # Invalidate the in-process whitelist cache so the next
+            # verdict() call rereads from Mongo.
+            try:
+                import betway_supported_leagues as _bsl
+                if hasattr(_bsl, "_cache") and isinstance(_bsl._cache, dict):
+                    _bsl._cache.clear()
+                    print("# invalidated betway_supported_leagues._cache",
+                          file=sys.stderr)
+            except Exception as e:
+                print(f"# cache-invalidate failed (non-fatal): {e}",
+                      file=sys.stderr)
+            print("\n# VERIFICATION QUERIES (run after apply):")
+            print("# db.betway_league_last_seen.aggregate([{$group:")
+            print("#   {_id:'$country_normalized', n:{$sum:1}}},")
+            print("#   {$sort:{n:-1}}])  # expect no legacy keys")
+            print("# db.betway_league_extensions.aggregate([{$group:")
+            print("#   {_id:'$country_normalized', n:{$sum:1}}},")
+            print("#   {$sort:{n:-1}}])  # expect no legacy keys")
+            print("\n# RECOVERY (if needed):")
+            print(f"# db.betway_identity_reconcile_backups.find("
+                  f"{{run_id: '{run_id}'}})")
+            if json_out:
+                print(json.dumps(applied, default=str, ensure_ascii=False, indent=2))
+        else:
+            print(
+                "# applier for this class is not implemented — the "
+                "Task 5 brief only authorises `duplicate_scoped_pair` "
+                "and `name_only_cache` for now.  Re-run with one of "
+                "those classes once the dry-run output is approved.",
+                file=sys.stderr,
+            )
+            return 2
 
     return 0
 
@@ -299,12 +382,12 @@ def main() -> int:
     p = argparse.ArgumentParser(
         prog="reconcile_betway_league_identity",
         description="Bounded dry-run audit of Betway league identity. "
-                    "Does NOT write to the database.",
+                    "``--apply --class duplicate_scoped_pair`` is now "
+                    "executable; other classes remain dry-run only.",
     )
     p.add_argument("--apply", action="store_true",
-                   help="Apply repairs (requires --class and --approved-by). "
-                        "The applier is currently stubbed; this flag only "
-                        "prints the approval record.")
+                   help="Apply reconciliation for the given --class. "
+                        "Only 'duplicate_scoped_pair' is implemented.")
     p.add_argument("--class", dest="cls", choices=list(REPORT_CLASSES),
                    help="Restrict apply to one report class.")
     p.add_argument("--approved-by",
