@@ -39,7 +39,31 @@ EXT_COLLECTION = "betway_league_extensions"
 
 
 def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (s or "").lower()).strip()
+    """League match-key — thin wrapper around the shared identity
+    module so writers in the catalog and the whitelist / ledger /
+    availability readers agree on one spelling.
+    """
+    try:
+        from betway_league_identity import league_match_key
+        return league_match_key(s)
+    except Exception:
+        return re.sub(r"[^a-z0-9]+", "", (s or "").lower()).strip()
+
+
+def _country_norm(s: str) -> str:
+    """Country match-key honouring the shared alias map (USA →
+    United States, Türkiye → Turkey, South Korea / Korea Republic,
+    FYR / North Macedonia, Côte d'Ivoire / Ivory Coast).  Falls
+    through to :func:`_norm` if the identity module isn't loadable.
+    """
+    try:
+        from betway_league_identity import country_match_key
+        ck = country_match_key(s)
+        if ck:
+            return ck
+    except Exception:
+        pass
+    return _norm(s)
 
 
 def _country_from_slug(slug: str) -> str:
@@ -89,13 +113,18 @@ def _prettify_league(slug_or_name: str) -> str:
 
 
 def _existing_keys() -> set:
-    """{(country_norm, league_norm)} from the built-in catalog."""
+    """{(country_norm, league_norm)} from the built-in catalog.
+
+    Uses ``_country_norm`` on the country axis so a legacy catalog
+    entry with ``country='USA'`` matches a new discovery with
+    ``country='United States'`` (and Türkiye/Turkey, etc.).
+    """
     try:
         from betway_league_catalog import BETWAY_KNOWN_LEAGUES
     except Exception:
         return set()
     return {
-        (_norm(e.get("country") or ""), _norm(e.get("name") or ""))
+        (_country_norm(e.get("country") or ""), _norm(e.get("name") or ""))
         for e in BETWAY_KNOWN_LEAGUES
         if e.get("name")
     }
@@ -192,7 +221,13 @@ async def sync_betway_catalog(db) -> Dict[str, Any]:
     additions: List[Dict[str, Any]] = []
     seen_touched = 0
     for country, name, country_slug, league_slug in parsed:
-        cn = _norm(country)
+        # 2026-11-13 — country axis uses ``_country_norm`` (shared
+        # identity) so Türkiye vs Turkey, USA vs United States,
+        # South Korea vs Korea Republic, FYR vs North Macedonia all
+        # collapse to one scoped key.  Previously the catalog could
+        # grow a duplicate extension row every time a Betway anchor
+        # used a different spelling of the same country.
+        cn = _country_norm(country)
         ln = _norm(name)
         if not cn or not ln:
             continue
@@ -268,3 +303,102 @@ async def sync_betway_catalog(db) -> Dict[str, Any]:
         summary["discovered"], summary["already_known"], summary["added"],
     )
     return summary
+
+
+async def reconcile_stored_keys(db) -> Dict[str, int]:
+    """Migrate extension rows with legacy ``country_normalized`` keys
+    (``usa`` / ``turkiye`` / ``korearepublic`` / ``fyrmacedonia`` /
+    ``cotedivoire``) onto the shared-identity key.
+
+    Preserves every other field on the row — ``disabled``,
+    ``manually_disabled``, ``auto_disabled``, ``disable_reason``,
+    ``first_seen_at``, provenance — so manual settings survive the
+    rename.  Merges onto the canonical row when both exist by
+    keeping the EARLIER ``first_seen_at`` and the LATER
+    ``last_seen_at`` (same invariant as the last-seen ledger
+    reconcile — observation-data integrity).
+
+    Idempotent — re-running on a reconciled catalog reports
+    ``migrated=0``.
+    """
+    try:
+        from betway_league_identity import country_match_key
+    except Exception:
+        return {"scanned": 0, "migrated": 0, "merged": 0, "skipped": 0}
+
+    scanned = migrated = merged = skipped = 0
+    try:
+        cursor = db[EXT_COLLECTION].find({}, {"_id": 0})
+        async for row in cursor:
+            scanned += 1
+            legacy_ck = row.get("country_normalized") or ""
+            canonical_ck = country_match_key(row.get("country") or legacy_ck)
+            if not canonical_ck or canonical_ck == legacy_ck:
+                skipped += 1
+                continue
+            ln = row.get("normalized") or ""
+            if not ln:
+                skipped += 1
+                continue
+            try:
+                existing = await db[EXT_COLLECTION].find_one(
+                    {"country_normalized": canonical_ck, "normalized": ln},
+                    {"_id": 0},
+                )
+            except Exception:
+                existing = None
+            if existing is not None:
+                set_doc: Dict[str, Any] = {}
+                # first_seen_at: keep the earliest.
+                fs_old = existing.get("first_seen_at")
+                fs_new = row.get("first_seen_at")
+                if fs_old and fs_new and fs_new < fs_old:
+                    set_doc["first_seen_at"] = fs_new
+                elif not fs_old and fs_new:
+                    set_doc["first_seen_at"] = fs_new
+                # last_seen_at: keep the latest.
+                ls_old = existing.get("last_seen_at")
+                ls_new = row.get("last_seen_at")
+                if ls_old and ls_new and ls_new > ls_old:
+                    set_doc["last_seen_at"] = ls_new
+                elif not ls_old and ls_new:
+                    set_doc["last_seen_at"] = ls_new
+                # Preserve a manual-disable set on EITHER side — a
+                # user who disabled the duplicate copy in the legacy
+                # row must not have that choice lost in the merge.
+                for flag in ("disabled", "manually_disabled", "auto_disabled"):
+                    if row.get(flag) and not existing.get(flag):
+                        set_doc[flag] = row.get(flag)
+                if row.get("disable_reason") and not existing.get("disable_reason"):
+                    set_doc["disable_reason"] = row.get("disable_reason")
+                try:
+                    if set_doc:
+                        await db[EXT_COLLECTION].update_one(
+                            {"country_normalized": canonical_ck, "normalized": ln},
+                            {"$set": set_doc},
+                        )
+                    await db[EXT_COLLECTION].delete_one(
+                        {"country_normalized": legacy_ck, "normalized": ln},
+                    )
+                    merged += 1
+                except Exception as e:
+                    logger.warning(
+                        "[catalog-sync] extension merge failed %s→%s: %s",
+                        (legacy_ck, ln), (canonical_ck, ln), e,
+                    )
+            else:
+                try:
+                    await db[EXT_COLLECTION].update_one(
+                        {"country_normalized": legacy_ck, "normalized": ln},
+                        {"$set": {"country_normalized": canonical_ck}},
+                    )
+                    migrated += 1
+                except Exception as e:
+                    logger.warning(
+                        "[catalog-sync] extension rename failed %s→%s: %s",
+                        (legacy_ck, ln), (canonical_ck, ln), e,
+                    )
+    except Exception as e:
+        logger.warning("[catalog-sync] reconcile scan failed: %s", e)
+    return {"scanned": scanned, "migrated": migrated,
+            "merged": merged, "skipped": skipped}

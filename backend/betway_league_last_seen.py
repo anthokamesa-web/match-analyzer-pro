@@ -242,6 +242,117 @@ async def leagues_seen_for_country(
     return out
 
 
+async def reconcile_stored_keys(db) -> Dict[str, int]:
+    """Merge rows whose stored ``country_normalized`` key disagrees with
+    the shared identity's ``country_match_key`` into the identity-key
+    row.  Preserves the EARLIEST ``first_seen_at`` and the LATEST
+    ``last_seen_at`` so freshness evidence isn't silently refreshed
+    (violating the "missing capture data must not become proof of
+    availability" invariant).  Never mutates rows whose stored key
+    already matches the identity key.  Returns a counter dict useful
+    for the reconciliation CLI / tests.
+
+    Legacy rows this handles:
+
+      * ``country_normalized == 'usa'`` → ``'unitedstates'`` (was the
+        only hand-coded alias before the identity module).
+      * ``country_normalized == 'turkiye'`` → ``'turkey'``.
+      * ``country_normalized == 'korearepublic'`` → ``'southkorea'``.
+      * ``country_normalized == 'fyrmacedonia'`` / ``'macedonia'``
+        → ``'northmacedonia'``.
+      * ``country_normalized == 'cotedivoire'`` → ``'ivorycoast'``.
+      * Any other legacy spelling that normalises to a different
+        identity key.
+
+    Idempotent — re-running the reconcile on an already-reconciled
+    ledger reports ``migrated=0``.
+    """
+    try:
+        from betway_league_identity import country_match_key
+    except Exception:
+        return {"scanned": 0, "migrated": 0, "merged": 0, "skipped": 0}
+    await ensure_indexes(db)
+
+    scanned = migrated = merged = skipped = 0
+    try:
+        cursor = db[COLLECTION].find(
+            {},
+            {"_id": 0, "country_normalized": 1, "normalized": 1,
+             "display_country": 1, "display_name": 1,
+             "first_seen_at": 1, "last_seen_at": 1, "source": 1},
+        )
+        async for row in cursor:
+            scanned += 1
+            legacy_ck = row.get("country_normalized") or ""
+            canonical_ck = country_match_key(row.get("display_country") or legacy_ck)
+            if not canonical_ck or canonical_ck == legacy_ck:
+                skipped += 1
+                continue
+            nk = row.get("normalized") or ""
+            if not nk:
+                skipped += 1
+                continue
+            # Does the canonical row already exist?
+            try:
+                existing = await db[COLLECTION].find_one(
+                    {"country_normalized": canonical_ck, "normalized": nk},
+                    {"_id": 0, "first_seen_at": 1, "last_seen_at": 1},
+                )
+            except Exception:
+                existing = None
+            if existing is not None:
+                # Merge — keep the EARLIER first_seen_at and the
+                # LATER last_seen_at.  No last_seen bumps are made
+                # here (observation-data integrity invariant).
+                set_doc: Dict[str, Any] = {}
+                fs_old = existing.get("first_seen_at")
+                fs_new = row.get("first_seen_at")
+                if fs_old and fs_new and fs_new < fs_old:
+                    set_doc["first_seen_at"] = fs_new
+                elif not fs_old and fs_new:
+                    set_doc["first_seen_at"] = fs_new
+                ls_old = existing.get("last_seen_at")
+                ls_new = row.get("last_seen_at")
+                if ls_old and ls_new and ls_new > ls_old:
+                    set_doc["last_seen_at"] = ls_new
+                elif not ls_old and ls_new:
+                    set_doc["last_seen_at"] = ls_new
+                try:
+                    if set_doc:
+                        await db[COLLECTION].update_one(
+                            {"country_normalized": canonical_ck, "normalized": nk},
+                            {"$set": set_doc},
+                        )
+                    await db[COLLECTION].delete_one(
+                        {"country_normalized": legacy_ck, "normalized": nk},
+                    )
+                    merged += 1
+                except Exception as e:
+                    logger.warning(
+                        f"[league_last_seen] merge failed "
+                        f"{(legacy_ck, nk)}→{(canonical_ck, nk)}: {e}"
+                    )
+            else:
+                # Rename in-place by rewriting the key.  Preserves
+                # every other field, so disabled-preference / source
+                # provenance are untouched.
+                try:
+                    await db[COLLECTION].update_one(
+                        {"country_normalized": legacy_ck, "normalized": nk},
+                        {"$set": {"country_normalized": canonical_ck}},
+                    )
+                    migrated += 1
+                except Exception as e:
+                    logger.warning(
+                        f"[league_last_seen] rename failed "
+                        f"{(legacy_ck, nk)}→{(canonical_ck, nk)}: {e}"
+                    )
+    except Exception as e:
+        logger.warning(f"[league_last_seen] reconcile scan failed: {e}")
+    return {"scanned": scanned, "migrated": migrated,
+            "merged": merged, "skipped": skipped}
+
+
 __all__ = [
     "COLLECTION",
     "RECENT_SEEN_HOURS",
@@ -251,4 +362,5 @@ __all__ = [
     "was_seen_recently",
     "recently_seen_keys",
     "leagues_seen_for_country",
+    "reconcile_stored_keys",
 ]

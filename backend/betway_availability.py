@@ -1519,13 +1519,46 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
             # names — the same shape capture_all_tab_feed stores.
             return primary.lower() in all_tab_seen
 
-        def _is_calendar_covered(primary: str) -> bool:
+        # 2026-11-13 — Country-scoped coverage check.  The old
+        # implementation (``any nk == name_norm for _, nk in
+        # cal_covered``) ignored the country dimension entirely, so
+        # one Italy / Serie A fixture could suppress Brazil / Serie
+        # A scraping.  The fix extracts the country slug from the
+        # Betway path and rejects coverage claims from a different
+        # country.  Falls back to the legacy name-only check only
+        # when the path has no country segment we can parse.
+        import re as _re_path
+        _PATH_RE = _re_path.compile(
+            r"/sports/grp/soccer/([^/]+)/([^/?#]+)", _re_path.IGNORECASE,
+        )
+        try:
+            from betway_league_identity import country_match_key as _ck_norm
+        except Exception:
+            _ck_norm = None  # type: ignore[assignment]
+
+        def _path_country_key(path: str) -> str:
+            m = _PATH_RE.search(path or "")
+            if not m:
+                return ""
+            slug = m.group(1).replace("-", " ")
+            if _ck_norm is not None:
+                return _ck_norm(slug)
+            return _re_path.sub(r"[^a-z0-9]+", "", slug.lower())
+
+        def _is_calendar_covered(path: str, primary: str) -> bool:
             # Covered pairs are keyed by (country_norm, name_norm).
             # The name_norm is produced by _norm_key on the whitelist
-            # row's betway_name (≈ primary_key).  Country may differ
-            # per primary, so we check "any country_norm with this name".
-            import re as _re
-            name_norm = _re.sub(r"[^a-z0-9]+", "", primary.lower())
+            # row's betway_name (≈ primary_key).  Match on BOTH axes
+            # — otherwise same-named leagues in different countries
+            # collide (Italy / Serie A vs Brazil / Serie A,
+            # Algeria / Ligue 1 vs France / Ligue 1).
+            name_norm = _re_path.sub(r"[^a-z0-9]+", "", primary.lower())
+            ck = _path_country_key(path)
+            if ck:
+                return (ck, name_norm) in cal_covered
+            # Path has no parseable country — fall back to the
+            # legacy name-only check.  Honest degradation: better
+            # than silently skipping a league we can't locate.
             return any(nk == name_norm for _, nk in cal_covered)
 
         hybrid_sources_usable = bool(all_tab_seen) and not (_all_stats.get("error") if isinstance(_all_stats, dict) else None)
@@ -1543,7 +1576,7 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
                 if not _is_whitelisted_and_seen(prim):
                     skipped_all_tab += 1
                     continue
-                if _is_calendar_covered(prim):
+                if _is_calendar_covered(p, prim):
                     skipped_calendar += 1
                     continue
                 kept.append(p)

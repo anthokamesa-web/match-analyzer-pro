@@ -1718,12 +1718,54 @@ def build_autopilot_router(db) -> APIRouter:
 
         # ── Dry-run of the parlay-build selection loop ────────────
         # Pure replay of the exact dedup / fingerprint / odds-ceiling
-        # checks ``_run_parlay_tick`` applies.  Mirrors the per-reason
-        # counters introduced in the same patch.
+        # checks ``_run_parlay_tick`` applies — using the SAME
+        # ``Candidate.dedup_key`` attribute (set by autopilot_engine
+        # when the candidate is built) AND the SAME live context the
+        # tick reads from:
+        #
+        #   * ``_parlay_leg_dedup_keys_today`` + ``_used_today_set``
+        #     — dedup keys already used today by placed singles AND
+        #     parlay legs (equivalent to the tick's
+        #     ``combined_used``).
+        #   * ``_parlay_leg_fingerprints_today`` — fingerprints of
+        #     already-published parlay slips (same-day dedup).
+        #   * ``parlay_legs`` / ``parlay_target_odds`` /
+        #     ``parlay_max_odds`` from the user's live config.
+        #   * ``all_blacklisted_leagues`` — already applied upstream
+        #     (``ranked_after_bl``), so ``kept`` is blacklist-clean.
+        #
+        # Previously this block imported a non-existent
+        # ``_dedup_key`` helper AND used empty "fresh-start" sets, so
+        # the sim could claim a parlay was placeable even when every
+        # candidate had already been used earlier today.
         parlay_sim: Optional[Dict[str, Any]] = None
         if cfg.parlay_mode_enabled and kept:
             try:
-                from autopilot_engine import _match_fingerprint, _dedup_key
+                from autopilot_engine import _match_fingerprint
+                user_id = user["id"]
+                # Pull the live dedup context — same reads the tick
+                # uses — so the sim mirrors "what would happen now".
+                try:
+                    today_used_singles = await _existing_dedup_keys(db, user_id, today)
+                except Exception:
+                    today_used_singles = set()
+                try:
+                    today_parlay_match_keys = await _parlay_leg_dedup_keys_today(
+                        db, user_id, today,
+                    )
+                except Exception:
+                    today_parlay_match_keys = set()
+                try:
+                    today_parlay_fps = await _parlay_leg_fingerprints_today(
+                        db, user_id, today,
+                    )
+                except Exception:
+                    today_parlay_fps = set()
+                # ``combined_used`` in the live tick = singles ∪ parlay
+                # leg dedup keys.  Mirror that here so the sim honours
+                # same-day limits, not a blank slate.
+                today_combined_used = set(today_used_singles) | set(today_parlay_match_keys)
+
                 parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
                 parlay_target = float(cfg.parlay_target_odds or 2.0)
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
@@ -1732,25 +1774,34 @@ def build_autopilot_router(db) -> APIRouter:
                 survivors = [k for k in kept_items
                              if k["fixture_available_on_betway"] is True
                              and k["market_line_available_on_betway"] is not False]
-                # Map back to Candidate objects by match_id.
                 by_mid = {c.match_id: c for c in kept}
+
                 picks_sim: List[Dict[str, Any]] = []
                 dropped_same_fixture = 0
                 dropped_fingerprint = 0
                 dropped_already_used = 0
                 dropped_odds_ceiling = 0
                 running = 1.0
-                local_used: set = set()
-                local_fps: set = set()
-                seen_ids: set = set()
+                # Seed from the live "already used today" sets so the
+                # sim honours same-day limits, not a blank slate.
+                local_used: set = set(today_combined_used)
+                local_fps: set = set(today_parlay_fps)
+                # Any fixture already used today is a same-slip
+                # duplicate from the parlay-build loop's perspective
+                # ("blocks both a) another leg on the SAME fixture
+                # inside THIS slip and b) any fixture already used
+                # today via a previously-placed single or parlay").
+                seen_ids: set = {k.split("|", 1)[0] for k in today_combined_used}
+
                 for s in survivors:
                     c = by_mid.get(s["match_id"])
                     if c is None:
                         continue
-                    try:
-                        dk = _dedup_key(c)  # type: ignore[attr-defined]
-                    except Exception:
-                        dk = f"{c.match_id}|{c.market_type}|{c.pick_label}"
+                    # ``dedup_key`` is a Candidate attribute set by
+                    # ``autopilot_engine.build_candidates`` — NOT a
+                    # helper on the module; the previous import of
+                    # ``_dedup_key`` was broken.
+                    dk = c.dedup_key
                     if dk in local_used:
                         dropped_already_used += 1
                         continue
@@ -1785,6 +1836,8 @@ def build_autopilot_router(db) -> APIRouter:
                 )
                 parlay_sim = {
                     "candidates_entering": len(survivors),
+                    "already_used_today": len(today_combined_used),
+                    "same_day_slip_fingerprints": len(today_parlay_fps),
                     "parlay_min_legs": parlay_min_legs,
                     "parlay_target": parlay_target,
                     "parlay_max": parlay_max,

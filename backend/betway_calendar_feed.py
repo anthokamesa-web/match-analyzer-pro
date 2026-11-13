@@ -55,9 +55,42 @@ _WS_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _norm_key(value: Optional[str]) -> str:
+    """League/country match-key — now routes through the shared
+    identity module so accent folding (Türkiye ↔ Turkey), punctuation
+    and whitespace handling are consistent with the whitelist,
+    last-seen ledger and extensions catalog.
+    """
     if not value:
         return ""
-    return _WS_RE.sub("", value.lower())
+    try:
+        from betway_league_identity import league_match_key
+        return league_match_key(value)
+    except Exception:
+        return _WS_RE.sub("", value.lower())
+
+
+def _country_norm_key(value: Optional[str]) -> str:
+    """Country match-key with the shared alias map applied —
+    ``Türkiye`` → ``turkey``, ``USA`` → ``unitedstates``,
+    ``South Korea`` / ``Korea Republic`` → ``southkorea``, etc.
+
+    Matches the key shape ``betway_supported_leagues._load_whitelist``
+    writes into ``by_country`` (which uses
+    ``betway_supported_leagues._country_key`` — same shared helper).
+    Without this, ``_match_whitelist`` looked up ``("turkiye",
+    "superlig")`` against a whitelist that stored the Turkey row as
+    ``("turkey", "superlig")`` and silently missed.
+    """
+    if not value:
+        return ""
+    try:
+        from betway_league_identity import country_match_key
+        ck = country_match_key(value)
+        if ck:
+            return ck
+    except Exception:
+        pass
+    return _norm_key(value)
 
 
 _CONFEDERATION_PREFIX_RE = re.compile(
@@ -73,6 +106,15 @@ _CONFEDERATION_PREFIX_RE = re.compile(
 # drop now.  Youth and reserve leagues are real ndakubet-covered
 # competitions and must flow through the normal whitelist/auto-grow
 # path below instead of being discarded up front.
+#
+# 2026-11-13 — the local pattern is kept as a fallback only.  The
+# capture layer now routes through
+# :func:`betway_league_identity.is_esports_identity`, which also
+# catches Valhalla Cup, Valkyrie Cup, AdriaticLeague, Esports Battle
+# and the ``esoccer battle`` row the earlier replay accepted.  The
+# confederation-prefix carve-out (``UEFA Youth League``) is applied
+# BEFORE the shared predicate so we don't accidentally reject a
+# legitimate international youth tournament.
 _ESPORTS_RE = re.compile(
     r"""
     (?:
@@ -85,14 +127,39 @@ _ESPORTS_RE = re.compile(
 )
 
 
-def _is_generic_youth_or_reserve(league: str) -> bool:
-    """True only for esports buckets now (name kept for call-site
-    compatibility).  Youth/reserve leagues are no longer blocked here —
-    see ticket 298874: ndakubet covers those, so they're left to the
-    whitelist/auto-grow match below instead of being dropped outright."""
-    s = league.strip()
+def _is_generic_youth_or_reserve(
+    league: str,
+    *,
+    country: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
+) -> bool:
+    """True when the capture should drop ``league`` as an esports
+    bucket.  Delegates to the shared
+    :func:`betway_league_identity.is_esports_identity` so the capture
+    layer, whitelist loader, catalog sync and reconciliation CLI all
+    agree on one predicate.
+
+    Youth / women / reserve football is NOT caught here (ticket
+    298874) — the confederation-prefix carve-out short-circuits
+    legitimate international youth tournaments before the shared
+    predicate runs.  The function name is retained for call-site
+    compatibility.
+    """
+    s = (league or "").strip()
+    if not s:
+        return False
+    # Confederation-prefixed competitions ("UEFA Youth League",
+    # "CONMEBOL U20 Championship") are explicitly allowed through —
+    # the shared esports predicate only catches genuine esports
+    # markers inside the league text itself.
     if _CONFEDERATION_PREFIX_RE.search(s):
         return False
+    try:
+        from betway_league_identity import is_esports_identity
+        if is_esports_identity(country=country, league=s, aliases=aliases):
+            return True
+    except Exception:
+        pass
     return bool(_ESPORTS_RE.search(s))
 
 
@@ -105,9 +172,17 @@ def _match_whitelist(
 ) -> Optional[Dict[str, Any]]:
     """Return the whitelist row for (country, league) matching either
     the Betway name or any app alias.  International competitions
-    ignore the country dimension.  When ``country`` is missing or
-    doesn't resolve, fall back to a league-only lookup across all
-    rows — matches only when the league key is unambiguous.
+    ignore the country dimension.
+
+    2026-11-13 — when the caller supplied a country that does NOT
+    resolve to any row in the whitelist, we DO NOT fall back to a
+    cross-country league-only search anymore.  Previously such a
+    fallback silently promoted "Algeria / Ligue 1" to the France /
+    Ligue 1 row (regression 1) when the Algeria row was missing.
+    The countryless fallback is still used when ``country`` is truly
+    absent (empty / None) — the whitelist is responsible for
+    deciding whether an unambiguous same-named league is safe.
+    Ambiguous league-only inputs continue to return ``None``.
 
     2026-11-12 (ticket 298874) — the whitelist is no longer a hard
     gate.  Esports is still dropped outright (``None``, no addition).
@@ -122,7 +197,7 @@ def _match_whitelist(
     if not league:
         return None
     # Esports is the only hard, unconditional drop now — ticket 298874.
-    if _is_generic_youth_or_reserve(league):
+    if _is_generic_youth_or_reserve(league, country=country):
         return None
     nk = _norm_key(league)
     if not nk:
@@ -130,7 +205,12 @@ def _match_whitelist(
     intl = whitelist.get("intl") or {}
     if nk in intl:
         return intl[nk]
-    ck = _norm_key(country)
+    # 2026-11-13 — country axis uses ``_country_norm_key`` (shared
+    # identity alias map) so Türkiye vs Turkey, USA vs United States
+    # and FYR vs North Macedonia all match the whitelist's
+    # ``by_country`` index, which is built with the same helper in
+    # ``betway_supported_leagues._load_whitelist``.
+    ck = _country_norm_key(country)
     by_country = whitelist.get("by_country") or {}
     if ck:
         row = by_country.get((ck, nk))
@@ -138,24 +218,30 @@ def _match_whitelist(
             return row
         if ck in ("internationalclub", "international") and nk in intl:
             return intl[nk]
-    # No country match — try league-only across every row.  Only
-    # accept when the league key maps unambiguously to one betway
-    # name (reject esports/youth collisions silently).
-    candidates = [row for (_, lk), row in by_country.items() if lk == nk]
-    if candidates:
-        # Dedup candidates by (country, betway_name) — multi-alias rows
-        # resolve to the same canonical row.
-        seen = set()
-        uniq = []
-        for row in candidates:
-            key = (_norm_key(row.get("country")), _norm_key(row.get("betway_name")))
-            if key in seen:
-                continue
-            seen.add(key)
-            uniq.append(row)
-        if len(uniq) == 1:
-            return uniq[0]
-        return None  # ambiguous across countries — reject, don't guess
+        # 2026-11-13 — the caller gave us a specific country and we
+        # couldn't find a row for it.  Do NOT bounce to the league-
+        # only fallback: that silently promoted "Algeria / Ligue 1"
+        # to the France / Ligue 1 row.  Fall through to auto-grow
+        # which records a pending-addition keyed by (country,
+        # league), preserving the scoped identity.
+    else:
+        # Country is truly absent — the league-only lookup is only
+        # used when the caller has no better information.  Accepts
+        # unambiguous hits only (same behaviour as before).
+        candidates = [row for (_, lk), row in by_country.items() if lk == nk]
+        if candidates:
+            seen = set()
+            uniq = []
+            for row in candidates:
+                key = (_country_norm_key(row.get("country")),
+                       _norm_key(row.get("betway_name")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                uniq.append(row)
+            if len(uniq) == 1:
+                return uniq[0]
+            return None  # ambiguous across countries — reject, don't guess
 
     # 2026-11-12 (ticket 298874) — genuinely new league Betway is
     # showing us that nothing in the whitelist (hand-seeded or already

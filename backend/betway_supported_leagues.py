@@ -179,8 +179,24 @@ async def _load_whitelist(db) -> Dict[str, Any]:
     return {"by_country": by_country, "intl": intl}
 
 
-async def _load_mnf_counts(db) -> Counter:
-    """Aggregate per-league 'match not found' counts from tickets."""
+async def _load_mnf_counts(db, whitelist_index: Optional[Dict[str, Any]] = None) -> Counter:
+    """Aggregate per-league 'match not found' counts from tickets.
+
+    2026-11-13 (Bug fix) — resolves every ticket's
+    ``(league, country)`` to the whitelist row's CANONICAL identity
+    before counting.  Previously the counter was keyed by
+    ``(_key(league), _key(country))`` — country ran through the
+    league-match-key normaliser (no alias map) and league kept its
+    alias form, so a ticket logged with ``country="USA"`` /
+    ``league="Carabao Cup"`` incremented ``('carabaocup', 'usa')``
+    while :func:`verdict` queried ``('eflcup', 'unitedstates')``.
+    The two match-not-found events needed to trip auto-disable were
+    silently stored in separate buckets.
+
+    When no whitelist row resolves (e.g. a league that was later
+    removed), we fall back to the alias-form key so the count is
+    still recorded.
+    """
     mnf: Counter = Counter()
     cursor = db.auto_bet_tickets.find(
         {"request.country": {"$nin": [None, ""]}},
@@ -189,9 +205,28 @@ async def _load_mnf_counts(db) -> Counter:
     )
     async for doc in cursor:
         req = doc.get("request") or {}
-        pair = (_key(req.get("league")), _key(req.get("country")))
-        if not all(pair):
+        league_in = req.get("league") or ""
+        country_in = req.get("country") or ""
+        # Attempt to resolve to the canonical row identity so USA
+        # and United States (and "Carabao Cup" / "EFL Cup", etc.)
+        # all count against one bucket.
+        canonical_pair: Optional[Tuple[str, str]] = None
+        if whitelist_index is not None:
+            row = _lookup_from_index(whitelist_index, league_in, country_in)
+            if row is not None:
+                canonical_pair = (
+                    _key(row.get("betway_name")),
+                    _country_key(row.get("country")),
+                )
+        if canonical_pair is None:
+            # Fall back to the ticket-side identity — but use
+            # ``_country_key`` on the country axis so a USA ticket
+            # still keys to ``unitedstates`` (matching what
+            # ``verdict`` will query with).
+            canonical_pair = (_key(league_in), _country_key(country_in))
+        if not all(canonical_pair):
             continue
+        pair = canonical_pair
         reasons = [
             (s.get("reason") or "").strip().lower()
             for s in (doc.get("skipped_selections") or [])
@@ -206,6 +241,31 @@ async def _load_mnf_counts(db) -> Counter:
     return mnf
 
 
+def _lookup_from_index(wl_index: Dict[str, Any], league: Optional[str],
+                       country: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Reduced form of :func:`_lookup` that works off the
+    already-loaded whitelist index (``{by_country, intl}``) without
+    building a fresh ``history`` dict.  Only used by
+    :func:`_load_mnf_counts` so the loader doesn't recurse through
+    :func:`get_history`."""
+    if not league:
+        return None
+    lk = _key(league)
+    if not lk:
+        return None
+    ck = _country_key(country) if country else ""
+    by_country: Dict[Tuple[str, str], Dict[str, Any]] = wl_index.get("by_country") or {}
+    intl_map: Dict[str, Dict[str, Any]] = wl_index.get("intl") or {}
+    if ck:
+        row = by_country.get((ck, lk))
+        if row is not None:
+            return row
+    row = intl_map.get(lk)
+    if row is not None:
+        return row
+    return None
+
+
 async def get_history(db) -> Dict[str, Any]:
     """Return a cached snapshot of the whitelist + mnf counts.
 
@@ -216,7 +276,11 @@ async def get_history(db) -> Dict[str, Any]:
     now = time.time()
     if now - float(_cache.get("at") or 0) > _CACHE_TTL_S or "data" not in _cache:
         wl = await _load_whitelist(db)
-        mnf = await _load_mnf_counts(db)
+        # Pass the just-loaded whitelist so ``_load_mnf_counts`` can
+        # resolve each ticket's (league, country) to the canonical
+        # row identity before incrementing — fixes the alias/country
+        # drift that split one league's failures across two buckets.
+        mnf = await _load_mnf_counts(db, whitelist_index=wl)
         # 2026-11 (EFL Trophy fix) — pre-load the 48h-seen set so
         # ``verdict`` can reject leagues Betway no longer menus.
         try:
@@ -307,7 +371,24 @@ def verdict(history: Dict[str, Any], league: Optional[str],
         return False, "auto_disabled"
     # Still honour the "repeated match-not-found" guard so the bot can
     # flip auto_disabled next time it saves (the writer below does that).
-    if history["mnf"].get((nk, ck), 0) >= _MATCH_NOT_FOUND_LIMIT:
+    #
+    # 2026-11-13 (Bug C — alias MNF accounting) — the mnf Counter is
+    # now keyed by the CANONICAL ``(betway_name_key, country_key)`` of
+    # the resolved whitelist row (see ``_load_mnf_counts``), so this
+    # read must use the same pair.  Previously the read used
+    # ``(nk, ck)`` from the INCOMING alias / provider country, which
+    # split one league's failures across two buckets — e.g. two
+    # ``country='USA'`` failures never added up with two
+    # ``country='United States'`` failures, so the limit never tripped.
+    canonical_ck = _country_key(row.get("country"))
+    canonical_nk = _key(row.get("betway_name"))
+    canonical_mnf = history["mnf"].get((canonical_nk, canonical_ck), 0)
+    # Fall back to the alias-form read for any counts written by older
+    # revisions of this module (pre-reconcile cache).  Capped at the
+    # alias-form bucket's own value — the canonical count wins when
+    # both exist.
+    legacy_mnf = history["mnf"].get((nk, ck), 0)
+    if max(canonical_mnf, legacy_mnf) >= _MATCH_NOT_FOUND_LIMIT:
         return False, "match_not_found_repeatedly"
     # 2026-11 (EFL Trophy fix) — reject leagues not seen in Betway's
     # menu in the last 48 h.  Only enforced when the seen-ledger has
