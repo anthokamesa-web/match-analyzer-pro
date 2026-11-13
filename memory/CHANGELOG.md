@@ -1,3 +1,19 @@
+## 2026-02 — Autopilot eligibility reporting split (blacklist vs whitelist)
+
+**Status**: Shipped. 3/3 new tests green in
+`tests/test_autopilot_eligibility_reporting_split.py`; 47 adjacent
+autopilot/betway tests still green.
+
+**What changed**: In `routes/autopilot_routes.py`:
+- `pre_blacklist_count` / `after_blacklist_count` / `blacklist_removed_count` now report Stage 1 drops separately.
+- `betway_filter_before` / `_after` / `_removed_count` are now derived from `ranked_after_blacklist` → `kept`, so blacklist drops no longer inflate whitelist counters.
+- Invariant now holds: `betway_filter_removed_count == len(betway_filter_removed_items) == sum(betway_filter_removed.values())`.
+
+**Tests**: 3 end-to-end `run_tick` scenarios (both-drops, whitelist-only, blacklist-only). Placement boundary stubbed via monkeypatched `_place_worker` + autobet master-kill OFF; `auto_bet_tickets` collection remains empty.
+
+---
+
+
 ## 2026-02 — Calendar feed authoritative ID + fallback identity dedup
 
 **Status**: Shipped. 11/11 new tests green in

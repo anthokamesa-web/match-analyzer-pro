@@ -4,6 +4,10 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
+
+## 2026-02 — Current status: Autopilot eligibility reporting split COMPLETE (see CHANGELOG)
+- `routes/autopilot_routes.py`: whitelist before/after/removed counts now derived from `ranked_after_blacklist` → `kept`; blacklist Stage 1 drops reported separately as `blacklist_removed_count`. Invariant `betway_filter_removed_count == len(betway_filter_removed_items) == sum(betway_filter_removed.values())` now holds whenever Stage 2 ran. 3/3 new tests green in `tests/test_autopilot_eligibility_reporting_split.py` (both-drops + whitelist-only + blacklist-only), 47 adjacent autopilot/betway tests still green. Placement boundary stubbed; no bets placed.
+
 ## 2026-02 — Current status: Calendar feed authoritative ID + fallback identity dedup COMPLETE (see CHANGELOG)
 - `capture_calendar_feed` now preserves authoritative Betway event IDs across legacy, DOM and v2 capture. Merges repeated observations of the same ID; retains distinct IDs. Day-only team-name dedup and Python-`hash` IDs removed. Where no authoritative ID exists, a separate `fallback_identity` tuple (country_key, league_key, home_key, away_key, kickoff_utc_iso with FULL UTC timestamp) keeps rows distinct; unresolved ambiguity (missing teams / unparseable kickoff) preserved as-is. 11/11 new tests green in `tests/test_calendar_feed_authoritative_id_dedup.py`; 102/102 pre-existing calendar tests green. Esports exclusion verified across all three sources.
 

@@ -1236,24 +1236,46 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
     # closest-match logic; now shared with ``/parlay-diagnose`` so the
     # two paths cannot diverge on WHICH candidates they consider.
     _elig = await _apply_eligibility_filters(db, cfg, ranked)
-    pre_filter_count = len(ranked)
-    ranked = _elig["kept"]
+    # 2026-02 — Report blacklist removals separately and compute the
+    # whitelist before/after/removed counts from
+    # ``ranked_after_blacklist`` → ``kept`` so
+    # ``betway_filter_removed_count`` matches both
+    # ``len(dropped_items)`` and ``sum(dropped_by_reason.values())``.
+    # Previously the live tick folded blacklist drops into the
+    # Betway-filter counters, so operators saw an inflated
+    # ``betway_filter_removed_count`` that didn't line up with the
+    # itemised ``betway_filter_removed`` bucket.
+    _pre_blacklist_count = len(ranked)
+    _ranked_after_bl = _elig["ranked_after_blacklist"]
+    _kept = _elig["kept"]
+    envelope["pre_blacklist_count"] = _pre_blacklist_count
+    envelope["after_blacklist_count"] = len(_ranked_after_bl)
+    envelope["blacklist_removed_count"] = (
+        _pre_blacklist_count - len(_ranked_after_bl)
+    )
+    ranked = _kept
     if _elig["whitelist_applied"] and _elig["dropped_by_reason"]:
+        _wl_before = len(_ranked_after_bl)
+        _wl_after = len(_kept)
+        _wl_removed = len(_elig["dropped_items"])
+        # Invariant (enforced here; verified by
+        # test_autopilot_eligibility_reporting_split.py):
+        #   _wl_removed
+        #       == _wl_before - _wl_after
+        #       == sum(_elig["dropped_by_reason"].values())
         logger.info(
             f"[autopilot] betway-supported filter removed "
-            f"{pre_filter_count - len(ranked)} of {pre_filter_count} "
+            f"{_wl_removed} of {_wl_before} "
             f"candidate(s): {_elig['dropped_by_reason']}"
         )
-        envelope["betway_filter_before"] = pre_filter_count
-        envelope["betway_filter_after"] = len(ranked)
+        envelope["betway_filter_before"] = _wl_before
+        envelope["betway_filter_after"] = _wl_after
         envelope["betway_filter_removed"] = _elig["dropped_by_reason"]
-        envelope["betway_filter_removed_count"] = (
-            pre_filter_count - len(ranked)
-        )
+        envelope["betway_filter_removed_count"] = _wl_removed
         envelope["betway_filter_removed_items"] = _elig["dropped_items"]
     elif _elig["whitelist_applied"]:
-        envelope["betway_filter_before"] = pre_filter_count
-        envelope["betway_filter_after"] = len(ranked)
+        envelope["betway_filter_before"] = len(_ranked_after_bl)
+        envelope["betway_filter_after"] = len(_kept)
     used = await _existing_dedup_keys(db, user_id, today)
 
     # ─── Iter 242: Parlay mode branch ────────────────────────
