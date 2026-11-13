@@ -33,6 +33,100 @@ from betway_automation import (
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Module-level coverage decision — the production function used by
+# ``_run_pass`` to decide whether a per-league scrape can be skipped
+# because the Calendar capture has already proven complete coverage.
+#
+# Hard rules (see betway_calendar_feed.is_coverage_proven for details):
+#   * Country MUST be parseable out of the Betway URL path; otherwise
+#     return False (unproven).  No name-only fallback.
+#   * League scope MUST match the coverage record on BOTH axes.
+#   * Record MUST carry a positive ``expected_count``, enough
+#     in-window captures, and ``complete=True``.
+# ---------------------------------------------------------------------------
+import re as _re_path_mod
+
+_COVERAGE_PATH_RE = _re_path_mod.compile(
+    r"/sports/grp/soccer/([^/]+)/([^/?#]+)", _re_path_mod.IGNORECASE,
+)
+
+
+def _scope_keys_from_path(path: str) -> Tuple[str, str]:
+    """Parse ``/sports/grp/soccer/<country>/<league>`` from a Betway
+    path and return the SCOPED ``(country_key, league_key)`` via the
+    shared identity module.  Returns ``("", "")`` when the path is
+    unparseable (which forces coverage to be unproven).
+    """
+    m = _COVERAGE_PATH_RE.search(path or "")
+    if not m:
+        return ("", "")
+    country_slug = m.group(1).replace("-", " ")
+    league_slug = m.group(2).replace("-", " ")
+    try:
+        from betway_league_identity import (
+            country_match_key as _ck_norm,
+            league_match_key as _lk_norm,
+        )
+        ck = _ck_norm(country_slug) or ""
+        lk = _lk_norm(league_slug) or ""
+    except Exception:
+        _strip = lambda s: _re_path_mod.sub(r"[^a-z0-9]+", "", s.lower())
+        ck = _strip(country_slug)
+        lk = _strip(league_slug)
+    return (ck, lk)
+
+
+def is_calendar_covered(
+    path: str, primary: str, cal_coverage: Dict[Tuple[str, str], Dict[str, Any]],
+) -> bool:
+    """Production coverage decision used by the availability scraper
+    to decide whether to SKIP a per-league page scrape.
+
+    Returns True ONLY when all of the following hold:
+      * The path exposes a parseable country slug (``_scope_keys_from_path``
+        returns a non-empty country_key).
+      * ``cal_coverage`` carries a record for the scoped
+        ``(country_key, league_key)``.
+      * ``betway_calendar_feed.is_coverage_proven`` accepts the record
+        with the path's country_key and the primary-derived league_key
+        passed in.
+
+    Any unknown country, unparseable path, missing record, missing
+    ``expected_count``, insufficient ``in_window_count`` or
+    ``complete=False`` yields False — the scraper then supplements
+    the league.
+    """
+    if not isinstance(cal_coverage, dict) or not cal_coverage:
+        return False
+    path_ck, path_lk_from_url = _scope_keys_from_path(path)
+    if not path_ck:
+        return False
+    try:
+        from betway_league_identity import league_match_key as _lk_norm
+        primary_lk = _lk_norm(primary or "") or ""
+    except Exception:
+        primary_lk = _re_path_mod.sub(
+            r"[^a-z0-9]+", "", (primary or "").lower(),
+        )
+    if not primary_lk:
+        primary_lk = path_lk_from_url
+    if not primary_lk:
+        return False
+    try:
+        from betway_calendar_feed import is_coverage_proven as _is_cov_proven
+    except Exception:
+        return False
+    rec = cal_coverage.get((path_ck, primary_lk))
+    if rec is None and path_lk_from_url and path_lk_from_url != primary_lk:
+        rec = cal_coverage.get((path_ck, path_lk_from_url))
+    return bool(_is_cov_proven(
+        rec,
+        path_country_key=path_ck,
+        path_league_key=primary_lk,
+    ))
+
+
 class BrowserDiedError(RuntimeError):
     """Raised by a worker when its ``context.new_page()`` or the warm-up
     probe fails with "Target page, context or browser has been closed".
@@ -1607,54 +1701,20 @@ async def _run_pass() -> Tuple[Dict[str, int], Dict[str, List[Dict[str, str]]], 
         # both hybrid sources failed so we never scrape nothing.
         _rc_map = _CACHE.get("league_retry_count") or {}
         all_tab_seen = (_all_stats.get("seen_bw_names") or set()) if isinstance(_all_stats, dict) else set()
-        cal_covered = (_cal_stats.get("covered_pairs") or set()) if isinstance(_cal_stats, dict) else set()
+        cal_coverage = (_cal_stats.get("coverage") or {}) if isinstance(_cal_stats, dict) else {}
 
         def _is_whitelisted_and_seen(primary: str) -> bool:
             # Primary keys in _LEAGUE_URL_MAP are lower-case clean
             # names — the same shape capture_all_tab_feed stores.
             return primary.lower() in all_tab_seen
 
-        # 2026-11-13 — Country-scoped coverage check.  The old
-        # implementation (``any nk == name_norm for _, nk in
-        # cal_covered``) ignored the country dimension entirely, so
-        # one Italy / Serie A fixture could suppress Brazil / Serie
-        # A scraping.  The fix extracts the country slug from the
-        # Betway path and rejects coverage claims from a different
-        # country.  Falls back to the legacy name-only check only
-        # when the path has no country segment we can parse.
-        import re as _re_path
-        _PATH_RE = _re_path.compile(
-            r"/sports/grp/soccer/([^/]+)/([^/?#]+)", _re_path.IGNORECASE,
-        )
-        try:
-            from betway_league_identity import country_match_key as _ck_norm
-        except Exception:
-            _ck_norm = None  # type: ignore[assignment]
-
-        def _path_country_key(path: str) -> str:
-            m = _PATH_RE.search(path or "")
-            if not m:
-                return ""
-            slug = m.group(1).replace("-", " ")
-            if _ck_norm is not None:
-                return _ck_norm(slug)
-            return _re_path.sub(r"[^a-z0-9]+", "", slug.lower())
-
         def _is_calendar_covered(path: str, primary: str) -> bool:
-            # Covered pairs are keyed by (country_norm, name_norm).
-            # The name_norm is produced by _norm_key on the whitelist
-            # row's betway_name (≈ primary_key).  Match on BOTH axes
-            # — otherwise same-named leagues in different countries
-            # collide (Italy / Serie A vs Brazil / Serie A,
-            # Algeria / Ligue 1 vs France / Ligue 1).
-            name_norm = _re_path.sub(r"[^a-z0-9]+", "", primary.lower())
-            ck = _path_country_key(path)
-            if ck:
-                return (ck, name_norm) in cal_covered
-            # Path has no parseable country — fall back to the
-            # legacy name-only check.  Honest degradation: better
-            # than silently skipping a league we can't locate.
-            return any(nk == name_norm for _, nk in cal_covered)
+            # 2026-02 (coverage fix) — delegate to the module-level
+            # production function so tests and runtime agree on the
+            # same decision.  Name-only fallback is removed:
+            # unparseable country, missing scope or unproven record
+            # all return False (supplementation permitted).
+            return is_calendar_covered(path, primary, cal_coverage)
 
         hybrid_sources_usable = bool(all_tab_seen) and not (_all_stats.get("error") if isinstance(_all_stats, dict) else None)
         if hybrid_sources_usable:

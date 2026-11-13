@@ -338,6 +338,64 @@ def _upstream_expected_total(payload_meta: Dict[str, Any]) -> Optional[int]:
 _WS_RE = re.compile(r"[^a-z0-9]+")
 
 
+# ---------------------------------------------------------------------------
+# Calendar coverage proof
+# ---------------------------------------------------------------------------
+# A capture must NEVER mark an entire league as "covered" from a single
+# fixture.  Coverage is proven only when all of these hold for the
+# (country_key, league_key) scope within the requested time window:
+#   1. The record exists and carries non-empty country_key AND league_key.
+#   2. ``expected_count`` is a known positive integer (authoritative
+#      per-league total — currently populated only by callers that have
+#      an upstream source for per-league expected counts).
+#   3. ``in_window_count >= expected_count`` — every expected fixture
+#      arrived within the requested window.
+#   4. ``complete=True`` — the capture-completeness diagnostics (upstream
+#      total reached, container bottomed, response tasks drained) did not
+#      flag a partial capture.
+#   5. If the caller supplies the path-parsed ``country_key`` /
+#      ``league_key`` from the Betway URL, both must match the record's
+#      scope.  A record for Italy / Serie A can never prove coverage for
+#      Brazil / Serie A.
+#
+# When ANY of these are unknown or disagree, coverage is UNPROVEN and
+# the caller must permit supplementation (per-league scraping).
+def is_coverage_proven(
+    record: Optional[Dict[str, Any]],
+    *,
+    path_country_key: Optional[str] = None,
+    path_league_key: Optional[str] = None,
+) -> bool:
+    """Return True only when the coverage record proves scoped,
+    in-window, complete capture for the requested league.  Any
+    unknown / partial / scope-mismatched record returns False.
+    """
+    if not isinstance(record, dict):
+        return False
+    ck = str(record.get("country_key") or "")
+    lk = str(record.get("league_key") or "")
+    if not ck or not lk:
+        return False
+    if path_country_key is not None and str(path_country_key) != ck:
+        return False
+    if path_league_key is not None and str(path_league_key) != lk:
+        return False
+    try:
+        expected = record.get("expected_count")
+        expected_int = int(expected) if expected is not None else None
+    except Exception:
+        return False
+    if not expected_int or expected_int <= 0:
+        return False
+    try:
+        in_window = int(record.get("in_window_count") or 0)
+    except Exception:
+        return False
+    if in_window < expected_int:
+        return False
+    return bool(record.get("complete"))
+
+
 def _norm_key(value: Optional[str]) -> str:
     """League/country match-key — now routes through the shared
     identity module so accent folding (Türkiye ↔ Turkey), punctuation
@@ -937,6 +995,12 @@ async def capture_calendar_feed(
     of being silently dropped.
     """
     pending_additions: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    # Requested time window — fixtures with kickoff inside this window
+    # are the only ones that contribute to coverage.  Stored on stats
+    # so downstream consumers can audit what window was measured.
+    _window_start = datetime.now(timezone.utc)
+    from datetime import timedelta as _td
+    _window_end = _window_start + _td(hours=24)
     stats: Dict[str, Any] = {
         "events_by_league": {},    # betway_name_lower -> [card, ...]
         "auto_grown_leagues": [],  # [(country, betway_name), ...] persisted this run
@@ -948,7 +1012,15 @@ async def capture_calendar_feed(
         "took_s": 0.0,
         "error": None,
         "endpoints_seen": [],
-        "covered_pairs": set(),   # (country_norm, league_norm) with kickoff<24h
+        # 2026-02 (coverage fix) — structured coverage records keyed by
+        # the SCOPED identity ``(country_key, league_key)``.  A league
+        # is only ever "proven covered" via :func:`is_coverage_proven`,
+        # never from a single-fixture add.
+        "coverage": {},
+        "proven_covered_pairs": set(),  # (country_key, league_key) pairs where coverage is proven
+        "covered_pairs": set(),         # legacy alias; now mirrors proven_covered_pairs
+        "window_start_utc": _window_start.isoformat(),
+        "window_end_utc": _window_end.isoformat(),
         # 2026-02 capture-completeness diagnostics
         "completion": None,       # dict from _scroll_and_observe
         "response_drain": None,   # dict from _drain_response_tasks
@@ -1389,17 +1461,37 @@ async def capture_calendar_feed(
         scoped_key = (row_ck, _norm_key(row.get("betway_name") or league or ""))
         stats["events_by_league"].setdefault(scoped_key, []).append(card)
         stats["whitelisted_event_count"] += 1
-        # Track pairs with kickoff within the next 24h (used downstream
-        # to decide if per-league scraper still needs to open the page).
+        # 2026-02 (coverage fix) — per-fixture bookkeeping into the
+        # scoped coverage record.  A single in-window fixture no
+        # longer marks the whole league as covered: we only ever
+        # increment ``in_window_count`` here and leave ``complete``
+        # as False.  Completeness must be proven explicitly later
+        # (upstream per-league total + completion diagnostics) via
+        # :func:`is_coverage_proven`.
+        cov_rec = stats["coverage"].setdefault(scoped_key, {
+            "country_key": row_ck,
+            "league_key": scoped_key[1],
+            "country_slug": row.get("country_slug")
+                or (row.get("meta") or {}).get("country_slug") or "",
+            "league_slug": row.get("league_slug")
+                or (row.get("meta") or {}).get("league_slug") or "",
+            "window_start_utc": stats["window_start_utc"],
+            "window_end_utc": stats["window_end_utc"],
+            "in_window_count": 0,
+            "out_of_window_count": 0,
+            "expected_count": None,
+            "complete": False,
+            "source": "calendar_feed",
+        })
         try:
             if isinstance(kickoff, str) and len(kickoff) >= 16:
-                # ISO "2026-11-11T18:30:00" — add Z/UTC implicit
-                ko = datetime.fromisoformat(kickoff.replace("Z", "")).timestamp()
-                if ko < cutoff_24h:
-                    stats["covered_pairs"].add(
-                        (_country_norm_key(row.get("country")),
-                         _norm_key(row.get("betway_name") or bw_name))
-                    )
+                ko = datetime.fromisoformat(kickoff.replace("Z", "")).replace(
+                    tzinfo=timezone.utc,
+                ).timestamp()
+                if _window_start.timestamp() <= ko <= _window_end.timestamp():
+                    cov_rec["in_window_count"] += 1
+                else:
+                    cov_rec["out_of_window_count"] += 1
         except Exception:
             pass
 
@@ -1528,14 +1620,38 @@ async def capture_calendar_feed(
             seen_ids_legacy.add(eid)
             stats["whitelisted_event_count"] += 1
             v2_stats["v2_added_count"] += 1
-            # Covered-pairs tracking mirrors the legacy loop.
+            # 2026-02 (coverage fix) — same per-fixture bookkeeping
+            # as the legacy fold.  No "one fixture = league covered"
+            # shortcut: we only ever bump counts here.
+            cov_rec = stats["coverage"].setdefault(scoped_key, {
+                "country_key": scoped_key[0],
+                "league_key": scoped_key[1],
+                "country_slug": (
+                    row.get("country_slug")
+                    or (row.get("meta") or {}).get("country_slug")
+                    or ev.get("country_slug") or ""
+                ),
+                "league_slug": (
+                    row.get("league_slug")
+                    or (row.get("meta") or {}).get("league_slug")
+                    or ev.get("league_slug") or ""
+                ),
+                "window_start_utc": stats["window_start_utc"],
+                "window_end_utc": stats["window_end_utc"],
+                "in_window_count": 0,
+                "out_of_window_count": 0,
+                "expected_count": None,
+                "complete": False,
+                "source": "calendar_v2",
+            })
             try:
                 ko_dt = ev.get("kickoff_utc")
-                if ko_dt is not None and ko_dt.timestamp() < cutoff_24h:
-                    stats["covered_pairs"].add((
-                        _country_norm_key(row.get("country")),
-                        _norm_key(row.get("betway_name") or ev.get("league_display") or ""),
-                    ))
+                if ko_dt is not None:
+                    ko_ts = ko_dt.timestamp()
+                    if _window_start.timestamp() <= ko_ts <= _window_end.timestamp():
+                        cov_rec["in_window_count"] += 1
+                    else:
+                        cov_rec["out_of_window_count"] += 1
             except Exception:
                 pass
     stats.update(v2_stats)
@@ -1579,6 +1695,18 @@ async def capture_calendar_feed(
                 )
         except Exception as e:
             logger.warning(f"[calendar-feed] auto-grow persist failed: {e}")
+    # 2026-02 (coverage fix) — publish the proven-covered set.  A
+    # (country_key, league_key) scope is proven ONLY when
+    # :func:`is_coverage_proven` accepts its record.  Without an
+    # upstream per-league ``expected_count`` this stays empty, which
+    # is the correct default: supplementation is permitted unless
+    # completeness is proven.
+    proven: Set[Tuple[str, str]] = set()
+    for scope_key, rec in stats["coverage"].items():
+        if is_coverage_proven(rec):
+            proven.add(scope_key)
+    stats["proven_covered_pairs"] = proven
+    stats["covered_pairs"] = set(proven)   # legacy consumers
     stats["took_s"] = time.monotonic() - t0
     return stats
 

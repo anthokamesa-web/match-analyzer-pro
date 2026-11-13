@@ -1,3 +1,60 @@
+## 2026-02 — Scoped coverage proof in Calendar / Availability (no more one-fixture suppression)
+
+**Status**: Shipped. 17 new coverage tests + 15 completeness regression +
+13 adapter regression = 45/45 green.
+
+### Problem
+`capture_calendar_feed` added `(country_norm, league_norm)` to
+`covered_pairs` as soon as ONE fixture with kickoff < 24h was captured
+for a league. The availability scraper then treated that pair as
+"Calendar covered" and skipped the per-league scrape. One fixture
+could suppress all remaining fixtures in the same league. Worse, when
+the Betway URL path had no parseable country segment, the decision
+fell back to a name-only check — so an unknown-country path for
+"Serie A" could be suppressed by the Italy / Serie A entry alone.
+
+### What changed
+- `betway_calendar_feed.py`
+  - Added `is_coverage_proven(record, path_country_key=..., path_league_key=...)`.
+    Returns True only when the record carries non-empty scope on
+    BOTH axes, a positive `expected_count`, enough `in_window_count`,
+    `complete=True`, and (if asked) matches the caller's scope.
+  - Replaced the `covered_pairs: set` with a structured
+    `coverage: Dict[(country_key, league_key), CoverageRecord]`.
+    Each record counts `in_window_count` / `out_of_window_count`
+    against the request's UTC window and defaults to
+    `expected_count=None`, `complete=False`.
+  - `proven_covered_pairs` is now the public set of scopes where
+    `is_coverage_proven` accepts the record. `covered_pairs` kept
+    as a legacy alias pointing to the same set.
+  - `window_start_utc` and `window_end_utc` stamped on `stats` for
+    auditability.
+- `betway_availability.py`
+  - Extracted `is_calendar_covered(path, primary, cal_coverage)` as a
+    module-level production function (was a closure inside
+    `_run_pass`). The closure now delegates to it.
+  - `_scope_keys_from_path(path)` parses the Betway path into a
+    scoped `(country_key, league_key)` via the shared identity
+    module. An unparseable path yields `("", "")` and the decision
+    returns False.
+  - REMOVED the name-only fallback entirely. Unknown country,
+    missing scope, missing record, unknown `expected_count`,
+    insufficient captures, or `complete=False` all return False
+    (supplementation permitted).
+
+### Verification
+- `pytest backend/tests/test_calendar_coverage_decision.py` → **17 passed**
+  - one fixture does not suppress scraping
+  - Italy / Serie A coverage does not cover Brazil / Serie A
+  - out-of-window fixtures do not establish coverage
+  - unknown country / unparseable path returns False
+  - proven complete scoped capture suppresses redundant scraping
+- `pytest backend/tests/test_calendar_capture_completeness.py` → 15 passed (no regressions)
+- `pytest backend/tests/test_calendar_feed_v2_adapter_wiring.py` → 13 passed (no regressions)
+
+---
+
+
 ## 2026-02 — Calendar capture completeness wired into `capture_calendar_feed`
 
 **Status**: Shipped. 15/15 new completeness tests + 13/13 regression
