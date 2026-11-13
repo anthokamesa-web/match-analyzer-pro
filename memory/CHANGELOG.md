@@ -1,3 +1,86 @@
+## 2026-02 — Hardened apply phase for Betway identity reconcile (safe delete + recovery)
+
+**Status**: Shipped. 16/16 synthetic-local tests green
+(8 planner + 8 apply-safety).  Production `--apply` NOT run per
+user directive.
+
+### What changed
+- `betway_league_last_seen.apply_reconcile_plan` and
+  `betway_catalog_sync.apply_reconcile_plan` rewritten with an
+  explicit safety contract:
+    1. Backup predicate (`is_backed_up`) — no backup → entry refused.
+    2. Stale-plan detection — re-read the legacy row; if it's gone
+       or its fingerprint (`first_seen_at`, `last_seen_at`, `source`,
+       disable flags/reason) differs from the plan's `original_doc`
+       snapshot, skip as `skipped_stale`.
+    3. On `merge_delete`: canonical row must still exist; otherwise
+       mark `failed` and DO NOT delete the legacy.  Preserve disable
+       flags + `disable_reason` + `source` + earliest `first_seen_at`
+       + latest `last_seen_at` from the live legacy row.  Verify
+       `update_one.matched_count >= 1` and `delete_one.deleted_count
+       == 1`.  Only increment `merged`/`deleted_legacy` on success.
+    4. On `rename`: canonical-collision guard — if a canonical row
+       sprang into existence between plan and apply the rename is
+       skipped (stale), never allowed to violate the unique index.
+- Return shape: `{scanned, migrated, merged, skipped_no_backup,
+  skipped_stale, failed, deleted_legacy, status}` where `status` is
+  `"ok" | "incomplete" | "failed"`.
+- `tools/reconcile_betway_league_identity.py`
+  - New gating: `--apply` now REQUIRES `--plan-in <file>` plus
+    `--plan-sha256 <hex>`.  The dry-run path emits the plan via
+    `--plan-out <file>`; the operator reviews, then runs apply with
+    the same sha256.  Any hand-edit → sha mismatch → apply aborts.
+  - Prints an explicit `PRODUCTION MIGRATION PLAN` banner with every
+    entry (collection, action, legacy → canonical filter, reason,
+    delete flag) BEFORE writing anything.
+  - `recover_from_backup(db, backup_coll, run_id)` rebuilds every
+    legacy row from `original_doc` and every canonical row from
+    `canonical_destination_doc` for a given `run_id`.
+  - New subcommand: `--recover --run-id <id>`.
+  - CLI exit codes: 0 = ok, 2 = usage, 3 = env, 4 = failed,
+    5 = incomplete/partial.
+  - Big CACHE-RELOAD WARNING banner on stderr every apply + recover:
+    clearing `betway_supported_leagues._cache` in the CLI process
+    does NOT clear running FastAPI worker caches — operators MUST
+    `sudo supervisorctl restart backend` for the changes to be
+    visible to live traffic (otherwise the autopilot / availability /
+    catalog-sync / `verdict()` paths keep reading the stale cache
+    until each TTL expires on its own).
+
+### Tests (synthetic local data only, `mongomock_motor`)
+`backend/tests/test_identity_reconcile_apply_safety.py` — 8 cases:
+  1. Backup failure → status=`incomplete`, no write.
+  2. Failed merge (canonical gone mid-apply) → legacy NOT deleted,
+     status=`incomplete`/`failed`.
+  3. Canonical collision during rename → skipped stale.
+  4. Legacy row drifted after planning → skipped stale, live row
+     intact.
+  5. Preservation on merge — earliest `first_seen_at`, latest
+     `last_seen_at`, `manually_disabled`, `disable_reason`.
+  6. Interrupted execution → re-plan → finish → idempotent.
+  7. `recover_from_backup` restores every legacy and canonical doc.
+  8. `_plan_sha256` is content-stable and content-sensitive.
+
+### Recovery procedure (operator runbook)
+After a failed / partial apply, roll back with::
+
+    python backend/tools/reconcile_betway_league_identity.py \\
+        --recover --run-id '<run_id printed by --apply>'
+
+The script reads `db.betway_identity_reconcile_backups` for that
+`run_id`, re-inserts every missing legacy row from `original_doc`,
+and restores every canonical row from `canonical_destination_doc`.
+It reports `{restored_legacy, restored_canonical, missing_backup,
+errors, status}` with a non-zero exit code on anything less than
+a clean `status=ok`.  THEN `sudo supervisorctl restart backend`.
+
+### Strict constraint honored
+Production `--apply` was NOT invoked.  Everything verified through
+`mongomock_motor`.
+
+---
+
+
 ## 2026-02 — Betway league-identity reconcile: unified migration planner (dry-run + backup + apply)
 
 **Status**: Shipped. 8/8 synthetic-local tests green on

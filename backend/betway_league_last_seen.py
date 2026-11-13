@@ -312,6 +312,18 @@ async def build_reconcile_plan(db) -> List[Dict[str, Any]]:
                     set_doc["last_seen_at"] = ls_new
                 elif not ls_old and ls_new:
                     set_doc["last_seen_at"] = ls_new
+                # Preserve disable flags, disable_reason, and source
+                # provenance if the canonical row lacks them.  Apply
+                # repeats these checks against the LIVE canonical row,
+                # so even if the row changes between build and apply
+                # we never silently clobber an existing flag.
+                for flag in ("disabled", "manually_disabled", "auto_disabled"):
+                    if row.get(flag) and not existing.get(flag):
+                        set_doc[flag] = row.get(flag)
+                if row.get("disable_reason") and not existing.get("disable_reason"):
+                    set_doc["disable_reason"] = row.get("disable_reason")
+                if row.get("source") and not existing.get("source"):
+                    set_doc["source"] = row.get("source")
                 plan.append({
                     "collection": COLLECTION,
                     "original_id": row.get("_id"),
@@ -354,62 +366,234 @@ async def build_reconcile_plan(db) -> List[Dict[str, Any]]:
     return plan
 
 
+def _legacy_fingerprint(doc: Dict[str, Any]) -> Tuple[Any, Any, Any]:
+    """Minimal fingerprint used for stale-plan detection.  The plan
+    carries ``original_doc`` as a snapshot; at apply time we re-fetch
+    the legacy row and compare these three fields.  If any differs,
+    somebody wrote to the row between build and apply — do NOT trust
+    the stored plan.  (Timestamps + source are enough: the collection
+    is uniquely keyed on ``(country_normalized, normalized)`` so no
+    other identity-defining field can silently drift under us.)
+    """
+    return (
+        doc.get("first_seen_at"),
+        doc.get("last_seen_at"),
+        doc.get("source"),
+    )
+
+
 async def apply_reconcile_plan(
     db,
     plan: List[Dict[str, Any]],
     *,
     is_backed_up=None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """Apply a plan previously built by :func:`build_reconcile_plan`.
 
-    ``is_backed_up`` (optional callable ``entry -> bool``) is invoked
-    before each entry's write.  If it returns False the entry is
-    skipped and counted as ``skipped``.  A plan whose backup was not
-    persisted must NEVER reach the actual write path.
+    Hardened writer — every entry goes through:
 
-    Idempotent — re-running against an already-reconciled ledger
-    reports ``migrated=0`` / ``merged=0`` because the legacy filter
-    no longer matches.
+      1. backup predicate (``is_backed_up``) — refuse without a verified
+         backup; flagged as ``skipped_no_backup``.
+      2. stale detection — re-read the legacy doc under its filter;
+         if it's gone or any fingerprint field differs from the plan's
+         ``original_doc`` snapshot the entry is ``skipped_stale``.
+      3. action:
+         * ``rename`` — refuse if a canonical row has appeared since
+           the plan was built (``skipped_stale``); otherwise rewrite
+           the country key on the legacy row and verify matched_count.
+         * ``merge_delete`` — refuse if the canonical destination is
+           gone (``failed``); preserve earliest ``first_seen_at``,
+           latest ``last_seen_at``, every disable flag + disable_reason
+           from the live legacy row; verify the update matched; verify
+           the canonical row is still present; **only then** delete
+           the legacy row and verify ``deleted_count == 1``.
+
+    Returns::
+
+        {"scanned", "migrated", "merged",
+         "skipped_no_backup", "skipped_stale",
+         "failed", "deleted_legacy", "status"}
+
+    where ``status`` is one of ``"ok" | "incomplete" | "failed"``.
+    ``ok`` means every eligible entry applied cleanly.  ``incomplete``
+    means at least one entry was skipped (no backup / stale / dropped
+    canonical) — the caller SHOULD re-run after re-planning.
+    ``failed`` means at least one entry raised during the write path.
+
+    Idempotent — a re-run against an already-reconciled ledger finds
+    no legacy row and reports every entry as ``skipped_stale``.
     """
-    scanned = migrated = merged = skipped = 0
+    stats: Dict[str, Any] = {
+        "scanned": 0, "migrated": 0, "merged": 0,
+        "skipped_no_backup": 0, "skipped_stale": 0,
+        "failed": 0, "deleted_legacy": 0,
+    }
+    status = "ok"
     for entry in plan:
         if entry.get("collection") != COLLECTION:
             continue
-        scanned += 1
+        stats["scanned"] += 1
+
         if is_backed_up is not None and not is_backed_up(entry):
-            skipped += 1
+            stats["skipped_no_backup"] += 1
+            status = "incomplete"
             logger.warning(
                 "[league_last_seen] apply skipped — no backup for %s",
                 entry.get("legacy_filter"),
             )
             continue
+
+        legacy_filter = entry.get("legacy_filter") or {}
+        canonical_filter = entry.get("canonical_filter") or {}
+        original_doc = entry.get("original_doc") or {}
+
+        # Stale detection — re-read the legacy row.
         try:
-            if entry.get("action") == "merge_delete":
-                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
-                if set_payload:
-                    await db[COLLECTION].update_one(
-                        entry["canonical_filter"],
-                        {"$set": set_payload},
-                    )
-                await db[COLLECTION].delete_one(entry["legacy_filter"])
-                merged += 1
-            elif entry.get("action") == "rename":
-                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
-                await db[COLLECTION].update_one(
-                    entry["legacy_filter"],
-                    {"$set": set_payload},
+            live_legacy = await db[COLLECTION].find_one(legacy_filter)
+        except Exception as e:
+            logger.warning(
+                "[league_last_seen] legacy re-read failed for %s: %s",
+                legacy_filter, e,
+            )
+            stats["failed"] += 1
+            status = "failed"
+            continue
+
+        if live_legacy is None:
+            # Row already gone — either the plan already executed
+            # or an operator deleted it.  Not a write path we can
+            # safely assume succeeded; mark stale and keep going.
+            stats["skipped_stale"] += 1
+            # Not a hard failure — a prior successful run would land
+            # here.  Keep status unchanged so re-runs after a clean
+            # apply still report ``ok``.
+            continue
+
+        if _legacy_fingerprint(live_legacy) != _legacy_fingerprint(original_doc):
+            logger.warning(
+                "[league_last_seen] stale plan for %s — live row drifted "
+                "since plan was built; skipping",
+                legacy_filter,
+            )
+            stats["skipped_stale"] += 1
+            status = "incomplete"
+            continue
+
+        action = entry.get("action")
+        try:
+            if action == "merge_delete":
+                # Canonical must still exist — never delete legacy if
+                # the merge destination disappeared.
+                live_canonical = await db[COLLECTION].find_one(
+                    canonical_filter,
                 )
-                migrated += 1
+                if live_canonical is None:
+                    logger.warning(
+                        "[league_last_seen] canonical missing at apply time "
+                        "for %s — refusing to delete legacy",
+                        canonical_filter,
+                    )
+                    stats["failed"] += 1
+                    status = "incomplete"
+                    continue
+
+                set_payload: Dict[str, Any] = dict(
+                    (entry.get("proposed_update") or {}).get("$set") or {}
+                )
+                # Preserve disable flags + reasons + source provenance
+                # from the live legacy row if the canonical lacks them.
+                # Timestamps already covered by build_reconcile_plan.
+                for flag in ("disabled", "manually_disabled", "auto_disabled"):
+                    if live_legacy.get(flag) and not live_canonical.get(flag):
+                        set_payload[flag] = live_legacy.get(flag)
+                if (live_legacy.get("disable_reason")
+                        and not live_canonical.get("disable_reason")):
+                    set_payload["disable_reason"] = live_legacy.get("disable_reason")
+                if (live_legacy.get("source")
+                        and not live_canonical.get("source")):
+                    set_payload["source"] = live_legacy.get("source")
+
+                if set_payload:
+                    upd = await db[COLLECTION].update_one(
+                        canonical_filter, {"$set": set_payload},
+                    )
+                    if getattr(upd, "matched_count", 0) < 1:
+                        logger.warning(
+                            "[league_last_seen] canonical update matched=0 for %s",
+                            canonical_filter,
+                        )
+                        stats["failed"] += 1
+                        status = "failed"
+                        continue
+
+                # Re-verify canonical is still present — otherwise the
+                # update may have been against a transient row.  Only
+                # then may we delete the legacy row.
+                verify = await db[COLLECTION].find_one(canonical_filter)
+                if verify is None:
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+
+                dres = await db[COLLECTION].delete_one(legacy_filter)
+                if getattr(dres, "deleted_count", 0) < 1:
+                    logger.warning(
+                        "[league_last_seen] legacy delete count=0 for %s",
+                        legacy_filter,
+                    )
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+                stats["deleted_legacy"] += 1
+                stats["merged"] += 1
+
+            elif action == "rename":
+                # Canonical collision check — a canonical row must NOT
+                # have appeared in the meantime, otherwise the rename
+                # would create a duplicate.
+                collision = await db[COLLECTION].find_one(canonical_filter)
+                if collision is not None:
+                    logger.warning(
+                        "[league_last_seen] canonical collision during "
+                        "rename for %s — re-plan required",
+                        canonical_filter,
+                    )
+                    stats["skipped_stale"] += 1
+                    status = "incomplete"
+                    continue
+
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                upd = await db[COLLECTION].update_one(
+                    legacy_filter, {"$set": set_payload},
+                )
+                if getattr(upd, "matched_count", 0) < 1:
+                    logger.warning(
+                        "[league_last_seen] rename matched=0 for %s",
+                        legacy_filter,
+                    )
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+                stats["migrated"] += 1
+
             else:
-                skipped += 1
+                logger.warning(
+                    "[league_last_seen] unknown action %r for %s",
+                    action, legacy_filter,
+                )
+                stats["failed"] += 1
+                status = "failed"
+
         except Exception as e:
             logger.warning(
                 "[league_last_seen] apply failed for %s: %s",
-                entry.get("legacy_filter"), e,
+                legacy_filter, e,
             )
-            skipped += 1
-    return {"scanned": scanned, "migrated": migrated,
-            "merged": merged, "skipped": skipped}
+            stats["failed"] += 1
+            status = "failed"
+
+    stats["status"] = status
+    return stats
 
 
 async def reconcile_stored_keys(db) -> Dict[str, int]:

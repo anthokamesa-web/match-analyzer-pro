@@ -415,54 +415,192 @@ async def build_reconcile_plan(db) -> List[Dict[str, Any]]:
     return plan
 
 
+def _ext_fingerprint(doc: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Minimal fingerprint used for stale-plan detection on
+    extension catalog entries.  Timestamps + source + disable
+    flags/reason are enough — the collection's uniqueness key is
+    ``(country_normalized, normalized)`` so other identity-defining
+    fields can't drift silently.
+    """
+    return (
+        doc.get("first_seen_at"),
+        doc.get("last_seen_at"),
+        doc.get("source"),
+        bool(doc.get("disabled")),
+        bool(doc.get("manually_disabled")),
+        bool(doc.get("auto_disabled")),
+        doc.get("disable_reason"),
+    )
+
+
 async def apply_reconcile_plan(
     db,
     plan: List[Dict[str, Any]],
     *,
     is_backed_up=None,
-) -> Dict[str, int]:
-    """Apply a plan produced by :func:`build_reconcile_plan`.  If
-    ``is_backed_up`` returns False for an entry it is skipped — a
-    missing backup must never be rewritten through."""
-    scanned = migrated = merged = skipped = 0
+) -> Dict[str, Any]:
+    """Apply a plan produced by :func:`build_reconcile_plan` with the
+    same safety contract as the ledger applier:
+
+      * backup gate, stale-plan detection, write-result checks,
+        safe-delete gating, canonical-collision check on rename,
+        disable-flag/provenance preservation on merge.
+
+    Returns the same ``{scanned, migrated, merged, skipped_no_backup,
+    skipped_stale, failed, deleted_legacy, status}`` shape used by
+    the ledger applier.  ``status`` is ``"ok" | "incomplete" |
+    "failed"``.
+    """
+    stats: Dict[str, Any] = {
+        "scanned": 0, "migrated": 0, "merged": 0,
+        "skipped_no_backup": 0, "skipped_stale": 0,
+        "failed": 0, "deleted_legacy": 0,
+    }
+    status = "ok"
     for entry in plan:
         if entry.get("collection") != EXT_COLLECTION:
             continue
-        scanned += 1
+        stats["scanned"] += 1
+
         if is_backed_up is not None and not is_backed_up(entry):
-            skipped += 1
+            stats["skipped_no_backup"] += 1
+            status = "incomplete"
             logger.warning(
                 "[catalog-sync] apply skipped — no backup for %s",
                 entry.get("legacy_filter"),
             )
             continue
+
+        legacy_filter = entry.get("legacy_filter") or {}
+        canonical_filter = entry.get("canonical_filter") or {}
+        original_doc = entry.get("original_doc") or {}
+
         try:
-            if entry.get("action") == "merge_delete":
-                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
-                if set_payload:
-                    await db[EXT_COLLECTION].update_one(
-                        entry["canonical_filter"],
-                        {"$set": set_payload},
+            live_legacy = await db[EXT_COLLECTION].find_one(legacy_filter)
+        except Exception as e:
+            logger.warning(
+                "[catalog-sync] legacy re-read failed for %s: %s",
+                legacy_filter, e,
+            )
+            stats["failed"] += 1
+            status = "failed"
+            continue
+
+        if live_legacy is None:
+            stats["skipped_stale"] += 1
+            continue
+
+        if _ext_fingerprint(live_legacy) != _ext_fingerprint(original_doc):
+            logger.warning(
+                "[catalog-sync] stale plan for %s — live row drifted; skipping",
+                legacy_filter,
+            )
+            stats["skipped_stale"] += 1
+            status = "incomplete"
+            continue
+
+        action = entry.get("action")
+        try:
+            if action == "merge_delete":
+                live_canonical = await db[EXT_COLLECTION].find_one(canonical_filter)
+                if live_canonical is None:
+                    logger.warning(
+                        "[catalog-sync] canonical missing at apply time "
+                        "for %s — refusing to delete legacy",
+                        canonical_filter,
                     )
-                await db[EXT_COLLECTION].delete_one(entry["legacy_filter"])
-                merged += 1
-            elif entry.get("action") == "rename":
-                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
-                await db[EXT_COLLECTION].update_one(
-                    entry["legacy_filter"],
-                    {"$set": set_payload},
+                    stats["failed"] += 1
+                    status = "incomplete"
+                    continue
+
+                set_payload: Dict[str, Any] = dict(
+                    (entry.get("proposed_update") or {}).get("$set") or {}
                 )
-                migrated += 1
+                for flag in ("disabled", "manually_disabled", "auto_disabled"):
+                    if live_legacy.get(flag) and not live_canonical.get(flag):
+                        set_payload[flag] = live_legacy.get(flag)
+                if (live_legacy.get("disable_reason")
+                        and not live_canonical.get("disable_reason")):
+                    set_payload["disable_reason"] = live_legacy.get("disable_reason")
+                if (live_legacy.get("source")
+                        and not live_canonical.get("source")):
+                    set_payload["source"] = live_legacy.get("source")
+
+                if set_payload:
+                    upd = await db[EXT_COLLECTION].update_one(
+                        canonical_filter, {"$set": set_payload},
+                    )
+                    if getattr(upd, "matched_count", 0) < 1:
+                        logger.warning(
+                            "[catalog-sync] canonical update matched=0 for %s",
+                            canonical_filter,
+                        )
+                        stats["failed"] += 1
+                        status = "failed"
+                        continue
+
+                verify = await db[EXT_COLLECTION].find_one(canonical_filter)
+                if verify is None:
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+
+                dres = await db[EXT_COLLECTION].delete_one(legacy_filter)
+                if getattr(dres, "deleted_count", 0) < 1:
+                    logger.warning(
+                        "[catalog-sync] legacy delete count=0 for %s",
+                        legacy_filter,
+                    )
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+                stats["deleted_legacy"] += 1
+                stats["merged"] += 1
+
+            elif action == "rename":
+                collision = await db[EXT_COLLECTION].find_one(canonical_filter)
+                if collision is not None:
+                    logger.warning(
+                        "[catalog-sync] canonical collision during rename "
+                        "for %s — re-plan required",
+                        canonical_filter,
+                    )
+                    stats["skipped_stale"] += 1
+                    status = "incomplete"
+                    continue
+
+                set_payload = (entry.get("proposed_update") or {}).get("$set") or {}
+                upd = await db[EXT_COLLECTION].update_one(
+                    legacy_filter, {"$set": set_payload},
+                )
+                if getattr(upd, "matched_count", 0) < 1:
+                    logger.warning(
+                        "[catalog-sync] rename matched=0 for %s",
+                        legacy_filter,
+                    )
+                    stats["failed"] += 1
+                    status = "failed"
+                    continue
+                stats["migrated"] += 1
+
             else:
-                skipped += 1
+                logger.warning(
+                    "[catalog-sync] unknown action %r for %s",
+                    action, legacy_filter,
+                )
+                stats["failed"] += 1
+                status = "failed"
+
         except Exception as e:
             logger.warning(
                 "[catalog-sync] apply failed for %s: %s",
-                entry.get("legacy_filter"), e,
+                legacy_filter, e,
             )
-            skipped += 1
-    return {"scanned": scanned, "migrated": migrated,
-            "merged": merged, "skipped": skipped}
+            stats["failed"] += 1
+            status = "failed"
+
+    stats["status"] = status
+    return stats
 
 
 async def reconcile_stored_keys(db) -> Dict[str, int]:

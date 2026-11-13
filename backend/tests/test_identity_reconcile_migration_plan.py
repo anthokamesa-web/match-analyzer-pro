@@ -209,7 +209,8 @@ def test_apply_skips_entries_without_backup(db):
         )
         assert result["migrated"] == 0
         assert result["merged"] == 0
-        assert result["skipped"] == 1
+        assert result["skipped_no_backup"] == 1
+        assert result["status"] == "incomplete"
         # The ledger row MUST be untouched — still under 'usa'.
         remaining = await db[LS_COLL].find_one({"normalized": "mls"})
         assert remaining["country_normalized"] == "usa"
@@ -242,7 +243,10 @@ def test_build_backup_apply_rename(db):
         result = await apply_ls_plan(db, plan, is_backed_up=_ok)
         assert result["migrated"] == 1
         assert result["merged"] == 0
-        assert result["skipped"] == 0
+        assert result["skipped_no_backup"] == 0
+        assert result["skipped_stale"] == 0
+        assert result["failed"] == 0
+        assert result["status"] == "ok"
 
         # Ledger row is now on the canonical key.
         row = await db[LS_COLL].find_one({"normalized": "mls"})
@@ -282,7 +286,11 @@ def test_build_backup_apply_merge(db):
         )
         assert result["merged"] == 1
         assert result["migrated"] == 0
-        assert result["skipped"] == 0
+        assert result["skipped_no_backup"] == 0
+        assert result["skipped_stale"] == 0
+        assert result["failed"] == 0
+        assert result["deleted_legacy"] == 1
+        assert result["status"] == "ok"
 
         # Legacy row is gone; canonical row retains the EARLIER
         # first_seen_at (preserve earliest observation) and the

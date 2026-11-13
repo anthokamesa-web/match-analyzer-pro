@@ -4,18 +4,20 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
-## 2026-02 — Current status: Identity-reconcile unified migration planner shipped (see CHANGELOG)
+## 2026-02 — Current status: Hardened apply phase + recovery for Betway identity reconcile (see CHANGELOG)
 - Issue 1 (shared identity adapter wiring) — DONE.
 - Issue 2 (Calendar DOM scrolling + pagination + response-task
   drainage) — SHIPPED and tested (15 completeness + 13 adapter regression).
 - Issue 3 (Coverage decisions scoped by `(country, league)` with
-  explicit `is_coverage_proven`) — SHIPPED (17 tests green). Name-only
-  fallback removed; one captured fixture no longer suppresses a league.
+  explicit `is_coverage_proven`) — SHIPPED (17 tests green).
 - Issue 4 (Unified migration planner for Betway league-identity
-  reconcile) — SHIPPED. `build_reconcile_plan` + `_write_plan_backup`
-  + `apply_reconcile_plan` share one explicit plan object; dry-run,
-  backup and apply cannot drift. 8/8 mongomock-motor synthetic tests
-  green. Production `--apply` deliberately NOT run (user directive).
+  reconcile) — SHIPPED.
+- Issue 5 (Hardened apply phase: stale-plan detection, write-result
+  checks, safe-delete gating, disable-flag/provenance preservation,
+  canonical-collision check, status=ok/incomplete/failed, plan-file
+  sha256 gating, `recover_from_backup`, cache-reload warning) —
+  SHIPPED. 16/16 synthetic-local tests green. Production `--apply`
+  deliberately NOT run (user directive).
 
 ### Backlog priority (next pickup)
 - P1: Walk-forward backtesting harness for veto/hardening confidence.

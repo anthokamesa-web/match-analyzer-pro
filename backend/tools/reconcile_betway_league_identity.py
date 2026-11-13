@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -293,6 +294,149 @@ async def _collect(db) -> Dict[str, List[Dict[str, Any]]]:
     return out
 
 
+def _json_default(o):
+    """JSON encoder for plan entries — ObjectId / datetime are
+    stringified, ``bytes`` are hex-encoded, anything else falls
+    through to the default ``str()`` fallback.
+    """
+    try:
+        from bson import ObjectId  # type: ignore
+        if isinstance(o, ObjectId):
+            return {"__oid__": str(o)}
+    except Exception:
+        pass
+    if isinstance(o, datetime):
+        return {"__dt__": o.isoformat()}
+    if isinstance(o, bytes):
+        return o.hex()
+    return str(o)
+
+
+def _plan_sha256(plan: List[Dict[str, Any]]) -> str:
+    """Stable hash of a serialised plan — written next to the plan
+    file and re-verified at apply time so a hand-edited plan cannot
+    be fed to --apply.
+    """
+    canonical = json.dumps(
+        plan, default=_json_default, sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _write_plan_file(path: str, plan: List[Dict[str, Any]],
+                     meta: Dict[str, Any]) -> str:
+    """Write ``path`` with ``{meta, sha256, plan}``.  Returns the
+    sha256 of ``plan``.  The operator reviews the file; ``--apply``
+    is then run with ``--plan-in <path> --plan-sha256 <hash>``.
+    """
+    sha = _plan_sha256(plan)
+    envelope = {"meta": meta, "sha256": sha, "plan": plan}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(envelope, fh, default=_json_default,
+                  ensure_ascii=False, indent=2, sort_keys=True)
+    return sha
+
+
+def _read_plan_file(path: str) -> Tuple[List[Dict[str, Any]], str, Dict[str, Any]]:
+    """Return ``(plan, sha256, meta)`` from a plan file."""
+    with open(path, "r", encoding="utf-8") as fh:
+        env = json.load(fh)
+    return env.get("plan") or [], env.get("sha256") or "", env.get("meta") or {}
+
+
+def _CACHE_RELOAD_WARNING() -> str:
+    return (
+        "\n# ╔════════════════ CACHE-RELOAD WARNING ════════════════════╗\n"
+        "# ║ This CLI cleared its OWN in-process caches only.          ║\n"
+        "# ║ Running FastAPI workers (uvicorn/supervisor) still hold   ║\n"
+        "# ║ the pre-migration whitelist / league-identity caches.     ║\n"
+        "# ║ To make the apply visible to live traffic you MUST:       ║\n"
+        "# ║   sudo supervisorctl restart backend                      ║\n"
+        "# ║ Without a worker restart the autopilot, availability,     ║\n"
+        "# ║ catalog-sync and verdict() paths will keep reading the    ║\n"
+        "# ║ stale cache until each one's TTL expires on its own.      ║\n"
+        "# ╚═══════════════════════════════════════════════════════════╝\n"
+    )
+
+
+async def recover_from_backup(
+    db,
+    backup_coll,
+    run_id: str,
+) -> Dict[str, Any]:
+    """Restore every row the plan with ``run_id`` touched.
+
+    For each backup document:
+
+      * If ``intended_deletion`` was True (merge_delete) and the legacy
+        row is now absent, re-insert the full ``original_doc``.  The
+        canonical row is restored from ``canonical_destination_doc`` if
+        the live canonical no longer matches the pre-migration snapshot.
+      * If the action was a rename, restore the legacy row by writing
+        back ``original_doc`` under ``legacy_filter`` (upsert).
+
+    Returns ``{run_id, restored_legacy, restored_canonical, missing_backup,
+    errors, status}`` where ``status`` is ``"ok" | "partial" | "failed"``.
+    """
+    stats: Dict[str, Any] = {
+        "run_id": run_id,
+        "restored_legacy": 0,
+        "restored_canonical": 0,
+        "missing_backup": 0,
+        "errors": [],
+    }
+    status = "ok"
+    try:
+        cursor = backup_coll.find({"run_id": run_id})
+    except Exception as e:
+        return {**stats, "status": "failed", "errors": [f"backup read: {e}"]}
+
+    async for bdoc in cursor:
+        coll_name = bdoc.get("collection")
+        legacy_filter = bdoc.get("legacy_filter") or {}
+        canonical_filter = bdoc.get("canonical_filter") or {}
+        original_doc = bdoc.get("original_doc") or {}
+        canonical_doc = bdoc.get("canonical_destination_doc") or {}
+        intended_deletion = bool(bdoc.get("intended_deletion"))
+
+        if not coll_name or not legacy_filter or not original_doc:
+            stats["missing_backup"] += 1
+            status = "partial"
+            continue
+
+        # Restore legacy row if it's gone (merge_delete) or was renamed.
+        try:
+            live_legacy = await db[coll_name].find_one(legacy_filter)
+            if live_legacy is None:
+                payload = {k: v for k, v in original_doc.items() if k != "_id"}
+                await db[coll_name].update_one(
+                    legacy_filter, {"$set": payload}, upsert=True,
+                )
+                stats["restored_legacy"] += 1
+        except Exception as e:
+            stats["errors"].append(f"restore legacy {legacy_filter}: {e}")
+            status = "partial"
+
+        # Restore canonical row if we overwrote it during merge.
+        if intended_deletion and canonical_doc and canonical_filter:
+            try:
+                payload = {k: v for k, v in canonical_doc.items() if k != "_id"}
+                await db[coll_name].update_one(
+                    canonical_filter, {"$set": payload}, upsert=True,
+                )
+                stats["restored_canonical"] += 1
+            except Exception as e:
+                stats["errors"].append(
+                    f"restore canonical {canonical_filter}: {e}",
+                )
+                status = "partial"
+
+    if stats["errors"] and status == "ok":
+        status = "partial"
+    stats["status"] = status
+    return stats
+
+
 def _print_report(report: Dict[str, List[Dict[str, Any]]]) -> None:
     now = _utc_iso()
     print(f"# betway identity reconciliation — {now}")
@@ -313,14 +457,56 @@ def _print_report(report: Dict[str, List[Dict[str, Any]]]) -> None:
         print()
 
 
+async def _build_duplicate_pair_plan(db) -> Tuple[List[Dict[str, Any]],
+                                                  List[Dict[str, Any]],
+                                                  List[Dict[str, Any]]]:
+    """Build the unified ledger + catalog plan.  Returns
+    ``(combined_plan, ls_plan, cat_plan)``."""
+    from betway_league_last_seen import (  # noqa: E402
+        build_reconcile_plan as _ls_plan,
+    )
+    from betway_catalog_sync import (  # noqa: E402
+        build_reconcile_plan as _cat_plan,
+    )
+    ls_plan = await _ls_plan(db)
+    cat_plan = await _cat_plan(db)
+    return list(ls_plan) + list(cat_plan), ls_plan, cat_plan
+
+
+def _print_production_plan(plan: List[Dict[str, Any]]) -> None:
+    """Print one explicit "PRODUCTION PLAN" banner so an operator
+    reviewing a plan file knows exactly what the apply would do.
+    """
+    print("\n# ╔════════════ PRODUCTION MIGRATION PLAN ═══════════╗")
+    print(f"# ║ entries: {len(plan):<42d} ║")
+    print("# ║ review every entry; then --apply --plan-in …     ║")
+    print("# ╚══════════════════════════════════════════════════╝")
+    merges = [e for e in plan if e.get("action") == "merge_delete"]
+    renames = [e for e in plan if e.get("action") == "rename"]
+    print(f"# merge_delete: {len(merges)}  rename: {len(renames)}")
+    for i, entry in enumerate(plan, start=1):
+        lf = entry.get("legacy_filter") or {}
+        cf = entry.get("canonical_filter") or {}
+        print(
+            f"# [{i:03d}] {entry.get('collection')} "
+            f"{entry.get('action')}  "
+            f"{lf.get('country_normalized')!r}/{lf.get('normalized')!r} "
+            f"→ {cf.get('country_normalized')!r}/{cf.get('normalized')!r}  "
+            f"delete_source={bool(entry.get('intended_deletion'))}"
+        )
+        reason = entry.get("reason")
+        if reason:
+            print(f"#       reason: {reason}")
+    print()
+
+
 async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
-               json_out: bool) -> int:
-    if apply and not approved_by:
-        print("refusing --apply without --approved-by", file=sys.stderr)
-        return 2
-    if apply and cls not in REPORT_CLASSES:
-        print(f"--apply requires --class in {REPORT_CLASSES}", file=sys.stderr)
-        return 2
+               json_out: bool,
+               plan_out: Optional[str],
+               plan_in: Optional[str],
+               plan_sha256: Optional[str],
+               recover: bool,
+               run_id_arg: Optional[str]) -> int:
     try:
         from motor.motor_asyncio import AsyncIOMotorClient
     except Exception as e:  # pragma: no cover
@@ -334,6 +520,40 @@ async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
     client = AsyncIOMotorClient(mongo_url)
     db = client[db_name]
 
+    # ─── Recovery subcommand ────────────────────────────────────
+    if recover:
+        if not run_id_arg:
+            print("--recover requires --run-id", file=sys.stderr)
+            return 2
+        backup_coll = db["betway_identity_reconcile_backups"]
+        res = await recover_from_backup(db, backup_coll, run_id_arg)
+        print(json.dumps(res, default=_json_default, ensure_ascii=False,
+                         indent=2))
+        print(_CACHE_RELOAD_WARNING(), file=sys.stderr)
+        if res.get("status") == "ok":
+            return 0
+        if res.get("status") == "partial":
+            return 5
+        return 4
+
+    if apply and not approved_by:
+        print("refusing --apply without --approved-by", file=sys.stderr)
+        return 2
+    if apply and cls not in REPORT_CLASSES:
+        print(f"--apply requires --class in {REPORT_CLASSES}", file=sys.stderr)
+        return 2
+    if apply and not plan_in:
+        print(
+            "refusing --apply without --plan-in — first run the tool "
+            "WITHOUT --apply plus --plan-out <path>, review the file, "
+            "then --apply --plan-in <path> --plan-sha256 <hex>",
+            file=sys.stderr,
+        )
+        return 2
+    if apply and not plan_sha256:
+        print("refusing --apply without --plan-sha256", file=sys.stderr)
+        return 2
+
     report = await _collect(db)
     if json_out:
         print(json.dumps(
@@ -345,140 +565,205 @@ async def _run(apply: bool, cls: Optional[str], approved_by: Optional[str],
     else:
         _print_report(report)
 
+    # ─── Dry-run plan write (--plan-out) ────────────────────────
+    if plan_out and not apply:
+        if cls != "duplicate_scoped_pair":
+            print("--plan-out currently supports --class duplicate_scoped_pair",
+                  file=sys.stderr)
+            return 2
+        combined, ls_plan, cat_plan = await _build_duplicate_pair_plan(db)
+        _print_production_plan(combined)
+        meta = {
+            "generated_at": _utc_iso(),
+            "identity_version": IDENTITY_VERSION,
+            "class": cls,
+            "ls_count": len(ls_plan),
+            "cat_count": len(cat_plan),
+        }
+        sha = _write_plan_file(plan_out, combined, meta)
+        print(f"# wrote plan: {plan_out}")
+        print(f"# sha256:     {sha}")
+        print(f"# next:       --apply --class {cls} --approved-by <you> \\")
+        print(f"#               --plan-in {plan_out} --plan-sha256 {sha}")
+        return 0
+
     if apply:
-        # 2026-02 (migration integrity fix) — the previous flow backed
-        # up ONLY the whitelist rows reported as duplicate_scoped_pair,
-        # but the apply path then rewrote ledger + extension records
-        # whose scope might never have been flagged as a whitelist
-        # duplicate.  Those rows could be rewritten without a backup.
-        #
-        # New flow:
-        #   1. Build ONE explicit migration plan from the ledger
-        #      (``betway_league_last_seen.build_reconcile_plan``) and
-        #      the catalog (``betway_catalog_sync.build_reconcile_plan``).
-        #   2. Write a backup document for every source AND destination
-        #      document touched by the plan BEFORE applying anything.
-        #   3. If backup writing fails or the readback count doesn't
-        #      match, abort — never execute a plan whose backup is
-        #      incomplete.
-        #   4. Apply each half of the plan with a backup-verification
-        #      callback so a per-entry backup gap skips that entry.
         print(
             f"\n# --apply received for class={cls!r} approved_by={approved_by!r}",
             file=sys.stderr,
         )
         backup_coll = db["betway_identity_reconcile_backups"]
         run_id = _utc_iso()
-        applied: Dict[str, Any] = {"run_id": run_id, "approved_by": approved_by,
-                                   "class": cls, "backup_collection": backup_coll.name}
-        if cls == "duplicate_scoped_pair":
-            try:
-                from betway_league_last_seen import (
-                    build_reconcile_plan as _ls_plan,
-                    apply_reconcile_plan as _ls_apply,
-                )
-                from betway_catalog_sync import (
-                    build_reconcile_plan as _cat_plan,
-                    apply_reconcile_plan as _cat_apply,
-                )
-            except Exception as e:
-                print(f"# could not import reconcile helpers: {e}",
-                      file=sys.stderr)
-                return 3
+        applied: Dict[str, Any] = {
+            "run_id": run_id, "approved_by": approved_by,
+            "class": cls, "backup_collection": backup_coll.name,
+        }
 
-            # 1) Build the explicit migration plan.
-            ls_plan = await _ls_plan(db)
-            cat_plan = await _cat_plan(db)
-            plan = list(ls_plan) + list(cat_plan)
-            applied["plan_size"] = len(plan)
-            applied["plan_ls_size"] = len(ls_plan)
-            applied["plan_cat_size"] = len(cat_plan)
-            print(
-                f"# migration plan: {len(ls_plan)} ledger entry(ies), "
-                f"{len(cat_plan)} extension entry(ies), "
-                f"total={len(plan)}",
-                file=sys.stderr,
-            )
-
-            # 2) Back up every source AND destination document that
-            #    the plan would touch.  A single failure here aborts
-            #    the apply.  Readback is counted so we KNOW the
-            #    backup persisted.
-            try:
-                plan_keys = await _write_plan_backup(
-                    backup_coll, run_id, plan,
-                )
-            except Exception as e:
-                print(f"backup failed: {e} — refusing to proceed",
-                      file=sys.stderr)
-                return 4
-            if plan_keys is None:
-                # Partial-backup case — _write_plan_backup detected
-                # a short write.  Must not apply.
-                print("backup incomplete — refusing to apply any plan",
-                      file=sys.stderr)
-                return 4
-            applied["backup_entries_written"] = len(plan_keys)
-            print(
-                f"# backup: {len(plan_keys)} plan entry(ies) archived "
-                f"to {backup_coll.name!r}",
-                file=sys.stderr,
-            )
-
-            # 3) Apply with a per-entry backup-verification callback.
-            def _is_backed_up(entry: Dict[str, Any]) -> bool:
-                return "|".join(_plan_entry_key(entry)) in plan_keys
-
-            try:
-                ls_result = await _ls_apply(
-                    db, ls_plan, is_backed_up=_is_backed_up,
-                )
-                applied["last_seen_result"] = ls_result
-                print(f"# last_seen reconcile: {ls_result}", file=sys.stderr)
-            except Exception as e:
-                applied["last_seen_error"] = str(e)
-                print(f"# last_seen reconcile FAILED: {e}", file=sys.stderr)
-            try:
-                cat_result = await _cat_apply(
-                    db, cat_plan, is_backed_up=_is_backed_up,
-                )
-                applied["catalog_result"] = cat_result
-                print(f"# catalog reconcile:   {cat_result}", file=sys.stderr)
-            except Exception as e:
-                applied["catalog_error"] = str(e)
-                print(f"# catalog reconcile FAILED: {e}", file=sys.stderr)
-            # Invalidate the in-process whitelist cache so the next
-            # verdict() call rereads from Mongo.
-            try:
-                import betway_supported_leagues as _bsl
-                if hasattr(_bsl, "_cache") and isinstance(_bsl._cache, dict):
-                    _bsl._cache.clear()
-                    print("# invalidated betway_supported_leagues._cache",
-                          file=sys.stderr)
-            except Exception as e:
-                print(f"# cache-invalidate failed (non-fatal): {e}",
-                      file=sys.stderr)
-            print("\n# VERIFICATION QUERIES (run after apply):")
-            print("# db.betway_league_last_seen.aggregate([{$group:")
-            print("#   {_id:'$country_normalized', n:{$sum:1}}},")
-            print("#   {$sort:{n:-1}}])  # expect no legacy keys")
-            print("# db.betway_league_extensions.aggregate([{$group:")
-            print("#   {_id:'$country_normalized', n:{$sum:1}}},")
-            print("#   {$sort:{n:-1}}])  # expect no legacy keys")
-            print("\n# RECOVERY (if needed):")
-            print(f"# db.betway_identity_reconcile_backups.find("
-                  f"{{run_id: '{run_id}'}})")
-            if json_out:
-                print(json.dumps(applied, default=str, ensure_ascii=False, indent=2))
-        else:
+        if cls != "duplicate_scoped_pair":
             print(
                 "# applier for this class is not implemented — the "
                 "Task 5 brief only authorises `duplicate_scoped_pair` "
-                "and `name_only_cache` for now.  Re-run with one of "
-                "those classes once the dry-run output is approved.",
+                "for now.",
                 file=sys.stderr,
             )
             return 2
+
+        # 1) Load the reviewed plan file and verify its sha256.
+        try:
+            plan_from_file, file_sha, file_meta = _read_plan_file(plan_in)
+        except Exception as e:
+            print(f"# could not read --plan-in {plan_in!r}: {e}",
+                  file=sys.stderr)
+            return 3
+        if file_sha != plan_sha256:
+            print(
+                f"# plan file sha256 mismatch: file has {file_sha}, "
+                f"--plan-sha256 was {plan_sha256}",
+                file=sys.stderr,
+            )
+            return 4
+        actual_sha = _plan_sha256(plan_from_file)
+        if actual_sha != plan_sha256:
+            print(
+                f"# plan content sha256 mismatch: content is {actual_sha}, "
+                f"envelope says {plan_sha256}",
+                file=sys.stderr,
+            )
+            return 4
+
+        # 2) Reconstitute ObjectIds/datetimes from the envelope so the
+        #    Mongo filters and _id references still match.
+        from bson import ObjectId  # noqa: E402
+
+        def _reviver(obj):
+            if isinstance(obj, dict):
+                if "__oid__" in obj and len(obj) == 1:
+                    try:
+                        return ObjectId(obj["__oid__"])
+                    except Exception:
+                        return obj["__oid__"]
+                if "__dt__" in obj and len(obj) == 1:
+                    try:
+                        return datetime.fromisoformat(obj["__dt__"])
+                    except Exception:
+                        return obj["__dt__"]
+                return {k: _reviver(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_reviver(v) for v in obj]
+            return obj
+
+        plan = _reviver(plan_from_file)
+        ls_plan = [e for e in plan if e.get("collection")
+                   == "betway_league_last_seen"]
+        cat_plan = [e for e in plan if e.get("collection")
+                    == "betway_league_extensions"]
+        applied["plan_size"] = len(plan)
+        applied["plan_ls_size"] = len(ls_plan)
+        applied["plan_cat_size"] = len(cat_plan)
+        applied["plan_sha256"] = plan_sha256
+        applied["plan_meta"] = file_meta
+        print(
+            f"# migration plan: {len(ls_plan)} ledger entry(ies), "
+            f"{len(cat_plan)} extension entry(ies), total={len(plan)}",
+            file=sys.stderr,
+        )
+        _print_production_plan(plan)
+
+        # 3) Back up every source AND destination document the plan
+        #    would touch.
+        try:
+            plan_keys = await _write_plan_backup(backup_coll, run_id, plan)
+        except Exception as e:
+            print(f"backup failed: {e} — refusing to proceed",
+                  file=sys.stderr)
+            return 4
+        if plan_keys is None:
+            print("backup incomplete — refusing to apply any plan",
+                  file=sys.stderr)
+            return 4
+        applied["backup_entries_written"] = len(plan_keys)
+        print(
+            f"# backup: {len(plan_keys)} plan entry(ies) archived "
+            f"to {backup_coll.name!r}",
+            file=sys.stderr,
+        )
+
+        # 4) Apply each half with per-entry backup verification.
+        def _is_backed_up(entry: Dict[str, Any]) -> bool:
+            return "|".join(_plan_entry_key(entry)) in plan_keys
+
+        from betway_league_last_seen import (  # noqa: E402
+            apply_reconcile_plan as _ls_apply,
+        )
+        from betway_catalog_sync import (  # noqa: E402
+            apply_reconcile_plan as _cat_apply,
+        )
+
+        overall = "ok"
+        try:
+            ls_result = await _ls_apply(db, ls_plan, is_backed_up=_is_backed_up)
+            applied["last_seen_result"] = ls_result
+            print(f"# last_seen reconcile: {ls_result}", file=sys.stderr)
+            if ls_result.get("status") == "failed":
+                overall = "failed"
+            elif ls_result.get("status") == "incomplete" and overall != "failed":
+                overall = "incomplete"
+        except Exception as e:
+            applied["last_seen_error"] = str(e)
+            print(f"# last_seen reconcile FAILED: {e}", file=sys.stderr)
+            overall = "failed"
+
+        try:
+            cat_result = await _cat_apply(db, cat_plan, is_backed_up=_is_backed_up)
+            applied["catalog_result"] = cat_result
+            print(f"# catalog reconcile:   {cat_result}", file=sys.stderr)
+            if cat_result.get("status") == "failed":
+                overall = "failed"
+            elif cat_result.get("status") == "incomplete" and overall != "failed":
+                overall = "incomplete"
+        except Exception as e:
+            applied["catalog_error"] = str(e)
+            print(f"# catalog reconcile FAILED: {e}", file=sys.stderr)
+            overall = "failed"
+
+        applied["status"] = overall
+
+        # 5) Clear in-process CLI caches.  This is NOT enough — see
+        #    the big warning banner below for the worker side.
+        try:
+            import betway_supported_leagues as _bsl
+            if hasattr(_bsl, "_cache") and isinstance(_bsl._cache, dict):
+                _bsl._cache.clear()
+                print("# invalidated betway_supported_leagues._cache (CLI only)",
+                      file=sys.stderr)
+        except Exception as e:
+            print(f"# cache-invalidate failed (non-fatal): {e}",
+                  file=sys.stderr)
+
+        print("\n# VERIFICATION QUERIES (run after apply):")
+        print("# db.betway_league_last_seen.aggregate([{$group:")
+        print("#   {_id:'$country_normalized', n:{$sum:1}}},")
+        print("#   {$sort:{n:-1}}])  # expect no legacy keys")
+        print("# db.betway_league_extensions.aggregate([{$group:")
+        print("#   {_id:'$country_normalized', n:{$sum:1}}},")
+        print("#   {$sort:{n:-1}}])  # expect no legacy keys")
+        print("\n# RECOVERY (if needed):")
+        print(f"# python backend/tools/reconcile_betway_league_identity.py \\")
+        print(f"#   --recover --run-id {run_id!r}")
+        print(f"# (reads db.betway_identity_reconcile_backups where "
+              f"run_id={run_id!r}")
+        print(f"#  and restores every original_doc/canonical_destination_doc)")
+        print(_CACHE_RELOAD_WARNING(), file=sys.stderr)
+
+        if json_out:
+            print(json.dumps(applied, default=_json_default,
+                             ensure_ascii=False, indent=2))
+
+        if overall == "failed":
+            return 4
+        if overall == "incomplete":
+            return 5
+        return 0
 
     return 0
 
@@ -487,20 +772,42 @@ def main() -> int:
     p = argparse.ArgumentParser(
         prog="reconcile_betway_league_identity",
         description="Bounded dry-run audit of Betway league identity. "
-                    "``--apply --class duplicate_scoped_pair`` is now "
-                    "executable; other classes remain dry-run only.",
+                    "``--apply --class duplicate_scoped_pair "
+                    "--plan-in <file> --plan-sha256 <hex>`` is the only "
+                    "write path; use ``--plan-out`` first to produce a "
+                    "reviewable plan file.  ``--recover --run-id <id>`` "
+                    "restores every doc the plan touched from the backup "
+                    "collection.",
     )
     p.add_argument("--apply", action="store_true",
-                   help="Apply reconciliation for the given --class. "
-                        "Only 'duplicate_scoped_pair' is implemented.")
+                   help="Apply reconciliation.  Requires --plan-in + "
+                        "--plan-sha256.")
     p.add_argument("--class", dest="cls", choices=list(REPORT_CLASSES),
                    help="Restrict apply to one report class.")
     p.add_argument("--approved-by",
                    help="Operator tag required for --apply.")
     p.add_argument("--json", action="store_true",
                    help="Emit machine-readable JSON instead of human text.")
+    p.add_argument("--plan-out", dest="plan_out",
+                   help="Dry-run only: write the explicit plan JSON "
+                        "(with sha256) to this path for operator review.")
+    p.add_argument("--plan-in", dest="plan_in",
+                   help="Path to a plan file written by --plan-out.  "
+                        "Required with --apply.")
+    p.add_argument("--plan-sha256", dest="plan_sha256",
+                   help="Expected sha256 of the plan content.  Required "
+                        "with --apply.  Mismatch aborts before any write.")
+    p.add_argument("--recover", action="store_true",
+                   help="Restore every doc a prior apply run touched "
+                        "from the backup collection.  Needs --run-id.")
+    p.add_argument("--run-id", dest="run_id_arg",
+                   help="run_id of the apply pass to roll back.")
     args = p.parse_args()
-    return asyncio.run(_run(args.apply, args.cls, args.approved_by, args.json))
+    return asyncio.run(_run(
+        args.apply, args.cls, args.approved_by, args.json,
+        args.plan_out, args.plan_in, args.plan_sha256,
+        args.recover, args.run_id_arg,
+    ))
 
 
 if __name__ == "__main__":  # pragma: no cover
