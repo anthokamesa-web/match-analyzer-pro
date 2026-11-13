@@ -1691,14 +1691,38 @@ async def capture_calendar_feed(
         # advertises, so what we report captured is what the consumer
         # is allowed to see.  Half-open interval: lower bound
         # inclusive, upper bound exclusive.
+        #
+        # 2026-02 (timezone-offset fix) — the previous parser stripped
+        # any offset via ``.replace("Z", "").split("+")[0]`` and then
+        # force-stamped UTC with ``.replace(tzinfo=timezone.utc)``.
+        # Two failure modes:
+        #   (a) ``+03:00`` kickoffs were read as if they were UTC —
+        #       a fixture 23 h ahead with ``+03:00`` (20 h UTC-ahead,
+        #       in window) was incorrectly treated as 23 h UTC-ahead
+        #       — accidentally still in-window here, but the arithmetic
+        #       drifted silently.
+        #   (b) ``-03:00`` kickoffs were parsed with their offset
+        #       intact (``split("+")`` doesn't touch minus-signed
+        #       offsets) and were then *overwritten* to UTC by
+        #       ``.replace(tzinfo=...)``, destroying the offset.  A
+        #       fixture 25 h ahead with ``-03:00`` (28 h UTC-ahead,
+        #       out of a 24 h window) was incorrectly accepted.
+        # The fix: parse the ISO string preserving its offset, and
+        # ``astimezone(timezone.utc)`` so the window comparison is
+        # done in a consistent zone.  Naive strings are interpreted
+        # as UTC (upstream has always emitted UTC when the offset
+        # was absent).
         try:
             if not isinstance(kickoff, str) or len(kickoff) < 16:
                 stats.setdefault("filtered_out_window_count", 0)
                 stats["filtered_out_window_count"] += 1
                 continue
-            _ko = datetime.fromisoformat(
-                kickoff.replace("Z", "").split("+")[0]
-            ).replace(tzinfo=timezone.utc)
+            _s = kickoff.replace("Z", "+00:00") if "Z" in kickoff else kickoff
+            _ko = datetime.fromisoformat(_s)
+            if _ko.tzinfo is None:
+                _ko = _ko.replace(tzinfo=timezone.utc)
+            else:
+                _ko = _ko.astimezone(timezone.utc)
         except Exception:
             stats.setdefault("filtered_out_window_count", 0)
             stats["filtered_out_window_count"] += 1

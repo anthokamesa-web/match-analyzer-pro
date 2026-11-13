@@ -1,3 +1,24 @@
+## 2026-02 — Legacy kickoff timezone-offset parsing fixed + regression tests
+
+**Status**: Shipped. 4/4 new tests in `tests/test_calendar_legacy_kickoff_tz_offset.py` green. All 6 pre-existing CA calendar tests still green. Mutation-tested: reverting the fix fails 2 of the 4 new tests (both offset cases), confirming the tests genuinely catch the bug.
+
+**Bug**: In `backend/betway_calendar_feed.py` around line 1700 the legacy-stitch path parsed ISO kickoffs with `datetime.fromisoformat(kickoff.replace("Z","").split("+")[0]).replace(tzinfo=timezone.utc)`. Two failure modes:
+- `+03:00` offsets were stripped (`split("+")`), causing the wall-clock to be mis-read as UTC.
+- `-03:00` offsets survived parsing (minus is not touched) but were then OVERWRITTEN by `.replace(tzinfo=timezone.utc)`, destroying the offset. A fixture 25 h local-ahead with `-03:00` = 28 h UTC-ahead was incorrectly accepted inside the 24 h window.
+
+**Fix**: Parse the ISO string preserving its offset (`Z` normalised to `+00:00`), `astimezone(timezone.utc)` when aware, assume UTC only when naive. Half-open `[_window_start, _window_end)` comparison then done in UTC. Same window shape is already applied on the DOM and v2/RSC paths.
+
+**Files**:
+- `backend/betway_calendar_feed.py` — legacy stitch block (~L1715-1733)
+- `backend/tests/test_calendar_legacy_kickoff_tz_offset.py` NEW (4 tests)
+
+**Tests**:
+| File | Passed | Failed |
+|---|---|---|
+| test_calendar_legacy_kickoff_tz_offset.py | 4 | 0 |
+| test_calendar_ca_fixture_integration.py | 6 | 0 |
+
+
 ## 2026-02 — Canadian Calendar response verified; RSC flight-stream extractor wired
 
 **Status**: Shipped. Live-captured through Browserless CDP + proxy with locale `en-CA` + tz `America/Toronto`. Response verified Canadian: `CF-Ray=*-YUL` (Montreal PoP), `goto_status=200`, `/en-ca/` preserved in final_url. 6/6 new tests green in `tests/test_calendar_ca_fixture_integration.py`; 113 pre-existing calendar tests still green; 20 autopilot tests still green.
