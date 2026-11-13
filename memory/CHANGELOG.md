@@ -1,3 +1,111 @@
+## 2026-02 — 10-Invariant integration-coverage audit (Calendar + Coverage + Migration)
+
+**Status**: Shipped. 205/205 affected + neighbouring Betway tests
+green. No production writes performed. No new tests needed —
+existing suites already exercise each invariant end-to-end against
+the production functions (not helpers).
+
+### Invariant → Test mapping
+
+| # | Invariant | Pinning test(s) |
+|---|-----------|------------------|
+| 1 | Country-scoped whitelist match — Algeria/Ligue 1 must NOT bounce to France/Ligue 1 | `test_calendar_and_availability_scoping.py::test_match_whitelist_does_not_bounce_to_another_country` |
+| 2 | Countryless domestic input rejected (no silent guess from whitelist uniqueness) | `test_calendar_metadata_unresolved_and_window.py::test_missing_country_domestic_returns_none_even_with_single_candidate` + `test_ambiguous_country_domestic_returns_none` |
+| 3 | International bucket collapses country to `""` and still resolves | `test_calendar_metadata_unresolved_and_window.py::test_missing_country_international_still_resolves` + `test_calendar_feed_v2_adapter_wiring.py::test_capture_v2_intl_bucket_collapses_country_half` |
+| 4 | Esports always rejected, even under UEFA/AFC/CAF confederation prefix | `test_calendar_adapter_and_esports_bypass.py::test_adapter_rejects_esports_even_under_uefa_bucket` + `test_is_generic_youth_or_reserve_rejects_esports_under_confed_prefix` (5 params) |
+| 5 | Real youth / U-age / reserves / women preserved | `test_calendar_adapter_and_esports_bypass.py::test_is_generic_youth_or_reserve_accepts_legit_football` (7 params) + `test_real_youth_competitions_not_rejected` |
+| 6 | Window [start, end) half-open — lower inclusive, upper exclusive, tz-naive coerced to UTC | `test_calendar_metadata_unresolved_and_window.py::test_adapter_lower_bound_is_inclusive` + `test_adapter_upper_bound_is_exclusive` + `test_adapter_accepts_tznaive_bounds_and_coerces_to_utc` + `test_adapter_rejects_missing_kickoff_when_window_requested` |
+| 7 | Coverage decision strictly scoped by (country, league) — Italy/Serie A cannot cover Brazil/Serie A | `test_calendar_and_availability_scoping.py::test_calendar_coverage_is_country_scoped` + `test_calendar_coverage_decision.py::test_production_coverage_italy_does_not_cover_brazil` + `test_is_coverage_proven_rejects_scope_mismatch_country/league` |
+| 8 | Single fixture ≠ proven coverage — one captured event must NOT suppress the rest of its league | `test_calendar_coverage_decision.py::test_production_coverage_rejects_single_fixture_as_proof` + `test_capture_builds_coverage_record_without_marking_complete` |
+| 9 | Migration apply safety — no-backup / stale legacy / canonical collision / crash-mid-plan all fail-closed | `test_identity_reconcile_apply_safety.py::test_apply_refuses_without_backup` + `test_apply_detects_drifted_legacy_row` + `test_rename_aborts_on_canonical_collision` + `test_merge_refuses_to_delete_legacy_when_canonical_gone` + `test_interrupted_run_rerun_is_idempotent` + `test_plan_sha256_is_stable` |
+| 10 | Recovery restores originals verbatim (incl. manually_disabled, disable_reason, earliest first_seen_at, source provenance) | `test_identity_reconcile_apply_safety.py::test_recover_from_backup_restores_originals` + `test_merge_preserves_disable_flags_and_provenance` + `test_identity_reconcile_migration_plan.py::test_merge_entry_backs_up_both_source_and_destination` |
+
+Each entry drives the **production** function (not a test-local copy):
+`_match_whitelist`, `_is_generic_youth_or_reserve`, `adapt_group_name_event`,
+`capture_calendar_feed` (integration through `_fresh_context_like`),
+`is_calendar_covered`, `is_coverage_proven`, `build_reconcile_plan`,
+`apply_reconcile_plan`, `_write_plan_backup`, `recover_from_backup`,
+`_plan_sha256`.
+
+### Exact commands + results
+
+```bash
+# Affected suites — the 9 files the completeness/coverage/migration
+# work landed in.
+cd /app/backend && python -m pytest \
+  tests/test_calendar_capture_completeness.py \
+  tests/test_calendar_coverage_decision.py \
+  tests/test_calendar_and_availability_scoping.py \
+  tests/test_calendar_adapter_and_esports_bypass.py \
+  tests/test_calendar_feed_v2_adapter_wiring.py \
+  tests/test_calendar_metadata_unresolved_and_window.py \
+  tests/test_identity_reconcile_apply_safety.py \
+  tests/test_identity_reconcile_migration_plan.py \
+  tests/test_mnf_alias_counting_and_reconcile.py -q
+# → 126 passed in 67.98s
+
+# Affected + neighbouring Betway suites.
+cd /app/backend && python -m pytest \
+  tests/test_calendar_capture_completeness.py \
+  tests/test_calendar_coverage_decision.py \
+  tests/test_calendar_and_availability_scoping.py \
+  tests/test_calendar_adapter_and_esports_bypass.py \
+  tests/test_calendar_feed_v2_adapter_wiring.py \
+  tests/test_calendar_metadata_unresolved_and_window.py \
+  tests/test_identity_reconcile_apply_safety.py \
+  tests/test_identity_reconcile_migration_plan.py \
+  tests/test_mnf_alias_counting_and_reconcile.py \
+  tests/test_betway_league_identity.py \
+  tests/test_betway_scoped_url_map.py \
+  tests/test_availability_scoped_identity.py \
+  tests/test_league_coverage.py \
+  tests/test_league_map_integrity.py -q
+# → 205 passed in 68.52s
+
+# Invariant-pinning spot run (20 selected tests, ~6s).
+cd /app/backend && python -m pytest \
+  tests/test_calendar_capture_completeness.py::test_capture_records_completeness_diagnostics \
+  tests/test_calendar_capture_completeness.py::test_capture_drains_late_response_tasks \
+  tests/test_calendar_and_availability_scoping.py::test_match_whitelist_does_not_bounce_to_another_country \
+  tests/test_calendar_and_availability_scoping.py::test_calendar_coverage_is_country_scoped \
+  tests/test_calendar_metadata_unresolved_and_window.py::test_missing_country_domestic_returns_none_even_with_single_candidate \
+  tests/test_calendar_metadata_unresolved_and_window.py::test_adapter_upper_bound_is_exclusive \
+  tests/test_calendar_adapter_and_esports_bypass.py::test_adapter_rejects_esports_even_under_uefa_bucket \
+  tests/test_calendar_adapter_and_esports_bypass.py::test_is_generic_youth_or_reserve_accepts_legit_football \
+  tests/test_calendar_coverage_decision.py::test_production_coverage_italy_does_not_cover_brazil \
+  tests/test_calendar_coverage_decision.py::test_production_coverage_rejects_single_fixture_as_proof \
+  tests/test_identity_reconcile_apply_safety.py::test_apply_refuses_without_backup \
+  tests/test_identity_reconcile_apply_safety.py::test_apply_detects_drifted_legacy_row \
+  tests/test_identity_reconcile_apply_safety.py::test_rename_aborts_on_canonical_collision \
+  tests/test_identity_reconcile_apply_safety.py::test_recover_from_backup_restores_originals -v
+# → 20 passed in 6.24s
+```
+
+### Gap analysis — why no new tests were needed
+For every invariant in the brief ("scoping, metadata guessing,
+rejection criteria"), at least one existing test drives the
+**production function** rather than a helper. Specifically:
+
+- Scoping invariants (#1, #3, #7, #8) hit `_match_whitelist`,
+  `capture_calendar_feed` and `is_calendar_covered` end-to-end via
+  the mock Playwright context, not a shadow copy.
+- Metadata-guess rejection (#2, #6) drives
+  `adapt_group_name_event` + `_match_whitelist` directly.
+- Rejection criteria (#4, #5) are parametrised across esports / youth
+  / reserves / women / confederation prefixes.
+- Migration safety (#9, #10) hits `apply_reconcile_plan` and
+  `recover_from_backup` through `mongomock_motor` with simulated
+  mid-plan races.
+
+No helper-only coverage remained, so no new test files were added
+(anti-duplication rule). The mock regression from last session
+(hardened `update_one` now returns `UpdateResult` with
+`matched_count`) was already fixed before this audit — test
+`test_mnf_alias_counting_and_reconcile.py` passes in the full run.
+
+---
+
+
 ## 2026-02 — Hardened apply phase for Betway identity reconcile (safe delete + recovery)
 
 **Status**: Shipped. 16/16 synthetic-local tests green

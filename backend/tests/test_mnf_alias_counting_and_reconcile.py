@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 from collections import Counter
 from datetime import datetime, timezone, timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock
 
@@ -37,6 +38,21 @@ from betway_supported_leagues import (
     _lookup_from_index,
     verdict,
 )
+
+
+def _ok_update_result(matched: int = 1, modified: int = 1):
+    """Shim for :func:`motor.motor_asyncio.AsyncIOMotorCollection.update_one`
+    return value — the hardened apply reads ``matched_count`` to
+    detect write failures.  Tests that use plain ``AsyncMock``
+    side-effects must return a result object with this attribute,
+    otherwise the apply will treat every write as "matched=0".
+    """
+    return SimpleNamespace(matched_count=matched, modified_count=modified,
+                           upserted_id=None)
+
+
+def _ok_delete_result(deleted: int = 1):
+    return SimpleNamespace(deleted_count=deleted)
 
 
 # ─── Fixtures ─────────────────────────────────────────────────────
@@ -272,14 +288,16 @@ async def test_ledger_reconcile_merges_legacy_country_keys():
                 else:
                     merged_updates.append(set_doc)
                     d.update(set_doc)
-                break
+                return _ok_update_result()
+        return _ok_update_result(matched=0, modified=0)
 
     async def delete_one(q):
         for i, d in enumerate(docs):
             if (d["country_normalized"] == q["country_normalized"]
                     and d["normalized"] == q["normalized"]):
                 deleted.append(docs.pop(i))
-                break
+                return _ok_delete_result()
+        return _ok_delete_result(deleted=0)
 
     coll = MagicMock()
     coll.find = MagicMock(return_value=_AsyncCursor(list(docs)))
@@ -293,10 +311,17 @@ async def test_ledger_reconcile_merges_legacy_country_keys():
 
     result = await reconcile_stored_keys(db)
 
-    assert result["scanned"] == 3
+    assert result["scanned"] == 1  # only the legacy 'usa' row is in plan
     assert result["merged"] == 1       # usa → unitedstates (both existed)
     assert result["migrated"] == 0     # no rename-only case here
-    assert result["skipped"] == 2      # the unitedstates row AND england row
+    # New hardened apply reports skipped_* explicitly; the earlier
+    # plan-level "already canonical" rows never enter the apply plan
+    # at all (build_reconcile_plan filters them out), so no
+    # per-apply skip is counted for them.
+    assert result["skipped_no_backup"] == 0
+    assert result["skipped_stale"] == 0
+    assert result["failed"] == 0
+    assert result["status"] == "ok"
 
     # The merged canonical row kept the EARLIEST first_seen and the
     # LATEST last_seen.
@@ -347,14 +372,16 @@ async def test_catalog_reconcile_preserves_manual_disable():
             if (d["country_normalized"] == q["country_normalized"]
                     and d["normalized"] == q["normalized"]):
                 d.update(ops.get("$set") or {})
-                break
+                return _ok_update_result()
+        return _ok_update_result(matched=0, modified=0)
 
     async def delete_one(q):
         for i, d in enumerate(rows):
             if (d["country_normalized"] == q["country_normalized"]
                     and d["normalized"] == q["normalized"]):
                 rows.pop(i)
-                break
+                return _ok_delete_result()
+        return _ok_delete_result(deleted=0)
 
     coll = MagicMock()
     coll.find = MagicMock(return_value=_AsyncCursor(list(rows)))
@@ -400,9 +427,11 @@ async def test_ledger_reconcile_is_idempotent():
             if (d["country_normalized"] == q["country_normalized"]
                     and d["normalized"] == q["normalized"]):
                 d.update(ops.get("$set") or {})
+                return _ok_update_result()
+        return _ok_update_result(matched=0, modified=0)
 
     async def delete_one(q):
-        pass
+        return _ok_delete_result(deleted=0)
 
     coll = MagicMock()
     coll.find = MagicMock(side_effect=lambda *a, **kw: _AsyncCursor(list(docs)))

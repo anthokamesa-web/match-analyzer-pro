@@ -4,7 +4,7 @@
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
-## 2026-02 — Current status: Hardened apply phase + recovery for Betway identity reconcile (see CHANGELOG)
+## 2026-02 — Current status: 10-invariant integration-coverage audit COMPLETE (see CHANGELOG)
 - Issue 1 (shared identity adapter wiring) — DONE.
 - Issue 2 (Calendar DOM scrolling + pagination + response-task
   drainage) — SHIPPED and tested (15 completeness + 13 adapter regression).
@@ -16,8 +16,12 @@ normalises confidence scores (0-100), and surfaces "easy-to-predict" matches wit
   checks, safe-delete gating, disable-flag/provenance preservation,
   canonical-collision check, status=ok/incomplete/failed, plan-file
   sha256 gating, `recover_from_backup`, cache-reload warning) —
-  SHIPPED. 16/16 synthetic-local tests green. Production `--apply`
-  deliberately NOT run (user directive).
+  SHIPPED. Production `--apply` deliberately NOT run (user directive).
+- Issue 6 (10 invariants — scoping / metadata-guess rejection / rejection
+  criteria / migration safety — integration coverage) — SHIPPED.
+  205/205 tests green (affected + neighbouring Betway). Mapping table
+  in CHANGELOG top entry. No new test files added — anti-duplication
+  rule, existing suites already drive production functions.
 
 ### Backlog priority (next pickup)
 - P1: Walk-forward backtesting harness for veto/hardening confidence.
