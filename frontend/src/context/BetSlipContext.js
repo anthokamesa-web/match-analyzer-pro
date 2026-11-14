@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useCallback, useMemo } from "react";
+import { createContext, useContext, useState, useCallback, useMemo, useEffect, useRef } from "react";
+import { useAuth } from "./AuthContext";
 
 const BetSlipContext = createContext(null);
 
@@ -8,13 +9,75 @@ const BetSlipContext = createContext(null);
  * A pick is identified by `${fixture_id}-${market_type}-${prediction}` so
  * the same match can have multiple picks (1X2 + BTTS + O/U for example).
  *
+ * Iter 288 — persistence + recovery.
+ *   • Picks are mirrored to localStorage per-user so a browser refresh
+ *     restores the basket exactly as the user left it.
+ *   • Pending submissions (bet_id + submission_id + groups) are also
+ *     persisted so after refresh we resume POLLING existing jobs
+ *     instead of re-submitting them.
+ *
  * Stored pick shape:
  *   { id, fixture_id, home_team, away_team, league, kickoff,
- *     market_type, prediction, confidence, risk_level, odds? }
+ *     market_type, prediction, confidence, risk_level, odds?, is_live? }
  */
+const PICKS_KEY = (uid) => `nd::betslip::picks::${uid || "anon"}`;
+const PENDING_KEY = (uid) => `nd::betslip::pending::${uid || "anon"}`;
+
+const safeRead = (key, fallback) => {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const safeWrite = (key, value) => {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch {
+    /* quota exceeded — ignore */
+  }
+};
+
 export const BetSlipProvider = ({ children }) => {
-  const [picks, setPicks] = useState([]);
+  const { user } = useAuth() || {};
+  const uid = user?.id || null;
+  // Initialise synchronously from the correct user bucket so the
+  // first render never shows an empty slip while picks exist on disk.
+  const initialPicks = useMemo(() => safeRead(PICKS_KEY(uid), []), [uid]);
+  const initialPending = useMemo(
+    () => safeRead(PENDING_KEY(uid), []),
+    [uid]
+  );
+  const [picks, setPicks] = useState(initialPicks);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [pendingSubmissions, setPendingSubmissions] = useState(initialPending);
+
+  // When the signed-in user changes, swap the bucket so each
+  // account keeps its own basket + pending submissions.
+  const lastUid = useRef(uid);
+  useEffect(() => {
+    if (lastUid.current !== uid) {
+      lastUid.current = uid;
+      setPicks(safeRead(PICKS_KEY(uid), []));
+      setPendingSubmissions(safeRead(PENDING_KEY(uid), []));
+    }
+  }, [uid]);
+
+  // Persist picks on every change.
+  useEffect(() => {
+    safeWrite(PICKS_KEY(uid), picks);
+  }, [picks, uid]);
+
+  // Persist pending submissions on every change.
+  useEffect(() => {
+    safeWrite(PENDING_KEY(uid), pendingSubmissions);
+  }, [pendingSubmissions, uid]);
 
   const pickId = (fid, market, prediction) =>
     `${fid}-${market}-${prediction}`;
@@ -38,6 +101,12 @@ export const BetSlipProvider = ({ children }) => {
     setPicks((prev) => prev.filter((p) => p.id !== id));
   }, []);
 
+  const removePickIds = useCallback((ids) => {
+    const set = new Set(ids || []);
+    if (set.size === 0) return;
+    setPicks((prev) => prev.filter((p) => !set.has(p.id)));
+  }, []);
+
   const togglePick = useCallback((pick) => {
     const id = pickId(pick.fixture_id, pick.market_type, pick.prediction);
     setPicks((prev) => {
@@ -50,6 +119,18 @@ export const BetSlipProvider = ({ children }) => {
 
   const clear = useCallback(() => setPicks([]), []);
 
+  // Pending-submission helpers ------------------------------------
+  const addPendingSubmission = useCallback((submission) => {
+    setPendingSubmissions((prev) => {
+      if (prev.some((s) => s.bet_id === submission.bet_id)) return prev;
+      return [...prev, submission];
+    });
+  }, []);
+
+  const removePendingSubmission = useCallback((bet_id) => {
+    setPendingSubmissions((prev) => prev.filter((s) => s.bet_id !== bet_id));
+  }, []);
+
   const value = useMemo(
     () => ({
       picks,
@@ -57,12 +138,29 @@ export const BetSlipProvider = ({ children }) => {
       isPicked,
       addPick,
       removePick,
+      removePickIds,
       togglePick,
       clear,
       drawerOpen,
       setDrawerOpen,
+      // Recovery ------------------------
+      pendingSubmissions,
+      addPendingSubmission,
+      removePendingSubmission,
     }),
-    [picks, isPicked, addPick, removePick, togglePick, clear, drawerOpen]
+    [
+      picks,
+      isPicked,
+      addPick,
+      removePick,
+      removePickIds,
+      togglePick,
+      clear,
+      drawerOpen,
+      pendingSubmissions,
+      addPendingSubmission,
+      removePendingSubmission,
+    ]
   );
 
   return <BetSlipContext.Provider value={value}>{children}</BetSlipContext.Provider>;

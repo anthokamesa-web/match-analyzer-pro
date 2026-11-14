@@ -67,6 +67,15 @@ class BetwayParlayIn(BaseModel):
     # split client-side into two parallel requests (one pre-match, one
     # live) because Betway regulates them into separate parlays.
     is_live: bool = False
+    # Iter 288 — client-generated idempotency key (UUID).  A retried
+    # POST with the same ``submission_id`` returns the ORIGINAL bet
+    # (duplicate protection).  Reusing the same submission_id with
+    # different stake or selection set is rejected with 409.
+    submission_id: Optional[str] = Field(default=None, max_length=64)
+    # Iter 288 — "all-or-nothing" slip: if ANY leg fails to be added
+    # or verified, the slip is rejected.  Default True for Bet Slip
+    # submissions so a smaller-than-requested slip is never placed.
+    require_all_legs: bool = True
 
 
 class AvailabilityQuery(BaseModel):
@@ -99,9 +108,58 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _canonical_selection_hash(stake: float, selections: List[Any],
+                              action: str, is_live: bool) -> str:
+    """Iter 288 — stable fingerprint of a parlay submission used for
+    idempotency.  Stake, action, live-flag and every leg's
+    (match_id, market_label, pick) tuple are hashed in order.  A
+    client retry sending the same payload produces the same hash; a
+    client reusing the same ``submission_id`` with different content
+    will produce a DIFFERENT hash → 409.
+    """
+    import hashlib
+    import json as _json
+
+    parts: List[Any] = [round(float(stake), 2), str(action), bool(is_live)]
+    for sel in selections:
+        sdict = sel.model_dump() if hasattr(sel, "model_dump") else dict(sel)
+        parts.append([
+            str(sdict.get("match_id") or ""),
+            str(sdict.get("home_team") or ""),
+            str(sdict.get("away_team") or ""),
+            str(sdict.get("market_label") or ""),
+            str(sdict.get("pick") or ""),
+            bool(sdict.get("is_live")),
+        ])
+    raw = _json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def build_betway_router(db) -> APIRouter:
     router = APIRouter(prefix="/betway", tags=["betway"])
     get_current_user = build_auth_deps(db)
+
+    # Iter 288 — unique index on (user_id, submission_id) so a
+    # concurrent retry hitting the race between the find_one and the
+    # insert cannot create two jobs.  ``sparse=True`` because legacy
+    # bets have no submission_id.
+    async def _ensure_submission_index():
+        try:
+            await db.betway_bets.create_index(
+                [("user_id", 1), ("submission_id", 1)],
+                unique=True,
+                sparse=True,
+                partialFilterExpression={"submission_id": {"$type": "string"}},
+                name="betway_bets_submission_uq",
+            )
+        except Exception as e:
+            logger.warning(f"[betway] submission_id index err: {e}")
+
+    try:
+        import asyncio as _aio
+        _aio.create_task(_ensure_submission_index())
+    except Exception:
+        pass
 
     # ---- credentials --------------------------------------------------------
     @router.post("/account")
@@ -176,6 +234,34 @@ def build_betway_router(db) -> APIRouter:
                 detail="No Betway account linked. Save credentials under Settings first.",
             )
 
+        # Iter 288 — server-enforced idempotency via submission_id.
+        # A retried POST with the same submission_id MUST return the
+        # original bet.  A reuse with different content → 409.
+        payload_hash = _canonical_selection_hash(
+            payload.stake, payload.selections, payload.action, payload.is_live
+        )
+        if payload.submission_id:
+            existing = await db.betway_bets.find_one(
+                {"user_id": user["id"], "submission_id": payload.submission_id},
+                {"_id": 0},
+            )
+            if existing:
+                if existing.get("payload_hash") != payload_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "submission_id already used with different "
+                            "stake or selections. Use a new submission_id."
+                        ),
+                    )
+                # Same payload → idempotent return of the original job.
+                return {
+                    "bet_id": existing["id"],
+                    "status": existing.get("status", "pending"),
+                    "action": existing.get("action", payload.action),
+                    "idempotent": True,
+                }
+
         # Persist the bet in "pending" state immediately
         bet_id = str(uuid.uuid4())
         now = _iso_now()
@@ -187,8 +273,14 @@ def build_betway_router(db) -> APIRouter:
             "bet_type": payload.bet_type,
             "action": payload.action,  # "place" or "booking_code"
             "is_live": bool(payload.is_live),
+            "require_all_legs": bool(payload.require_all_legs),
+            "submission_id": payload.submission_id,
+            "payload_hash": payload_hash,
             "selections": [s.model_dump() for s in payload.selections],
             "stage": "queued",
+            "progress": {"phase": "queued", "detail": "Awaiting browser slot"},
+            "queued_at": now,
+            "lock_acquired_at": None,
             "message": "Bet queued for placement" if payload.action == "place" else "Building bet slip for booking code",
             "bet_id_betway": None,
             "booking_code": None,
@@ -201,6 +293,7 @@ def build_betway_router(db) -> APIRouter:
         # Kick off in background
         async def _worker(bet_id_: str, account_doc: Dict[str, Any], payload_: BetwayParlayIn):
             from betway_automation import run_betway_parlay
+            from placement_lock import placement_lock, is_placement_in_progress_async
 
             try:
                 username, password = decrypt_pair(
@@ -218,63 +311,172 @@ def build_betway_router(db) -> APIRouter:
                 )
                 return
 
-            await db.betway_bets.update_one(
-                {"id": bet_id_},
-                {"$set": {"status": "running", "stage": "starting",
-                          "message": "Launching browser...", "updated_at": _iso_now()}},
-            )
+            # Iter 288 — PHASE 1: wait for the Browserless slot WITHOUT
+            # consuming any placement budget.  Report real queue state
+            # ("waiting_for_slot") to the client so the UI shows actual
+            # progress instead of a false "placing" the moment the POST
+            # returns.  The timeout starts only AFTER the lock is held.
+            async def _emit_queue_ping():
+                try:
+                    busy = await is_placement_in_progress_async()
+                    await db.betway_bets.update_one(
+                        {"id": bet_id_},
+                        {"$set": {
+                            "stage": "waiting_for_slot" if busy else "acquiring_slot",
+                            "progress": {
+                                "phase": "waiting_for_slot" if busy else "acquiring_slot",
+                                "detail": (
+                                    "Another placement is in progress; waiting for the shared browser slot"
+                                    if busy else "Acquiring the browser slot"
+                                ),
+                            },
+                            "updated_at": _iso_now(),
+                        }},
+                    )
+                except Exception as e:
+                    logger.warning(f"[betway-parlay] queue ping err: {e}")
 
-            # Timeout scales with leg count.  Each selection needs
-            # ~10-12s end-to-end (navigate → score card → click odds →
-            # wait for slip entry).  Plus ~25s login + ~15s place-bet
-            # confirmation = 40s fixed cost.  For 20 legs (Betway's
-            # current cap) this lands around 4 min 20s — we give 6
-            # minutes as a safe upper bound so slow-responding event
-            # pages don't kill a nearly-complete parlay.
+            # Prime the first queue ping synchronously.
+            await _emit_queue_ping()
+
+            # Spawn a background pinger that refreshes the queue state
+            # every 4s until the slot is acquired, so the UI never
+            # shows a stale status while we wait.
+            _queue_stop = asyncio.Event()
+
+            async def _queue_loop():
+                while not _queue_stop.is_set():
+                    try:
+                        await asyncio.wait_for(_queue_stop.wait(), timeout=4.0)
+                        return
+                    except asyncio.TimeoutError:
+                        await _emit_queue_ping()
+
+            queue_task = asyncio.create_task(_queue_loop())
+
+            # Progress callback that the placement bot invokes as it
+            # moves through its own internal stages (login → odds →
+            # place).  We persist each call so the client's poll sees
+            # real-time progress rather than a single "placing" blob.
+            async def _on_stage(stage: str, detail: Optional[str]):
+                try:
+                    await db.betway_bets.update_one(
+                        {"id": bet_id_},
+                        {"$set": {
+                            "stage": str(stage or "placing"),
+                            "progress": {
+                                "phase": str(stage or "placing"),
+                                "detail": (detail or "")[:200],
+                            },
+                            "message": (detail or "")[:200],
+                            "updated_at": _iso_now(),
+                        }},
+                    )
+                except Exception as _e:
+                    logger.warning(f"[betway-parlay] on_stage persist err: {_e}")
+
+            # Compute placement timeout (post-lock only).  Each leg
+            # needs ~10-12s end-to-end + ~40s fixed login/confirm.
             leg_count = max(1, len(payload_.selections))
-            timeout_s = 60 + (leg_count * 28)  # 88s (1-leg) → 420s (12-leg)
-            timeout_s = min(timeout_s, 420)
+            timeout_s = min(60 + (leg_count * 28), 420)
 
             try:
-                result = await asyncio.wait_for(
-                    run_betway_parlay(
-                        username=username,
-                        password=password,
-                        stake=float(payload_.stake),
-                        selections=[s.model_dump() for s in payload_.selections],
-                        betway_url=account_doc.get("betway_url"),
-                        action=payload_.action,
-                    ),
-                    timeout=timeout_s,
-                )
-            except asyncio.TimeoutError:
-                minutes = timeout_s // 60
-                seconds = timeout_s % 60
-                human = f"{minutes}m {seconds}s" if seconds else f"{minutes} minutes"
-                result = {"success": False, "stage": "timeout",
-                          "message": f"Betway automation timed out after {human} ({leg_count}-leg parlay).",
-                          "bet_id": None, "booking_code": None, "screenshot_b64": ""}
-            except Exception as e:
-                logger.exception("betway worker crashed")
-                result = {"success": False, "stage": "worker_crash",
-                          "message": str(e), "bet_id": None, "booking_code": None, "screenshot_b64": ""}
+                # PHASE 1: Acquire the Browserless slot — no deadline.
+                async with placement_lock(label=f"bet_slip_parlay:{payload_.action}"):
+                    _queue_stop.set()
+                    await db.betway_bets.update_one(
+                        {"id": bet_id_},
+                        {"$set": {
+                            "status": "running",
+                            "stage": "starting",
+                            "progress": {
+                                "phase": "starting",
+                                "detail": f"Browser slot acquired; launching ({leg_count}-leg parlay, "
+                                          f"{timeout_s}s budget).",
+                            },
+                            "lock_acquired_at": _iso_now(),
+                            "message": "Launching browser...",
+                            "updated_at": _iso_now(),
+                        }},
+                    )
+                    # PHASE 2: Actual placement — the timeout starts NOW.
+                    try:
+                        result = await asyncio.wait_for(
+                            run_betway_parlay(
+                                username=username,
+                                password=password,
+                                stake=float(payload_.stake),
+                                selections=[s.model_dump() for s in payload_.selections],
+                                betway_url=account_doc.get("betway_url"),
+                                action=payload_.action,
+                                require_all_legs=bool(payload_.require_all_legs),
+                                on_stage=_on_stage,
+                            ),
+                            timeout=timeout_s,
+                        )
+                    except asyncio.TimeoutError:
+                        minutes = timeout_s // 60
+                        seconds = timeout_s % 60
+                        human = f"{minutes}m {seconds}s" if seconds else f"{minutes} minutes"
+                        # Iter 288 — uncertain, NOT failed.  We don't
+                        # know whether Betway recorded the slip; the
+                        # client must poll + the user manually checks
+                        # the Betway account.  No automatic retry.
+                        result = {
+                            "success": False, "uncertain": True,
+                            "stage": "timeout",
+                            "message": f"Betway automation timed out after {human} ({leg_count}-leg parlay). "
+                                       "The bet may or may not have been placed — do NOT re-submit; check Betway.",
+                            "bet_id": None, "booking_code": None, "screenshot_b64": "",
+                        }
+                    except Exception as e:
+                        logger.exception("betway worker crashed")
+                        result = {
+                            "success": False, "uncertain": True,
+                            "stage": "worker_crash",
+                            "message": str(e),
+                            "bet_id": None, "booking_code": None, "screenshot_b64": "",
+                        }
+            finally:
+                _queue_stop.set()
+                try:
+                    await queue_task
+                except Exception:
+                    pass
 
+            status = (
+                "placed" if result.get("success")
+                else "uncertain" if result.get("uncertain")
+                else "failed"
+            )
             await db.betway_bets.update_one(
                 {"id": bet_id_},
                 {"$set": {
-                    "status": "placed" if result.get("success") else "failed",
+                    "status": status,
                     "stage": result.get("stage", "unknown"),
+                    "progress": {
+                        "phase": result.get("stage", "unknown"),
+                        "detail": (result.get("message") or "")[:200],
+                    },
                     "message": result.get("message", ""),
                     "bet_id_betway": result.get("bet_id"),
                     "booking_code": result.get("booking_code"),
                     "screenshot_b64": result.get("screenshot_b64", "") or "",
                     "skipped_selections": result.get("skipped_selections", []) or [],
+                    "placed_selections": result.get("placed_selections", []) or [],
+                    "settled_at": _iso_now(),
                     "updated_at": _iso_now(),
                 }},
             )
 
         bg.add_task(_worker, bet_id, account, payload)
-        return {"bet_id": bet_id, "status": "pending", "action": payload.action}
+        return {
+            "bet_id": bet_id,
+            "status": "pending",
+            "action": payload.action,
+            "submission_id": payload.submission_id,
+            "idempotent": False,
+        }
 
     @router.get("/parlay/{bet_id}")
     async def get_parlay(bet_id: str, user=Depends(get_current_user)):

@@ -22,7 +22,10 @@ import { downloadNodeAsPng } from "../lib/slipToPng";
  *      reports which legs were removed from the parlay
  */
 export const BetSlipDrawer = () => {
-  const { picks, removePick, clear, drawerOpen, setDrawerOpen } = useBetSlip();
+  const {
+    picks, removePick, removePickIds, clear, drawerOpen, setDrawerOpen,
+    pendingSubmissions, addPendingSubmission, removePendingSubmission,
+  } = useBetSlip();
   const { user } = useAuth() || {};
   const navigate = useNavigate();
   const [stake, setStake] = useState("1.00");
@@ -31,6 +34,8 @@ export const BetSlipDrawer = () => {
   const captureRef = useRef(null);
   const [accountLinked, setAccountLinked] = useState(null);
   const [betStatus, setBetStatus] = useState(null);
+  // Per-group live progress map: { [groupKey]: {bet_id, stage, message, status, progress, failed_legs} }
+  const [groupStatus, setGroupStatus] = useState({});
   // Per-pick Betway availability (true / false / null)
   const [pickAvailability, setPickAvailability] = useState({});
   // Per-pick 1X2 decimal odds map  ({pickId: {home, draw, away, href} | null})
@@ -195,6 +200,111 @@ export const BetSlipDrawer = () => {
     };
   }, [user]);
 
+  // Iter 288 — Resume polling any pending submission after refresh.
+  // We NEVER re-POST on mount; we only resume the GET loop for jobs
+  // the user previously submitted.  When all groups in a submission
+  // are terminal we remove it from the pending list and (on placed)
+  // drop the corresponding picks from the slip.
+  const resumeStartedRef = useRef(false);
+  useEffect(() => {
+    if (!user) return;
+    if (resumeStartedRef.current) return;
+    if (!pendingSubmissions || pendingSubmissions.length === 0) return;
+    resumeStartedRef.current = true;
+    pendingSubmissions.forEach((sub) => {
+      void pollSubmission(sub);
+    });
+    // eslint-disable-next-line
+  }, [user]);
+
+  // Poll one submission (one or more parallel groups) until all are
+  // terminal, applying partial-failure rules per group.
+  const pollSubmission = async (submission) => {
+    const { groups } = submission;
+    const deadline = Date.now() + 10 * 60 * 1000; // UI gives up polling after 10 min
+    const stillOpen = new Set(groups.map((g) => g.key));
+    const terminalDocs = {};
+    while (stillOpen.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      await Promise.all(
+        [...stillOpen].map(async (key) => {
+          const g = groups.find((gg) => gg.key === key);
+          try {
+            const { data: doc } = await axios.get(`${API}/betway/parlay/${g.bet_id}`);
+            setGroupStatus((prev) => ({
+              ...prev,
+              [key]: {
+                bet_id: g.bet_id,
+                stage: doc.stage,
+                status: doc.status,
+                progress: doc.progress,
+                message: doc.message,
+                skipped_selections: doc.skipped_selections || [],
+                placed_selections: doc.placed_selections || [],
+              },
+            }));
+            if (["placed", "failed", "uncertain"].includes(doc.status)) {
+              stillOpen.delete(key);
+              terminalDocs[key] = doc;
+            }
+          } catch (_) {
+            // Transient GET error — keep polling.
+          }
+        })
+      );
+    }
+
+    // Partial-failure handling: only remove picks of groups that
+    // Betway confirmed placed.  Failed groups keep their picks so
+    // the user can fix them.  Uncertain groups keep their picks AND
+    // we leave the submission on the pending list so the user can
+    // check Betway manually; we do NOT auto-retry.
+    let anyPlaced = false;
+    let anyFailed = false;
+    let anyUncertain = false;
+    const explain = [];
+    groups.forEach((g) => {
+      const doc = terminalDocs[g.key];
+      if (doc && doc.status === "placed") {
+        anyPlaced = true;
+        removePickIds(g.pick_ids);
+        const skipN = (doc.skipped_selections || []).length;
+        explain.push(`${g.pick_ids.length - skipN}/${g.pick_ids.length} ${g.label} placed`);
+      } else if (doc && doc.status === "failed") {
+        anyFailed = true;
+        const failedLegs = (doc.skipped_selections || [])
+          .map((s) => `${s?.home_team || "?"} vs ${s?.away_team || "?"}`)
+          .join(", ");
+        explain.push(
+          `${g.label}: ${doc.message || "failed"}${
+            failedLegs ? ` · rejected legs: ${failedLegs}` : ""
+          }`
+        );
+      } else if (doc && doc.status === "uncertain") {
+        anyUncertain = true;
+        explain.push(`${g.label}: ${doc.message || "uncertain — do not resubmit, check Betway"}`);
+      }
+    });
+
+    // Remove from pending list ONLY when all groups are terminal AND
+    // none are uncertain.  Uncertain submissions stay pending so the
+    // UI keeps reminding the user to check Betway.
+    if (stillOpen.size === 0 && !anyUncertain) {
+      removePendingSubmission(submission.bet_id || submission.submission_id);
+    }
+
+    if (anyPlaced && !anyFailed && !anyUncertain) {
+      toast.success(`Bet placed on Betway · ${explain.join(" + ")}`, { duration: 6500 });
+    } else if (anyUncertain) {
+      toast.warning(
+        `Uncertain submission — ${explain.join(" · ")}. We will NOT resubmit.`,
+        { duration: 9000 }
+      );
+    } else if (anyFailed) {
+      toast.error(`Partial failure: ${explain.join(" · ")}`, { duration: 9000 });
+    }
+  };
+
   const placeBet = async () => {
     if (picks.length === 0) {
       toast.error("Slip is empty — tap + on any pick to add it.");
@@ -223,26 +333,39 @@ export const BetSlipDrawer = () => {
       // most regions — split the slip so each half gets placed cleanly.
       const livePicks = picks.filter((p) => p.is_live);
       const preMatchPicks = picks.filter((p) => !p.is_live);
-      const groups = [];
+      const groupsRaw = [];
       if (preMatchPicks.length > 0) {
-        groups.push({ label: "pre-match", picks: preMatchPicks, live: false });
+        groupsRaw.push({ key: "pre", label: "pre-match", picks: preMatchPicks, live: false });
       }
       if (livePicks.length > 0) {
-        groups.push({ label: "live", picks: livePicks, live: true });
+        groupsRaw.push({ key: "live", label: "live", picks: livePicks, live: true });
       }
-      if (groups.length > 1) {
+      if (groupsRaw.length > 1) {
         toast.info(
-          `Auto-splitting into ${groups.length} parlays (live + pre-match can't combine).`,
-          { duration: 4500 }
+          `Auto-splitting into ${groupsRaw.length} parlays (live + pre-match can't combine). ` +
+          `Stake applies per bet — total $${(amount * groupsRaw.length).toFixed(2)}.`,
+          { duration: 5500 }
         );
       }
 
+      // Iter 288 — one submission_id PER GROUP so a mid-flight
+      // network retry safely resolves to the same job on the server.
+      const submission = {
+        bet_id: `local-${Date.now()}`, // placeholder key for pending list; actual bet_ids live inside groups
+        created_at: new Date().toISOString(),
+        groups: [],
+      };
+
       const placeOne = async (group) => {
+        const submission_id =
+          (window.crypto?.randomUUID?.() || `${group.key}-${Date.now()}-${Math.random()}`);
         const payload = {
           stake: amount,
           action: "place",
           accepted_disclaimer: true,
           is_live: group.live,
+          submission_id,
+          require_all_legs: true, // Iter 288 — all-or-nothing for Bet Slip
           selections: group.picks.map((p) => ({
             match_id: String(p.fixture_id),
             home_team: p.home_team,
@@ -256,53 +379,38 @@ export const BetSlipDrawer = () => {
             is_live: !!p.is_live,
           })),
         };
-        const { data } = await axios.post(`${API}/betway/parlay`, payload);
-        const betId = data.bet_id;
-        // Poll until terminal
-        const deadline = Date.now() + 200 * 1000;
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 2000));
-          const { data: doc } = await axios.get(`${API}/betway/parlay/${betId}`);
-          setBetStatus({
-            stage: doc.stage,
-            status: doc.status,
-            message: `[${group.label}] ${doc.message || ""}`,
-            skipped_selections: doc.skipped_selections || [],
-          });
-          if (["placed", "failed"].includes(doc.status)) {
-            return { group, doc };
+        // Lightweight retry on network error — the server dedupes by
+        // submission_id so a replay never creates a second bet.
+        let data;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const r = await axios.post(`${API}/betway/parlay`, payload);
+            data = r.data;
+            break;
+          } catch (e) {
+            if (attempt === 2) throw e;
+            // Retry only on network / 5xx; 4xx (e.g. 409 duplicate) bubbles up
+            const status = e?.response?.status;
+            if (status && status >= 400 && status < 500) throw e;
+            await new Promise((r) => setTimeout(r, 1200));
           }
         }
-        return { group, doc: { status: "failed", message: "Timed out" } };
+        return {
+          key: group.key,
+          label: group.label,
+          bet_id: data.bet_id,
+          submission_id: data.submission_id || submission_id,
+          pick_ids: group.picks.map((p) => p.id),
+        };
       };
 
-      // Run groups serially so the log + UI clearly show each stage.
-      const results = [];
-      for (const g of groups) {
-        const r = await placeOne(g);
-        results.push(r);
-      }
+      // POST all groups in parallel so the user doesn't wait serially.
+      const groupMeta = await Promise.all(groupsRaw.map(placeOne));
+      submission.groups = groupMeta;
+      addPendingSubmission(submission);
 
-      const allOk = results.every((r) => r.doc.status === "placed");
-      if (allOk) {
-        const bits = results.map((r) => {
-          const skipN = (r.doc.skipped_selections || []).length;
-          const placedN = r.group.picks.length - skipN;
-          return `${placedN}/${r.group.picks.length} ${r.group.label}`;
-        });
-        toast.success(
-          `Bet placed on Betway · $${amount} · ${bits.join(" + ")}`,
-          { duration: 6500 }
-        );
-        clear();
-      } else {
-        const failed = results.find((r) => r.doc.status !== "placed");
-        toast.error(
-          failed ? `[${failed.group.label}] ${failed.doc.message || "failed"}` :
-          "Bet placement failed.",
-          { duration: 8000 }
-        );
-      }
+      // Now poll — same path refresh recovery uses.
+      await pollSubmission(submission);
     } catch (e) {
       let msg = e?.response?.data?.detail ?? e?.message ?? "Placement error";
       if (Array.isArray(msg)) {
@@ -317,11 +425,42 @@ export const BetSlipDrawer = () => {
     }
   };
 
-  if (picks.length === 0 && !drawerOpen) return null;
+  if (picks.length === 0 && !drawerOpen && (!pendingSubmissions || pendingSubmissions.length === 0)) return null;
+
+  // Iter 288 — totals and splits for the footer.
+  const livePicks = picks.filter((p) => p.is_live);
+  const preMatchPicks = picks.filter((p) => !p.is_live);
+  const groupsForUi = [];
+  if (preMatchPicks.length) groupsForUi.push({ key: "pre", label: "pre-match", picks: preMatchPicks });
+  if (livePicks.length) groupsForUi.push({ key: "live", label: "live", picks: livePicks });
+  const splitCount = groupsForUi.length || 1;
+  const totalStake = stakeNum * splitCount;
+
+  // Per-group odds + return (only when EVERY leg in that group has
+  // a decimal odd; otherwise we hide the number — iter 288 rule
+  // "hide incomplete payout estimates").
+  const perGroup = groupsForUi.map((g) => {
+    let prod = 1;
+    let known = 0;
+    g.picks.forEach((p) => {
+      const o = pickDecimalOdds[p.id];
+      if (o && o > 1) {
+        prod *= o;
+        known += 1;
+      }
+    });
+    const complete = known === g.picks.length && g.picks.length > 0;
+    return {
+      ...g,
+      decimal: complete ? prod : null,
+      payout: complete ? stakeNum * prod : null,
+      profit: complete ? stakeNum * prod - stakeNum : null,
+    };
+  });
 
   return (
     <div
-      className="fixed bottom-4 right-4 z-50 max-w-[92vw] sm:max-w-sm"
+      className="fixed bottom-20 sm:bottom-4 right-4 z-50 max-w-[92vw] sm:max-w-sm"
       data-testid="betslip-drawer"
     >
       {!drawerOpen ? (
@@ -506,33 +645,46 @@ export const BetSlipDrawer = () => {
             )}
           </div>
 
-          {/* Status bubble */}
-          {betStatus && (
-            <div className="px-4 py-2 border-t border-border bg-subtle text-[11px] text-muted-foreground">
-              <span className="font-semibold text-foreground capitalize">
-                {typeof betStatus.stage === "string" ? betStatus.stage : "status"}
-              </span>
-              {betStatus.message && (
-                <span>
-                  {" · "}
-                  {String(
-                    typeof betStatus.message === "string"
-                      ? betStatus.message
-                      : Array.isArray(betStatus.message)
-                      ? betStatus.message.map((d) => d?.msg || JSON.stringify(d)).join(", ")
-                      : JSON.stringify(betStatus.message)
-                  ).slice(0, 120)}
-                </span>
+          {/* Status bubble — per group so partial failures are visible */}
+          {(Object.keys(groupStatus).length > 0 || pendingSubmissions.length > 0) && (
+            <div className="px-4 py-2 border-t border-border bg-subtle text-[11px] text-muted-foreground space-y-1.5" data-testid="betslip-group-status">
+              {Object.entries(groupStatus).map(([key, s]) => (
+                <div key={key} className="leading-snug" data-testid={`betslip-group-status-${key}`}>
+                  <span className="font-semibold text-foreground capitalize">
+                    [{key}] {typeof s.stage === "string" ? s.stage : "status"}
+                  </span>
+                  {s.message && (
+                    <span>
+                      {" · "}
+                      {String(
+                        typeof s.message === "string"
+                          ? s.message
+                          : Array.isArray(s.message)
+                          ? s.message.map((d) => d?.msg || JSON.stringify(d)).join(", ")
+                          : JSON.stringify(s.message)
+                      ).slice(0, 180)}
+                    </span>
+                  )}
+                  {s.status === "uncertain" && (
+                    <div className="mt-0.5 text-amber-600 dark:text-amber-400 text-[10px] font-semibold">
+                      Uncertain — do not resubmit. Check your Betway account for the slip.
+                    </div>
+                  )}
+                  {Array.isArray(s.skipped_selections) && s.skipped_selections.length > 0 && (
+                    <div className="mt-0.5 text-[10px]">
+                      Rejected leg{s.skipped_selections.length === 1 ? "" : "s"}:{" "}
+                      {s.skipped_selections
+                        .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}`)
+                        .join(", ")}
+                    </div>
+                  )}
+                </div>
+              ))}
+              {pendingSubmissions.length > 0 && Object.keys(groupStatus).length === 0 && (
+                <div className="text-[10px] italic" data-testid="betslip-pending-note">
+                  Resuming {pendingSubmissions.length} pending submission{pendingSubmissions.length === 1 ? "" : "s"}…
+                </div>
               )}
-              {Array.isArray(betStatus.skipped_selections) &&
-                betStatus.skipped_selections.length > 0 && (
-                  <div className="mt-1 text-[10px]">
-                    Removed (not on Betway):{" "}
-                    {betStatus.skipped_selections
-                      .map((s) => `${s?.home_team || "?"} vs ${s?.away_team || "?"}`)
-                      .join(", ")}
-                  </div>
-                )}
             </div>
           )}
 
@@ -565,48 +717,54 @@ export const BetSlipDrawer = () => {
             )}
             {picks.length > 0 && (
               <div
-                className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-[11px]"
+                className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-[11px] space-y-1.5"
                 data-testid="betslip-payout-summary"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Combined odds</span>
-                  <span className="font-bold tabular-nums text-foreground">
-                    {combinedDecimal.knownLegs > 0
-                      ? combinedDecimal.decimal.toFixed(2)
-                      : "—"}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2 mt-1">
-                  <span className="text-muted-foreground">
-                    Potential payout
-                    {!allLegsHaveOdds && combinedDecimal.knownLegs > 0 && (
-                      <span className="ml-1 text-amber-600 dark:text-amber-400">
-                        *
+                {perGroup.map((g) => (
+                  <div key={g.key} className="space-y-0.5" data-testid={`betslip-group-${g.key}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground capitalize">
+                        {g.label} · {g.picks.length} leg{g.picks.length === 1 ? "" : "s"} · stake
                       </span>
+                      <span className="font-bold tabular-nums text-foreground">
+                        ${stakeNum.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">Combined odds</span>
+                      <span className="font-bold tabular-nums text-foreground">
+                        {g.decimal != null ? g.decimal.toFixed(2) : "—"}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">Potential return</span>
+                      <span
+                        className="font-display font-bold text-sm tabular-nums text-emerald-600 dark:text-emerald-400"
+                        data-testid={`betslip-group-payout-${g.key}`}
+                      >
+                        {g.payout != null ? `$${g.payout.toFixed(2)}` : "—"}
+                      </span>
+                    </div>
+                    {g.payout != null && (
+                      <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                        <span>Profit if it hits</span>
+                        <span className="tabular-nums">${g.profit.toFixed(2)}</span>
+                      </div>
                     )}
-                  </span>
-                  <span
-                    className="font-display font-bold text-base tabular-nums text-emerald-600 dark:text-emerald-400"
-                    data-testid="betslip-potential-payout"
-                  >
-                    ${combinedDecimal.knownLegs > 0
-                      ? potentialPayout.toFixed(2)
-                      : "—"}
-                  </span>
-                </div>
-                {combinedDecimal.knownLegs > 0 && (
-                  <div className="flex items-center justify-between gap-2 mt-0.5 text-muted-foreground">
-                    <span>Profit if it hits</span>
-                    <span className="tabular-nums">
-                      ${potentialProfit.toFixed(2)}
+                  </div>
+                ))}
+                {splitCount > 1 && (
+                  <div className="pt-1 mt-1 border-t border-emerald-500/30 flex items-center justify-between gap-2" data-testid="betslip-total-stake-row">
+                    <span className="font-semibold text-foreground">Total stake ({splitCount} bets)</span>
+                    <span className="font-display font-bold tabular-nums text-foreground">
+                      ${totalStake.toFixed(2)}
                     </span>
                   </div>
                 )}
-                {!allLegsHaveOdds && combinedDecimal.knownLegs > 0 && (
-                  <div className="text-[10px] text-amber-600 dark:text-amber-400 mt-1.5 leading-snug">
-                    * Some legs use markets without 1X2 odds in cache (BTTS,
-                    Over/Under, etc.) — those aren't included in the multiplier
-                    above.  Final payout will reflect Betway's combined odds.
+                {perGroup.some((g) => g.decimal == null) && (
+                  <div className="text-[10px] text-amber-600 dark:text-amber-400 leading-snug" data-testid="betslip-incomplete-odds-note">
+                    Some legs don't have 1X2 odds cached — their payout is hidden
+                    until Betway publishes odds.  Final payout follows Betway's combined odds.
                   </div>
                 )}
               </div>
@@ -637,6 +795,8 @@ export const BetSlipDrawer = () => {
                 </>
               ) : accountLinked === false ? (
                 "Link Betway Account →"
+              ) : splitCount > 1 ? (
+                `Place ${splitCount} Parlays · $${totalStake.toFixed(2)} total`
               ) : (
                 `Place Parlay · $${(parseFloat(stake) || 0).toFixed(2)}`
               )}
