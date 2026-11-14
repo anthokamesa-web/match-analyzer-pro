@@ -5132,6 +5132,7 @@ from routes.t20_rollover_routes import build_t20_rollover_router
 from routes.betway_leagues_routes import build_betway_leagues_router
 from routes.team_aliases_routes import build_team_aliases_router
 from x5_rollover_scheduler import start_scheduler as start_x5_rollover_scheduler
+from t20_rollover_scheduler import start_scheduler as start_t20_rollover_scheduler
 from routes.strategy_routes import build_strategy_router
 from routes.streams_routes import build_streams_router
 from routes.admin_routes import build_admin_router
@@ -7154,6 +7155,10 @@ except Exception as _lock_wire_err:  # pragma: no cover
 # ticks every eligible user's autopilot config every `scan_interval_minutes`.
 start_autopilot_scheduler(app, db)
 start_x5_rollover_scheduler(app, db)
+# Iter 286 — T20 rollover scheduler.  Mirrors X5's safety contract:
+# leader-gated, only ticks users with ``enabled=True`` in
+# ``t20_rollover_config``, honours ``DISABLE_T20_ROLLOVER_SCHEDULER=1``.
+start_t20_rollover_scheduler(app, db)
 
 
 @app.on_event("startup")

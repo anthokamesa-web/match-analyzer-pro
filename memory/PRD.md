@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 286: T20 scheduler registered at startup (SHIPPED)
+- `t20_rollover_scheduler.start_scheduler(app, db)` now wired into `server.py` right after X5. Honours `DISABLE_T20_ROLLOVER_SCHEDULER=1` emergency shut-off. Logs enabled-user count on startup (visibility, no mutation). Backend restart confirmed healthy. 5/5 new tests + 82/82 iter275–285 regressions green.
+
 ## 2026-02 — Iter 285: T20 settlement in its own collections (SHIPPED)
 - NEW `backend/t20_rollover_settler.py::settle_t20_days` mirrors X5 settler logic, scoped to `t20_rollover_*`. Wired into `t20_rollover_scheduler._loop` before each placement tick. Cycle-isolated per iter 284 (late results from ended cycles can't disturb newer active cycles). Idempotent via `state=="placed"` gate. 7/7 new tests + 75/75 iter275–284 regressions green.
 

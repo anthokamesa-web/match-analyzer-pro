@@ -1,3 +1,36 @@
+## 2026-02 — Iter 286: T20 scheduler registered at backend startup
+
+**Status**: Shipped. 5/5 new tests in `tests/test_iter286_t20_scheduler_startup.py` green. All 82 pre-existing iter275–285 tests still green (87 total in that band). Backend restarted cleanly — startup log now shows `[t20-rollover] scheduler starting — 0 user(s) with enabled=True will be ticked (leader-gated, wait-for-settlement enforced).`.
+
+**Gap closed**: The T20 scheduler module defined `start_t20_rollover_scheduler(db)` but it was never called from `server.py`, so the loop never ran in production. Additionally, the old signature used `asyncio.create_task(_spawn())` at call time, which fails if invoked before the event loop is running (unlike X5's `@app.on_event("startup")` pattern).
+
+**Fix**:
+- NEW `t20_rollover_scheduler.start_scheduler(app, db)` mirrors X5's convention: honours `DISABLE_T20_ROLLOVER_SCHEDULER=1` env flag, uses `@app.on_event("startup")`, logs a one-line summary counting `t20_rollover_config.enabled==True` users at startup.
+- Old `start_t20_rollover_scheduler(db)` kept as a backward-compat shim.
+- `server.py` imports and calls `start_t20_rollover_scheduler(app, db)` immediately after the X5 scheduler wiring.
+
+**Safety guarantees preserved (no changes)**:
+- Leader election via `is_leader_sync()` — only one replica fires.
+- Per-tick filter `{enabled: True}` — disabled users never ticked.
+- Iter 282 unique-day index + placement guard — no double-bets.
+- Iter 283 wait-for-settlement gate — won't place over pending slips.
+- Iter 285 settler runs before placement each tick; iter 284 cycle-isolation guarantees late settlements can't disturb newer cycles.
+
+**Files**:
+- `backend/t20_rollover_scheduler.py` — new `start_scheduler(app, db)`, env-flag guard, startup summary log
+- `backend/server.py` — import + wire-in right after X5 scheduler
+- `backend/tests/test_iter286_t20_scheduler_startup.py` NEW (5 tests)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| `start_scheduler(app, db)` installs a startup handler | PASS |
+| `DISABLE_T20_ROLLOVER_SCHEDULER=1` short-circuits registration | PASS |
+| Only `enabled=True` users reach `_tick_user` | PASS |
+| Non-leader replica skips settler + placement | PASS |
+| Startup handler is read-only (no auto-enable / no stake mutation) | PASS |
+
+
 ## 2026-02 — Iter 285: T20 settlement in its own collections
 
 **Status**: Shipped. 7/7 new tests in `tests/test_iter285_t20_settlement.py` green. All 75 pre-existing iter275–284 tests still green (82 total in that band).

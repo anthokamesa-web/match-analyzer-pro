@@ -720,8 +720,44 @@ async def _loop(db) -> None:
     logger.info("[t20-rollover] loop exited")
 
 
+def start_scheduler(app, db) -> None:
+    """Iter 286 — Attach a FastAPI startup handler that spawns the T20
+    rollover loop.  Mirrors ``x5_rollover_scheduler.start_scheduler``:
+
+    * Honours ``DISABLE_T20_ROLLOVER_SCHEDULER=1`` as an emergency
+      shut-off (no loop spawned, no DB touched).
+    * Leader election + per-tick ``{enabled: True}`` filter still gate
+      every placement — registering the scheduler does NOT auto-enable
+      anybody.  Users with ``enabled=False`` are ignored.
+    * Logs a one-line summary of how many ``enabled=True`` T20 configs
+      exist at startup so operators see exactly which accounts the
+      scheduler will tick.
+    """
+    import os
+
+    if os.environ.get("DISABLE_T20_ROLLOVER_SCHEDULER") == "1":
+        logger.info("[t20-rollover] scheduler disabled by env flag")
+        return
+
+    @app.on_event("startup")
+    async def _spawn_t20():
+        # Admin visibility only — no mutations.
+        try:
+            enabled_count = await db[CONFIG_COL].count_documents({"enabled": True})
+            logger.info(
+                f"[t20-rollover] scheduler starting — "
+                f"{enabled_count} user(s) with enabled=True will be ticked "
+                f"(leader-gated, wait-for-settlement enforced)."
+            )
+        except Exception as cnt_err:
+            logger.warning(f"[t20-rollover] startup summary skipped: {cnt_err}")
+        asyncio.create_task(_loop(db))
+
+
 def start_t20_rollover_scheduler(db) -> None:
-    """Spawn the background loop on FastAPI startup."""
+    """Backward-compat shim for callers that already use the old
+    ``(db)``-only signature.  Prefer ``start_scheduler(app, db)``.
+    """
     async def _spawn():
         asyncio.create_task(_loop(db))
     asyncio.create_task(_spawn())
