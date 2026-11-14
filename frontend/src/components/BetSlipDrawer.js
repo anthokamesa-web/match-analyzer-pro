@@ -36,14 +36,28 @@ export const BetSlipDrawer = () => {
   const [betStatus, setBetStatus] = useState(null);
   // Per-group live progress map: { [groupKey]: {bet_id, stage, message, status, progress, failed_legs} }
   const [groupStatus, setGroupStatus] = useState({});
-  // Per-pick Betway availability (true / false / null)
+  // Iter 289 — 5-state Bet Slip eligibility (shared with autopilot's
+  // supported-league verdict).  States per pick id:
+  //   selection_verified | match_listed | league_supported | unavailable | unknown
+  const [pickEligibility, setPickEligibility] = useState({});
+  // Per-pick Betway availability (true / false / null) — kept for the
+  // badge in the pick row, derived from eligibility above.
   const [pickAvailability, setPickAvailability] = useState({});
   // Per-pick 1X2 decimal odds map  ({pickId: {home, draw, away, href} | null})
   const [pickOdds, setPickOdds] = useState({});
+  // Monotonic counter — bump to force an eligibility refetch.  We bump
+  // it when the drawer opens AND right before checkout so a stale
+  // green badge can never fool the user into submitting a leg Betway
+  // has since dropped.
+  const [refreshNonce, setRefreshNonce] = useState(0);
 
-  // Whenever picks change, batch-check Betway availability
+  // Iter 289 — whenever picks change OR the drawer opens OR a
+  // refresh is forced, ask the server for a 5-state eligibility
+  // verdict per pick.  This reuses autopilot's supported-league rule
+  // exactly, so a selection that passes here will pass autopilot.
   useEffect(() => {
     if (picks.length === 0) {
+      setPickEligibility({});
       setPickAvailability({});
       setPickOdds({});
       return;
@@ -51,37 +65,68 @@ export const BetSlipDrawer = () => {
     let cancelled = false;
     (async () => {
       try {
-        const matches = picks.map((p) => ({
+        const selections = picks.map((p) => ({
+          match_id: String(p.fixture_id),
           home_team: p.home_team,
           away_team: p.away_team,
+          market_label: p.market_type,
+          pick: p.prediction,
+          odds: p.odds ?? null,
           league: p.league,
           country: p.country,
+          is_live: !!p.is_live,
         }));
-        const [{ data: avail }, { data: odds }] = await Promise.all([
-          axios.post(`${API}/betway/availability/check`, { matches }),
+        // Eligibility is the source of truth; we also fetch odds in
+        // parallel so the per-group payout row keeps rendering.
+        const matches = picks.map((p) => ({
+          home_team: p.home_team, away_team: p.away_team,
+          league: p.league, country: p.country,
+        }));
+        const [{ data: elig }, { data: odds }] = await Promise.all([
+          axios.post(`${API}/betway/eligibility`, { selections }),
           axios.post(`${API}/betway/availability/odds`, { matches }),
         ]);
         if (cancelled) return;
+        const eligMap = {};
         const availMap = {};
         const oddsMap = {};
-        (avail?.results || []).forEach((val, i) => {
+        (elig?.results || []).forEach((v, i) => {
           const id = picks[i]?.id;
-          if (id) availMap[id] = val;
+          if (!id) return;
+          eligMap[id] = v;
+          // Derived boolean for the badge in the pick row: only green
+          // when verified or at least listed; everything else leaves
+          // the badge off (unknown/league_supported) or shows red
+          // (unavailable).
+          if (v.state === "selection_verified" || v.state === "match_listed") {
+            availMap[id] = true;
+          } else if (v.state === "unavailable") {
+            availMap[id] = false;
+          } else {
+            availMap[id] = null;
+          }
         });
         (odds?.results || []).forEach((val, i) => {
           const id = picks[i]?.id;
           if (id) oddsMap[id] = val;
         });
+        setPickEligibility(eligMap);
         setPickAvailability(availMap);
         setPickOdds(oddsMap);
       } catch (_) {
-        // Silent — leave previous map
+        // On error we CLEAR optimistic green badges so a stale ok
+        // never survives a failure.  Keep whatever odds we had.
+        if (!cancelled) setPickAvailability({});
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [picks]);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line
+  }, [picks, refreshNonce]);
+
+  // Refresh eligibility when the drawer opens.
+  useEffect(() => {
+    if (drawerOpen) setRefreshNonce((n) => n + 1);
+  }, [drawerOpen]);
 
   // List of pick ids that Betway explicitly does NOT have right now
   const unavailableIds = useMemo(
@@ -346,6 +391,14 @@ export const BetSlipDrawer = () => {
 
     setPlacing(true);
     setBetStatus({ stage: "queued", message: "Submitting parlay…" });
+    // Iter 289 — refresh eligibility right before submitting so a
+    // stale green badge can't lead to a surprise 422 or an
+    // automatically-rejected leg.
+    setRefreshNonce((n) => n + 1);
+    // Give the fetch a tick to land; the server will also re-run
+    // eligibility, so even if the UI hasn't repainted the submission
+    // is still safe.
+    await new Promise((r) => setTimeout(r, 150));
     try {
       // Betway regulates in-play and pre-match into SEPARATE parlays in
       // most regions — split the slip so each half gets placed cleanly.
@@ -437,6 +490,27 @@ export const BetSlipDrawer = () => {
       await pollSubmission(submission);
     } catch (e) {
       let msg = e?.response?.data?.detail ?? e?.message ?? "Placement error";
+      // Iter 289 — structured 422 payload from the server's
+      // pre-placement eligibility gate.  Shape:
+      // {message, failed_legs: [{index, state, reason, fixture_label, ...}]}
+      if (msg && typeof msg === "object" && Array.isArray(msg.failed_legs)) {
+        const lines = msg.failed_legs.map(
+          (fl) =>
+            `${fl.fixture_label || `leg ${fl.index + 1}`}: ${fl.reason || fl.state}`
+        );
+        toast.error(`${msg.message}\n${lines.join("\n")}`, { duration: 9000 });
+        setBetStatus({
+          stage: "pre_placement_blocked",
+          status: "failed",
+          message: msg.message,
+          skipped_selections: msg.failed_legs.map((fl) => ({
+            home_team: fl.fixture_label?.split(" vs ")[0],
+            away_team: fl.fixture_label?.split(" vs ")[1],
+            reason: fl.reason,
+          })),
+        });
+        return;
+      }
       if (Array.isArray(msg)) {
         // FastAPI 422 validation errors → list of {loc, msg, type} objects
         msg = msg.map((d) => d?.msg || JSON.stringify(d)).join(" · ");
@@ -643,16 +717,66 @@ export const BetSlipDrawer = () => {
                             @ —
                           </span>
                         )}
-                        {onBetway && (
-                          <span className="text-[9px] font-bold tracking-[0.04em] uppercase text-emerald-600 dark:text-emerald-400">
-                            ✓ On Betway
-                          </span>
-                        )}
-                        {offBetway && (
-                          <span className="text-[9px] font-bold tracking-[0.04em] uppercase text-amber-600 dark:text-amber-400">
-                            — Not on Betway yet
-                          </span>
-                        )}
+                        {(() => {
+                          // Iter 289 — 5-state badges.
+                          const elig = pickEligibility[p.id];
+                          const state = elig?.state || "unknown";
+                          const reason = elig?.reason || "";
+                          const common = "text-[9px] font-bold tracking-[0.04em] uppercase";
+                          if (state === "selection_verified") {
+                            return (
+                              <span
+                                className={`${common} text-emerald-600 dark:text-emerald-400`}
+                                data-testid={`betslip-elig-${p.id}`}
+                                title={reason}
+                              >
+                                ✓ Selection verified
+                              </span>
+                            );
+                          }
+                          if (state === "match_listed") {
+                            return (
+                              <span
+                                className={`${common} text-emerald-700 dark:text-emerald-300`}
+                                data-testid={`betslip-elig-${p.id}`}
+                                title={reason}
+                              >
+                                ✓ Match listed
+                              </span>
+                            );
+                          }
+                          if (state === "league_supported") {
+                            return (
+                              <span
+                                className={`${common} text-sky-600 dark:text-sky-400`}
+                                data-testid={`betslip-elig-${p.id}`}
+                                title={reason}
+                              >
+                                ~ League supported
+                              </span>
+                            );
+                          }
+                          if (state === "unavailable") {
+                            return (
+                              <span
+                                className={`${common} text-amber-600 dark:text-amber-400`}
+                                data-testid={`betslip-elig-${p.id}`}
+                                title={reason}
+                              >
+                                — Unavailable ({reason || "n/a"})
+                              </span>
+                            );
+                          }
+                          return (
+                            <span
+                              className={`${common} text-muted-foreground`}
+                              data-testid={`betslip-elig-${p.id}`}
+                              title={reason || "No data"}
+                            >
+                              ? Unknown
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
                     <button

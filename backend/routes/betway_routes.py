@@ -85,6 +85,11 @@ class AvailabilityQuery(BaseModel):
     )
 
 
+class EligibilityQuery(BaseModel):
+    """Iter 289 — payload for /betway/eligibility (5-state verdict)."""
+    selections: List[BetwaySelection] = Field(min_length=1, max_length=50)
+
+
 class AliasConfirm(BaseModel):
     source_name: str = Field(min_length=1, max_length=128)
     betway_name: str = Field(min_length=1, max_length=128)
@@ -296,6 +301,35 @@ def build_betway_router(db) -> APIRouter:
                     "action": existing.get("action", payload.action),
                     "idempotent": True,
                 }
+
+        # Iter 289 — server-side pre-placement eligibility gate.  Every
+        # selection runs through the same ``verdict`` autopilot uses,
+        # plus a fixture-listed + (when 1X2) pick-level odds check.
+        # We NEVER silently drop rejected legs — ``require_all_legs``
+        # Bet Slip submissions get a 422 listing each failed leg with
+        # its machine reason so the UI can explain what's wrong.
+        from betway_eligibility import check_many, is_placeable
+
+        eligibility_results = await check_many(
+            db, [s.model_dump() for s in payload.selections]
+        )
+        if payload.require_all_legs:
+            blocked = [
+                {"index": i, **v}
+                for i, v in enumerate(eligibility_results)
+                if not is_placeable(v)
+            ]
+            if blocked:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": (
+                            f"{len(blocked)} selection(s) failed pre-placement "
+                            "eligibility — no bet placed."
+                        ),
+                        "failed_legs": blocked,
+                    },
+                )
 
         # Persist the bet in "pending" state immediately
         bet_id = str(uuid.uuid4())
@@ -864,6 +898,34 @@ def build_betway_router(db) -> APIRouter:
                 country=m.get("country"),
             ))
         return {"results": out}
+
+    # ───────────────────────────────────────────────────────────────
+    # Iter 289 — 5-state eligibility check that Bet Slip uses in place
+    # of the old boolean availability/check endpoint.  Reuses
+    # autopilot's ``verdict`` + the availability cache so a selection
+    # that passes here will pass autopilot too.
+    # ───────────────────────────────────────────────────────────────
+    @router.post("/eligibility")
+    async def eligibility_check(q: EligibilityQuery = Body(...)):
+        """Return a 5-state eligibility verdict per selection.
+
+        ``results[i].state`` is one of:
+          * ``selection_verified`` — Betway has the fixture AND the
+            specific pick's odd is cached.
+          * ``match_listed`` — fixture is on Betway's menu right now;
+            individual market not checked (non-1X2).
+          * ``league_supported`` — league passes autopilot's verdict
+            but the specific fixture is unknown (stale cache, etc.).
+            UI must NOT render a green "available" badge for this.
+          * ``unavailable`` — explicitly rejected (league disabled,
+            match not on Betway, etc.) with a machine ``reason``.
+          * ``unknown`` — too little information to judge.
+        """
+        from betway_eligibility import check_many
+
+        payload = [s.model_dump() for s in q.selections]
+        results = await check_many(db, payload)
+        return {"results": results}
 
     @router.post("/availability/odds")
     async def availability_odds(q: AvailabilityQuery = Body(...)):
