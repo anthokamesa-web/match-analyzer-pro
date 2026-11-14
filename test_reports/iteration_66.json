@@ -1,0 +1,51 @@
+{
+  "summary": "Tested Iter 288 Bet Slip (backend + frontend). Most of it works: the idempotent POST (200, idempotent:false, then the same bet_id with idempotent:true, then 409 on a stake or selection mismatch), the require_all_legs and progress fields, stage queued->waiting_for_slot, picks surviving a reload, per-group pre/live blocks, the total-stake row, the 'Place 2 Parlays · $X total' label, the incomplete-odds note with a dash payout (and a real $ payout when the odds are mocked), the drawer sitting above the mobile bottom nav (drawer bottom 764px, nav top 780px, checkout hit-test OK), pending-submission localStorage writes, resuming GETs after reload with no re-POST, and the uncertain/failed status strings. 4 problems: (1) the unique index on (user_id, submission_id) is never created, so concurrent POSTs with the same submission_id create two bets; (2) the checkout button stays enabled during resumed polling and after an 'uncertain' result, so the user can submit the same picks again with a new submission_id; (3) resume-on-reload is flaky (1 of about 7 reloads never resumed); (4) queued Betway background tasks block the uvicorn reload or shutdown, and the backend stopped responding (30s timeouts) until I restarted it.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/betway/parlay (index creation in build_betway_router)", "issue": "create_index passes BOTH sparse=True and partialFilterExpression. Mongo rejects this ('cannot mix partialFilterExpression and sparse', code 67, see backend.err.log), so the betway_bets_submission_uq index does not exist (getIndexes shows only _id_). Reproduced: 4 concurrent POSTs with the same submission_id gave 2 distinct bet_ids, i.e. a duplicate bet. Fix: remove sparse=True. Also wrap insert_one in try/except DuplicateKeyError: re-fetch the row and return it as idempotent (or 409 on a hash mismatch); otherwise the race becomes a 500 once the index exists. Before creating the index, check for existing duplicate (user_id, submission_id) rows, which would make the index build fail.", "priority": "CRITICAL"},
+      {"endpoint": "Backend process / betway _worker BackgroundTasks", "issue": "Bet Slip workers run as FastAPI BackgroundTasks and wait an unbounded time for the shared placement_lock. Each job with fake creds takes about 2 min on Browserless, and 18+ were queued. When a file change triggered a WatchFiles reload, uvicorn sat at 'Waiting for background tasks to complete' and every request to /api timed out after 30s until I ran supervisorctl restart. After the restart, all queued bets stay status=pending/stage=waiting_for_slot forever; nothing resumes or reaps them (22 pending in the DB now). Need: run workers as asyncio tasks or a job queue, not BackgroundTasks, and add a startup reaper that marks stale pending/running bets as 'uncertain'.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/betway/parlay (idempotent branch)", "issue": "The idempotent response omits submission_id (keys: action, bet_id, idempotent, status). The first response includes it, so the shapes don't match."},
+      {"endpoint": "_worker queue pinger", "issue": "_emit_queue_ping updates stage and progress.detail but not message. The UI shows doc.message, so the user sees 'Bet queued for placement' during waiting_for_slot instead of the 'Another placement is in progress...' detail."},
+      {"endpoint": "_worker", "issue": "Any exception inside run_betway_parlay, even before login, is mapped to status 'uncertain'. Also, if placement_lock itself raises, `result` is never assigned and the code after the finally block throws NameError, so the bet stays pending forever."},
+      {"endpoint": "tests/test_iter288_betslip_idempotency.py", "issue": "Each run creates about 8 real Browserless placement jobs with fake creds. These hold the shared placement lock for roughly 15 min, which blocks the availability refresh ('skipped — a betslip placement is in progress') and real user placements. Use action='booking_code' or a dry-run flag, or delete or cancel the test bets."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetSlipDrawer checkout", "issue": "After a reload with a pending submission, `placing` is false, so the checkout stays enabled ('Place 2 Parlays · $2.00 total') while polling resumes. After an 'uncertain' outcome the picks also stay in the slip with checkout enabled. Clicking generates a new submission_id, and the server creates a second bet. This contradicts 'Uncertain — do not resubmit'. Disable checkout, or require an explicit confirmation, when any pendingSubmission or uncertain group contains the current pick_ids.", "selector": "[data-testid='betslip-checkout']", "priority": "HIGH"},
+      {"component": "BetSlipDrawer resume effect", "issue": "Resume-on-reload is flaky: in 1 of about 7 reloads no GET was made, pending stayed in localStorage, and there was no toast. RCA: the provider's first render has uid=null and reads the anon bucket ([]). The drawer's resume effect depends only on [user]. In the commit where user becomes set, the child effect runs before the provider's bucket-swap setState is applied, so it sees pendingSubmissions=[] and returns. It only works when AuthContext happens to set user a second time. Fix: depend on [user, pendingSubmissions] and track resumed bet_ids in a ref set.", "selector": "[data-testid='betslip-group-status']", "priority": "HIGH"},
+      {"component": "BetSlipDrawer uncertain submissions", "issue": "Uncertain submissions are never removed from nd::betslip::pending (code path: anyUncertain keeps the entry). So the warning toast appears again on every reload, forever, and there is no dismiss or 'I checked Betway' control.", "selector": "[data-testid='betslip-group-status']", "priority": "MEDIUM"},
+      {"component": "BetSlipDrawer pollSubmission", "issue": "Polling gives up after 10 min with no toast or status change, so an orphaned pending bet (see the backend reaper issue) just stops silently.", "selector": "", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Bet Slip group status", "issues": ["The raw stage slug is shown with the CSS capitalize class: '[Pre] Waiting_for_slot', '[Live] Incomplete_slip'. Map stages to human labels.", "The status message is the stale doc.message, not progress.detail."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_iter288_betslip_extra.py", "/app/backend/tests/test_iter288_betslip_idempotency.py", "/app/test_reports/pytest/iter288_extra.xml"],
+  "action_items": [
+    "Remove sparse=True from the betway_bets_submission_uq create_index call (it can't be combined with partialFilterExpression), and handle DuplicateKeyError on insert_one by returning the existing bet as idempotent",
+    "Disable or guard the Bet Slip checkout while a pending or uncertain submission covers the current picks",
+    "Fix the resume effect race: deps [user, pendingSubmissions] plus a set of already-resumed ids",
+    "Add a way to clear or acknowledge uncertain pending submissions",
+    "Move the parlay worker off BackgroundTasks, or make reload/shutdown not wait on it; add a startup reaper for stale pending/running bets",
+    "Persist the queue ping detail into message (or show progress.detail in the UI), and map stage slugs to human labels",
+    "Make test_iter288_betslip_idempotency.py stop launching real Browserless jobs"
+  ],
+  "critical_code_review_comments": [
+    "betway_routes.py is 1000+ lines; split the parlay worker into its own module",
+    "BetSlipDrawer.js is 846 lines; extract pollSubmission/placeBet into a hook (useBetSlipSubmit) and the footer into a component",
+    "The 5xx/network retry in placeOne is fine thanks to submission_id, but it is only safe once the unique index actually exists",
+    "BetSlipContext persist effect: on a uid swap it briefly writes the previous bucket's state into the new user's key (it self-heals on the next render, but it is racy)"
+  ],
+  "updated_files": ["/app/backend/tests/test_iter288_betslip_extra.py"],
+  "success_rate": {"backend": "90% (10/11 incl. 1 concurrency-race failure)", "frontend": "80% (core rendering OK; checkout-resubmit guard and resume race fail)"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (user_id 24d159c5-23f0-4b77-bab6-e960d5074959)",
+  "seed_data_creation": "Created and then deleted (by id) 4 testuser1 betway_bets docs (2 race duplicates, 1 TEST_iter288x, 1 created via UI checkout). test_iter288_betslip_idempotency.py also created bets for throw-away TEST_iter288_* users; I did not delete those. I restarted the backend via supervisor because it was hung in a reload.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Mock GET /api/betway/parlay/FAKE-* with page.route and seed nd::betslip::pending::<uid> to test the terminal-state UI without real bets. Avoid creating real parlays, since each one ties up Browserless for about 2 min. Adding or changing files under /app/backend triggers a reload, which can hang while placement jobs are queued.",
+  "rca of the issue": "Duplicate bets under concurrency: Mongo rejected the index spec (sparse plus partialFilterExpression), so the find_one -> insert_one check-then-insert has no DB-level guard. Repro: fire 4 parallel POSTs with the same submission_id and you get 2 bet_ids. Backend hang: WatchFiles reload -> uvicorn waits for BackgroundTasks -> each worker waits an unbounded time for placement_lock with many queued jobs -> no new connections are accepted."
+}

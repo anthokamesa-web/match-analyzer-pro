@@ -205,17 +205,35 @@ export const BetSlipDrawer = () => {
   // the user previously submitted.  When all groups in a submission
   // are terminal we remove it from the pending list and (on placed)
   // drop the corresponding picks from the slip.
-  const resumeStartedRef = useRef(false);
+  //
+  // Depends on `pendingSubmissions.length` too because the context
+  // may hydrate it from localStorage a tick AFTER `user` becomes
+  // available.
+  const resumedKeysRef = useRef(new Set());
   useEffect(() => {
     if (!user) return;
-    if (resumeStartedRef.current) return;
     if (!pendingSubmissions || pendingSubmissions.length === 0) return;
-    resumeStartedRef.current = true;
     pendingSubmissions.forEach((sub) => {
+      const key = sub.bet_id || (sub.groups && sub.groups[0] && sub.groups[0].bet_id);
+      if (!key || resumedKeysRef.current.has(key)) return;
+      resumedKeysRef.current.add(key);
       void pollSubmission(sub);
     });
     // eslint-disable-next-line
-  }, [user]);
+  }, [user, pendingSubmissions.length]);
+
+  // True iff ANY pendingSubmission has at least one non-terminal
+  // group.  Used to keep the checkout button disabled so the user
+  // can't accidentally submit the same picks twice.
+  const hasActivePending = pendingSubmissions.length > 0 && (
+    pendingSubmissions.some((sub) => (sub.groups || []).some((g) => {
+      const s = groupStatus[g.key];
+      return !s || !["placed", "failed", "uncertain"].includes(s.status);
+    }))
+  );
+  // True iff any pendingSubmission ended uncertain — we never
+  // auto-retry; user must explicitly dismiss it before posting again.
+  const hasUncertain = Object.values(groupStatus).some((s) => s.status === "uncertain");
 
   // Poll one submission (one or more parallel groups) until all are
   // terminal, applying partial-failure rules per group.
@@ -784,7 +802,7 @@ export const BetSlipDrawer = () => {
             </div>
             <Button
               onClick={placeBet}
-              disabled={placing || picks.length === 0}
+              disabled={placing || picks.length === 0 || hasActivePending || hasUncertain}
               className="w-full bg-foreground text-background hover:bg-foreground/90 font-display font-bold"
               data-testid="betslip-checkout"
             >
@@ -792,6 +810,13 @@ export const BetSlipDrawer = () => {
                 <>
                   <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                   Placing on Betway…
+                </>
+              ) : hasUncertain ? (
+                "Uncertain submission — check Betway first"
+              ) : hasActivePending ? (
+                <>
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  Resuming previous submission…
                 </>
               ) : accountLinked === false ? (
                 "Link Betway Account →"
@@ -801,6 +826,22 @@ export const BetSlipDrawer = () => {
                 `Place Parlay · $${(parseFloat(stake) || 0).toFixed(2)}`
               )}
             </Button>
+            {hasUncertain && (
+              <button
+                type="button"
+                onClick={() => {
+                  // User confirmed they checked Betway — clear the uncertain state.
+                  pendingSubmissions.forEach((s) => {
+                    removePendingSubmission(s.bet_id || s.submission_id);
+                  });
+                  setGroupStatus({});
+                }}
+                className="w-full mt-1.5 text-[11px] text-muted-foreground underline"
+                data-testid="betslip-dismiss-uncertain"
+              >
+                Dismiss — I checked Betway, it's safe to submit again
+              </button>
+            )}
           </div>
         </div>
       )}

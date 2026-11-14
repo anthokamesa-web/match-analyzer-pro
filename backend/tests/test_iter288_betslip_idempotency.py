@@ -178,6 +178,43 @@ class TestIter288Idempotency:
         assert r1.json()["idempotent"] is False
         assert r2.json()["idempotent"] is False
 
+    # 4b) Concurrent POSTs with the SAME submission_id must resolve
+    #     to a SINGLE bet_id — proves the unique index on
+    #     (user_id, submission_id) is active.  Races the two POSTs
+    #     from two sessions (same user) and asserts that both
+    #     responses point at the same bet.
+    def test_concurrent_retries_deduped_by_index(self, user):
+        import concurrent.futures as _cf
+        sid = f"iter288-race-{uuid.uuid4().hex}"
+        payload = {
+            "stake": 1.0,
+            "bet_type": "accumulator",
+            "accepted_disclaimer": True,
+            "submission_id": sid,
+            "selections": [_sel("Arsenal", "Chelsea")],
+        }
+
+        def _hit():
+            s = requests.Session()
+            s.headers.update({"Content-Type": "application/json"})
+            r = s.post(
+                f"{API}/betway/parlay",
+                headers=_auth_headers(user["token"]),
+                json=payload,
+                timeout=30,
+            )
+            return r.status_code, r.json() if r.ok else r.text
+
+        with _cf.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(lambda _: _hit(), range(4)))
+
+        statuses = {r[0] for r in results}
+        assert statuses.issubset({200}), f"unexpected statuses: {results}"
+        bet_ids = {r[1]["bet_id"] for r in results if r[0] == 200}
+        assert len(bet_ids) == 1, (
+            f"concurrent retries created {len(bet_ids)} distinct bets: {bet_ids}"
+        )
+
     # 5) The persisted bet doc exposes progress shape.
     def test_progress_field_shape(self, user):
         sid = f"iter288-{uuid.uuid4().hex}"
