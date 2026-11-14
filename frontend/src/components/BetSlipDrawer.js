@@ -24,7 +24,8 @@ import { downloadNodeAsPng } from "../lib/slipToPng";
 export const BetSlipDrawer = () => {
   const {
     picks, removePick, removePickIds, clear, drawerOpen, setDrawerOpen,
-    pendingSubmissions, addPendingSubmission, removePendingSubmission,
+    pendingSubmissions, addPendingSubmission, updatePendingSubmission,
+    removePendingSubmission, reserveSubmissionId, releaseSubmissionId,
   } = useBetSlip();
   const { user } = useAuth() || {};
   const navigate = useNavigate();
@@ -326,6 +327,7 @@ export const BetSlipDrawer = () => {
     let anyFailed = false;
     let anyUncertain = false;
     const explain = [];
+    const terminalFingerprints = [];
     groups.forEach((g) => {
       const doc = terminalDocs[g.key];
       if (doc && doc.status === "placed") {
@@ -333,6 +335,9 @@ export const BetSlipDrawer = () => {
         removePickIds(g.pick_ids);
         const skipN = (doc.skipped_selections || []).length;
         explain.push(`${g.pick_ids.length - skipN}/${g.pick_ids.length} ${g.label} placed`);
+        // Iter 290 — successfully placed → release the fingerprint
+        // so a future slip with the same picks gets a fresh id.
+        if (g.fingerprint) terminalFingerprints.push(g.fingerprint);
       } else if (doc && doc.status === "failed") {
         anyFailed = true;
         const failedLegs = (doc.skipped_selections || [])
@@ -348,6 +353,8 @@ export const BetSlipDrawer = () => {
         explain.push(`${g.label}: ${doc.message || "uncertain — do not resubmit, check Betway"}`);
       }
     });
+    // Release fingerprints of successfully placed groups (iter 290).
+    terminalFingerprints.forEach((fp) => releaseSubmissionId(fp));
 
     // Remove from pending list ONLY when all groups are terminal AND
     // none are uncertain.  Uncertain submissions stay pending so the
@@ -419,25 +426,50 @@ export const BetSlipDrawer = () => {
         );
       }
 
-      // Iter 288 — one submission_id PER GROUP so a mid-flight
-      // network retry safely resolves to the same job on the server.
-      const submission = {
-        bet_id: `local-${Date.now()}`, // placeholder key for pending list; actual bet_ids live inside groups
-        created_at: new Date().toISOString(),
-        groups: [],
-      };
+      // Iter 290 — pre-generate (or reuse) one submission_id per
+      // group and PERSIST the whole submission skeleton to
+      // ``pendingSubmissions`` BEFORE sending a byte over the wire.
+      // Crash / lost response / reload now all recover cleanly:
+      //   * the server dedupes on submission_id (iter 288 index),
+      //   * the client stores the id keyed by sorted pick_ids so a
+      //     retry of the same picks reuses the SAME id → one bet.
+      const submissionLocalId = `local-${Date.now()}`;
+      const groupsPrepared = groupsRaw.map((group) => {
+        const pickIds = [...group.picks.map((p) => p.id)].sort();
+        const fingerprint = `${group.live ? "live" : "pre"}::${pickIds.join("|")}::${amount}`;
+        const submission_id = reserveSubmissionId(fingerprint);
+        return {
+          key: group.key,
+          label: group.label,
+          live: group.live,
+          picks: group.picks,
+          pick_ids: pickIds,
+          fingerprint,
+          submission_id,
+          bet_id: null,
+          status: "submitting",
+          lastError: null,
+        };
+      });
 
-      const placeOne = async (group) => {
-        const submission_id =
-          (window.crypto?.randomUUID?.() || `${group.key}-${Date.now()}-${Math.random()}`);
+      const submission = {
+        bet_id: submissionLocalId,
+        created_at: new Date().toISOString(),
+        groups: groupsPrepared.map(({ picks: _p, ...rest }) => rest),
+      };
+      // Mark so the resume effect doesn't double-poll this one.
+      resumedKeysRef.current.add(submissionLocalId);
+      addPendingSubmission(submission);
+
+      const placeOne = async (prepared) => {
         const payload = {
           stake: amount,
           action: "place",
           accepted_disclaimer: true,
-          is_live: group.live,
-          submission_id,
+          is_live: prepared.live,
+          submission_id: prepared.submission_id,
           require_all_legs: true, // Iter 288 — all-or-nothing for Bet Slip
-          selections: group.picks.map((p) => ({
+          selections: prepared.picks.map((p) => ({
             match_id: String(p.fixture_id),
             home_team: p.home_team,
             away_team: p.away_team,
@@ -460,34 +492,100 @@ export const BetSlipDrawer = () => {
             break;
           } catch (e) {
             if (attempt === 2) throw e;
-            // Retry only on network / 5xx; 4xx (e.g. 409 duplicate) bubbles up
             const status = e?.response?.status;
             if (status && status >= 400 && status < 500) throw e;
             await new Promise((r) => setTimeout(r, 1200));
           }
         }
-        return {
-          key: group.key,
-          label: group.label,
-          bet_id: data.bet_id,
-          submission_id: data.submission_id || submission_id,
-          pick_ids: group.picks.map((p) => p.id),
-        };
+        return data;
       };
 
-      // POST all groups in parallel so the user doesn't wait serially.
-      const groupMeta = await Promise.all(groupsRaw.map(placeOne));
-      submission.groups = groupMeta;
-      // Iter 288 fix — mark this submission as already-resumed BEFORE
-      // adding it to the pending list so the resume effect does NOT
-      // fire a second pollSubmission for the same job (which caused
-      // duplicate toasts).
-      const resumeKey = submission.bet_id || groupMeta[0]?.bet_id;
-      if (resumeKey) resumedKeysRef.current.add(resumeKey);
-      addPendingSubmission(submission);
+      // Iter 290 — Promise.allSettled so one group's failure does NOT
+      // abort the other group's submission.  Each group's result is
+      // written back independently to its slot inside
+      // ``pendingSubmissions``.
+      const settled = await Promise.allSettled(groupsPrepared.map(placeOne));
+      const liveGroups = groupsPrepared.map((prepared, i) => {
+        const r = settled[i];
+        if (r.status === "fulfilled") {
+          const data = r.value;
+          return {
+            key: prepared.key,
+            label: prepared.label,
+            submission_id: data.submission_id || prepared.submission_id,
+            bet_id: data.bet_id,
+            pick_ids: prepared.pick_ids,
+            fingerprint: prepared.fingerprint,
+            status: "submitted",
+            lastError: null,
+          };
+        }
+        // Failure: keep the submission_id so a retry reuses it and
+        // the server deduplicates.  bet_id stays null; the UI will
+        // surface the failure and let the user retry.
+        const err = r.reason;
+        let errMsg = err?.response?.data?.detail ?? err?.message ?? "network_error";
+        if (errMsg && typeof errMsg === "object" && Array.isArray(errMsg.failed_legs)) {
+          errMsg = errMsg.message || "eligibility_failed";
+        } else if (typeof errMsg !== "string") {
+          errMsg = JSON.stringify(errMsg).slice(0, 200);
+        }
+        return {
+          key: prepared.key,
+          label: prepared.label,
+          submission_id: prepared.submission_id,
+          bet_id: null,
+          pick_ids: prepared.pick_ids,
+          fingerprint: prepared.fingerprint,
+          status: err?.response?.status === 422 ? "rejected" : "failed",
+          http_status: err?.response?.status || null,
+          lastError: errMsg,
+        };
+      });
+      updatePendingSubmission(submissionLocalId, { groups: liveGroups });
 
-      // Now poll — same path refresh recovery uses.
-      await pollSubmission(submission);
+      const successfulGroups = liveGroups.filter((g) => g.bet_id);
+      const failedGroups = liveGroups.filter((g) => !g.bet_id);
+
+      if (failedGroups.length > 0) {
+        const lines = failedGroups.map(
+          (g) => `[${g.label}] ${g.lastError || "submission failed"}`
+        );
+        toast.error(
+          `${failedGroups.length}/${liveGroups.length} submission${failedGroups.length === 1 ? "" : "s"} failed. ` +
+          `Picks retained; tap retry to reuse the same submission ID.\n${lines.join("\n")}`,
+          { duration: 9000 }
+        );
+        // Mark the failed groups' eligibility reasons on the status
+        // panel so the user sees the per-group explanation.
+        setGroupStatus((prev) => {
+          const next = { ...prev };
+          failedGroups.forEach((g) => {
+            next[g.key] = {
+              bet_id: null,
+              stage: g.http_status === 422 ? "pre_placement_blocked" : "submission_failed",
+              status: g.http_status === 422 ? "failed" : "failed",
+              message: g.lastError,
+              skipped_selections: [],
+              placed_selections: [],
+            };
+          });
+          return next;
+        });
+      }
+
+      if (successfulGroups.length > 0) {
+        // Poll only the successful groups — the failed ones are
+        // retained for user-initiated retry.
+        await pollSubmission({
+          ...submission,
+          bet_id: submissionLocalId,
+          groups: successfulGroups,
+        });
+      } else {
+        // Nothing to poll; leave pending submission on the list so
+        // the user can retry via the status panel.
+      }
     } catch (e) {
       let msg = e?.response?.data?.detail ?? e?.message ?? "Placement error";
       // Iter 289 — structured 422 payload from the server's

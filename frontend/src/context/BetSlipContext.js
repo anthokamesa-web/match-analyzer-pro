@@ -22,6 +22,11 @@ const BetSlipContext = createContext(null);
  */
 const PICKS_KEY = (uid) => `nd::betslip::picks::${uid || "anon"}`;
 const PENDING_KEY = (uid) => `nd::betslip::pending::${uid || "anon"}`;
+// Iter 290 — persistent mapping from a slip-group fingerprint (sorted
+// pick ids) to the submission_id first assigned to it.  A retry of the
+// SAME picks reuses the same submission_id so the server (which has a
+// unique index on (user_id, submission_id)) dedupes to a single bet.
+const SUB_IDS_KEY = (uid) => `nd::betslip::subids::${uid || "anon"}`;
 
 const safeRead = (key, fallback) => {
   try {
@@ -127,9 +132,45 @@ export const BetSlipProvider = ({ children }) => {
     });
   }, []);
 
+  const updatePendingSubmission = useCallback((bet_id, patch) => {
+    setPendingSubmissions((prev) =>
+      prev.map((s) => (s.bet_id === bet_id ? { ...s, ...patch } : s))
+    );
+  }, []);
+
   const removePendingSubmission = useCallback((bet_id) => {
     setPendingSubmissions((prev) => prev.filter((s) => s.bet_id !== bet_id));
   }, []);
+
+  // Iter 290 — stable, per-user mapping from `fingerprint` (a sorted
+  // string key derived from pick ids) → submission_id.  The caller
+  // generates the fingerprint; we generate the submission_id ONCE per
+  // fingerprint and persist it so a retry of the same picks reuses it.
+  const reserveSubmissionId = useCallback((fingerprint) => {
+    if (!fingerprint) return null;
+    let store = safeRead(SUB_IDS_KEY(uid), {});
+    if (store && typeof store === "object" && store[fingerprint]) {
+      return store[fingerprint];
+    }
+    const newId =
+      (typeof window !== "undefined" && window.crypto?.randomUUID?.()) ||
+      `sub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    store = { ...(store || {}), [fingerprint]: newId };
+    safeWrite(SUB_IDS_KEY(uid), store);
+    return newId;
+  }, [uid]);
+
+  // Forget the submission_id for a fingerprint — call AFTER the slip
+  // reaches a terminal success / user-dismissed uncertain state, so
+  // the user can start a fresh slip with the same picks later.
+  const releaseSubmissionId = useCallback((fingerprint) => {
+    if (!fingerprint) return;
+    const store = safeRead(SUB_IDS_KEY(uid), {});
+    if (store && typeof store === "object" && store[fingerprint] != null) {
+      const { [fingerprint]: _drop, ...rest } = store;
+      safeWrite(SUB_IDS_KEY(uid), rest);
+    }
+  }, [uid]);
 
   const value = useMemo(
     () => ({
@@ -146,7 +187,10 @@ export const BetSlipProvider = ({ children }) => {
       // Recovery ------------------------
       pendingSubmissions,
       addPendingSubmission,
+      updatePendingSubmission,
       removePendingSubmission,
+      reserveSubmissionId,
+      releaseSubmissionId,
     }),
     [
       picks,
@@ -159,7 +203,10 @@ export const BetSlipProvider = ({ children }) => {
       drawerOpen,
       pendingSubmissions,
       addPendingSubmission,
+      updatePendingSubmission,
       removePendingSubmission,
+      reserveSubmissionId,
+      releaseSubmissionId,
     ]
   );
 
