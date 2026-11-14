@@ -305,12 +305,8 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
 
     day_id = _new_day_id()
     attempts: List[Dict[str, Any]] = []
-    await _write_day(db, {
+    planning_doc = {
         "day_id": day_id,
-        "user_id": user_id,
-        "cycle_id": cycle_id,
-        "date": date_str,
-        "state": "planning",
         "stake": stake,
         "min_odds": min_odds,
         "max_odds": max_odds,
@@ -320,8 +316,29 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
         "bet_id": None,
         "combined_live_odds": None,
         "attempts": attempts,
-        "created_at": _iso_now(),
-    })
+    }
+    # ── Iter 282 — atomic per-day placement claim (same pattern as X5) ──
+    from rollover_placement_guard import (
+        reap_stale_placings, claim_day_for_placement, finalize_placement,
+    )
+    await reap_stale_placings(db, DAYS_COL)
+    claim = await claim_day_for_placement(
+        db, days_col=DAYS_COL,
+        user_id=user_id, cycle_id=cycle_id, date_str=date_str,
+        planning_doc=planning_doc,
+    )
+    if not claim["ok"]:
+        envelope["stage"] = claim["reason"]
+        existing = claim.get("day") or {}
+        envelope["day"] = existing
+        envelope["message"] = (
+            existing.get("message") or
+            f"Day {date_str} claim refused ({claim['reason']}) — "
+            "refusing to double-bet."
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    _placement_token = claim["token"]
 
     from betway_automation import run_betway_parlay, _american_to_decimal_str
 
@@ -453,8 +470,7 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
                 combined_live = _american_to_decimal_str(combined_am)
         except Exception:
             combined_live = None
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": {
-            "state": "placed",
+        placed_fields = {
             "legs": final_legs,
             "bet_id": placed_result.get("bet_id"),
             "booking_code": placed_result.get("booking_code"),
@@ -462,12 +478,24 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
             "placed_at": _iso_now(),
             "message": placed_result.get("message"),
             "attempts": attempts,
-        }})
-        envelope["stage"] = "placed"
-        envelope["message"] = (
-            f"Placed {len(final_legs)}-leg slip for ${stake:.2f} at live combined "
-            f"odds {combined_live}."
+        }
+        # Iter 282 — CAS finalize on placing_token (same as X5).
+        wrote = await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="placed", set_fields=placed_fields,
         )
+        if wrote:
+            envelope["stage"] = "placed"
+            envelope["message"] = (
+                f"Placed {len(final_legs)}-leg slip for ${stake:.2f} at live combined "
+                f"odds {combined_live}."
+            )
+        else:
+            envelope["stage"] = "needs_review"
+            envelope["message"] = (
+                "Placed on Betway but the day was already flagged needs_review "
+                "(reaper race) — leaving the review doc intact.  Check My Bets."
+            )
     elif uncertain_result is not None:
         review_msg = (
             "Place Bet may have gone through on Betway but no confirmation was "
@@ -475,13 +503,16 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
             "check My Bets on Betway. Last result: "
             + str(uncertain_result.get("message") or uncertain_result.get("stage"))
         )
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": {
-            "state": "needs_review",
-            "legs": final_legs,
-            "message": review_msg,
-            "attempts": attempts,
-            "needs_review_at": _iso_now(),
-        }})
+        await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="needs_review", set_fields={
+                "legs": final_legs,
+                "message": review_msg,
+                "attempts": attempts,
+                "needs_review_at": _iso_now(),
+                "needs_review_reason": "uncertain_place_result",
+            },
+        )
         envelope["stage"] = "needs_review"
         envelope["message"] = review_msg
     else:
@@ -492,13 +523,15 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
             "< min_odds" in (last_msg or "").lower() or "below" in (last_msg or "").lower()
         ):
             reason = "odds_below_band"
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": {
-            "state": "skipped",
-            "skip_reason": reason,
-            "message": last_msg,
-            "attempts": attempts,
-            "skipped_at": _iso_now(),
-        }})
+        await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="skipped", set_fields={
+                "skip_reason": reason,
+                "message": last_msg,
+                "attempts": attempts,
+                "skipped_at": _iso_now(),
+            },
+        )
         envelope["stage"] = "skipped"
         envelope["message"] = (
             f"Day skipped ({reason}): {last_msg or 'see attempts'}."
@@ -617,6 +650,13 @@ async def _settle_safely(db) -> None:
 
 async def _loop(db) -> None:
     logger.info("[t20-rollover] scheduler loop started (retry-window mode)")
+    # Iter 282 — one-time unique-index bootstrap so interrupted
+    # workers cannot double-bet across replicas.
+    try:
+        from rollover_placement_guard import ensure_day_unique_index
+        await ensure_day_unique_index(db, DAYS_COL)
+    except Exception as idx_err:
+        logger.warning(f"[t20-rollover] unique day index bootstrap: {idx_err}")
     # 2026-11 — leader-gated so a 2-replica deployment doesn't fire
     # T20 slips twice.
     try:

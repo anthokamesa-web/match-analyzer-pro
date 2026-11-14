@@ -386,10 +386,6 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     attempts: List[Dict[str, Any]] = []
     planning_doc: Dict[str, Any] = {
         "day_id": day_id,
-        "user_id": user_id,
-        "cycle_id": cycle_id,
-        "date": date_str,
-        "state": "planning",
         "stake": stake,
         "min_odds": min_odds,
         "max_odds": max_odds,
@@ -399,9 +395,33 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
         "bet_id": None,
         "combined_live_odds": None,
         "attempts": attempts,
-        "created_at": _iso_now(),
     }
-    await _write_day(db, planning_doc)
+    # ── Iter 282 — atomic per-day placement claim ───────────────────
+    # Before writing a "planning" doc and racing into Betway, run the
+    # reaper to flip any interrupted-worker docs to needs_review, then
+    # atomically claim today's day.  Two concurrent workers can NOT
+    # both land a bet for the same (user, cycle, date).
+    from rollover_placement_guard import (
+        reap_stale_placings, claim_day_for_placement, finalize_placement,
+    )
+    await reap_stale_placings(db, DAYS_COL)
+    claim = await claim_day_for_placement(
+        db, days_col=DAYS_COL,
+        user_id=user_id, cycle_id=cycle_id, date_str=date_str,
+        planning_doc=planning_doc,
+    )
+    if not claim["ok"]:
+        envelope["stage"] = claim["reason"]
+        existing = claim.get("day") or {}
+        envelope["day"] = existing
+        envelope["message"] = (
+            existing.get("message") or
+            f"Day {date_str} claim refused ({claim['reason']}) — "
+            "refusing to double-bet."
+        )
+        envelope["duration_ms"] = int((time.time() - started) * 1000)
+        return envelope
+    _placement_token = claim["token"]
 
     from betway_automation import run_betway_parlay, _american_to_decimal_str  # type: ignore
 
@@ -564,8 +584,7 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
                 combined_live = _american_to_decimal_str(combined_am)
         except Exception:
             combined_live = None
-        placed_doc = {
-            "state": "placed",
+        placed_fields = {
             "legs": final_legs,
             "bet_id": placed_result.get("bet_id"),
             "booking_code": placed_result.get("booking_code"),
@@ -574,15 +593,27 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             "message": placed_result.get("message"),
             "attempts": attempts,
         }
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": placed_doc})
-        envelope["stage"] = "placed"
-        envelope["message"] = (
-            f"Placed {len(final_legs)}-leg slip for ${stake:.2f} at live combined "
-            f"odds {combined_live}."
+        # Iter 282 — CAS finalize on placing_token.  If the reaper
+        # already flipped us to needs_review (long placement that
+        # exceeded the staleness window), do NOT clobber it.
+        wrote = await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="placed", set_fields=placed_fields,
         )
+        if wrote:
+            envelope["stage"] = "placed"
+            envelope["message"] = (
+                f"Placed {len(final_legs)}-leg slip for ${stake:.2f} at live combined "
+                f"odds {combined_live}."
+            )
+        else:
+            envelope["stage"] = "needs_review"
+            envelope["message"] = (
+                "Placed on Betway but the day was already flagged needs_review "
+                "(reaper race) — leaving the review doc intact.  Check My Bets."
+            )
     elif uncertain_result is not None:
-        review_doc = {
-            "state": "needs_review",
+        review_fields = {
             "legs": final_legs,
             "message": (
                 "Place Bet may have gone through on Betway but no confirmation was "
@@ -592,10 +623,14 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             ),
             "attempts": attempts,
             "needs_review_at": _iso_now(),
+            "needs_review_reason": "uncertain_place_result",
         }
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": review_doc})
+        await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="needs_review", set_fields=review_fields,
+        )
         envelope["stage"] = "needs_review"
-        envelope["message"] = review_doc["message"]
+        envelope["message"] = review_fields["message"]
     else:
         reason = "all_attempts_failed"
         last_stage = (attempts[-1].get("stage") if attempts else "")
@@ -604,14 +639,16 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
             "< min_odds" in (last_msg or "").lower() or "below" in (last_msg or "").lower()
         ):
             reason = "odds_below_band"
-        skip_doc = {
-            "state": "skipped",
+        skip_fields = {
             "skip_reason": reason,
             "message": last_msg,
             "attempts": attempts,
             "skipped_at": _iso_now(),
         }
-        await db[DAYS_COL].update_one({"day_id": day_id}, {"$set": skip_doc})
+        await finalize_placement(
+            db, days_col=DAYS_COL, token=_placement_token,
+            new_state="skipped", set_fields=skip_fields,
+        )
         envelope["stage"] = "skipped"
         envelope["message"] = (
             f"Day skipped ({reason}): {last_msg or 'see attempts'}."
@@ -761,6 +798,13 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 async def _loop(db) -> None:
     logger.info("[x5-rollover] scheduler loop started (retry-window mode)")
+    # Iter 282 — one-time unique-index + reaper bootstrap so interrupted
+    # workers cannot double-bet across replicas.
+    try:
+        from rollover_placement_guard import ensure_day_unique_index
+        await ensure_day_unique_index(db, DAYS_COL)
+    except Exception as idx_err:
+        logger.warning(f"[x5-rollover] unique day index bootstrap: {idx_err}")
     # 2026-11 — leader-gated so a 2-replica deployment doesn't fire
     # X5 slips twice.  Settlement + reaping also run only on the leader
     # to avoid double balance captures.
