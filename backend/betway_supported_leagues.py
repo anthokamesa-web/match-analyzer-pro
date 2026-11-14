@@ -660,6 +660,81 @@ async def add_league(
     return row
 
 
+async def update_league(
+    db,
+    *,
+    league_id: str,
+    betway_name: str,
+    country: Optional[str],
+    is_international: bool,
+    app_aliases: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Admin edit of a whitelist row targeted by ``_id``.
+
+    Editable fields: ``betway_name``, ``country``, ``is_international``,
+    ``app_aliases``.  Preserves ``source``, ``manually_disabled``,
+    ``auto_disabled``, ``auto_disabled_reason``, ``auto_disabled_at`` and
+    ``created_at``.  Blocks the update if the new
+    ``(betway_name, country)`` pair would collide with a different row.
+
+    Returns the full post-update document.
+    """
+    from bson import ObjectId
+    from bson.errors import InvalidId
+
+    try:
+        oid = ObjectId(league_id)
+    except (InvalidId, TypeError):
+        raise ValueError(f"invalid league id: {league_id!r}")
+
+    current = await db[COLLECTION].find_one({"_id": oid})
+    if not current:
+        raise LookupError(f"league not found: {league_id}")
+
+    new_name = (betway_name or "").strip()
+    if not new_name:
+        raise ValueError("betway_name required")
+    new_country: Optional[str] = None if is_international else (country or "").strip() or None
+    if is_international and country:
+        raise ValueError("international competitions must have country=null")
+    if not is_international and not new_country:
+        raise ValueError("country required for non-international leagues")
+
+    # Collision check — another row with the same (name, country).
+    clash = await db[COLLECTION].find_one({
+        "_id": {"$ne": oid},
+        "betway_name": new_name,
+        "country": new_country,
+    })
+    if clash:
+        raise ValueError(
+            f"another row already uses betway_name={new_name!r} "
+            f"country={new_country!r}"
+        )
+
+    # App aliases — always include the canonical name itself; dedupe by
+    # trimmed value while preserving order.
+    aliases_in = [a.strip() for a in (app_aliases or []) if (a or "").strip()]
+    seen: set = set()
+    merged: List[str] = []
+    for a in [new_name, *aliases_in]:
+        if a not in seen:
+            seen.add(a)
+            merged.append(a)
+
+    now = datetime.now(timezone.utc).isoformat()
+    changes = {
+        "betway_name": new_name,
+        "country": new_country,
+        "is_international": bool(is_international),
+        "app_aliases": merged,
+        "updated_at": now,
+    }
+    await db[COLLECTION].update_one({"_id": oid}, {"$set": changes})
+    _cache.pop("data", None)
+    return await db[COLLECTION].find_one({"_id": oid})
+
+
 async def set_disabled(db, *, betway_name: str, country: Optional[str],
                        manually_disabled: Optional[bool] = None,
                        auto_disabled: Optional[bool] = None) -> int:

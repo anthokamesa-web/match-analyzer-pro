@@ -20,6 +20,14 @@ class LeagueIn(BaseModel):
     app_aliases: Optional[List[str]] = None
 
 
+class LeagueUpdateIn(BaseModel):
+    id: str = Field(min_length=1)
+    betway_name: str = Field(min_length=1, max_length=120)
+    country: Optional[str] = Field(default=None, max_length=80)
+    is_international: bool = False
+    app_aliases: Optional[List[str]] = None
+
+
 class ToggleIn(BaseModel):
     betway_name: str
     country: Optional[str] = None
@@ -37,7 +45,13 @@ def build_betway_leagues_router(db) -> APIRouter:
 
     @router.get("/list")
     async def list_leagues(_user=Depends(get_current_user)):
-        rows = await bsl.list_whitelist(db)
+        # Pull with _id so the admin UI can target rows by id for edits.
+        rows: List[Dict[str, Any]] = []
+        async for doc in db[bsl.COLLECTION].find({}).sort([
+            ("is_international", -1), ("country", 1), ("betway_name", 1),
+        ]):
+            doc["id"] = str(doc.pop("_id"))
+            rows.append(doc)
         # Attach latest match-not-found counts for the admin UI.
         hist = await bsl.get_history(db)
         for r in rows:
@@ -68,6 +82,25 @@ def build_betway_leagues_router(db) -> APIRouter:
             is_international=payload.is_international,
             app_aliases=payload.app_aliases or [],
         )
+
+    @router.post("/update")
+    async def update(payload: LeagueUpdateIn, _user=Depends(get_current_user)):
+        try:
+            doc = await bsl.update_league(
+                db,
+                league_id=payload.id,
+                betway_name=payload.betway_name,
+                country=payload.country,
+                is_international=payload.is_international,
+                app_aliases=payload.app_aliases or [],
+            )
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if doc and doc.get("_id") is not None:
+            doc["id"] = str(doc.pop("_id"))
+        return doc
 
     @router.post("/toggle")
     async def toggle(payload: ToggleIn, _user=Depends(get_current_user)):

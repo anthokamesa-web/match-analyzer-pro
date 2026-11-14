@@ -10,7 +10,11 @@ import { Input } from "../components/ui/input";
 import { Switch } from "../components/ui/switch";
 import { Badge } from "../components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
-import { AlertTriangle, Plus, Trash2, RefreshCw, Globe } from "lucide-react";
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
+} from "../components/ui/dialog";
+import { Label } from "../components/ui/label";
+import { AlertTriangle, Plus, Trash2, RefreshCw, Globe, Pencil } from "lucide-react";
 import TopNav from "../components/TopNav";
 
 export default function BetwayLeaguesPage() {
@@ -24,6 +28,8 @@ export default function BetwayLeaguesPage() {
   const [adding, setAdding] = useState({
     betway_name: "", country: "", is_international: false, app_aliases: "",
   });
+  const [editing, setEditing] = useState(null); // {id, betway_name, country, is_international, app_aliases}
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -90,6 +96,47 @@ export default function BetwayLeaguesPage() {
       load();
     } catch (e) {
       toast.error("Add failed: " + (e?.response?.data?.detail || e.message));
+    }
+  };
+
+  const openEdit = (r) => {
+    if (!r.id) {
+      toast.error("Row has no id — refresh and retry.");
+      return;
+    }
+    setEditing({
+      id: r.id,
+      betway_name: r.betway_name || "",
+      country: r.country || "",
+      is_international: !!r.is_international,
+      app_aliases: (r.app_aliases || [])
+        .filter(a => a !== r.betway_name)
+        .join(", "),
+    });
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    if (!editing.betway_name.trim()) return toast.error("Name required");
+    if (!editing.is_international && !editing.country.trim())
+      return toast.error("Country required for non-international");
+    setSavingEdit(true);
+    try {
+      await axios.post(`${API}/betway-leagues/update`, {
+        id: editing.id,
+        betway_name: editing.betway_name.trim(),
+        country: editing.is_international ? null : editing.country.trim(),
+        is_international: !!editing.is_international,
+        app_aliases: editing.app_aliases
+          .split(",").map(s => s.trim()).filter(Boolean),
+      }, { headers: auth });
+      toast.success("League updated");
+      setEditing(null);
+      load();
+    } catch (e) {
+      toast.error("Update failed: " + (e?.response?.data?.detail || e.message));
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -224,7 +271,7 @@ export default function BetwayLeaguesPage() {
               </thead>
               <tbody>
                 {filtered.map(r => (
-                  <tr key={`${r.country}|${r.betway_name}`}
+                  <tr key={r.id || `${r.country}|${r.betway_name}`}
                       className="border-b border-slate-800/50 hover:bg-slate-800/40"
                       data-testid={`bl-row-${(r.country || 'intl')}-${r.betway_name}`}>
                     <td className="p-3 text-white font-medium">
@@ -264,11 +311,20 @@ export default function BetwayLeaguesPage() {
                       />
                     </td>
                     <td>
-                      <Button size="icon" variant="ghost"
-                              onClick={() => removeRow(r)}
-                              data-testid={`bl-del-${r.betway_name}`}>
-                        <Trash2 className="h-4 w-4 text-rose-300" />
-                      </Button>
+                      <div className="flex items-center gap-1">
+                        <Button size="icon" variant="ghost"
+                                onClick={() => openEdit(r)}
+                                data-testid={`bl-edit-${r.betway_name}`}
+                                title="Edit league">
+                          <Pencil className="h-4 w-4 text-indigo-300" />
+                        </Button>
+                        <Button size="icon" variant="ghost"
+                                onClick={() => removeRow(r)}
+                                data-testid={`bl-del-${r.betway_name}`}
+                                title="Delete league">
+                          <Trash2 className="h-4 w-4 text-rose-300" />
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -283,6 +339,84 @@ export default function BetwayLeaguesPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Edit league dialog */}
+      <Dialog open={!!editing} onOpenChange={(v) => { if (!v) setEditing(null); }}>
+        <DialogContent
+          className="bg-slate-900 border-slate-800 text-white sm:max-w-lg"
+          data-testid="bl-edit-dialog"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-white text-lg flex items-center gap-2">
+              <Pencil className="h-4 w-4 text-indigo-300" /> Edit league
+            </DialogTitle>
+          </DialogHeader>
+          {editing && (
+            <div className="grid grid-cols-1 gap-4 py-2">
+              <div className="grid gap-1.5">
+                <Label htmlFor="bl-edit-name" className="text-xs text-slate-400">
+                  Betway name
+                </Label>
+                <Input id="bl-edit-name" value={editing.betway_name}
+                       onChange={e => setEditing({ ...editing, betway_name: e.target.value })}
+                       className="bg-slate-950 border-slate-700 text-white"
+                       data-testid="bl-edit-name" />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="bl-edit-country" className="text-xs text-slate-400">
+                  Country {editing.is_international && <span className="text-slate-500">(disabled — intl)</span>}
+                </Label>
+                <Input id="bl-edit-country"
+                       disabled={editing.is_international}
+                       value={editing.country}
+                       onChange={e => setEditing({ ...editing, country: e.target.value })}
+                       className="bg-slate-950 border-slate-700 text-white disabled:opacity-50"
+                       data-testid="bl-edit-country" />
+              </div>
+              <div className="grid gap-1.5">
+                <Label htmlFor="bl-edit-aliases" className="text-xs text-slate-400">
+                  App aliases (comma-separated)
+                </Label>
+                <Input id="bl-edit-aliases" value={editing.app_aliases}
+                       onChange={e => setEditing({ ...editing, app_aliases: e.target.value })}
+                       placeholder="e.g. EPL, Premier League England"
+                       className="bg-slate-950 border-slate-700 text-white"
+                       data-testid="bl-edit-aliases" />
+                <p className="text-[11px] text-slate-500">
+                  The Betway name is always included automatically — list only
+                  the extra provider-side names.
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <Switch checked={editing.is_international}
+                        onCheckedChange={v => setEditing({
+                          ...editing,
+                          is_international: !!v,
+                          country: v ? "" : editing.country,
+                        })}
+                        data-testid="bl-edit-intl" />
+                <span className="text-sm text-slate-300">International competition</span>
+                <span className="text-[11px] text-slate-500 ml-auto">
+                  Intl rows ignore country.
+                </span>
+              </div>
+            </div>
+          )}
+          <DialogFooter className="gap-2">
+            <Button variant="outline"
+                    onClick={() => setEditing(null)}
+                    disabled={savingEdit}
+                    data-testid="bl-edit-cancel"
+                    style={{ background: "transparent", border: "1px solid var(--v3-line)", color: "var(--v3-text-2)" }}>
+              Cancel
+            </Button>
+            <Button onClick={saveEdit} disabled={savingEdit}
+                    data-testid="bl-edit-save">
+              {savingEdit ? "Saving…" : "Save changes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
