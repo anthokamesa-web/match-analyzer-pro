@@ -54,6 +54,46 @@ MIN_CONFIDENCE = 2.0
 MAX_CONFIDENCE = 99.0
 
 
+def _parse_iso_to_utc(iso_str: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 kickoff string into an aware UTC datetime.
+
+    Accepts the ``Z`` suffix and offsetless strings (treated as UTC).
+    Returns ``None`` when parsing fails so callers can fall back to a
+    permissive policy on garbage input.
+    """
+    if not isinstance(iso_str, str) or not iso_str:
+        return None
+    s = iso_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_prospective_at(kickoff_iso: Any, now_utc: datetime) -> bool:
+    """Iter 277 — selection-time eligibility (no result leakage).
+
+    A market is prospective at ``now_utc`` iff its kickoff is strictly
+    after ``now_utc``.  Markets whose kickoff has already passed cannot
+    enter a new prospective list — they have either in-play state or a
+    settled outcome, both of which are information the selector must
+    not use.
+
+    Unknown / unparseable kickoffs are treated as NOT prospective:
+    without a verifiable future kickoff we cannot certify the pick is
+    still forward-looking, so we refuse to admit it.
+    """
+    dt = _parse_iso_to_utc(kickoff_iso)
+    if dt is None:
+        return False
+    return dt > now_utc
+
+
 def implied_odds(confidence_pct: float) -> float:
     """Exact port of frontend ``impliedOdds``."""
     try:
@@ -97,13 +137,30 @@ def _flatten_markets(schedule_payload: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def _build_x5_legs(all_markets: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Pure selector — mirrors ``buildX5Parlay``."""
+def _build_x5_legs(
+    all_markets: List[Dict[str, Any]],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Pure selector — mirrors ``buildX5Parlay`` (frontend).
+
+    Iter 277 — eligibility is strictly selection-time information:
+    ``betway_eligible``, ``market_type``, ``confidence`` and ``kickoff_iso``.
+    The prior ``outcome is not False`` filter was result leakage: it
+    retained known winners while dropping known losers whenever this
+    selector was re-run against already-settled data.  Replacing it
+    with ``_is_prospective_at`` guarantees an as-of replay built at
+    fixed ``now_utc`` with identical inputs produces the same list
+    regardless of what outcome labels say.
+    """
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+
     pool = [
         m for m in all_markets
         if m.get("betway_eligible") is not False
         and m.get("market_type") in X5_MARKETS
-        and m.get("outcome") is not False
+        and _is_prospective_at(m.get("kickoff_iso"), now_utc)
     ]
     pool.sort(key=lambda m: float(m.get("confidence") or 0.0), reverse=True)
 

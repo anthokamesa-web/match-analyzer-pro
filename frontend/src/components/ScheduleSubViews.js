@@ -798,7 +798,21 @@ const X5_MARKETS = new Set(["Double Chance", "HT BTTS", "HT O/U 0.5"]);
 const TARGET_PARLAY_ODDS = 5.0;
 const MAX_LEGS = 25;
 
-const buildX5Parlay = (allMarkets) => {
+// Iter 277 — selection-time eligibility (no result leakage).
+//
+// A market is prospective at `now` iff its kickoff is strictly after
+// `now`.  We NEVER use `outcome` to admit or reject candidates: that
+// filter retained known winners while dropping known losers whenever
+// the list was rebuilt against settled data, which is retroactive
+// cherry-picking (result leakage).  Unparseable kickoffs fail closed.
+const _isProspectiveAt = (kickoffIso, now) => {
+  if (!kickoffIso || typeof kickoffIso !== "string") return false;
+  const t = Date.parse(kickoffIso);
+  if (Number.isNaN(t)) return false;
+  return t > now.getTime();
+};
+
+const buildX5Parlay = (allMarkets, now = new Date()) => {
   const pool = allMarkets
     // Iter 275 — early-stage Betway league gate: keep only fixtures
     // whose league is available on Betway so the accumulator is
@@ -807,7 +821,9 @@ const buildX5Parlay = (allMarkets) => {
     // untouched.
     .filter((m) => m.betway_eligible !== false)
     .filter((m) => X5_MARKETS.has(m.market_type))
-    .filter((m) => m.outcome !== false)
+    // Iter 277 — selection-time eligibility (replaces the former
+    // `m.outcome !== false` leak).
+    .filter((m) => _isProspectiveAt(m.kickoff_iso, now))
     .sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
 
   const used = new Set();
