@@ -8,9 +8,12 @@
 //     3. Apply "easy to predict" bias: Low-risk + ≥80% picks float to
 //        the very top.
 //     4. Take 20 unique-fixture picks.
-//     5. If fewer than 20 unique fixtures exist, fill remaining slots
-//        from the 2nd-best market on the highest-confidence fixtures
-//        (round 2), then 3rd-best (round 3), etc.
+//     5. If fewer than 20 unique fixtures exist, the algorithm FALLS
+//        BACK to the 2nd-best market on the highest-confidence
+//        fixtures (round 2), then 3rd-best (round 3), etc. — the
+//        resulting list CAN contain multiple markets from the same
+//        fixture.  This is the current fallback behaviour; it is
+//        preserved until a policy change is explicitly requested.
 //     Filters: market types, leagues, min confidence, easy-only.
 //
 //   • <X5OddsBuilder> — Highest-confidence Double-Chance + Halftime
@@ -116,9 +119,14 @@ const easyScore = (m) => {
 const buildTop20 = (allMarkets, filters) => {
   // 1. Apply filters
   const pool = allMarkets.filter((m) => {
-    // Iter 275c — early-stage Betway league gate (same rule as x5):
-    // Top 20 Picks are marketed as "the day's best BETS", so every
-    // fixture must be placeable on Betway.
+    // Iter 275c — early-stage Betway league gate: we only consider
+    // markets from leagues Betway has in its catalog.  Catalog
+    // membership is a necessary but NOT sufficient condition for
+    // an exact market quote to be placeable right now — a specific
+    // DC / HT selection on a given fixture may still be suspended,
+    // off the board, or priced below minimum stake.  Treat this as
+    // "the fixture's league is on Betway", not "this exact bet is
+    // currently placeable".
     if (m.betway_eligible === false) return false;
     if (filters.minConfidence != null && m.confidence < filters.minConfidence) return false;
     if (filters.easyOnly && !(m.risk_level === "Low" && m.confidence >= 80)) return false;
@@ -700,7 +708,7 @@ export const Top20PicksList = ({ data, date, onPickFixture }) => {
         <div className="flex items-center gap-2 flex-wrap">
           <Sparkles className="w-4 h-4 text-emerald-300" />
           <span>
-            Top <span className="font-bold text-foreground">{top.length}</span> highest-confidence picks — one per fixture, easy-to-predict first.
+            Top <span className="font-bold text-foreground">{top.length}</span> highest-confidence picks — one per fixture where possible. When fewer than 20 unique fixtures qualify, the list rounds back to the second- and third-best markets of already-included fixtures until it fills.
           </span>
           {!isUsingFilters && lockedPicks?.length ? (
             <Badge
@@ -1186,7 +1194,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
 
 
 // =============================================================================
-// Easy Wins  — Top 20 easiest-to-predict HOME WIN bets ========================
+// Easy Wins  — Top 20 easiest-to-predict HOME WIN candidates ================
 // =============================================================================
 //
 // A "home win" pick is one that pays out when the home team wins:
@@ -1211,9 +1219,13 @@ const isHomeWinPick = (m) => {
 
 const buildEasyWins = (allMarkets) => {
   // 1. Pool: home-win picks meeting the easy band.
+  //    Betway-eligibility here = the league is on the Betway catalog.
+  //    That is NOT a guarantee the exact 1X2 / DNB quote is currently
+  //    placeable (suspension, off-the-board and min-stake rules can
+  //    still apply at bet time).  Easy Wins is a filtered, high-
+  //    confidence shortlist — no profit guarantee, no claim of
+  //    executability.
   const pool = allMarkets
-    // Iter 275c — early-stage Betway league gate (same rule as x5 and
-    // Top 20): Easy Wins must all be placeable on Betway.
     .filter((m) => m.betway_eligible !== false)
     .filter(isHomeWinPick)
     .filter((m) => (m.confidence || 0) >= EASY_WIN_MIN_CONFIDENCE)
@@ -1307,7 +1319,7 @@ export const EasyWinsList = ({ data, date, onPickFixture }) => {
         <div className="flex items-center gap-2 flex-wrap">
           <Trophy className="w-4 h-4 text-emerald-300" />
           <span>
-            Top <span className="font-bold text-foreground">{picks.length}</span> easy-to-predict home-win bets (1X2 / DNB, ≥{EASY_WIN_MIN_CONFIDENCE}%, low-medium risk).
+            Filtered shortlist of <span className="font-bold text-foreground">{picks.length}</span> high-confidence home-win candidates (1X2 / DNB, ≥{EASY_WIN_MIN_CONFIDENCE}%, low-medium risk). Historical confidence only — not a profit guarantee, not an executable quote.
           </span>
           <Badge
             variant="outline"

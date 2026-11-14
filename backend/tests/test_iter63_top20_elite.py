@@ -157,6 +157,31 @@ def test_tier_bands():
 
 
 # ── End-to-end selector — should reach 20 via graceful degradation ─────────
+# ── Iter 281 — FakeDB upgrade ──────────────────────────────────────────────
+# The original FakeDB only mocked `prediction_results`, but the Top-20
+# Elite production path now also touches:
+#   • db.elite_market_profiles_cache  — persisted profile cache
+#     (find_one / update_one / delete_one, see Iter 68)
+#   • db.prediction_results.estimated_document_count — cache-staleness
+#     check (see top20_elite.compute_market_profiles)
+#   • db[top20_elite_settings]       — subscriptable DB access + settings
+#     doc for the Iter 85 Betway-league filter toggle
+#
+# Previous FakeDB was missing all three, which caused the three end-to-
+# end selector tests to fail with TypeError / AttributeError long after
+# the real production code was updated.  The repair below keeps the
+# test *intent* unchanged (no weakened floors, no forced 20) — it only
+# adds the plumbing the selector now expects AND seeds the settings
+# collection with the deliberate filter state these tests need.
+#
+# Intended filter state for these tests: BETWAY LEAGUE FILTER = OFF.
+# These tests use synthetic league names (L1000, L1001, …) that aren't
+# on the real Betway catalog, so leaving the default-ON gate active
+# would drop every market before scoring and mask real selector bugs.
+# We disable the gate deliberately — the selector math is what's under
+# test, not the Betway catalog.
+
+
 class FakeCursor:
     def __init__(self, docs):
         self.docs = docs
@@ -173,13 +198,79 @@ class FakeCursor:
 
 
 class FakeCollection:
-    def __init__(self, docs): self.docs = docs
-    def find(self, *_a, **_kw): return FakeCursor(self.docs)
+    """Minimum collection surface the selector + settings paths need.
+
+    Not a full Mongo mock — only the ops top20_elite actually calls.
+    Everything is in-memory and resets between tests.
+    """
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+
+    def find(self, *_a, **_kw):
+        return FakeCursor(self.docs)
+
+    async def find_one(self, query=None, projection=None):
+        query = query or {}
+        for d in self.docs:
+            if all(d.get(k) == v for k, v in query.items()):
+                return dict(d)
+        return None
+
+    async def estimated_document_count(self):
+        return len(self.docs)
+
+    async def update_one(self, query, update, upsert=False):
+        query = query or {}
+        for d in self.docs:
+            if all(d.get(k) == v for k, v in query.items()):
+                set_block = (update or {}).get("$set") or {}
+                d.update(set_block)
+                return {"matched": 1, "modified": 1}
+        if upsert:
+            new_doc = dict(query)
+            new_doc.update((update or {}).get("$set") or {})
+            self.docs.append(new_doc)
+            return {"matched": 0, "modified": 0, "upserted": True}
+        return {"matched": 0, "modified": 0}
+
+    async def delete_one(self, query):
+        query = query or {}
+        for i, d in enumerate(self.docs):
+            if all(d.get(k) == v for k, v in query.items()):
+                del self.docs[i]
+                return {"deleted": 1}
+        return {"deleted": 0}
 
 
 class FakeDB:
-    def __init__(self, results_docs):
-        self.prediction_results = FakeCollection(results_docs)
+    """Dict-of-collections mock with attribute + subscript access.
+
+    New in Iter 281: supports `db[<name>]` subscript for the settings
+    code path AND auto-creates missing collections so the test file
+    stays declarative about which collections it pre-seeds.
+    """
+    def __init__(self, results_docs, *, betway_league_filter_enabled=False):
+        self._cols = {
+            "prediction_results": FakeCollection(results_docs),
+            "elite_market_profiles_cache": FakeCollection(),
+            # Seed the settings doc deliberately — these tests
+            # exercise the selector math on synthetic leagues, so
+            # the Betway catalog gate must stay OFF.
+            "top20_elite_settings": FakeCollection([{
+                "scope": "global",
+                "betway_league_filter_enabled": betway_league_filter_enabled,
+            }]),
+        }
+
+    # Attribute access (legacy).
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self._cols.setdefault(name, FakeCollection())
+
+    # Subscript access (new in Iter 281).
+    def __getitem__(self, name):
+        return self._cols.setdefault(name, FakeCollection())
 
 
 def _mk_result_doc(league_id, market, prediction, outcome, ts="2026-09-01T00:00:00+00:00"):
