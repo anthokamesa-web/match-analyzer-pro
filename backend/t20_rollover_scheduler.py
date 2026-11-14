@@ -320,8 +320,34 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
     # ── Iter 282 — atomic per-day placement claim (same pattern as X5) ──
     from rollover_placement_guard import (
         reap_stale_placings, claim_day_for_placement, finalize_placement,
+        find_unsettled_prior_slip,
     )
     await reap_stale_placings(db, DAYS_COL)
+    # ── Iter 283 — wait for settlement ───────────────────────────────
+    if cycle_id:
+        blocker = await find_unsettled_prior_slip(
+            db, days_col=DAYS_COL, user_id=user_id,
+            cycle_id=cycle_id, date_str=date_str,
+        )
+        if blocker is not None:
+            envelope["stage"] = "awaiting_settlement"
+            envelope["blocker_date"] = blocker.get("date")
+            envelope["blocker_state"] = blocker.get("state")
+            envelope["blocker_bet_id"] = blocker.get("bet_id")
+            envelope["day"] = blocker
+            if blocker.get("state") == "needs_review":
+                envelope["message"] = (
+                    f"Previous slip for {blocker.get('date')} needs review "
+                    "— resolve it on Betway before T20 can place the next day."
+                )
+            else:
+                envelope["message"] = (
+                    f"Previous slip for {blocker.get('date')} is still "
+                    "awaiting settlement — T20 waits for it to decide before "
+                    "rolling the next day."
+                )
+            envelope["duration_ms"] = int((time.time() - started) * 1000)
+            return envelope
     claim = await claim_day_for_placement(
         db, days_col=DAYS_COL,
         user_id=user_id, cycle_id=cycle_id, date_str=date_str,

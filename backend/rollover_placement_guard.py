@@ -273,3 +273,33 @@ async def heartbeat_placement(
         {"$set": {"placing_at": now.isoformat()}},
     )
     return r.matched_count > 0
+
+
+# ── Iter 283 — "wait for settlement" gate ─────────────────────────────────
+
+# States on a PRIOR day that mean the slip's outcome isn't known yet.
+# A rollover bet on day N+1 must wait for day N to leave these states.
+UNSETTLED_PRIOR_STATES = frozenset({"placed", "needs_review"})
+
+
+async def find_unsettled_prior_slip(
+    db, *, days_col: str, user_id: str, cycle_id: str, date_str: str,
+) -> Optional[Dict[str, Any]]:
+    """Return the oldest prior-day doc in the same cycle that is still
+    waiting for settlement (``placed`` with legs not yet all-decided, or
+    ``needs_review``).  Returns ``None`` when every prior day in the
+    cycle is terminal (``settled``, ``skipped`` or ``expired``).
+
+    Rollover semantics require today's stake to be derived from
+    yesterday's realised return, so we MUST refuse to place while any
+    prior slip in the same cycle is unresolved.
+    """
+    cursor = db[days_col].find({
+        "user_id": user_id,
+        "cycle_id": cycle_id,
+        "date": {"$lt": date_str},
+        "state": {"$in": list(UNSETTLED_PRIOR_STATES)},
+    }).sort("date", 1)
+    async for d in cursor:
+        return d
+    return None

@@ -403,8 +403,38 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
     # both land a bet for the same (user, cycle, date).
     from rollover_placement_guard import (
         reap_stale_placings, claim_day_for_placement, finalize_placement,
+        find_unsettled_prior_slip,
     )
     await reap_stale_placings(db, DAYS_COL)
+    # ── Iter 283 — wait for settlement ───────────────────────────────
+    # Refuse to place today's slip while any prior day in this cycle is
+    # still unresolved (placed-not-yet-settled or needs_review).  The
+    # rollover stake rolls forward from the prior outcome so placing
+    # before settlement would use a stale stake and break the cycle.
+    if cycle_id:
+        blocker = await find_unsettled_prior_slip(
+            db, days_col=DAYS_COL, user_id=user_id,
+            cycle_id=cycle_id, date_str=date_str,
+        )
+        if blocker is not None:
+            envelope["stage"] = "awaiting_settlement"
+            envelope["blocker_date"] = blocker.get("date")
+            envelope["blocker_state"] = blocker.get("state")
+            envelope["blocker_bet_id"] = blocker.get("bet_id")
+            envelope["day"] = blocker
+            if blocker.get("state") == "needs_review":
+                envelope["message"] = (
+                    f"Previous slip for {blocker.get('date')} needs review "
+                    "— resolve it on Betway before X5 can place the next day."
+                )
+            else:
+                envelope["message"] = (
+                    f"Previous slip for {blocker.get('date')} is still "
+                    "awaiting settlement — X5 waits for it to decide before "
+                    "rolling the next day."
+                )
+            envelope["duration_ms"] = int((time.time() - started) * 1000)
+            return envelope
     claim = await claim_day_for_placement(
         db, days_col=DAYS_COL,
         user_id=user_id, cycle_id=cycle_id, date_str=date_str,
