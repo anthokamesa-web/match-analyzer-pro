@@ -27,6 +27,7 @@ import { Calculator, Sparkles, TrendingUp, ExternalLink, Filter, RotateCcw, Trop
 import { countryToFlag } from "../lib/countryFlag";
 import { LivePickTracker } from "./LivePickTracker";
 import { weekStartIso } from "../lib/appTime";
+import { refreshOutcomesFromLive } from "../lib/outcomeMerge";
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -899,18 +900,11 @@ const postSnapshotAndReturn = async (date, type, picks) => {
 
 // Re-stamp `outcome` on each snapshot pick from the live data — used
 // to keep Won/Lost pills accurate without ever changing pick identity.
-const refreshOutcomesFromLive = (snapshotPicks, liveMarkets) => {
-  const liveByKey = new Map();
-  for (const m of liveMarkets) {
-    const k = `${m.match_id}|${m.market_type}|${m.prediction}`;
-    liveByKey.set(k, m.outcome);
-  }
-  return snapshotPicks.map((p) => {
-    const k = `${p.match_id}|${p.market_type}|${p.prediction}`;
-    const live = liveByKey.get(k);
-    return live === undefined ? p : { ...p, outcome: live };
-  });
-};
+// Iter 279 — delegated to `../lib/outcomeMerge` so the three-state
+// (absent vs true vs false) semantics live in one testable module.
+// The helper is imported at the top of this file; call sites below
+// use `refreshOutcomesFromLive(...)` directly.
+
 
 export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = false }) => {
   const all = useMemo(() => flattenMarkets(data), [data]);
@@ -1401,7 +1395,11 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
     return arr.map((p) => {
       const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
       const settled = outcomeMap[key];
-      return settled === undefined ? p : { ...p, outcome: settled };
+      // Iter 279 — only overwrite on authoritative True/False.  A null
+      // overlay entry = absent evidence and must not erase an already-
+      // settled archived outcome.  `undefined` = key not in the map.
+      if (settled === true || settled === false) return { ...p, outcome: settled };
+      return p;
     });
   }, [payload, outcomeMap]);
 
@@ -1670,7 +1668,11 @@ export const Top20MasterList = ({ date, onPickFixture }) => {
     return arr.map((p) => {
       const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
       const settled = outcomeMap[key];
-      return settled === undefined ? p : { ...p, outcome: settled };
+      // Iter 279 — only overwrite on authoritative True/False.  A null
+      // overlay entry = absent evidence and must not erase an already-
+      // settled archived outcome.  `undefined` = key not in the map.
+      if (settled === true || settled === false) return { ...p, outcome: settled };
+      return p;
     });
   }, [payload, outcomeMap]);
 
@@ -1918,7 +1920,9 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
     return arr.map((p) => {
       const key = `${p.match_id}||${p.market_type}||${(p.prediction || "").toLowerCase()}`;
       const settled = outcomeMap[key];
-      return settled === undefined ? p : { ...p, outcome: settled };
+      // Iter 279 — three-state overlay (see Elite view).
+      if (settled === true || settled === false) return { ...p, outcome: settled };
+      return p;
     });
   }, [payload, outcomeMap]);
 

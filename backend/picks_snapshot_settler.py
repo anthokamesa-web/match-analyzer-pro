@@ -62,29 +62,55 @@ async def settle_snapshots_for_date_range(
     if not snapshots:
         return {"snapshots_scanned": 0, "picks_flipped": 0, "snapshots_updated": 0}
 
-    # Collect the union of match_ids we care about so we do a single
-    # bulk lookup against db.matches → fixture_id.
-    all_match_ids: List[str] = []
+    # Iter 279 — Prefer a pick's persisted `fixture_id` and fall back
+    # to resolving via `db.matches` only when it is missing or invalid.
+    # The archived `fixture_id` is the authoritative handle for a pick
+    # (written at snapshot time); `db.matches` may have been purged for
+    # older days, so we must not require it to be present.
+    mid_to_fid: Dict[str, int] = {}          # match_id → fixture_id
+    pick_level_fids: set = set()             # fixture_ids already known on picks
+    mids_needing_resolution: List[str] = []  # picks without a persisted fid
+
+    def _coerce_fid(val: Any) -> Optional[int]:
+        if val is None or val is False or val == "" or val == 0:
+            return None
+        try:
+            fid = int(val)
+        except (TypeError, ValueError):
+            return None
+        return fid if fid > 0 else None
+
     for s in snapshots:
         for p in s.get("picks") or []:
+            if p.get("outcome") is not None:
+                continue
+            fid = _coerce_fid(p.get("fixture_id"))
+            if fid is not None:
+                pick_level_fids.add(fid)
+                mid = str(p.get("match_id") or "")
+                if mid:
+                    # Also stash a direct mapping so the per-pick lookup
+                    # loop below doesn't need to re-coerce.
+                    mid_to_fid.setdefault(mid, fid)
+                continue
             mid = str(p.get("match_id") or "")
-            if mid and p.get("outcome") is None:
-                all_match_ids.append(mid)
-    all_match_ids = list({m for m in all_match_ids if m})
+            if mid:
+                mids_needing_resolution.append(mid)
 
-    # match_id → fixture_id lookup (bulk).
-    mid_to_fid: Dict[str, int] = {}
-    if all_match_ids:
+    # Bulk-resolve ONLY the picks that don't already hold a fixture_id.
+    mids_needing_resolution = list({m for m in mids_needing_resolution if m})
+    if mids_needing_resolution:
         async for m in db.matches.find(
-            {"id": {"$in": all_match_ids}},
+            {"id": {"$in": mids_needing_resolution}},
             {"_id": 0, "id": 1, "fixture_id": 1},
         ):
-            fid = m.get("fixture_id")
+            fid = _coerce_fid(m.get("fixture_id"))
             if fid is not None:
-                mid_to_fid[str(m["id"])] = int(fid)
+                mid_to_fid[str(m["id"])] = fid
 
-    # fixture_id → outcome_map lookup (bulk).
-    all_fids = list({v for v in mid_to_fid.values()})
+    # fixture_id → outcome_map lookup (bulk).  Query the UNION of
+    # persisted-on-pick ids and the ones freshly resolved via matches.
+    all_fids = list(pick_level_fids | set(mid_to_fid.values()))
     outcomes_by_fid: Dict[int, Dict[Tuple[str, str], Optional[bool]]] = {}
     if all_fids:
         async for r in db.prediction_results.find(
@@ -112,8 +138,10 @@ async def settle_snapshots_for_date_range(
         for p in picks:
             if p.get("outcome") is not None:
                 continue
-            mid = str(p.get("match_id") or "")
-            fid = mid_to_fid.get(mid)
+            fid = _coerce_fid(p.get("fixture_id"))
+            if fid is None:
+                mid = str(p.get("match_id") or "")
+                fid = mid_to_fid.get(mid)
             if fid is None:
                 continue
             lookup = outcomes_by_fid.get(fid)
