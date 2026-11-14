@@ -172,6 +172,30 @@ def build_betway_router(db) -> APIRouter:
         except Exception as e:
             logger.warning(f"[betway] index startup wire failed: {e}")
 
+    # Iter 288 fix — track in-flight parlay worker tasks so we can
+    # cancel them on FastAPI shutdown instead of blocking uvicorn for
+    # 30s (the default stopwaitsecs).  Workers' ``finally`` blocks
+    # still fire so the bet doc is marked ``uncertain`` with a
+    # ``server_shutdown`` stage, not left running forever.
+    _inflight_parlay_tasks: "set[asyncio.Task]" = set()
+
+    try:
+        from server import app as _app_sd  # local import to avoid cycles
+        @_app_sd.on_event("shutdown")
+        async def _cancel_parlay_tasks():
+            for t in list(_inflight_parlay_tasks):
+                if not t.done():
+                    t.cancel()
+            if _inflight_parlay_tasks:
+                try:
+                    await asyncio.wait(
+                        list(_inflight_parlay_tasks), timeout=5.0
+                    )
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning(f"[betway] shutdown hook wire failed: {e}")
+
     # ---- credentials --------------------------------------------------------
     @router.post("/account")
     async def save_account(payload: BetwayCredsIn, user=Depends(get_current_user)):
@@ -467,6 +491,27 @@ def build_betway_router(db) -> APIRouter:
                     result = await asyncio.wait_for(
                         _acquire_slot(), timeout=SLOT_WAIT_HARD_CAP_S + timeout_s
                     )
+                except asyncio.CancelledError:
+                    # Iter 288 fix — server shutting down.  Mark the
+                    # bet as uncertain and re-raise so the task
+                    # actually terminates.
+                    try:
+                        await db.betway_bets.update_one(
+                            {"id": bet_id_},
+                            {"$set": {
+                                "status": "uncertain",
+                                "stage": "server_shutdown",
+                                "progress": {
+                                    "phase": "server_shutdown",
+                                    "detail": "Server shut down mid-placement; check Betway before resubmitting.",
+                                },
+                                "message": "Server shut down mid-placement.  Check Betway account before resubmitting.",
+                                "updated_at": _iso_now(),
+                            }},
+                        )
+                    except Exception:
+                        pass
+                    raise
                 except asyncio.TimeoutError:
                     minutes = timeout_s // 60
                     seconds = timeout_s % 60
@@ -522,7 +567,13 @@ def build_betway_router(db) -> APIRouter:
                 }},
             )
 
-        bg.add_task(_worker, bet_id, account, payload)
+        # Iter 288 fix — spawn the worker as a tracked task so the
+        # shutdown hook can cancel it (uvicorn no longer waits 30s on
+        # BackgroundTasks).  The worker's ``finally`` still writes an
+        # ``uncertain`` state to the bet doc on cancellation.
+        task = asyncio.create_task(_worker(bet_id, account, payload))
+        _inflight_parlay_tasks.add(task)
+        task.add_done_callback(_inflight_parlay_tasks.discard)
         return {
             "bet_id": bet_id,
             "status": "pending",

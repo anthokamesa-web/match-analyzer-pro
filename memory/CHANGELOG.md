@@ -1,3 +1,44 @@
+## 2026-02 — Iter 288: Bet Slip hardening (idempotency, recovery, partials, totals)
+
+**Status**: Shipped. 7/7 iter288 pytest cases pass (idempotent POST, 409 on mismatch, concurrent-race dedupe via unique index, progress field shape, canonical hash invariants). Full 103/103 iter275–288 regression green. Shutdown with pending parlays now completes in **2.3s** (was 31.4s). Testing agent retest (`iteration_67.json`) confirmed index, checkout guard, resume-on-reload (8/8 reloads), and all regression items pass.
+
+**Scope** (7 user prompts bundled):
+1. **Timeouts and progress** — the parlay worker runs in TWO phases: phase 1 (slot acquisition) emits real queue state (`waiting_for_slot`/`acquiring_slot`) via a background pinger and has NO placement-budget deadline; phase 2 (actual placement) wraps `run_betway_parlay` in `asyncio.wait_for(timeout_s)` where the timer starts only AFTER the Browserless slot is held. `progress` field is persisted on every stage transition.
+2. **Recovery** — `BetSlipContext` now persists picks AND pending submissions to per-user localStorage keys (`nd::betslip::picks::<uid>`, `nd::betslip::pending::<uid>`). On mount the drawer resumes polling via GET only (no re-POST). Resume effect keyed on `[user, pendingSubmissions.length]` with a per-bet_id `resumedKeysRef` so each pending job is resumed exactly once.
+3. **Duplicate protection** — new `submission_id` field on `BetwayParlayIn`, canonical SHA-256 hash of `(stake, action, is_live, [legs])` persisted as `payload_hash`. Retried POSTs with the same submission_id + same hash return the ORIGINAL bet_id and `idempotent:true`; same submission_id with a different hash returns 409. A Mongo partial unique index on `(user_id, submission_id)` plus a DuplicateKeyError catch handles concurrent races safely.
+4. **Partial failures** — `pollSubmission` processes each group independently: `placed` → remove THAT group's picks only; `failed` → keep picks + show rejected legs; `uncertain` → keep picks + amber warning, NO auto-retry. The submission stays on the pending list until the user explicitly dismisses via `data-testid="betslip-dismiss-uncertain"`.
+5. **All selected legs required** — `require_all_legs:true` defaulted for Bet Slip calls and threaded into `run_betway_parlay`. When any leg can't be added/verified, the response carries `stage="incomplete_slip"`, `success=False`, and `skipped_selections` listing the exact failed legs; the smaller slip is never placed.
+6. **Totals and mobile checkout** — footer renders per-group stake rows (pre / live), combined-odds per group, per-group payout hidden as `—` when any leg's 1X2 odd is missing (new `betslip-incomplete-odds-note`), plus a `betslip-total-stake-row` showing `stake × splitCount` when the slip auto-splits. Checkout CTA reads `Place N Parlays · $X total`. Drawer uses `bottom-20 sm:bottom-4` so it sits above the mobile bottom nav.
+7. **Verification** — `tests/test_iter288_betslip_idempotency.py` (7 cases including a 4-way concurrent-race dedupe test) + two rounds of testing-agent verification (`iteration_66.json`, `iteration_67.json`).
+
+**Extra hardening after `iteration_66.json`**:
+- Index was failing to create (sparse + partialFilterExpression conflict) → dropped `sparse`. Verified active in Mongo.
+- Checkout button now disabled when `hasActivePending` OR `hasUncertain`; dismiss CTA clears the uncertain state.
+- Resume effect added `pendingSubmissions.length` to deps + `resumedKeysRef` Set guard.
+- Replaced `BackgroundTasks.add_task` with a tracked `asyncio.create_task`; a FastAPI `shutdown` hook cancels in-flight workers (5s grace) so uvicorn restart drops from 31s → **2.3s**. On cancellation the bet doc is updated to `status=uncertain / stage=server_shutdown`.
+- Fixed double-polling bug: `placeBet` now marks its own submission in `resumedKeysRef` BEFORE adding to pending list so the resume effect doesn't fire a second `pollSubmission`.
+
+**Files**:
+- `backend/routes/betway_routes.py` — model, hash helper, idempotent POST, race-safe insert, 2-phase timeout, tracked tasks, shutdown cancellation
+- `frontend/src/context/BetSlipContext.js` — rewritten with persistence + `pendingSubmissions` helpers + `removePickIds`
+- `frontend/src/components/BetSlipDrawer.js` — new `pollSubmission`, per-group status UI, per-group totals, dismiss-uncertain CTA, mobile offset
+- `backend/tests/test_iter288_betslip_idempotency.py` NEW (7 cases)
+
+**Verified via testing_agent (`iteration_67.json`)**:
+| Area | Result |
+|---|---|
+| Concurrent dedupe (4/8-way races) | PASS |
+| Checkout guard (placing / resuming / uncertain) + dismiss | PASS |
+| Resume-on-reload (8/8 reloads) | PASS |
+| Shutdown with pending parlays | 2.3s (was 31.4s) |
+| Idempotent POST + 409 on mismatch | PASS |
+| Progress field shape | PASS |
+| Per-group pre/live blocks + total-stake row + "Place N Parlays" label | PASS |
+| Incomplete-odds note + dash payout | PASS |
+| Picks persist across reload + mobile drawer above nav | PASS |
+| Double-polling / duplicate toasts | FIXED |
+
+
 ## 2026-02 — Iter 287: Source-aware retry cutoff for X5 + T20
 
 **Status**: Shipped. 9/9 new tests in `tests/test_iter287_source_aware_cutoff.py` green. All 87 pre-existing iter275–286 tests still green (96 total in that band). Backend running clean.

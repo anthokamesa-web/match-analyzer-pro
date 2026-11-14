@@ -1,0 +1,43 @@
+{
+  "summary": "Iter 288 Bet Slip retest. #1 unique index / concurrent dedupe: PASS. A new HTTP test fired 4, 8 and 8 parallel POSTs with the same submission_id; each round returned 1 bet_id with exactly 1 idempotent:false response and 1 doc in the DB. A mismatch race (4 parallel POSTs, same submission_id, different stakes) gave exactly one 200 and three 409s. #2 checkout guard: PASS. The button was disabled while placing, while resuming ('Resuming previous submission…') and on uncertain ('Uncertain submission — check Betway first'), and the dismiss link appeared. After dismiss with picks still in the slip, the button re-enabled ('Place 2 Parlays · $2.00 total'), pending was cleared from localStorage and polling stopped. #3 resume-on-reload: PASS, 8 of 8 completed reloads (6 in a row, plus one with an uncertain doc and one with an empty slip) showed the status block, made GETs to /parlay/<id> and sent zero POSTs. A 7th reload in the first run was blocked by a Cloudflare bot check (infra, not the app). #4 shutdown hang: FAIL. With pending betway workers, `supervisorctl restart backend` took 31.4s twice (supervisor stopwaitsecs=30, then SIGKILL), not about 5s. Creating a test file triggered a WatchFiles reload, which hung at 'Waiting for background tasks to complete'; /api returned nothing for more than 30s until a manual restart. New bug: in-session double polling with duplicate toasts. Regression checks passed: per-group pre/live blocks, total-stake row, 'Place 2 Parlays' label, incomplete-odds note, picks persisted across reload, mobile drawer above nav (drawer bottom 764, nav top 780, checkout hit-test OK), idempotent/409 responses and progress shape.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "Backend shutdown/reload with Betway BackgroundTasks", "issue": "Not fixed. SLOT_WAIT_HARD_CAP_S=600 + timeout_s (up to about 17 min) bounds each worker, but uvicorn still waits for every BackgroundTask on shutdown and reload. Measured: `sudo supervisorctl restart backend` took 31.4s twice with pending workers (supervisor stopwaitsecs=30, then SIGKILL). A WatchFiles reload (any edit under /app/backend) hung at 'Waiting for background tasks to complete'; /api/predictions/top15 and /api/health returned nothing for more than 30s until a manual restart. A 10-minute cap cannot meet a 5-second shutdown. Fix: run the worker with asyncio.create_task tracked in a module-level set, cancel them in a shutdown/lifespan handler (marking docs 'uncertain' with stage 'shutdown'), or start uvicorn with --timeout-graceful-shutdown. Also add a startup reaper: the DB has 35 docs stuck in pending/waiting_for_slot or running/navigate that will never resolve.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/betway/parlay (find_one idempotent branch)", "issue": "The response still omits submission_id (keys: action, bet_id, idempotent, status). The DuplicateKeyError branch and the first response both include it, so the shapes are inconsistent."},
+      {"endpoint": "GET /api/health", "issue": "Returns 404. Only /api/healthz, admin/health and AH health exist. The review request mentioned /api/health."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetSlipDrawer placeBet + resume effect", "issue": "Double polling in the same session. placeBet calls addPendingSubmission(submission) and then awaits pollSubmission(submission). The pending list length changes, so the resume effect ([user, pendingSubmissions.length]) fires; the 'local-…' key is not yet in resumedKeysRef, so it starts a second pollSubmission. Measured: GETs for FAKE-pre at 2.00/2.03, 4.01/4.03 s and so on (2x traffic), and the 'Uncertain submission…' toast appeared twice. The same will happen for placed and failed toasts. Fix: call resumedKeysRef.current.add(submission.bet_id) before addPendingSubmission in placeBet.", "selector": "[data-testid='betslip-checkout']", "priority": "MEDIUM"},
+      {"component": "BetSlipDrawer dismiss-uncertain", "issue": "Dismiss removes ALL pending submissions, including ones that are still active (non-terminal), not just the uncertain ones. It should filter to submissions whose groups are terminal or uncertain. Also, when the slip was empty, the drawer stays open after dismiss with a disabled 'Place Parlay · $1.00' button; it does not disappear, because drawerOpen is still true. This is minor.", "selector": "[data-testid='betslip-dismiss-uncertain']", "priority": "LOW"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Bet Slip group status", "issues": ["Raw stage slugs are still shown with CSS capitalize ('[Pre] Waiting_for_slot'), and the stale doc.message 'Bet queued for placement' is shown instead of progress.detail. Carried over from iteration_66."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_iter288_retest_http_race.py", "/app/test_reports/pytest/iter288_retest.xml"],
+  "action_items": [
+    "Make backend shutdown/reload independent of Betway workers: run them as tracked asyncio tasks and cancel them on shutdown, marking the bets uncertain, or set --timeout-graceful-shutdown. Add a startup reaper for stale pending/running betway_bets (35 orphans now).",
+    "Fix in-session double polling: add submission.bet_id to resumedKeysRef before addPendingSubmission in placeBet",
+    "Dismiss should only clear terminal or uncertain pending submissions",
+    "Include submission_id in the find_one idempotent POST response",
+    "Map stage slugs to human labels and show progress.detail"
+  ],
+  "critical_code_review_comments": [
+    "betway_routes.py (1055 lines) and BetSlipDrawer.js (888 lines) are both over 700 lines; extract the parlay worker module and a useBetSlipSubmit hook",
+    "DuplicateKeyError is detected by matching the error string; catch pymongo.errors.DuplicateKeyError explicitly",
+    "The index creation relies on `from server import app` inside the router builder, which is fragile. It works now (logs show 'submission_id unique index ensured' and getIndexes confirms the index has partialFilterExpression and no sparse), but a lifespan hook would be cleaner"
+  ],
+  "updated_files": ["/app/backend/tests/test_iter288_retest_http_race.py"],
+  "success_rate": {"backend": "6/6 new HTTP tests pass; shutdown-hang retest FAIL", "frontend": "Retest #2 and #3 pass and regressions pass; 1 new medium bug (double polling)"},
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (user_id 24d159c5-23f0-4b77-bab6-e960d5074959)",
+  "seed_data_creation": "The HTTP race test created 4 testuser1 betway_bets docs (action=booking_code, submission_id TEST_race-*) and deleted them by id in teardown. Their BackgroundTasks may still run, but their updates are no-ops. The UI tests used page.route mocks (FAKE-pre/FAKE-live) and created no real bets. I restarted the backend twice via supervisor: once to recover from the hung reload and once to measure restart time.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Use page.route to mock POST /api/betway/parlay and GET /api/betway/parlay/FAKE-* for Bet Slip UI tests. Do not create files under /app/backend while betway workers are pending, because it triggers a WatchFiles reload that hangs. To retest #4, POST a parlay, then `time sudo supervisorctl restart backend`; the target is under 5s (currently 31s). Repeated rapid page reloads can trigger a Cloudflare bot check, so space them out.",
+  "rca of the issue": "Shutdown hang: uvicorn graceful shutdown awaits all Starlette BackgroundTasks. Each _worker can live up to SLOT_WAIT_HARD_CAP_S + timeout_s (600 + up to 420 s), so the cap does not prevent the hang; supervisor SIGKILLs after 30s, and reload has no kill so it hangs. Double polling: placeBet and the resume effect both call pollSubmission for the same local-* key because resumedKeysRef is only populated inside the effect."
+}

@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 288: Bet Slip hardening (SHIPPED)
+- 7-area overhaul: queue-aware 2-phase timeout, localStorage recovery (picks + pending submissions), server-enforced idempotency (unique (user_id, submission_id) partial index + SHA-256 payload hash + 409 on content mismatch), per-group partial-failure handling, require_all_legs by default, per-group totals + mobile-safe checkout, shutdown-safe tracked workers (restart time dropped from 31.4s to 2.3s). 7/7 new tests + 103/103 iter275–288 regression green. Verified via testing_agent across two rounds.
+
 ## 2026-02 — Iter 287: Source-aware retry cutoff (SHIPPED)
 - X5 + T20 schedulers now compute the retry cutoff from the pick source selected by `cfg.pick_from`. Live-schedule users get the cutoff from the live builder; saved-list users unchanged. Errors degrade to empty picks (no crash). 9/9 new tests + 87/87 iter275–286 regressions green.
 

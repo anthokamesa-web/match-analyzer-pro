@@ -425,6 +425,12 @@ export const BetSlipDrawer = () => {
       // POST all groups in parallel so the user doesn't wait serially.
       const groupMeta = await Promise.all(groupsRaw.map(placeOne));
       submission.groups = groupMeta;
+      // Iter 288 fix — mark this submission as already-resumed BEFORE
+      // adding it to the pending list so the resume effect does NOT
+      // fire a second pollSubmission for the same job (which caused
+      // duplicate toasts).
+      const resumeKey = submission.bet_id || groupMeta[0]?.bet_id;
+      if (resumeKey) resumedKeysRef.current.add(resumeKey);
       addPendingSubmission(submission);
 
       // Now poll — same path refresh recovery uses.
