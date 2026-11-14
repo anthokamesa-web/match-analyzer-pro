@@ -42,6 +42,8 @@ from top20_elite import (
     _penalties,
     _composite_score,
     _flatten_day,
+    _apply_betway_league_filter,
+    get_settings,
     ASYMMETRIC_DOWNSIDE_MARKETS,
     MIN_SAMPLE_ACCEPTABLE,
     MIN_SAMPLE_LAST_RESORT,
@@ -73,6 +75,32 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     # Filter today's markets to the x5 subset before feeding the
     # candidate builder so we don't pay to score irrelevant markets.
     markets = [m for m in _flatten_day(day_payload) if m.get("market_type") in X5_MARKETS]
+
+    # Iter 278 — country-aware Betway eligibility gate BEFORE candidate
+    # scoring.  Mirrors the Top-20 Elite pipeline (same helper, same
+    # `top20_elite_settings.betway_league_filter_enabled` toggle) so a
+    # single user policy covers both selectors.  Honours an explicit
+    # upstream `betway_eligible=False` (never upgrades it).
+    settings = await get_settings(db)
+    betway_filter_on = bool(settings.get("betway_league_filter_enabled"))
+    if betway_filter_on:
+        markets, betway_diag = _apply_betway_league_filter(markets)
+    else:
+        unique_ids = {m.get("match_id") for m in markets if m.get("match_id")}
+        # Even with the catalog gate OFF, upstream explicit False wins:
+        # we never erase it — the config toggle covers catalog policy,
+        # not already-rendered admin/compiler decisions.
+        markets = [m for m in markets if m.get("betway_eligible") is not False]
+        kept_ids = {m.get("match_id") for m in markets if m.get("match_id")}
+        betway_diag = {
+            "matches_before_betway_filter": len(unique_ids),
+            "matches_after_betway_filter": len(kept_ids),
+            "matches_dropped_betway_filter": len(unique_ids - kept_ids),
+            "leagues_in_payload": None,
+            "leagues_kept": None,
+            "leagues_dropped": None,
+            "mode": "explicit_false_only",
+        }
 
     # Progressive relaxation ladder — same 6 stages as Top 20 Elite.
     # Every stage still respects the hard floors baked into
@@ -142,10 +170,12 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         "target_product": TARGET_PARLAY_ODDS,
         "product": round(product, 3),
         "hit_target": hit_target,
-        "criteria_version": "iter73-x5-canonical-profiles",
+        "criteria_version": "iter278-x5-betway-gate",
         "profile_count": len(profiles),
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,
         "tier_counts": {t: sum(1 for l in legs if l["tier"] == t) for t in ("A", "B", "C", "D")},
+        "betway_league_filter_enabled": betway_filter_on,
+        "betway_league_filter_diag": betway_diag,
         "picks": legs,
     }

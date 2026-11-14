@@ -625,6 +625,10 @@ def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         # `_apply_betway_league_filter`, which is run AFTER this flatten
         # step inside `select_top20_elite`.  Keeping the old silent drop
         # here would hide the real removal count from the user-visible diag.
+        # Iter 278 — forward an explicit upstream ``betway_eligible=False``
+        # untouched so the downstream gate can honour it without a second
+        # catalog round-trip; default stays True when the payload is silent.
+        lg_betway_eligible = lg.get("betway_eligible") is not False
         for f in lg.get("fixtures") or []:
             if not f.get("has_prediction"):
                 continue
@@ -644,7 +648,7 @@ def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "risk_level": m.get("risk_level"),
                     "outcome": m.get("outcome"),
                     "rationale": m.get("rationale"),
-                    "betway_eligible": True,
+                    "betway_eligible": lg_betway_eligible,
                 })
     return out
 
@@ -1055,6 +1059,14 @@ def _apply_betway_league_filter(
     # Memoise the (league_name, country) decision — same call fires a lot.
     cache: Dict[Tuple[str, str], bool] = {}
     for m in markets:
+        # Iter 278 — honour an explicit upstream ``betway_eligible=False``
+        # (e.g. stamped by the schedule compiler or an admin override)
+        # without a catalog round-trip.  We NEVER upgrade a False to True
+        # based on a catalog hit — the explicit signal wins.
+        if m.get("betway_eligible") is False:
+            if m.get("match_id"):
+                dropped_matches.add(m["match_id"])
+            continue
         key = (str(m.get("league_name") or ""), str(m.get("league_country") or ""))
         if key not in cache:
             try:
