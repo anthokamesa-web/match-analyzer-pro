@@ -1,0 +1,28 @@
+{
+  "summary": "Frontend UI test of the Betway Leagues Edit dialog (/betway-leagues) as admin@ndakubet.com (JWT injected into localStorage ndaku_token after POST /api/auth/login). Used a dedicated TEST_EditLeague_T1 row (created via /add, deleted via /delete at the end) so no seed data was changed. All 10 requested scenarios PASS: the list returns 200 (330 rows); every row has a pencil next to the trash icon; the dialog opens pre-filled (name, country, aliases with the canonical name left out, intl switch unchecked); Cancel closes the dialog with 0 /update calls and the row is unchanged; an empty name shows the 'Name required' toast with no backend call; an empty country with intl OFF shows the 'Country required for non-international' toast with no backend call; changing the country to TEST_Country2 sends POST /update with the right payload, shows the 'League updated' toast, closes the dialog, and the row testid and cell update; adding alias TEST_AliasB persists and shows up when the dialog is reopened; turning on the intl switch disables and clears the country, the payload sends country:null and is_international:true, and the row shows the globe icon with country '—'. Cleanup deleted the row (deleted:1).",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Edit league dialog", "issues": ["Radix console warning: Missing Description or aria-describedby for DialogContent. Add a <DialogDescription> or aria-describedby={undefined} (a11y)."]}
+    ]
+  },
+  "test_report_links": [],
+  "action_items": [
+    "(Low) Add a DialogDescription to the Edit league dialog to fix the Radix a11y warning.",
+    "(Security, Medium) /api/betway-leagues/{list,add,update,delete,toggle} depend only on get_current_user, not an admin check. Any logged-in non-admin can edit or delete whitelist rows. Consider requiring is_admin, like /api/admin/*."
+  ],
+  "critical_code_review_comments": [
+    "betway_leagues_routes.py: the admin whitelist mutations are not admin-gated (get_current_user only).",
+    "BetwayLeaguesPage.js: turning on intl clears editing.country, so turning it back off loses the original country. Minor UX issue, the user has to retype it.",
+    "BetwayLeaguesPage.js: the delete (trash) button runs immediately with no confirmation, and it sits right next to the new pencil, so a misclick is easy. Consider a confirm step.",
+    "BetwayLeaguesPage.js is 423 lines, which is fine. The useCallback deps leave out 'auth' (it is recomputed from token), which is acceptable."
+  ],
+  "updated_files": ["/app/test_reports/iteration_65.json"],
+  "success_rate": {"backend": "N/A (skipped as requested)", "frontend": "100%"},
+  "seed_data_creation": "Created TEST_EditLeague_T1 (country TEST_Country) via /api/betway-leagues/add and deleted it at the end (deleted:1). No seed rows were touched.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Auth: fetch POST /api/auth/login in the page, then localStorage.setItem('ndaku_token', token) before going to /betway-leagues. Row testid is bl-row-<country|intl>-<betway_name>. Use the bl-filter input to isolate a TEST_ row. The Switch state is in the data-state attribute."
+}

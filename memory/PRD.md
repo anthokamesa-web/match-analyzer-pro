@@ -5,6 +5,12 @@ NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with
 
 
+## 2026-02 — Current status: Betway Leagues admin Edit feature COMPLETE
+- Backend: `POST /api/betway-leagues/update` (routes/betway_leagues_routes.py) with `LeagueUpdateIn(id, betway_name, country, is_international, app_aliases)`; calls `bsl.update_league()` which $sets the fields and checks canonical-collision (raises 404/400 mapped correctly). `/list` now exposes `id` (ObjectId → str).
+- Frontend: `BetwayLeaguesPage.js` renders a Pencil icon next to the Trash icon on every row; clicking opens a Shadcn Dialog pre-filled with name/country/aliases/intl; Save POSTs `/update`, shows toast, closes dialog, reloads list. Validation guards (empty name / empty country when not intl).
+- Testing: iteration_65.json — 10/10 frontend scenarios PASS (open, pre-fill, cancel, name-validation, country-validation, country-edit persist, alias-persist, intl toggle, globe icon on intl, no backend call on validation fail). No seed data touched.
+- Low-priority a11y note (not shipped, user said stop after verify): add `DialogDescription` to silence Radix warning. Open security note: whitelist mutations are gated by get_current_user only, not is_admin — admin-gate recommended.
+
 ## 2026-02 — Current status: Canadian Calendar response verified + RSC flight-stream extractor COMPLETE (see CHANGELOG)
 - Live response verified Canadian via Browserless CDP + proxy (`CF-Ray=*-YUL`=Montreal, `goto_status=200`, `/en-ca/` preserved in final_url). Authoritative event data NOT in legacy `/api/sports/content/getUpcoming` XHR on en-ca — it is embedded in a Next.js RSC flight stream at `/g/en-ca/sports/cat/soccer/calendar/matches` (`text/x-component`). New `extract_group_name_schema_events_from_flight` brace-balances every full-schema event out of the stream; `capture_calendar_feed.on_response` now listens for that path and feeds results into existing `raw_v2_events` so adapter + whitelist + card-builder are unchanged. Calendar membership preserved on both response variants. 6/6 new tests green in `tests/test_calendar_ca_fixture_integration.py`; 113 pre-existing calendar tests + 20 autopilot tests still green. Sanitized fixture (232KB, no PII) at `tests/fixtures/calendar_ca_matches_rsc_sanitized.json`. Esports (`eSoccer`) excluded; unresolved countries kept explicit.
 
