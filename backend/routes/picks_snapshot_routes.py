@@ -69,7 +69,15 @@ logger = logging.getLogger(__name__)
 
 PICKS_COL = "daily_picks_snapshots"
 
-SnapshotType = Literal["top20", "x5", "easywin", "top20elite", "x5elite"]
+SnapshotType = Literal[
+    "top20", "x5", "easywin", "top20elite", "x5elite",
+    # Iter 276 — Master Week list keyed by Monday-of-week; fixtures
+    # span multiple days inside a single snapshot (unlike the daily
+    # types above). Settlement must look up each pick's own fixture
+    # (see `picks_snapshot_settler.settle_snapshots_for_date_range`
+    # and `refresh_outcomes` below).
+    "top20master",
+]
 
 
 # ── Pydantic ───────────────────────────────────────────────────────────
@@ -267,6 +275,15 @@ def build_picks_router(db) -> APIRouter:
         """Re-stamp the ``outcome`` field on every snapshot pick for
         ``date`` by re-reading the current /schedule/day payload.
 
+        For daily snapshots (top20, x5, easywin, …) every pick kicks
+        off on ``date`` so one schedule fetch covers them all.  For
+        the weekly ``top20master`` snapshot, ``date`` is Monday-of-
+        week while the picks themselves span the whole week — we
+        therefore fetch the schedule for each distinct pick-kickoff
+        day and look each pick up against ITS OWN day.  Picks whose
+        ``kickoff_iso`` is missing fall back to the snapshot ``date``
+        so the daily behaviour is unchanged.
+
         Idempotent — safe to call as often as the UI wants.  Returns
         a count of picks that flipped from pending → settled, so the
         UI can decide whether to re-paint.
@@ -277,27 +294,45 @@ def build_picks_router(db) -> APIRouter:
             logger.error(f"picks.refresh: schedule helper import failed — {imp_err}")
             raise HTTPException(500, "Schedule helper unavailable")
 
-        # Build a lookup table {(match_id, market_type, prediction) → outcome}
-        try:
-            # Snapshots are saved from the Schedule page, so use its day grouping.
-            dto = await get_day_schedule(db, date, app_tz=True)
-            # DTO → dict for uniform access (handles Pydantic v2)
-            day_payload = dto.model_dump() if hasattr(dto, "model_dump") else dict(dto)
-        except Exception as e:
-            logger.warning(f"picks.refresh: failed to fetch schedule for {date} — {e}")
-            raise HTTPException(502, f"Failed to fetch schedule for {date}")
+        def _pick_day(p: Dict[str, Any], fallback: str) -> str:
+            k = p.get("kickoff_iso")
+            if isinstance(k, str) and len(k) >= 10:
+                return k[:10]
+            return fallback
 
+        # Walk every snapshot for this date up-front so we know which
+        # kickoff-days we need to fetch.  Daily snapshots → just {date};
+        # weekly top20master → {date, date+1, …} depending on picks.
+        snapshots: List[Dict[str, Any]] = []
+        async for snap in db[PICKS_COL].find({"date": date}):
+            snapshots.append(snap)
+
+        wanted_days: set = {date}
+        for snap in snapshots:
+            for p in snap.get("picks") or []:
+                wanted_days.add(_pick_day(p, date))
+
+        # Fetch /schedule/day once per distinct kickoff-day.
         outcome_map: Dict[tuple, Optional[bool]] = {}
-        for lg in day_payload.get("leagues", []):
-            for f in lg.get("fixtures", []):
-                mid = str(f.get("match_id") or "")
-                for m in f.get("markets", []):
-                    outcome_map[(mid, m.get("market_type"), m.get("prediction"))] = m.get("outcome")
+        for day_iso in sorted(wanted_days):
+            try:
+                dto = await get_day_schedule(db, day_iso, app_tz=True)
+                day_payload = dto.model_dump() if hasattr(dto, "model_dump") else dict(dto)
+            except Exception as e:
+                logger.warning(
+                    f"picks.refresh: failed to fetch schedule for {day_iso} — {e}"
+                )
+                # Keep going — picks on OTHER days may still settle.
+                continue
+            for lg in day_payload.get("leagues", []):
+                for f in lg.get("fixtures", []):
+                    mid = str(f.get("match_id") or "")
+                    for m in f.get("markets", []):
+                        outcome_map[(mid, m.get("market_type"), m.get("prediction"))] = m.get("outcome")
 
         # Update every snapshot for this date.
-        cursor = db[PICKS_COL].find({"date": date})
         n_snapshots = n_flips = 0
-        async for snap in cursor:
+        for snap in snapshots:
             n_snapshots += 1
             flips = 0
             for p in snap.get("picks", []):
@@ -317,6 +352,7 @@ def build_picks_router(db) -> APIRouter:
             "date": date,
             "snapshots_scanned": n_snapshots,
             "picks_updated": n_flips,
+            "days_scanned": sorted(wanted_days),
         }
 
     return router

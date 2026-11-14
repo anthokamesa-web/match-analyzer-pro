@@ -36,7 +36,15 @@ async def settle_snapshots_for_date_range(
     `(fixture_id | match_id, market_type, prediction)` so it works
     even when `db.matches` has been purged for the day.
     """
-    snap_types = snap_types or ["x5", "top20", "easywin", "top20elite", "x5elite"]
+    snap_types = snap_types or [
+        "x5", "top20", "easywin", "top20elite", "x5elite",
+        # Iter 276 — Master Week list keyed by Monday-of-week. Each
+        # pick holds its own fixture_id/match_id, so settlement here
+        # resolves per-pick (not per-snapshot-date) just like the
+        # daily types — the weekly Monday key is only a snapshot
+        # identifier, never a kickoff assumption.
+        "top20master",
+    ]
     cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
 
     cursor = db[PICKS_COL].find({
