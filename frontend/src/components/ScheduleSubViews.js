@@ -28,6 +28,7 @@ import { countryToFlag } from "../lib/countryFlag";
 import { LivePickTracker } from "./LivePickTracker";
 import { weekStartIso } from "../lib/appTime";
 import { refreshOutcomesFromLive } from "../lib/outcomeMerge";
+import { modelImpliedPrice, bookmakerCombined, DEFAULT_MODEL_TARGET } from "../lib/x5Pricing";
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -44,8 +45,12 @@ const fmtKickoff = (iso) => {
 };
 
 const impliedOdds = (confidencePct) => {
-  const c = Math.max(2, Math.min(99, Number(confidencePct) || 0));
-  return Math.max(1.05, Math.min(50, 100 / c));
+  // Iter 280 — delegate to the canonical MODEL-implied price formula.
+  // This is the *model-implied* price (`100 / confidence`), NOT an
+  // executable bookmaker quote.  Kept here as a legacy alias so the
+  // call sites below read naturally; new code should import
+  // `modelImpliedPrice` from `../lib/x5Pricing`.
+  return modelImpliedPrice(confidencePct);
 };
 
 // Flatten with full context attached.
@@ -964,10 +969,14 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
     return refreshOutcomesFromLive(lockedLegs, all);
   }, [lockedLegs, all]);
 
+  // Iter 280 — model-implied combined product (informational).
   const product = useMemo(
-    () => legs.reduce((acc, p) => acc * impliedOdds(p.confidence), 1.0),
+    () => legs.reduce((acc, p) => acc * modelImpliedPrice(p.confidence), 1.0),
     [legs],
   );
+  // Iter 280 — bookmaker combined odds.  Unavailable unless EVERY
+  // leg has a fresh non-null quote; we NEVER substitute the model price.
+  const bookmaker = useMemo(() => bookmakerCombined(legs), [legs]);
 
   if (!resolved) {
     // Snapshot fetch in flight — render a quiet skeleton instead of
@@ -998,8 +1007,9 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
   }
 
   const stake = 5;
+  // Iter 280 — label: this is the MODEL-implied return, not a book quote.
   const potentialReturn = (stake * product).toFixed(2);
-  const hitTarget = product >= TARGET_PARLAY_ODDS;
+  const hitTarget = product >= DEFAULT_MODEL_TARGET;
   const summaryTone = hitTarget
     ? "border-emerald-500/30 bg-emerald-500/[0.04]"
     : "border-amber-500/30 bg-amber-500/[0.04]";
@@ -1024,11 +1034,17 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
                 </Badge>
               </div>
               <div className="text-xs text-muted-foreground mt-0.5">
-                Highest-confidence Double Chance + Halftime picks of the day, one leg per fixture, stacked until the implied odds reach 5x.
+                Highest-confidence Double Chance + Halftime picks of the day, one leg per fixture, stacked until the model-implied odds reach the {DEFAULT_MODEL_TARGET.toFixed(2)}x model target.
               </div>
               <div className="mt-3 flex items-center gap-4 flex-wrap font-tabular">
                 <div>
-                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold">Implied odds</div>
+                  <div
+                    className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold"
+                    title="Model-implied = 100 / confidence per leg, multiplied across legs. Informational only — not an executable bookmaker price."
+                  >
+                    Model-implied odds
+                    <span className="ml-1 text-[9px] text-muted-foreground/70 normal-case tracking-normal">(target {DEFAULT_MODEL_TARGET.toFixed(2)}x)</span>
+                  </div>
                   <div
                     className={["text-xl font-black", hitTarget ? "text-emerald-300" : "text-amber-300"].join(" ")}
                     data-testid="schedule-x5-product"
@@ -1037,7 +1053,31 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold">$5 stake returns</div>
+                  <div
+                    className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold"
+                    title="Bookmaker combined = product of fresh, non-null Betway quotes for every leg. Rendered as Unavailable whenever even one quote is missing or stale — we never substitute the model price."
+                  >
+                    Bookmaker combined
+                  </div>
+                  {bookmaker.available ? (
+                    <div
+                      className="text-xl font-black text-sky-300"
+                      data-testid="schedule-x5-bookmaker-product"
+                    >
+                      {bookmaker.product.toFixed(2)}x
+                    </div>
+                  ) : (
+                    <div
+                      className="text-xs font-semibold text-muted-foreground"
+                      data-testid="schedule-x5-bookmaker-unavailable"
+                      title={`reason: ${bookmaker.reason} · ${bookmaker.details.missing} missing · ${bookmaker.details.stale} stale · ${bookmaker.details.invalid} invalid of ${bookmaker.details.total}`}
+                    >
+                      Unavailable
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-bold">$5 stake returns (model)</div>
                   <div className="text-xl font-black text-foreground" data-testid="schedule-x5-return">
                     ${potentialReturn}
                   </div>
@@ -1045,7 +1085,7 @@ export const X5OddsBuilder = ({ data, date, onPickFixture, betwayConnected = fal
                 <HitMissBar picks={legs} testid="x5-hitmiss" />
                 {!hitTarget && (
                   <div className="text-[11px] text-amber-300/90 max-w-[220px]">
-                    Below 5x target — not enough qualifying DC/HT picks today.
+                    Below {DEFAULT_MODEL_TARGET.toFixed(2)}x model target — not enough qualifying DC/HT picks today.
                   </div>
                 )}
               </div>
@@ -1994,9 +2034,13 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
   }
   const legs = legsWithOutcomes;
   const tierCounts = payload?.tier_counts || {};
-  const product = payload?.product || 1;
-  const hitTarget = payload?.hit_target;
-  const target = payload?.target_product || 5;
+  // Iter 280 — payload now exposes explicit MODEL fields; keep
+  // legacy aliases (`product`, `hit_target`, `target_product`) as a
+  // backward-compat read.
+  const product = payload?.model_product ?? payload?.product ?? 1;
+  const hitTarget = payload?.model_target_hit ?? payload?.hit_target;
+  const target = payload?.model_target_product ?? payload?.target_product ?? 5;
+  const bookmaker = bookmakerCombined(legs);
 
   return (
     <div className="space-y-3" data-testid="x5elite-container">
@@ -2032,10 +2076,32 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
           <div className="flex flex-col items-end gap-2">
             <div className="flex items-center gap-3 text-right">
               <div>
-                <div className="text-[10px] uppercase tracking-widest text-muted-foreground">Product</div>
-                <div className={["text-xl font-black tabular-nums", hitTarget ? "text-emerald-300" : "text-amber-300"].join(" ")} data-testid="x5elite-product">
-                  {product.toFixed(2)}x
+                <div
+                  className="text-[10px] uppercase tracking-widest text-muted-foreground"
+                  title="Model-implied product = Π(100 / confidence). Not an executable bookmaker price."
+                >
+                  Model product <span className="normal-case tracking-normal text-muted-foreground/70">(target {Number(target).toFixed(2)}x)</span>
                 </div>
+                <div className={["text-xl font-black tabular-nums", hitTarget ? "text-emerald-300" : "text-amber-300"].join(" ")} data-testid="x5elite-product">
+                  {Number(product).toFixed(2)}x
+                </div>
+              </div>
+              <div>
+                <div
+                  className="text-[10px] uppercase tracking-widest text-muted-foreground"
+                  title="Bookmaker combined product — only shown when every leg has a fresh non-null Betway quote."
+                >
+                  Bookmaker
+                </div>
+                {bookmaker.available ? (
+                  <div className="text-xl font-black tabular-nums text-sky-300" data-testid="x5elite-bookmaker-product">
+                    {bookmaker.product.toFixed(2)}x
+                  </div>
+                ) : (
+                  <div className="text-xs font-semibold text-muted-foreground" data-testid="x5elite-bookmaker-unavailable" title={`reason: ${bookmaker.reason}`}>
+                    Unavailable
+                  </div>
+                )}
               </div>
               <HitMissBar picks={legs} testid="x5elite-hitmiss" />
             </div>

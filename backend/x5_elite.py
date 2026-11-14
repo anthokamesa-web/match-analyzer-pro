@@ -50,23 +50,37 @@ from top20_elite import (
     MIN_SAMPLE_PREFERRED,
     CONFIDENCE_HARD_FLOOR,
 )
+# Iter 280 — share the canonical model-implied price formula + the
+# bookmaker combined-odds helper with `x5_list_builder` so both x5
+# paths produce identical model prices (prior code had THREE different
+# clamps across x5 list / x5 elite / frontend — see MODEL_PRICE_CLAMP).
+from x5_list_builder import (
+    model_implied_price,
+    bookmaker_combined,
+    MODEL_TARGET_PRODUCT,
+    MODEL_PRICE_ROUND_DP,
+)
 
 logger = logging.getLogger(__name__)
 
 # ── x5 constants ─────────────────────────────────────────────────────────
 X5_MARKETS = {"Double Chance", "HT BTTS", "HT O/U 0.5"}
-TARGET_PARLAY_ODDS = 5.0
+# Iter 280 — model-implied product target (NOT a bookmaker target).
+# Reuse the shared constant so there's only one source of truth across
+# x5 list builder + x5 elite + the frontend `x5Pricing.js` module.
+TARGET_PARLAY_ODDS = MODEL_TARGET_PRODUCT
 MAX_LEGS = 25
 
 
 def _implied_odds(confidence: float) -> float:
-    """Same simple mapping the existing x5 UI uses: `100 / confidence`.
+    """Legacy alias for :func:`model_implied_price` (Iter 280).
 
-    A 95% confident leg is priced at 1.053; a 62% leg at 1.613.  The
-    parlay product is the cumulative implied return of every leg.
+    The historical ``round(100 / clamp(c, 1, 100), 3)`` implementation
+    used a DIFFERENT clamp than `x5_list_builder.implied_odds` which
+    produced subtly different parlay products on the same pool.  Both
+    paths now call the canonical formula.
     """
-    c = max(1.0, min(100.0, float(confidence or 0)))
-    return round(100.0 / c, 3)
+    return model_implied_price(confidence)
 
 
 async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -143,7 +157,9 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         if used_fixtures[c["match_id"]] >= 1:
             continue
         odds = _implied_odds(c["confidence"])
-        legs.append({**c, "implied_odds": odds})
+        # Iter 280 — stamp canonical model-implied price alongside the
+        # legacy `implied_odds` alias (same value, named for clarity).
+        legs.append({**c, "implied_odds": odds, "model_implied_price": odds})
         used_fixtures[c["match_id"]] += 1
         product *= odds
         if product >= TARGET_PARLAY_ODDS:
@@ -165,12 +181,25 @@ async def select_x5_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
         c["elite_rationale"] = " · ".join(parts)
 
     hit_target = product >= TARGET_PARLAY_ODDS
+    # Iter 280 — bookmaker combined odds (unavailable unless every leg
+    # carries a fresh, valid quote; we never substitute `_implied_odds`).
+    book = bookmaker_combined(legs)
     return {
         "count": len(legs),
+        # Canonical, explicitly-named model fields (Iter 280).
+        "model_product": round(product, MODEL_PRICE_ROUND_DP),
+        "model_target_product": TARGET_PARLAY_ODDS,
+        "model_target_hit": hit_target,
+        # Bookmaker combined odds — NEVER substitutes the model price.
+        "bookmaker_product": book["product"],
+        "bookmaker_product_available": book["available"],
+        "bookmaker_product_reason": book["reason"],
+        "bookmaker_product_details": book["details"],
+        # Legacy aliases — same values, old names, for backward compat.
         "target_product": TARGET_PARLAY_ODDS,
-        "product": round(product, 3),
+        "product": round(product, MODEL_PRICE_ROUND_DP),
         "hit_target": hit_target,
-        "criteria_version": "iter278-x5-betway-gate",
+        "criteria_version": "iter280-model-vs-bookmaker-split",
         "profile_count": len(profiles),
         "candidates_considered": len(pool),
         "stage_progression": stage_counts,

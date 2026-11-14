@@ -48,10 +48,23 @@ logger = logging.getLogger(__name__)
 PICKS_COL = "daily_picks_snapshots"
 
 X5_MARKETS = {"Double Chance", "HT BTTS", "HT O/U 0.5"}
-TARGET_PARLAY_ODDS = 5.0
+# Iter 280 — explicitly name the target.  This is a MODEL-IMPLIED
+# product target (Π of 100/confidence per leg), NOT a bookmaker target.
+# The field name `TARGET_PARLAY_ODDS` is kept for backward compatibility
+# with callers that read it directly.
+MODEL_TARGET_PRODUCT = 5.0
+TARGET_PARLAY_ODDS = MODEL_TARGET_PRODUCT  # legacy alias
 MAX_LEGS = 25
-MIN_CONFIDENCE = 2.0
-MAX_CONFIDENCE = 99.0
+# Canonical MODEL-implied-price clamping — single source of truth
+# shared with the frontend helper `../frontend/src/lib/x5Pricing.js`.
+MODEL_CONFIDENCE_LO = 2.0
+MODEL_CONFIDENCE_HI = 99.0
+MODEL_PRICE_LO = 1.05
+MODEL_PRICE_HI = 50.0
+MODEL_PRICE_ROUND_DP = 3
+# Legacy names — same values, kept so external callers don't break.
+MIN_CONFIDENCE = MODEL_CONFIDENCE_LO
+MAX_CONFIDENCE = MODEL_CONFIDENCE_HI
 
 
 def _parse_iso_to_utc(iso_str: Any) -> Optional[datetime]:
@@ -94,14 +107,126 @@ def _is_prospective_at(kickoff_iso: Any, now_utc: datetime) -> bool:
     return dt > now_utc
 
 
-def implied_odds(confidence_pct: float) -> float:
-    """Exact port of frontend ``impliedOdds``."""
+def model_implied_price(confidence_pct: float) -> float:
+    """Canonical MODEL-implied price formula (Iter 280).
+
+    Returns ``round(100 / clamp(confidence, 2, 99), 3)`` clamped to
+    ``[1.05, 50.0]``.  This is NOT an executable bookmaker price —
+    callers must NEVER substitute this for a real quote when the
+    bookmaker price is unavailable.
+    """
     try:
         c = float(confidence_pct)
     except Exception:
         c = 0.0
-    c = max(MIN_CONFIDENCE, min(MAX_CONFIDENCE, c))
-    return max(1.05, min(50.0, 100.0 / c))
+    c = max(MODEL_CONFIDENCE_LO, min(MODEL_CONFIDENCE_HI, c))
+    raw = 100.0 / c
+    return round(max(MODEL_PRICE_LO, min(MODEL_PRICE_HI, raw)), MODEL_PRICE_ROUND_DP)
+
+
+# Legacy name — kept so existing call sites and public imports don't break.
+def implied_odds(confidence_pct: float) -> float:
+    """Legacy alias for :func:`model_implied_price` (Iter 280)."""
+    return model_implied_price(confidence_pct)
+
+
+# Default staleness window for bookmaker quotes (5 minutes).
+BOOKMAKER_PRICE_MAX_STALENESS_S = 300
+
+
+def bookmaker_combined(
+    legs: List[Dict[str, Any]],
+    *,
+    now_utc: Optional[datetime] = None,
+    max_staleness_s: int = BOOKMAKER_PRICE_MAX_STALENESS_S,
+) -> Dict[str, Any]:
+    """Bookmaker combined product (Iter 280).
+
+    A leg's bookmaker quote is only accepted when
+      * ``bookmaker_price`` is a finite number strictly > 1.0, AND
+      * ``bookmaker_price_fetched_at`` is an ISO-8601 timestamp whose
+        age at ``now_utc`` is ≤ ``max_staleness_s`` seconds.
+
+    Returns ``{available, product, reason, details}``.  When ANY leg
+    fails the check the result is ``{available: False, product: None,
+    reason: <first reason>, ...}`` — callers MUST render "unavailable"
+    and MUST NOT substitute the model-implied price.
+    """
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+
+    details = {"total": 0, "missing": 0, "invalid": 0, "stale": 0}
+    product = 1.0
+    first_reason: Optional[str] = None
+    legs_list = list(legs or [])
+
+    if not legs_list:
+        # No legs → there is no "combined" quote to publish.  The UI
+        # must render "unavailable" rather than a spurious 1.00x.
+        return {
+            "available": False,
+            "product": None,
+            "reason": "no_legs",
+            "details": details,
+            "max_staleness_s": max_staleness_s,
+        }
+
+    for leg in legs_list:
+        details["total"] += 1
+        q = leg.get("bookmaker_price") if isinstance(leg, dict) else None
+        ts = leg.get("bookmaker_price_fetched_at") if isinstance(leg, dict) else None
+        try:
+            n = float(q)
+        except (TypeError, ValueError):
+            details["missing"] += 1
+            first_reason = first_reason or "missing_price"
+            continue
+        if q is None or not (n == n):  # noqa: PLR0124 — NaN check
+            details["missing"] += 1
+            first_reason = first_reason or "missing_price"
+            continue
+        if not (n > 1.0):
+            details["invalid"] += 1
+            first_reason = first_reason or "invalid_price"
+            continue
+        # Timestamp parsing — fail closed on anything we can't resolve.
+        if not isinstance(ts, str):
+            details["missing"] += 1
+            first_reason = first_reason or "missing_timestamp"
+            continue
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except Exception:
+            details["missing"] += 1
+            first_reason = first_reason or "missing_timestamp"
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_s = (now_utc - dt.astimezone(timezone.utc)).total_seconds()
+        if age_s > max_staleness_s:
+            details["stale"] += 1
+            first_reason = first_reason or "stale_price"
+            continue
+        product *= n
+
+    if first_reason is not None:
+        return {
+            "available": False,
+            "product": None,
+            "reason": first_reason,
+            "details": details,
+            "max_staleness_s": max_staleness_s,
+        }
+    return {
+        "available": True,
+        "product": round(product, MODEL_PRICE_ROUND_DP),
+        "reason": None,
+        "details": details,
+        "max_staleness_s": max_staleness_s,
+    }
 
 
 def _flatten_markets(schedule_payload: Any) -> List[Dict[str, Any]]:
@@ -176,10 +301,14 @@ def _build_x5_legs(
         o = implied_odds(m.get("confidence") or 0.0)
         used.add(mid)
         leg = dict(m)
+        # Iter 280 — stamp both the canonical model-implied price AND
+        # the legacy `implied_odds` alias so downstream readers see
+        # consistent values regardless of which field they read.
+        leg["model_implied_price"] = o
         leg["implied_odds"] = o
         legs.append(leg)
         product *= o
-        if product >= TARGET_PARLAY_ODDS:
+        if product >= MODEL_TARGET_PRODUCT:
             break
     return {"legs": legs, "product": product}
 
