@@ -655,23 +655,20 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 async def _settle_safely(db) -> None:
-    """Thin settle wrapper — reuses the X5 settler bound to T20 collections.
+    """Iter 285 — run the T20 settler against T20 collections.
 
-    We call the existing settler module's helpers directly against our
-    collection names so settlement logic is NOT duplicated.  No change
-    to `x5_rollover_settler.py` itself.
+    Was previously a no-op stub (import of ``settle_x5_days`` was never
+    executed against T20 collections).  Now calls the dedicated
+    ``t20_rollover_settler.settle_t20_days`` which mirrors X5's logic
+    on ``t20_rollover_days`` / ``t20_rollover_cycles`` /
+    ``t20_rollover_config``.  All failures are swallowed so a settler
+    hiccup does not break the placement loop.
     """
     try:
-        from x5_rollover_settler import settle_x5_days  # safe to import
-        # The X5 settler reads from DAYS_COL via its own import of
-        # x5_rollover_engine.DAYS_COL.  Our T20 state machine already
-        # writes the same shape to a different collection; a full
-        # settlement path for T20 is out of scope for the dry-run spec
-        # the user requested and will be added when the first real
-        # T20 slip settles.
-        _ = settle_x5_days  # keep import visible for IDEs
+        from t20_rollover_settler import settle_t20_days
+        await settle_t20_days(db)
     except Exception as e:
-        logger.warning(f"[t20-rollover] settle wrapper init failed: {e}")
+        logger.warning(f"[t20-rollover] settle sweep err: {e}")
 
 
 async def _loop(db) -> None:
@@ -695,6 +692,11 @@ async def _loop(db) -> None:
             if not is_leader_sync():
                 await asyncio.sleep(30)
                 continue
+            # Iter 285 — settle any already-placed T20 day whose fixtures
+            # finished, before ticking placement.  Mirrors X5's loop
+            # shape so a win rolls stake forward in time for the next
+            # placement attempt in the same tick.
+            await _settle_safely(db)
             async for cfg in db[CONFIG_COL].find({"enabled": True}, {"_id": 0}):
                 try:
                     res = await _tick_user(db, cfg)

@@ -1,3 +1,33 @@
+## 2026-02 — Iter 285: T20 settlement in its own collections
+
+**Status**: Shipped. 7/7 new tests in `tests/test_iter285_t20_settlement.py` green. All 75 pre-existing iter275–284 tests still green (82 total in that band).
+
+**Gap closed**: The T20 scheduler previously had a stub `_settle_safely` that imported `settle_x5_days` without ever running it against the T20 collections, so T20 slips never settled, stake never rolled, and losing cycles never ended on their own.
+
+**Fix**:
+- NEW `backend/t20_rollover_settler.py` with `settle_t20_days(db)`, mirroring X5 settler logic but scoped to `t20_rollover_days` / `t20_rollover_cycles` / `t20_rollover_config`.
+- WIN path: mark day `settled/all_win`, $inc cycle `net_pnl`, roll `current_stake` forward on config — **cycle-scoped by `(user_id, current_cycle_id)`** (iter-284 isolation).
+- LOSS path: mark day `settled/lost`, flip cycle to `ended/leg_lost` **only when cycle is still `active`** (preserves `user_stop`/`user_restart` reasons), disable config **only when this cycle is still current**.
+- Idempotent: finder gates on `state=="placed"`, so re-runs are no-ops and stake/pnl never double-apply.
+- `backend/t20_rollover_scheduler._settle_safely` now actually calls the new settler, and the loop runs `_settle_safely(db)` before each placement tick (same order as X5).
+
+**Files**:
+- `backend/t20_rollover_settler.py` NEW
+- `backend/t20_rollover_scheduler.py` — rewired `_settle_safely`, added call in `_loop`
+- `backend/tests/test_iter285_t20_settlement.py` NEW (7 tests)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| Active cycle WIN rolls stake forward | PASS |
+| Active cycle LOSS ends cycle + disables config | PASS |
+| Repeated settlement is idempotent (no double-roll, no double-pnl) | PASS |
+| Late WIN from ended cycle A leaves new cycle B untouched | PASS |
+| Late LOSS from ended cycle A preserves `ended_reason` + leaves B active | PASS |
+| Pending day stays `placed`, no cycle/config side effects | PASS |
+| T20 settler does NOT touch X5 collections (full isolation) | PASS |
+
+
 ## 2026-02 — Iter 284: Protect newer X5 cycles from late settlement of ended cycles
 
 **Status**: Shipped. 5/5 new tests in `tests/test_iter284_cycle_isolation_settlement.py` green. All 70 pre-existing iter275–283 tests still green (75 total in that band).
