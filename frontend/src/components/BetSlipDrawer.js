@@ -259,8 +259,26 @@ export const BetSlipDrawer = () => {
       pendingSubmissions.forEach((sub) => {
         (sub.groups || []).forEach((g) => {
           if (next[g.key]) return; // already have fresh live status
-          if (g.bet_id) return; // the resume effect will poll + fill
-          // Failed or never-returned: surface the stored lastError.
+          // Iter 291 — hydrate TERMINAL states (placed/failed/
+          // uncertain) from pendingSubmissions so the UI immediately
+          // reflects the stored verdict + per-leg reasons after a
+          // reload, without waiting for another POLL.  Non-terminal
+          // groups that already have a bet_id are left alone — the
+          // resume effect's pollSubmission will fill them.
+          if (["placed", "failed", "uncertain"].includes(g.status)) {
+            next[g.key] = {
+              bet_id: g.bet_id || null,
+              stage: g.stage || g.status,
+              status: g.status,
+              message: g.message || g.lastError || "",
+              skipped_selections: g.skipped_selections || [],
+              placed_selections: g.placed_selections || [],
+            };
+            return;
+          }
+          if (g.bet_id) return; // let the resume poll fill it
+          // No bet_id and not a known terminal state — surface the
+          // original POST failure (if any) so the user sees it.
           next[g.key] = {
             bet_id: null,
             stage: g.status === "rejected" ? "pre_placement_blocked" : "submission_failed",
@@ -291,8 +309,14 @@ export const BetSlipDrawer = () => {
     pendingSubmissions.forEach((sub) => {
       const key = sub.bet_id || (sub.groups && sub.groups[0] && sub.groups[0].bet_id);
       if (!key || resumedKeysRef.current.has(key)) return;
+      // Iter 291 — only resume polling if there is at least one group
+      // with a real bet_id to poll.  Submissions that never got a
+      // bet_id (POST failed before a server row existed) must NOT
+      // produce GET /parlay/undefined calls.
+      const pollable = (sub.groups || []).filter((g) => !!g.bet_id);
+      if (pollable.length === 0) return;
       resumedKeysRef.current.add(key);
-      void pollSubmission(sub);
+      void pollSubmission({ ...sub, groups: pollable });
     });
     // eslint-disable-next-line
   }, [user, pendingSubmissions.length]);
@@ -306,22 +330,36 @@ export const BetSlipDrawer = () => {
       return !s || !["placed", "failed", "uncertain"].includes(s.status);
     }))
   );
-  // True iff any pendingSubmission ended uncertain — we never
-  // auto-retry; user must explicitly dismiss it before posting again.
-  const hasUncertain = Object.values(groupStatus).some((s) => s.status === "uncertain");
+  // Iter 291 — ``hasUncertain`` checks BOTH the live groupStatus
+  // (filled by in-session polls) AND the persisted pending-submission
+  // entries (surviving across refresh), so checkout stays blocked the
+  // moment the user reloads with an unresolved uncertain outcome.
+  const hasUncertain = (
+    Object.values(groupStatus).some((s) => s.status === "uncertain")
+    || pendingSubmissions.some((sub) =>
+      (sub.groups || []).some((g) => g.status === "uncertain")
+    )
+  );
 
   // Poll one submission (one or more parallel groups) until all are
   // terminal, applying partial-failure rules per group.
   const pollSubmission = async (submission) => {
     const { groups } = submission;
     const deadline = Date.now() + 10 * 60 * 1000; // UI gives up polling after 10 min
-    const stillOpen = new Set(groups.map((g) => g.key));
+    // Iter 291 — skip groups without a bet_id up front; they are
+    // "retry me" entries, not actual Betway bets.
+    const pollableGroups = groups.filter((g) => !!g.bet_id);
+    const stillOpen = new Set(pollableGroups.map((g) => g.key));
     const terminalDocs = {};
     while (stillOpen.size > 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 2000));
       await Promise.all(
         [...stillOpen].map(async (key) => {
-          const g = groups.find((gg) => gg.key === key);
+          const g = pollableGroups.find((gg) => gg.key === key);
+          if (!g || !g.bet_id) {
+            stillOpen.delete(key);
+            return;
+          }
           try {
             const { data: doc } = await axios.get(`${API}/betway/parlay/${g.bet_id}`);
             setGroupStatus((prev) => ({
@@ -339,6 +377,28 @@ export const BetSlipDrawer = () => {
             if (["placed", "failed", "uncertain"].includes(doc.status)) {
               stillOpen.delete(key);
               terminalDocs[key] = doc;
+              // Iter 291 — persist per-leg rejection reasons AND the
+              // terminal status into the pending-submission entry so
+              // they survive a page reload (not just this session's
+              // groupStatus state).
+              if (submission.bet_id) {
+                updatePendingSubmission(submission.bet_id, {
+                  groups: (pendingSubmissions.find(
+                    (s) => s.bet_id === submission.bet_id
+                  )?.groups || []).map((gg) =>
+                    gg.key === key
+                      ? {
+                          ...gg,
+                          status: doc.status,
+                          stage: doc.stage,
+                          message: doc.message,
+                          skipped_selections: doc.skipped_selections || [],
+                          placed_selections: doc.placed_selections || [],
+                        }
+                      : gg
+                  ),
+                });
+              }
             }
           } catch (_) {
             // Transient GET error — keep polling.
@@ -564,8 +624,23 @@ export const BetSlipDrawer = () => {
         // the server deduplicates.  bet_id stays null; the UI will
         // surface the failure and let the user retry.
         const err = r.reason;
-        let errMsg = err?.response?.data?.detail ?? err?.message ?? "network_error";
+        const detail = err?.response?.data?.detail;
+        let errMsg = detail ?? err?.message ?? "network_error";
+        let skipped = [];
+        // Iter 291 — pre-placement 422 carries per-leg reasons.
+        // Persist them in the group so a refresh still shows WHY
+        // each leg was rejected.
         if (errMsg && typeof errMsg === "object" && Array.isArray(errMsg.failed_legs)) {
+          skipped = errMsg.failed_legs.map((fl) => {
+            const [hh, aa] = String(fl.fixture_label || " vs ").split(" vs ");
+            return {
+              home_team: hh || "?",
+              away_team: aa || "?",
+              reason: fl.reason || fl.state || "unavailable",
+              market_label: fl.market_label || null,
+              pick: fl.pick || null,
+            };
+          });
           errMsg = errMsg.message || "eligibility_failed";
         } else if (typeof errMsg !== "string") {
           errMsg = JSON.stringify(errMsg).slice(0, 200);
@@ -580,6 +655,9 @@ export const BetSlipDrawer = () => {
           status: err?.response?.status === 422 ? "rejected" : "failed",
           http_status: err?.response?.status || null,
           lastError: errMsg,
+          message: errMsg,
+          stage: err?.response?.status === 422 ? "pre_placement_blocked" : "submission_failed",
+          skipped_selections: skipped,
         };
       });
       updatePendingSubmission(submissionLocalId, { groups: liveGroups });

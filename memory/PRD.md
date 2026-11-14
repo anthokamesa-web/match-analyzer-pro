@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 291: Bet Slip finishing touches (SHIPPED)
+- Uncertain submissions block resubmission until explicitly dismissed (hydrates `hasUncertain` from pending). `pollSubmission` + resume effect never GET a null bet_id. Failed-leg reasons (422 `failed_legs[]`) persist to localStorage and survive refresh. `/betway/eligibility` uses the same `verdict` path autopilot's parlay filter calls (parity test green). 4/4 new pytest + 124/124 iter275–291 regression green.
+
 ## 2026-02 — Iter 290: Mixed-slip tracking + retry invariants (SHIPPED)
 - Pre-generated submission_ids persisted BEFORE every POST (`nd::betslip::subids::<uid>` map). Promise.allSettled lets one group fail without aborting the other. Failed groups retained + visible after refresh via hydration effect. Retries reuse the original submission_id; server dedupes via iter-288 unique index. 6/6 new pytest + 120/120 iter275–290 regression + testing_agent round 2 PASS (retest:False, issues:0).
 

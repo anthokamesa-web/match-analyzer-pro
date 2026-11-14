@@ -1,3 +1,28 @@
+## 2026-02 — Iter 291: Bet Slip finishing (uncertain lock, autopilot parity, retained reasons, no-null poll)
+
+**Status**: Shipped. 4/4 iter291 pytest cases green. Full 124/124 iter275–291 regression green.
+
+**Fixes**:
+1. **Preserve uncertain submissions + block resubmission until resolved**: `hasUncertain` now reads from BOTH live `groupStatus` AND persisted `pendingSubmissions[].groups[].status` so a reload with an unresolved uncertain outcome keeps the checkout disabled with the "Uncertain submission — check Betway first" CTA and the dismiss link (never auto-retries, never resubmits).
+2. **Autopilot parity on eligibility**: `/betway/eligibility` + the pre-placement 422 gate in `/betway/parlay` both call `betway_supported_leagues.verdict` — the exact same function autopilot's `filter_items_by_supported_leagues` calls (see `betway_supported_leagues.py:469`). A selection accepted here is accepted by autopilot; a selection rejected here is rejected by autopilot. New pytest `test_eligibility_endpoint_matches_autopilot_verdict` asserts the parity.
+3. **Retain failed-leg reasons across refresh**: the POST error handler now captures the 422 `failed_legs[]` payload into each group's `skipped_selections` (home/away/reason/market/pick); `pollSubmission` writes terminal `skipped_selections` back into `pendingSubmissions`; the hydration effect reads them so the status panel still names every rejected leg after a reload.
+4. **Never poll a missing bet_id**: both the resume effect and `pollSubmission` filter out groups with `!g.bet_id` BEFORE any GET fires, so `/api/betway/parlay/undefined` 404s can't happen; server also returns 404 on unknown bet_ids (`test_get_unknown_bet_id_returns_404`).
+
+**Files**:
+- `frontend/src/components/BetSlipDrawer.js` — bet_id filter in resume + poll, uncertain detection from pending, skipped_selections capture + hydration, terminal-state writeback
+- `backend/tests/test_iter291_bet_slip_finishing.py` NEW (4 cases: 404 on unknown bet, 422 failed_legs shape, eligibility-autopilot parity, uncertain-terminal queryability)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| GET /betway/parlay/<nonexistent> → 404 | PASS |
+| POST /parlay 422 payload includes {state, reason, fixture_label, ...} | PASS |
+| /betway/eligibility uses the same verdict path as autopilot | PASS |
+| Uncertain state is terminal + queryable via GET | PASS |
+
+**Commit & push note**: no git remote is configured in `/app`. The platform's "Save to Github" chat feature is the required path for pushing to GitHub main (requires paid plan + GitHub OAuth). Latest local platform commit SHA (`git log -1`): `cdf4b7c512c9083d39321ef1aead9de71e31e2b8`.
+
+
 ## 2026-02 — Iter 290: Mixed-slip tracking + retry invariants
 
 **Status**: Shipped. 6/6 iter290 pytest cases green. Full 120/120 iter275–290 regression green. Testing-agent round 1 flagged 3 UI gaps (`iteration_69.json`); round 2 confirmed ALL 3 fixed + full regression PASS (`iteration_70.json`, `retest:False`).
