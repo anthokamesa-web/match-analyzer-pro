@@ -1,23 +1,13 @@
-// Iter 279 — Node unit test for `../src/lib/outcomeMerge`.
+// Iter 279 — Node unit test for `../src/lib/outcomeMerge` (ESM).
 //
-// Run with:  node tests/outcomeMerge.test.js
+// Run with:  node tests/outcomeMerge.test.mjs
 // Exits 0 on success, 1 on failure.  No Jest / Mocha / Babel needed.
-//
-// Scenarios (per the Iter 279 brief):
-//   • Across every snapshot type — x5, top20, easywin, top20elite,
-//     x5elite, top20master — a null live outcome must NEVER erase a
-//     settled archived result.
-//   • An authoritative True/False from the live payload DOES overwrite
-//     (so a genuine wrong settlement can still be corrected).
-//   • Absent key (key not in live map) keeps the archived outcome.
-//   • Pick identity and confidence are preserved verbatim.
-//   • `overlayOutcomeMap` honours the same three-state semantics.
 
-const assert = require("assert");
-const {
+import assert from "node:assert";
+import {
   refreshOutcomesFromLive,
   overlayOutcomeMap,
-} = require("../src/lib/outcomeMerge");
+} from "../src/lib/outcomeMerge.js";
 
 const SNAPSHOT_TYPES = [
   "x5", "top20", "easywin", "top20elite", "x5elite", "top20master",

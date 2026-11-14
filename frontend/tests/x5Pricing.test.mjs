@@ -1,20 +1,14 @@
-// Iter 280 — Node unit tests for `../src/lib/x5Pricing`.
+// Iter 280 — Node unit tests for `../src/lib/x5Pricing` (ESM).
 //
-// Run with:  node tests/x5Pricing.test.js
-// Confirms the SAME semantics as the backend `x5_list_builder` helpers:
-//   • `modelImpliedPrice` — canonical clamp + rounding, matches backend
-//     to 1e-6 across a sweep of confidence values.
-//   • `bookmakerCombined` — missing / invalid / stale / no_legs each
-//     return `available:false` with the right reason, product null.
-//   • Never substitutes the model price under any failure mode.
+// Run with:  node tests/x5Pricing.test.mjs
 
-const assert = require("assert");
-const {
+import assert from "node:assert";
+import {
   modelImpliedPrice,
   modelCombined,
   bookmakerCombined,
   DEFAULT_MODEL_TARGET,
-} = require("../src/lib/x5Pricing");
+} from "../src/lib/x5Pricing.js";
 
 let failures = 0;
 function step(label, fn) {
