@@ -755,6 +755,40 @@ def _compute_cutoff_utc(
     return max(kos) - timedelta(minutes=lead_min)
 
 
+async def _peek_picks_for_cutoff(
+    db, cfg: Dict[str, Any], date_str: str,
+) -> List[Dict[str, Any]]:
+    """Iter 287 — read the pick list that matches ``cfg.pick_from`` so
+    the cutoff calculation lines up with the picks placement will
+    actually use.
+
+    * ``pick_from == "live_schedule"`` → call
+      ``build_x5_from_live_schedule`` (documented read-only, never
+      writes ``daily_picks_snapshots``).  Returns its ``picks``.
+    * Otherwise → ``load_x5_snapshot_picks`` (the Schedule-locked
+      snapshot), existing behaviour.
+
+    All failures are swallowed and logged; the caller gets an empty
+    list, which degrades gracefully to "no cutoff known, keep
+    retrying" — identical to the pre-fix empty-snapshot path.
+    """
+    pick_from = str(cfg.get("pick_from") or "saved_list").lower()
+    if pick_from not in ("saved_list", "live_schedule"):
+        pick_from = "saved_list"
+    try:
+        if pick_from == "live_schedule":
+            from x5_list_builder import build_x5_from_live_schedule
+            snap = await build_x5_from_live_schedule(db, date_str)
+            return list(snap.get("picks") or [])
+        return await load_x5_snapshot_picks(db, date_str)
+    except Exception as e:
+        logger.warning(
+            f"[x5-rollover] cutoff peek failed "
+            f"(pick_from={pick_from}, date={date_str}): {e}"
+        )
+        return []
+
+
 async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Decide whether to call ``run_x5_day`` for one user right now.
 
@@ -788,8 +822,10 @@ async def _tick_user(db, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return {"skip": "retry_cooldown",
                 "waits_s": int((timedelta(minutes=retry_min) - (now_utc - last)).total_seconds())}
 
-    # Peek at today's picks to compute the hard cutoff.
-    raw_picks = await load_x5_snapshot_picks(db, local_date)
+    # Peek at today's picks to compute the hard cutoff.  Iter 287:
+    # honour ``cfg.pick_from`` so live_schedule users compute their
+    # cutoff from the live builder, not an empty saved-list snapshot.
+    raw_picks = await _peek_picks_for_cutoff(db, cfg, local_date)
     lead_min = int(cfg.get("kickoff_lead_min") or MIN_KICKOFF_LEAD_MIN)
     cutoff_lead_min = int(cfg.get("cutoff_before_last_kickoff_min") or 60)
     cutoff = _compute_cutoff_utc(raw_picks, lead_min=cutoff_lead_min)

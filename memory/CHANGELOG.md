@@ -1,3 +1,35 @@
+## 2026-02 — Iter 287: Source-aware retry cutoff for X5 + T20
+
+**Status**: Shipped. 9/9 new tests in `tests/test_iter287_source_aware_cutoff.py` green. All 87 pre-existing iter275–286 tests still green (96 total in that band). Backend running clean.
+
+**Bug**: Both `x5_rollover_scheduler._tick_user` and `t20_rollover_scheduler._tick_user` always read the saved-list snapshot for the retry cutoff, ignoring `cfg.pick_from`. For users with `pick_from=="live_schedule"` the snapshot is empty → `_compute_cutoff_utc` returned `None` → the scheduler kept retrying past the last live-schedule kickoff.
+
+**Fix**:
+- NEW `_peek_picks_for_cutoff(db, cfg, date_str)` in each scheduler, routing to:
+  - `pick_from=="live_schedule"` → `build_x5_from_live_schedule` / `build_t20_from_live_schedule` (both read-only; never write snapshots).
+  - else → existing saved-list loader (`load_x5_snapshot_picks` / `build_or_load_t20_snapshot`).
+- Errors are swallowed and logged; returns `[]` so the loop degrades gracefully to "no cutoff known, keep retrying" (same as the pre-fix empty-snapshot path).
+- Unknown `pick_from` strings fall back to `saved_list` (matches `run_x5_day` / `run_t20_day` normalization).
+
+**Files**:
+- `backend/x5_rollover_scheduler.py` — new `_peek_picks_for_cutoff`, wired into `_tick_user`
+- `backend/t20_rollover_scheduler.py` — new `_peek_picks_for_cutoff`, wired into `_tick_user`, deleted inline try/except peek
+- `backend/tests/test_iter287_source_aware_cutoff.py` NEW (9 tests)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| X5 pure `_compute_cutoff_utc`: `max(ko) - lead_min`, None on empty | PASS |
+| T20 pure `_compute_cutoff_utc`: same invariant | PASS |
+| X5 saved_list → saved-snapshot picks surface | PASS |
+| X5 live_schedule → live builder called, saved loader never touched | PASS |
+| X5 live builder raises → `[]`, no crash | PASS |
+| T20 saved_list → `build_or_load_t20_snapshot`, live builder untouched | PASS |
+| T20 live_schedule → `build_t20_from_live_schedule`, saved builder untouched | PASS |
+| T20 live builder raises → `[]`, no crash | PASS |
+| Unknown `pick_from` value → defaults to saved_list | PASS |
+
+
 ## 2026-02 — Iter 286: T20 scheduler registered at backend startup
 
 **Status**: Shipped. 5/5 new tests in `tests/test_iter286_t20_scheduler_startup.py` green. All 82 pre-existing iter275–285 tests still green (87 total in that band). Backend restarted cleanly — startup log now shows `[t20-rollover] scheduler starting — 0 user(s) with enabled=True will be ticked (leader-gated, wait-for-settlement enforced).`.

@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 287: Source-aware retry cutoff (SHIPPED)
+- X5 + T20 schedulers now compute the retry cutoff from the pick source selected by `cfg.pick_from`. Live-schedule users get the cutoff from the live builder; saved-list users unchanged. Errors degrade to empty picks (no crash). 9/9 new tests + 87/87 iter275–286 regressions green.
+
 ## 2026-02 — Iter 286: T20 scheduler registered at startup (SHIPPED)
 - `t20_rollover_scheduler.start_scheduler(app, db)` now wired into `server.py` right after X5. Honours `DISABLE_T20_ROLLOVER_SCHEDULER=1` emergency shut-off. Logs enabled-user count on startup (visibility, no mutation). Backend restart confirmed healthy. 5/5 new tests + 82/82 iter275–285 regressions green.
 
