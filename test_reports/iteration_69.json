@@ -1,0 +1,47 @@
+{
+  "summary": "Iter290 mixed bet slip verification. Backend: 40/41 pass (1 skipped) across iter288/289/290 files; the 6 iter290 tests pass; 3 failures in test_iter289_live_eligibility_http.py look like an out-of-date test file or depend on live cache data. Frontend (Playwright, testuser1, picks seeded through localStorage): the happy path works. A mixed live + pre-match slip sends 2 parallel POSTs with different submission_ids, and both ids are in subids and pending before the POST. Partial failure works within the session: Promise.allSettled is used, the failed picks stay in the slip, the 'N/M submissions failed' toast shows, the per-group status shows, and pending keeps both groups. Retry reuses the same submission_id. The server has exactly 1 bet doc per submission_id and no doc for the 422 attempts. Mobile checkout sits above the bottom nav and the total-stake row shows. FAILED: refresh recovery when a failed group is retained, the pre_placement_blocked block (iter289 regression), and duplicate pending entries on retry.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/betway/eligibility", "issue": "tests/test_iter289_live_eligibility_http.py has 3 failures. (a) Supported league with an unknown fixture returns reason 'cache_reports_fixture_missing', which the test does not allow. (b) A Nations League fixture from the live cache comes back as league_supported, not match_listed or selection_verified. (c) An empty league (league=None) comes back as 'league_supported'; the test expects 'unknown' (possible false-green). Either update the test or make verdict() return unknown when league is empty."},
+      {"endpoint": "betway worker", "issue": "Test bets stayed at stage 'waiting_for_slot' for more than 2 minutes. During that time the checkout button is disabled ('Placing on Betway…') because placeBet awaits pollSubmission, which can run up to 10 minutes."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetSlipDrawer resume effect + hasActivePending", "issue": "After a reload with a retained failed group (bet_id=null), the resume effect calls pollSubmission on the whole submission, including the failed group. It requests GET /api/betway/parlay/null every 2s (404) for 10 minutes. hasActivePending sees no groupStatus for the failed group, so checkout stays disabled as 'Resuming previous submission…' for 10 minutes. Reproduced for a mixed slip and a failed-only slip. A failed-only slip can never be retried after a reload until the 10-minute deadline passes.", "selector": "[data-testid=betslip-checkout]", "priority": "HIGH"},
+      {"component": "Status panel after reload", "issue": "After a reload the failed/rejected group no longer appears in the status panel. Only '[Pre] Waiting_for_slot' or 'Resuming N pending submissions…' shows, because groupStatus is not rebuilt from the persisted g.status/g.lastError.", "selector": "[data-testid=betslip-group-status-live]", "priority": "HIGH"},
+      {"component": "Pre-placement blocked block (iter289 regression)", "issue": "With Promise.allSettled, 422 responses go into failedGroups and never reach the catch branch that sets betStatus.stage='pre_placement_blocked'. As a result [data-testid=betslip-pre-placement-blocked] is never rendered (count=0 for an all-fake-league slip). The per-leg failed_legs reasons are dropped from both the toast and the status panel; only detail.message is shown.", "selector": "[data-testid=betslip-pre-placement-blocked]", "priority": "HIGH"},
+      {"component": "pendingSubmissions accumulation", "issue": "Each retry adds a new local-<ts> pending entry and never removes the earlier failed-only entry. After 2 clicks there were 2 entries with the same submission_id. Failed-only entries are never removed: the in-session path skips pollSubmission, and after a reload the poll on bet_id=null never finishes.", "selector": "localStorage nd::betslip::pending::<uid>", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [
+      {"flow": "Mixed slip with partial success", "issue": "When the successful group reaches a terminal state, pollSubmission calls removePendingSubmission(localId). This removes the whole entry, including the failed group, so the failed group's persisted record (submission_id, lastError) is lost from pending. The subids map still keeps the id, so retry still reuses it.", "affected_selectors": ["[data-testid=betslip-group-status]"]},
+      {"flow": "Retry after a server-side terminal 'failed' bet", "issue": "The fingerprint is released only on 'placed'. If Betway marks a bet 'failed' (doc inserted), retrying the same picks and stake reuses the submission_id. The server returns idempotent:true with the same failed bet_id, so the user can never really retry without changing the stake. Consider releasing the fingerprint on a server-terminal 'failed' (keep it only for network errors, 5xx and 422)."}
+    ],
+    "design_issues": [
+      {"screen": "Bet slip pick rows", "issues": ["Seeded picks with odds (1.8/2.4) still show '@ —' and combined odds '—'. Odds look like they are re-derived from the cache and the stored pick odds are ignored."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_iter290_mixed_slip_resilience.py", "/app/backend/tests/test_iter289_live_eligibility_http.py", "/app/test_reports/pytest/iter290.xml"],
+  "action_items": [
+    "In the resume effect and pollSubmission, poll only groups with a non-null bet_id. Seed groupStatus from persisted groups with status failed/rejected (stage pre_placement_blocked or submission_failed, message lastError) so hasActivePending is false and the panel shows the failed group after a reload.",
+    "Restore the pre_placement_blocked UI: when a group's 422 detail has failed_legs, call setBetStatus (or store failed_legs per group) so [data-testid=betslip-pre-placement-blocked] renders the per-leg reasons. Persist failed_legs in the pending group.",
+    "On retry, remove or replace earlier pending entries whose groups share the same fingerprint or submission_id. Remove failed-only pending entries once a retry supersedes them, and give the user a dismiss option.",
+    "When the successful group finishes, keep the failed group(s) in pending instead of removing the whole local submission.",
+    "Decide on fingerprint release for server-terminal 'failed' bets, otherwise retrying the same picks and stake is a permanent no-op.",
+    "Fix or update tests/test_iter289_live_eligibility_http.py. Also consider returning 'unknown' for an empty league."
+  ],
+  "critical_code_review_comments": [
+    "BetSlipDrawer.js is 1135 lines; split out placeBet/pollSubmission into a hook (useBetSlipSubmission) and the eligibility badge into a component.",
+    "pollSubmission assumes every group has a bet_id; guard with groups.filter(g => g.bet_id).",
+    "groupStatus is keyed only by 'pre'/'live', so it collides across multiple pending submissions.",
+    "placeBet awaits pollSubmission (up to 10 minutes) inside try/finally, so 'placing' stays true for the whole poll. That is intended, but the stake input stays locked too."
+  ],
+  "updated_files": ["/app/tests/iter290_ui_helpers.md"],
+  "success_rate": {"backend": "93% (40/43; 3 failures in an older iter289 http test file)", "frontend": "~65% (happy path, in-session partial failure, id reuse, mobile OK; refresh recovery and pre_placement_blocked block FAIL)"},
+  "seed_data_creation": "Created 3 real queued bets in betway_bets for testuser1 (ids 07968b18-62e3-417c-b119-f341b0004fb3, fd63c2ca-2419-426a-8e02-ef46c6484b99, 22e9e9a2-4881-4a22-a6b2-fa15894e5d50; TEST_ team names, $1 stake). Not deleted; they were still in waiting_for_slot. testuser1 localStorage was touched only inside throwaway browser contexts.",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Seed picks through localStorage 'ndaku_token' plus nd::betslip::picks::24d159c5-23f0-4b77-bab6-e960d5074959 and reload. A live pick with league 'Fake National League Z' gets a 422 (country_not_verified_on_betway); 'Totally Fake League' gets league_not_on_betway. Capture submission_ids with page.route on POST /api/betway/parlay and read localStorage inside the handler. For the retest, verify that after a reload there are no GET /api/betway/parlay/null requests and checkout is enabled.",
+  "rca of the issue": "Refresh stuck: in the resume useEffect (line ~262), key=sub.bet_id ('local-...') is truthy, so pollSubmission(sub) runs over all groups, including those with bet_id=null. axios GET /parlay/null returns 404 and the catch treats it as transient, so stillOpen never empties. hasActivePending (line 274) treats a missing groupStatus as active, so checkout stays disabled. Missing pre-placement block: the iter290 allSettled refactor moved 422 handling out of the catch (lines 589-611), the only place that set betStatus.stage='pre_placement_blocked'."
+}

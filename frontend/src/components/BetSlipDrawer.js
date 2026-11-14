@@ -246,6 +246,35 @@ export const BetSlipDrawer = () => {
     };
   }, [user]);
 
+  // Iter 290 — Hydrate groupStatus from persisted pendingSubmissions
+  // on mount so failed groups that were kept across a refresh show
+  // up in the status panel immediately.
+  const hydrationDoneRef = useRef(false);
+  useEffect(() => {
+    if (hydrationDoneRef.current) return;
+    if (!pendingSubmissions || pendingSubmissions.length === 0) return;
+    hydrationDoneRef.current = true;
+    setGroupStatus((prev) => {
+      const next = { ...prev };
+      pendingSubmissions.forEach((sub) => {
+        (sub.groups || []).forEach((g) => {
+          if (next[g.key]) return; // already have fresh live status
+          if (g.bet_id) return; // the resume effect will poll + fill
+          // Failed or never-returned: surface the stored lastError.
+          next[g.key] = {
+            bet_id: null,
+            stage: g.status === "rejected" ? "pre_placement_blocked" : "submission_failed",
+            status: "failed",
+            message: g.lastError || "Previous submission did not complete",
+            skipped_selections: [],
+          };
+        });
+      });
+      return next;
+    });
+    // eslint-disable-next-line
+  }, [pendingSubmissions.length]);
+
   // Iter 288 — Resume polling any pending submission after refresh.
   // We NEVER re-POST on mount; we only resume the GET loop for jobs
   // the user previously submitted.  When all groups in a submission
@@ -433,7 +462,6 @@ export const BetSlipDrawer = () => {
       //   * the server dedupes on submission_id (iter 288 index),
       //   * the client stores the id keyed by sorted pick_ids so a
       //     retry of the same picks reuses the SAME id → one bet.
-      const submissionLocalId = `local-${Date.now()}`;
       const groupsPrepared = groupsRaw.map((group) => {
         const pickIds = [...group.picks.map((p) => p.id)].sort();
         const fingerprint = `${group.live ? "live" : "pre"}::${pickIds.join("|")}::${amount}`;
@@ -452,14 +480,26 @@ export const BetSlipDrawer = () => {
         };
       });
 
+      // Iter 290 fix — reuse an existing pending-submission entry for
+      // the SAME set of fingerprints so a retry doesn't double-push.
+      const fingerprintKey = groupsPrepared.map((g) => g.fingerprint).sort().join("|");
+      const existingPending = pendingSubmissions.find(
+        (s) => (s.groups || []).map((g) => g.fingerprint).sort().join("|") === fingerprintKey
+      );
+      const submissionLocalId = existingPending?.bet_id || `local-${Date.now()}`;
+
       const submission = {
         bet_id: submissionLocalId,
-        created_at: new Date().toISOString(),
+        created_at: existingPending?.created_at || new Date().toISOString(),
         groups: groupsPrepared.map(({ picks: _p, ...rest }) => rest),
       };
       // Mark so the resume effect doesn't double-poll this one.
       resumedKeysRef.current.add(submissionLocalId);
-      addPendingSubmission(submission);
+      if (existingPending) {
+        updatePendingSubmission(submissionLocalId, submission);
+      } else {
+        addPendingSubmission(submission);
+      }
 
       const placeOne = async (prepared) => {
         const payload = {
@@ -895,25 +935,37 @@ export const BetSlipDrawer = () => {
           {(Object.keys(groupStatus).length > 0 || pendingSubmissions.length > 0 || betStatus) && (
             <div className="px-4 py-2 border-t border-border bg-subtle text-[11px] text-muted-foreground space-y-1.5" data-testid="betslip-group-status">
               {/* Pre-placement eligibility block (iter 289) — appears
-                  when the server returned 422 with failed_legs. */}
-              {betStatus && betStatus.stage === "pre_placement_blocked" && (
-                <div className="leading-snug" data-testid="betslip-pre-placement-blocked">
-                  <span className="font-semibold text-amber-600 dark:text-amber-400 capitalize">
-                    [pre-placement] blocked
-                  </span>
-                  {betStatus.message && (
-                    <span> · {String(betStatus.message).slice(0, 200)}</span>
-                  )}
-                  {Array.isArray(betStatus.skipped_selections) && betStatus.skipped_selections.length > 0 && (
-                    <div className="mt-0.5 text-[10px]">
-                      Rejected leg{betStatus.skipped_selections.length === 1 ? "" : "s"}:{" "}
-                      {betStatus.skipped_selections
-                        .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}${x?.reason ? ` (${x.reason})` : ""}`)
-                        .join(", ")}
-                    </div>
-                  )}
-                </div>
-              )}
+                  when the server returned 422 with failed_legs (either
+                  via the main betStatus or any per-group status set by
+                  the mixed-slip partial-failure path). */}
+                  {(() => {
+                    const blockedGroupKey = Object.entries(groupStatus).find(
+                      ([, s]) => s && s.stage === "pre_placement_blocked"
+                    )?.[0];
+                    const blocked =
+                      (betStatus && betStatus.stage === "pre_placement_blocked")
+                        ? betStatus
+                        : (blockedGroupKey ? groupStatus[blockedGroupKey] : null);
+                    if (!blocked) return null;
+                    return (
+                      <div className="leading-snug" data-testid="betslip-pre-placement-blocked">
+                        <span className="font-semibold text-amber-600 dark:text-amber-400 capitalize">
+                          [pre-placement] blocked
+                        </span>
+                        {blocked.message && (
+                          <span> · {String(blocked.message).slice(0, 200)}</span>
+                        )}
+                        {Array.isArray(blocked.skipped_selections) && blocked.skipped_selections.length > 0 && (
+                          <div className="mt-0.5 text-[10px]">
+                            Rejected leg{blocked.skipped_selections.length === 1 ? "" : "s"}:{" "}
+                            {blocked.skipped_selections
+                              .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}${x?.reason ? ` (${x.reason})` : ""}`)
+                              .join(", ")}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
               {Object.entries(groupStatus).map(([key, s]) => (
                 <div key={key} className="leading-snug" data-testid={`betslip-group-status-${key}`}>
                   <span className="font-semibold text-foreground capitalize">
