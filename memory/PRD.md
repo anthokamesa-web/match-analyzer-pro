@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 284: Protect newer X5 cycles from late settlement (SHIPPED)
+- `x5_rollover_settler.settle_x5_days`: config writes now cycle-scoped — a late result from an ENDED cycle can no longer overwrite a newer active cycle's `current_stake` or disable it. Cycle status flips to `ended/leg_lost` only on still-active cycles; already-ended cycles keep their original `ended_reason`. 5/5 new tests in `tests/test_iter284_cycle_isolation_settlement.py` + all 70 iter275–283 regressions green.
+
 ## Original Problem Statement
 NDAKUBET aggregates football data from multiple sources and internal models,
 normalises confidence scores (0-100), and surfaces "easy-to-predict" matches with

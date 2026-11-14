@@ -1,3 +1,31 @@
+## 2026-02 — Iter 284: Protect newer X5 cycles from late settlement of ended cycles
+
+**Status**: Shipped. 5/5 new tests in `tests/test_iter284_cycle_isolation_settlement.py` green. All 70 pre-existing iter275–283 tests still green (75 total in that band).
+
+**Bug**: `x5_rollover_settler.settle_x5_days` scoped its `x5_rollover_config` writes only by `user_id`. A late-settling slip from an already-ended cycle (user Stop, user Restart, or prior leg_lost) would therefore:
+  - overwrite the NEWER active cycle's `current_stake` on a late WIN, or
+  - flip `enabled=False` + wipe `current_cycle_id` on the NEWER active cycle on a late LOSS,
+  - rewrite the old cycle's `ended_reason` from `user_stop`/`user_restart` to `leg_lost`.
+
+**Fix** (`backend/x5_rollover_settler.py`):
+- Config updates now scoped by `(user_id, current_cycle_id=cycle_id)`. If the day's cycle is no longer the user's current cycle, the config update is a no-op by design.
+- Cycle status flip to `ended/leg_lost` only runs on cycles whose current `status=="active"`. Already-ended cycles keep their original `ended_reason`; the pnl is still booked via a separate `$inc`.
+- Day doc `settled` update unchanged (idempotent on `_id`).
+
+**Files**:
+- `backend/x5_rollover_settler.py` — cycle-scoped config/cycle writes
+- `backend/tests/test_iter284_cycle_isolation_settlement.py` NEW (5 tests)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| Late WIN from ended cycle A does not touch new cycle B's stake | PASS |
+| Late LOSS from ended cycle A does not disable new cycle B | PASS |
+| No current cycle (user stopped) — late settle leaves config alone | PASS |
+| Normal active-cycle WIN still rolls stake | PASS |
+| Normal active-cycle LOSS still ends cycle + disables config | PASS |
+
+
 ## 2026-02 — Hardened `_parse_authoritative_event_id` (strict Betway URL acceptance)
 
 **Status**: Shipped. 50/50 new tests in `tests/test_calendar_authoritative_id_hardening.py` green. All 173 pre-existing calendar tests still green (99 + 74 across two shards). Mutation-tested: reverting to the trailing-digit scrape fails 15 strict rejection parametrizations and the headline capture regression (two distinct fixtures merge into one).

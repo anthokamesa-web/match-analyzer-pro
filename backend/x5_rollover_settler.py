@@ -147,7 +147,11 @@ async def settle_x5_days(db) -> Dict[str, Any]:
                     "per_leg_outcomes": outcomes,
                 }},
             )
-            # Roll next stake forward on the cycle + user config
+            # Roll next stake forward on the cycle + user config.
+            # Iter 284 — cycle isolation: scope BOTH writes by
+            # ``cycle_id`` so a late-settling slip from an ENDED
+            # cycle cannot overwrite a newer active cycle's stake
+            # or its net_pnl.
             user_id = d.get("user_id")
             cycle_id = d.get("cycle_id")
             if user_id and cycle_id:
@@ -155,8 +159,12 @@ async def settle_x5_days(db) -> Dict[str, Any]:
                     {"cycle_id": cycle_id},
                     {"$inc": {"net_pnl": float(actual) - stake}},
                 )
+                # Only touch config when this cycle is STILL the
+                # user's current cycle.  If the user has stopped or
+                # restarted, ``current_cycle_id`` will differ (or be
+                # None) and this update is a no-op by design.
                 await db.x5_rollover_config.update_one(
-                    {"user_id": user_id},
+                    {"user_id": user_id, "current_cycle_id": cycle_id},
                     {"$set": {"current_stake": float(actual)}},
                 )
             summary["settled_won"] += 1
@@ -175,8 +183,13 @@ async def settle_x5_days(db) -> Dict[str, Any]:
             user_id = d.get("user_id")
             cycle_id = d.get("cycle_id")
             if user_id and cycle_id:
-                await db.x5_rollover_cycles.update_one(
-                    {"cycle_id": cycle_id},
+                # Iter 284 — cycle isolation on loss.
+                # (a) Only flip the cycle to ``ended/leg_lost`` if it
+                #     is currently ACTIVE.  Already-ended cycles keep
+                #     their original ``ended_reason`` (user_stop /
+                #     user_restart) so we don't rewrite history.
+                active_update = await db.x5_rollover_cycles.update_one(
+                    {"cycle_id": cycle_id, "status": "active"},
                     {"$set": {
                         "status": "ended",
                         "ended_at": datetime.now(timezone.utc).isoformat(),
@@ -184,9 +197,19 @@ async def settle_x5_days(db) -> Dict[str, Any]:
                     },
                      "$inc": {"net_pnl": float(actual) - stake}},
                 )
-                # Freeze config: cycle is over, user must press Start Cycle again
+                if getattr(active_update, "matched_count", 0) == 0:
+                    # Already ended — just book the pnl on THAT cycle
+                    # (still cycle_id-scoped, so no spill to others).
+                    await db.x5_rollover_cycles.update_one(
+                        {"cycle_id": cycle_id},
+                        {"$inc": {"net_pnl": float(actual) - stake}},
+                    )
+                # (b) Freeze config ONLY if this is still the user's
+                #     current cycle.  A late loss from a cycle the
+                #     user already stopped/restarted must NOT disable
+                #     the newer active cycle.
                 await db.x5_rollover_config.update_one(
-                    {"user_id": user_id},
+                    {"user_id": user_id, "current_cycle_id": cycle_id},
                     {"$set": {"enabled": False, "current_cycle_id": None}},
                 )
             summary["settled_lost"] += 1
