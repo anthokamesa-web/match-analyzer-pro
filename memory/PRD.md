@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 289: Bet Slip eligibility matches autopilot (SHIPPED)
+- New 5-state eligibility (selection_verified / match_listed / league_supported / unavailable / unknown) reusing autopilot's `verdict`. Pre-placement server gate rejects `unavailable` legs with 422 + `failed_legs` (never silently dropped). Stale cache → explicit `unknown`. `is_match_available==False` no longer blocks (autopilot parity). 11/11 new tests + 114/114 iter275–289 regression green.
+
 ## 2026-02 — Iter 288: Bet Slip hardening (SHIPPED)
 - 7-area overhaul: queue-aware 2-phase timeout, localStorage recovery (picks + pending submissions), server-enforced idempotency (unique (user_id, submission_id) partial index + SHA-256 payload hash + 409 on content mismatch), per-group partial-failure handling, require_all_legs by default, per-group totals + mobile-safe checkout, shutdown-safe tracked workers (restart time dropped from 31.4s to 2.3s). 7/7 new tests + 103/103 iter275–288 regression green. Verified via testing_agent across two rounds.
 

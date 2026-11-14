@@ -1,3 +1,45 @@
+## 2026-02 — Iter 289: Bet Slip eligibility shares autopilot rules
+
+**Status**: Shipped. 11/11 iter289 pytest cases green. Full 114/114 iter275–289 regression green. Testing-agent round 1 confirmed core flows (`iteration_68.json`); 4 issues surfaced and all fixed in round 2 patch.
+
+**Gap closed**: Bet Slip used its own boolean availability/check endpoint. Autopilot and Bet Slip could disagree on which selections were placeable, and a "league supported" badge was shown as green "Available on Betway" regardless of whether the specific fixture was listed.
+
+**Fix**:
+- NEW `backend/betway_eligibility.py` with `check_selection_eligibility(db, selection)` and `check_many(db, selections)`. Reuses `betway_supported_leagues.verdict` (same whitelist, aliases, discovered leagues, disabled rows, 48h recency check) that autopilot already calls.
+- Returns a 5-state verdict: `selection_verified` | `match_listed` | `league_supported` | `unavailable` | `unknown`. `reason` field carries the machine code (e.g. `manually_disabled`, `league_not_on_betway`, `league_ok_but_fixture_unknown`, `availability_cache_stale_or_empty`, `cache_reports_fixture_missing`, `verified_on_betway`).
+- Placement rule: only `unavailable` blocks (autopilot parity). `is_match_available==False` downgrades to `league_supported` instead of `unavailable` so Bet Slip is never stricter than autopilot. Stale/empty availability cache surfaces as `unknown` so the UI shows ambiguity explicitly (no false-green badges).
+- NEW route `POST /api/betway/eligibility` returns `{results:[{state,reason,fixture_label,...}]}`.
+- Pre-placement gate: when `require_all_legs=True`, `POST /api/betway/parlay` runs `check_many` server-side. Any `unavailable` leg → 422 with `{message, failed_legs:[{index, state, reason, ...}]}`. No bet row is created. No leg is silently dropped.
+- Frontend `BetSlipDrawer` now calls `/betway/eligibility` (not the old boolean check), bumps a `refreshNonce` on drawer open AND right before every POST (stale green badges cannot survive), surfaces 5-state badges at `data-testid="betslip-elig-<pickId>"`, and renders a `pre_placement_blocked` status block (`data-testid="betslip-pre-placement-blocked"`) with per-leg reasons when the server returns 422.
+
+**Files**:
+- `backend/betway_eligibility.py` NEW
+- `backend/routes/betway_routes.py` — `EligibilityQuery` + `POST /betway/eligibility` + pre-placement gate in `POST /betway/parlay`
+- `frontend/src/components/BetSlipDrawer.js` — `pickEligibility` state, refresh on open + pre-POST, 5-state badge renderer, 422 structured-error handler, pre-placement status block
+- `backend/tests/test_iter289_bet_slip_eligibility.py` NEW (11 cases)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| 1X2 w/ cached odds → selection_verified | PASS |
+| Non-1X2 fixture listed → match_listed | PASS |
+| Supported league, fresh cache, league absent → league_supported | PASS |
+| League not on whitelist → unavailable:league_not_on_betway | PASS |
+| Alias resolution (Carabao Cup → EFL Cup) | PASS |
+| Manually disabled league → unavailable:manually_disabled | PASS |
+| Same-name league, different countries route correctly | PASS |
+| Stale cache → unknown (no false-green) | PASS |
+| Cache reports fixture missing → league_supported (not blocked) | PASS |
+| Pre-placement 422 for unavailable legs | PASS |
+| `is_placeable` lets everything through except `unavailable` | PASS |
+
+**Round-2 fixes after `iteration_68.json`**:
+- `is_match_available==False` no longer blocks (autopilot parity). Downgrades to `league_supported` with reason `cache_reports_fixture_missing`.
+- Stale/empty cache now surfaces as `unknown` with reason `availability_cache_stale_or_empty` (user wanted "unknown" explicitly visible).
+- Added new test `test_cache_says_missing_does_not_block` proving the parity.
+- Frontend renders `pre_placement_blocked` status block when 422 is returned.
+
+
 ## 2026-02 — Iter 288: Bet Slip hardening (idempotency, recovery, partials, totals)
 
 **Status**: Shipped. 7/7 iter288 pytest cases pass (idempotent POST, 409 on mismatch, concurrent-race dedupe via unique index, progress field shape, canonical hash invariants). Full 103/103 iter275–288 regression green. Shutdown with pending parlays now completes in **2.3s** (was 31.4s). Testing agent retest (`iteration_67.json`) confirmed index, checkout guard, resume-on-reload (8/8 reloads), and all regression items pass.

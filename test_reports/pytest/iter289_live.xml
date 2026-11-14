@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="5" skipped="1" tests="10" time="136.814" timestamp="2026-11-14T19:44:44.781368+00:00" hostname="agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde"><testcase classname="tests.test_iter289_live_eligibility_http" name="test_eligibility_shape" time="67.416" /><testcase classname="tests.test_iter289_live_eligibility_http" name="test_league_not_on_betway" time="0.537" /><testcase classname="tests.test_iter289_live_eligibility_http" name="test_supported_league_unknown_fixture" time="0.195"><failure message="AssertionError: {'country': 'England', 'fixture_label': 'TEST_Home FC vs TEST_Away FC', 'league': 'Premier League', 'market_label': 'Match Result', ...}&#10;assert 'unavailable' == 'league_supported'&#10;  &#10;  - league_supported&#10;  + unavailable">def test_supported_league_unknown_fixture():
+        v = _elig([_sel("TEST_Home FC", "TEST_Away FC", "Premier League", "England")])[0]
+&gt;       assert v["state"] == "league_supported", v
+E       AssertionError: {'country': 'England', 'fixture_label': 'TEST_Home FC vs TEST_Away FC', 'league': 'Premier League', 'market_label': 'Match Result', ...}
+E       assert 'unavailable' == 'league_supported'
+E         
+E         - league_supported
+E         + unavailable
+
+tests/test_iter289_live_eligibility_http.py:56: AssertionError</failure></testcase><testcase classname="tests.test_iter289_live_eligibility_http" name="test_live_cache_fixture_green" time="0.434"><failure message="AssertionError: {'country': None, 'fixture_label': 'Austria vs Republic Of Ireland', 'league': 'UEFA Nations League', 'market_label': 'Match Result', ...}&#10;assert 'unavailable' in ('selection_verified', 'match_listed')">def test_live_cache_fixture_green():
+        # Fixture present in live availability cache (Nations League)
+        sample = requests.get(f"{API}/betway/availability/sample", timeout=30).json()
+        rows = sample.get("v1::i::::nationsleague") or []
+        if not rows:
+            pytest.skip("nations league not in cache")
+        h, a = rows[0]["home"], rows[0]["away"]
+        v = _elig([_sel(h, a, "UEFA Nations League", None)])[0]
+        print("LIVE", h, a, v)
+&gt;       assert v["state"] in ("selection_verified", "match_listed"), v
+E       AssertionError: {'country': None, 'fixture_label': 'Austria vs Republic Of Ireland', 'league': 'UEFA Nations League', 'market_label': 'Match Result', ...}
+E       assert 'unavailable' in ('selection_verified', 'match_listed')
+
+tests/test_iter289_live_eligibility_http.py:69: AssertionError</failure></testcase><testcase classname="tests.test_iter289_live_eligibility_http" name="test_batch_order_preserved" time="0.195"><failure message="AssertionError: assert ('unavailable' == 'unavailable'&#10;  &#10;    unavailable and 'unavailable' == 'league_supported'&#10;  &#10;  - league_supported&#10;  + unavailable)">def test_batch_order_preserved():
+        res = _elig([
+            _sel("TEST_A", "TEST_B", "Vanarama National League", "England"),
+            _sel("TEST_C", "TEST_D", "Premier League", "England"),
+        ])
+        assert [r["fixture_label"] for r in res] == ["TEST_A vs TEST_B", "TEST_C vs TEST_D"]
+&gt;       assert res[0]["state"] == "unavailable" and res[1]["state"] == "league_supported"
+E       AssertionError: assert ('unavailable' == 'unavailable'
+E         
+E           unavailable and 'unavailable' == 'league_supported'
+E         
+E         - league_supported
+E         + unavailable)
+
+tests/test_iter289_live_eligibility_http.py:78: AssertionError</failure></testcase><testcase classname="tests.test_iter289_live_eligibility_http" name="test_empty_league_not_labelled_supported" time="0.147"><failure message="AssertionError: {'country': None, 'fixture_label': 'TEST_X vs TEST_Y', 'league': None, 'market_label': 'Match Result', ...}&#10;assert 'league_supported' == 'unknown'&#10;  &#10;  - unknown&#10;  + league_supported">def test_empty_league_not_labelled_supported():
+        # No league info -&gt; should be 'unknown', never 'league_supported'
+        v = _elig([_sel("TEST_X", "TEST_Y", None, None)])[0]
+        print("EMPTY LEAGUE", v)
+&gt;       assert v["state"] == "unknown", v
+E       AssertionError: {'country': None, 'fixture_label': 'TEST_X vs TEST_Y', 'league': None, 'market_label': 'Match Result', ...}
+E       assert 'league_supported' == 'unknown'
+E         
+E         - unknown
+E         + league_supported
+
+tests/test_iter289_live_eligibility_http.py:85: AssertionError</failure></testcase><testcase classname="tests.test_iter289_live_eligibility_http" name="test_eligibility_validation" time="0.188" /><testcase classname="tests.test_iter289_live_eligibility_http" name="test_manually_disabled_live" time="66.965" /><testcase classname="tests.test_iter289_live_eligibility_http" name="test_parlay_422_failed_legs" time="0.601"><failure message="AssertionError: assert 2 == 1&#10; +  where 2 = len([{'country': 'England', 'fixture_label': 'TEST_Ok1 vs TEST_Ok2', 'index': 0, 'league': 'Premier League', ...}, {'country': 'England', 'fixture_label': 'TEST_Bad1 vs TEST_Bad2', 'index': 1, 'league': 'Vanarama National League', ...}])">token = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIyNGQxNTljNS0yM2YwLTRiNzctYmFiNi1lOTYwZDUwNzQ5NTkiLCJlbWFpbCI6InRlc3R1c2VyMUBuZGFrdWJldC5jb20iLCJpYXQiOjE3OTQ2ODU2MjEsImV4cCI6MTc5NzI3NzYyMX0.23KaYTo4A2WqZzK-VtME0k9zSL0hUSveea9hhz0RKy4'
+
+    def test_parlay_422_failed_legs(token):
+        h = {"Authorization": f"Bearer {token}"}
+        sid = "TEST_" + uuid.uuid4().hex
+        body = {"stake": 1.0, "accepted_disclaimer": True, "action": "place", "submission_id": sid,
+                "require_all_legs": True,
+                "selections": [_sel("TEST_Ok1", "TEST_Ok2", "Premier League", "England"),
+                               _sel("TEST_Bad1", "TEST_Bad2", "Vanarama National League", "England")]}
+        r = requests.post(f"{API}/betway/parlay", json=body, headers=h, timeout=60)
+        assert r.status_code == 422, r.text
+        d = r.json()["detail"]
+        assert isinstance(d, dict) and "message" in d
+        fl = d["failed_legs"]
+&gt;       assert len(fl) == 1
+E       AssertionError: assert 2 == 1
+E        +  where 2 = len([{'country': 'England', 'fixture_label': 'TEST_Ok1 vs TEST_Ok2', 'index': 0, 'league': 'Premier League', ...}, {'country': 'England', 'fixture_label': 'TEST_Bad1 vs TEST_Bad2', 'index': 1, 'league': 'Vanarama National League', ...}])
+
+tests/test_iter289_live_eligibility_http.py:132: AssertionError</failure></testcase><testcase classname="tests.test_iter289_live_eligibility_http" name="test_parlay_require_all_legs_false_not_blocked_by_gate" time="0.000"><skipped type="pytest.skip" message="would trigger real Betway placement — intentionally not executed">/app/backend/tests/test_iter289_live_eligibility_http.py:146: would trigger real Betway placement — intentionally not executed</skipped></testcase></testsuite></testsuites>

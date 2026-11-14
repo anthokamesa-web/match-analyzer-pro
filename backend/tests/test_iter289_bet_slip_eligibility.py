@@ -200,13 +200,19 @@ def test_match_listed_non_1x2():
 
 async def _case_league_supported_only():
     from betway_eligibility import check_selection_eligibility
+    from betway_availability import _CACHE
+    import time as _time
 
     _reset_cache()
     _reset_history_cache()
+    # Mark cache as "fresh and populated" so we hit the
+    # "league_supported, fixture missing" branch (not the
+    # stale-cache "unknown" branch).
+    _CACHE["leagues"] = {"other-league": []}
+    _CACHE["updated_at"] = _time.time()
     db = AsyncMongoMockClient()["iter289_leagueonly"]
     await _seed_whitelist_row(db, betway_name="Premier League", country="England")
     await _seed_seen(db, betway_name="Premier League", country="England")
-    # NB: no availability cache seeded.
     sel = {
         "league": "Premier League", "country": "England",
         "home_team": "Arsenal", "away_team": "Chelsea",
@@ -253,9 +259,13 @@ def test_unavailable_unknown_league():
 
 async def _case_alias_resolves():
     from betway_eligibility import check_selection_eligibility
+    from betway_availability import _CACHE
+    import time as _time
 
     _reset_cache()
     _reset_history_cache()
+    _CACHE["leagues"] = {"placeholder": []}
+    _CACHE["updated_at"] = _time.time()
     db = AsyncMongoMockClient()["iter289_alias"]
     await _seed_whitelist_row(
         db, betway_name="EFL Cup", country="England",
@@ -309,9 +319,13 @@ def test_manually_disabled():
 
 async def _case_same_name_different_countries():
     from betway_eligibility import check_selection_eligibility
+    from betway_availability import _CACHE
+    import time as _time
 
     _reset_cache()
     _reset_history_cache()
+    _CACHE["leagues"] = {"placeholder": []}
+    _CACHE["updated_at"] = _time.time()
     db = AsyncMongoMockClient()["iter289_dualcountry"]
     # Italy Serie A: enabled
     await _seed_whitelist_row(db, betway_name="Serie A", country="Italy")
@@ -370,8 +384,10 @@ async def _case_stale_cache_no_false_green():
         "market_label": "Match Result", "pick": "Home",
     }
     v = await check_selection_eligibility(db, sel)
-    assert v["state"] == "league_supported", v
-    assert v["reason"] == "league_ok_but_fixture_unknown"
+    # Stale cache → state is "unknown", NOT a false-green
+    # "match_listed" or "selection_verified".
+    assert v["state"] == "unknown", v
+    assert v["reason"] == "availability_cache_stale_or_empty"
 
 
 @_skip_no_mock
@@ -388,6 +404,47 @@ def test_is_placeable_rules():
     assert is_placeable({"state": "league_supported"})
     assert is_placeable({"state": "unknown"})
     assert not is_placeable({"state": "unavailable"})
+
+
+# ── 11) cache-says-fixture-missing must NOT block (parity w/ autopilot)
+
+async def _case_cache_says_missing_does_not_block():
+    """When the cache IS fresh but says ``is_match_available==False``
+    for this exact home/away/league tuple, we must downgrade to
+    ``league_supported`` (NOT ``unavailable``).  Autopilot would still
+    place this leg based on the league verdict alone — Bet Slip must
+    not be stricter.
+    """
+    import betway_availability as _bav
+    from betway_eligibility import check_selection_eligibility, is_placeable
+
+    _reset_cache()
+    _reset_history_cache()
+    db = AsyncMongoMockClient()["iter289_notblocked"]
+    await _seed_whitelist_row(db, betway_name="Premier League", country="England")
+    await _seed_seen(db, betway_name="Premier League", country="England")
+
+    orig = _bav.is_match_available
+    _bav.is_match_available = lambda *a, **k: False  # explicit "no"
+    try:
+        sel = {
+            "league": "Premier League", "country": "England",
+            "home_team": "Arsenal", "away_team": "Chelsea",
+            "market_label": "Match Result", "pick": "Home",
+        }
+        v = await check_selection_eligibility(db, sel)
+    finally:
+        _bav.is_match_available = orig
+
+    assert v["state"] == "league_supported", v
+    assert v["reason"] == "cache_reports_fixture_missing"
+    # Crucial: not blocked.
+    assert is_placeable(v) is True
+
+
+@_skip_no_mock
+def test_cache_says_missing_does_not_block():
+    _run(_case_cache_says_missing_does_not_block())
 
 
 # ── 10) Pre-placement 422 rejection for unavailable legs ───────────

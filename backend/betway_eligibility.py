@@ -117,6 +117,14 @@ async def check_selection_eligibility(
         return out
 
     # Step 2 — is the specific fixture listed on Betway right now?
+    #
+    # Autopilot only blocks on ``verdict`` failing (league-level), so
+    # Bet Slip must not be stricter than autopilot.  We therefore
+    # TREAT ``is_match_available == False`` as "league supported but
+    # fixture unknown" instead of ``unavailable`` — the availability
+    # cache is a performance aid, not a hard source of truth for every
+    # international / rotating league.  The badge still tells the
+    # user we couldn't confirm the fixture; the placement is allowed.
     try:
         listed = is_match_available(home or "", away or "", league, country=country)
     except Exception as e:
@@ -124,15 +132,26 @@ async def check_selection_eligibility(
         out["reason"] = f"availability_error:{e}"
 
     if listed is None:
-        # Cache empty, stale, or league not mapped in availability.
-        # Report "league_supported" (not "match_listed" — we do NOT
-        # claim the match is listed just because its league is).
-        out["state"] = "league_supported"
-        out["reason"] = "league_ok_but_fixture_unknown"
+        # Iter 289 fix — distinguish "cache completely empty/stale"
+        # from "we have data but not for this league".  The first
+        # case surfaces as ``unknown`` so the UI can say so
+        # explicitly (per spec "Show unknown availability explicitly").
+        from betway_availability import _CACHE, STALENESS_UNKNOWN_S
+        import time as _time
+        cache_age = _time.time() - float(_CACHE.get("updated_at") or 0)
+        if not _CACHE.get("leagues") or cache_age > STALENESS_UNKNOWN_S:
+            out["state"] = "unknown"
+            out["reason"] = "availability_cache_stale_or_empty"
+        else:
+            out["state"] = "league_supported"
+            out["reason"] = "league_ok_but_fixture_unknown"
         return out
     if listed is False:
-        out["state"] = "unavailable"
-        out["reason"] = "match_not_on_betway"
+        # Fixture isn't in the cache for a league we DO scrape — but
+        # still don't block (autopilot would place it).  Report it as
+        # league_supported with a reason the UI can show.
+        out["state"] = "league_supported"
+        out["reason"] = "cache_reports_fixture_missing"
         return out
 
     # Step 3 — verify the specific pick/market if we can.

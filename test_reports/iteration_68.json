@@ -1,0 +1,48 @@
+{
+  "summary": "Iter 289 Bet Slip eligibility verification (backend live HTTP + UI) plus iter288 regression. CORE FLOWS WORK: /api/betway/eligibility returns 5-state verdicts with full shape; league_not_on_betway and manually_disabled (checked with a TEST_ whitelist row) both return 'unavailable'; POST /parlay with require_all_legs + an unavailable leg returns 422 {message, failed_legs[index,state,reason,fixture_label,market_label,pick]} and creates no bet row (re-POST with the same submission_id but different stake returns 422 again, not 409). UI: 5-state badges render at betslip-elig-<id> ('✓ Match listed' for Brazil Serie A Chapecoense vs Vasco / Mirassol vs Atletico-MG, '~ League supported' for Nations League, '— Unavailable (league_not_on_betway)' for a seeded Vanarama pick). Eligibility + availability/odds POSTs fire on open, again on close→reopen, and again just before the parlay POST. Place Parlay → 422 → error toast naming 'Wealdstone vs Boreham Wood: league_not_on_betway' → slip kept (4/4 picks). iter288 regression all PASS: refresh recovery (no re-POST, polls GET /parlay/<id>), uncertain dismiss CTA, 2 groups + total-stake row + 'Place 2 Parlays · $2.00 total', incomplete-odds note, mobile drawer bottom-20 with the checkout button reachable, backend stop in 1.1s. FAILURES: (1) UI never shows the pre_placement_blocked status block. (2) Bet Slip blocks more than autopilot does, and gives false 'unavailable' for fixtures that really are listed. (3) The 'unknown' state never appears. (4) Nations League fixtures that are listed on Betway never get a green badge. No 'selection_verified' badge appeared live, because the cached cards have no 1X2 odds.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/betway/eligibility + POST /api/betway/parlay gate", "issue": "Parity with autopilot is broken. Bet Slip treats is_match_available()==False (reason match_not_on_betway) as a hard 'unavailable' and blocks placement with a 422. Autopilot only uses verdict(). This lookup depends on fuzzy matching of team and league names, so it gives false negatives. Repro: Portugal vs Denmark is in cache bucket v1::i::::nationsleague, but eligibility with league='UEFA Nations League' (the canonical whitelist name), country=null returns unavailable/match_not_on_betway, because the name-only lookup falls back to the legacy 'nations league uefa international competitions' bucket. The same fixture with league='Nations League' returns selection_verified. Any team-alias mismatch (e.g. 'Man Utd' vs 'Manchester United') in a league whose bucket is cached will now block a valid slip that autopilot would accept.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/betway/eligibility", "issue": "The 'unknown' state is never returned. When league is empty or null, verdict() returns (True, 'no_country_info'), and is_match_available returns None, so the result is state='league_supported'/league_ok_but_fixture_unknown. Even home/away='?' gets 'league_supported'. Per the spec, missing information should be 'unknown'."},
+      {"endpoint": "POST /api/betway/eligibility", "issue": "The app's predictions carry league='UEFA Nations League', country='World'. With an explicit country, is_match_available() only uses the scoped lookup. 'World' doesn't map to the international bucket, so every Nations League fixture (the biggest slate today) is 'league_supported' even though Betway lists it. Map 'World'/'International' to the intl scope."},
+      {"endpoint": "POST /api/betway/eligibility", "issue": "'selection_verified' cannot happen with today's cache. Every listed fixture returns match_listed/fixture_listed_no_<side>_odd because the cards' odds fields are empty (see /availability/sample raw '... |  |  | '). The live green badge is only ever 'Match listed'."},
+      {"endpoint": "POST /api/betway/eligibility", "issue": "No authentication required (like the availability endpoints). Acceptable, but it costs up to 50 selections × verdict per call with no rate limit."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetSlipDrawer 422 handler", "issue": "setBetStatus({stage:'pre_placement_blocked', skipped_selections}) is written, but betStatus is NEVER rendered anywhere (grep: only lines 36/393/502). betslip-group-status only renders groupStatus. Result after a 422: no betslip-group-status block and no 'pre_placement_blocked' text, only the toast. Requirement (e) fails. Fix: setGroupStatus(prev => ({...prev, [group.key]: {stage:'pre_placement_blocked', status:'failed', message, skipped_selections}})), or render betStatus.", "selector": "[data-testid='betslip-group-status']", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Mixed live + pre-match checkout", "issue": "placeBet runs Promise.all(groupsRaw.map(placeOne)). If one group gets a 422/409 and the other succeeds, Promise.all rejects. The successful group's bet_id is never recorded: no addPendingSubmission, no polling, picks not removed. The bet is still placed on the server. The slip stays enabled, so clicking again sends a NEW submission_id and creates a duplicate real bet for the good group. Use Promise.allSettled, record the successful groups as pending, and show the blocked group in groupStatus. (Found by code review; not run live, to avoid a real Betway placement.)", "affected_selectors": ["[data-testid='betslip-checkout']"]},
+      {"flow": "Pre-submit eligibility refresh", "issue": "placeBet bumps refreshNonce and then sleeps 150ms. It doesn't await the fetch, so the badges may not have refreshed before the POST. The server gate covers safety. Cosmetic/consistency only."}
+    ],
+    "design_issues": [
+      {"screen": "Bet Slip drawer", "issues": ["The checkout CTA stays enabled while the 'N pick not on Betway' banner is showing. Clicking it always ends in a 422. Consider disabling it, or relabelling it 'Remove unavailable to place'.", "Group status shows '[Pre] Waiting_for_slot' next to status uncertain. The stage label is stale compared to the status."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_iter289_live_eligibility_http.py", "/app/test_reports/pytest/iter289_live.xml"],
+  "action_items": [
+    "Render the pre_placement_blocked state in betslip-group-status: setGroupStatus per group in the 422 catch, or render betStatus.",
+    "Use Promise.allSettled in placeBet so a group that placed successfully is tracked or polled when the other group fails. This prevents duplicate real bets on retry.",
+    "Decide on autopilot parity. Either downgrade match_not_on_betway to a non-blocking state (e.g. league_supported), or fix the league-key resolution in is_match_available: 'UEFA Nations League' with null country resolves to the legacy bucket and gives a false 'not on Betway'.",
+    "Map country 'World'/'International' to the international scope in is_match_available/get_match_href so Nations League fixtures get Match listed.",
+    "Return state='unknown' when league is empty, or when home/away is missing.",
+    "Optional: disable the checkout button while unavailableIds.length>0."
+  ],
+  "critical_code_review_comments": [
+    "BetSlipDrawer.js is 1017 lines and betway_routes.py is 1167. Both are over the 700-line guideline; split them (e.g. a useBetSlipEligibility hook and a PickEligibilityBadge component).",
+    "The 5 badge branches in BetSlipDrawer duplicate the same <span>. Collapse them into a state→{label,className} map.",
+    "check_many awaits selections one after another. Fine, since there's no IO after history loads.",
+    "The idempotency lookup runs before the eligibility gate, so a replay of a placed submission still returns the original bet (correct)."
+  ],
+  "updated_files": ["/app/backend/tests/test_iter289_live_eligibility_http.py"],
+  "success_rate": {"backend": "80% (8/10 live HTTP tests pass; 2 failures are real bugs: UEFA Nations League false-red, empty league not 'unknown'). Regression: 97/97 iter280-289 unit + iter288 HTTP tests pass", "frontend": "85% (all flows pass except the pre_placement_blocked group-status render)"},
+  "seed_data_creation": "Briefly inserted the whitelist row {betway_name:'TEST_Iter289 Disabled League', country:'England', manually_disabled:true} for the manually_disabled test; it was deleted in finally. Running test_iter288_betslip_extra/retest_http_race created 2 TEST_ submission bets for testuser1 (c3251323..., b0909a06...). They ended 'uncertain'/waiting_for_slot and I deleted them by id. Note: those iter288 HTTP tests queue real placement jobs.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (user_id 24d159c5-23f0-4b77-bab6-e960d5074959, Betway linked, bcrypt $2b$)",
+  "context_for_next_testing_agent": "Run pytest with export REACT_APP_BACKEND_URL=... (the iter288 HTTP files crash at collection without it). Use -n0 for test_iter289_live_eligibility_http.py: the manually_disabled test polls up to 75s because of the 60s whitelist cache. For UI, seed localStorage nd::betslip::picks::<uid> and nd::betslip::pending::<uid>. ALWAYS page.route-guard POST /api/betway/parlay so a real bet can't be placed. Green 'Match listed' candidates today: Brazil Serie A fixture 1492312 (Chapecoense vs Vasco) and 1492455."
+}

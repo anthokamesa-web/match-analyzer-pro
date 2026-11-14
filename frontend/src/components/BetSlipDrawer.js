@@ -794,8 +794,28 @@ export const BetSlipDrawer = () => {
           </div>
 
           {/* Status bubble — per group so partial failures are visible */}
-          {(Object.keys(groupStatus).length > 0 || pendingSubmissions.length > 0) && (
+          {(Object.keys(groupStatus).length > 0 || pendingSubmissions.length > 0 || betStatus) && (
             <div className="px-4 py-2 border-t border-border bg-subtle text-[11px] text-muted-foreground space-y-1.5" data-testid="betslip-group-status">
+              {/* Pre-placement eligibility block (iter 289) — appears
+                  when the server returned 422 with failed_legs. */}
+              {betStatus && betStatus.stage === "pre_placement_blocked" && (
+                <div className="leading-snug" data-testid="betslip-pre-placement-blocked">
+                  <span className="font-semibold text-amber-600 dark:text-amber-400 capitalize">
+                    [pre-placement] blocked
+                  </span>
+                  {betStatus.message && (
+                    <span> · {String(betStatus.message).slice(0, 200)}</span>
+                  )}
+                  {Array.isArray(betStatus.skipped_selections) && betStatus.skipped_selections.length > 0 && (
+                    <div className="mt-0.5 text-[10px]">
+                      Rejected leg{betStatus.skipped_selections.length === 1 ? "" : "s"}:{" "}
+                      {betStatus.skipped_selections
+                        .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}${x?.reason ? ` (${x.reason})` : ""}`)
+                        .join(", ")}
+                    </div>
+                  )}
+                </div>
+              )}
               {Object.entries(groupStatus).map(([key, s]) => (
                 <div key={key} className="leading-snug" data-testid={`betslip-group-status-${key}`}>
                   <span className="font-semibold text-foreground capitalize">
