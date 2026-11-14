@@ -49,7 +49,11 @@ def _build_app(db):
 
 
 def _monday(d: datetime) -> str:
-    return (d - timedelta(days=d.weekday())).strftime("%Y-%m-%d")
+    # Pick next week's Monday so the test date is always >= today
+    # (the snapshot route refuses to newly archive historical dates
+    # by design — Iter 276 canonical-membership guard).
+    base = d + timedelta(days=7)
+    return (base - timedelta(days=base.weekday())).strftime("%Y-%m-%d")
 
 
 # ── 1) POST / GET / performance — the three routes accept top20master ──

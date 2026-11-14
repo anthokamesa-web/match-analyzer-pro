@@ -269,6 +269,87 @@ const PerformancePanel = ({ type, days = 30 }) => {
   );
 };
 
+// Canonical / reconstructed / live-preview banner used by the three
+// saved-list views (Elite, Master, x5 Elite).  Iter 276.
+const CanonicalStateBanner = ({ state, reason, testidPrefix }) => {
+  if (!state || state === "canonical") return null;
+  if (state === "reconstructed") {
+    return (
+      <div
+        className="rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-200/90"
+        data-testid={`${testidPrefix}-reconstruction-banner`}
+      >
+        <span className="font-semibold uppercase tracking-wide text-amber-100 mr-2">Reconstruction</span>
+        No prospective snapshot was archived for this date — the list below is recomputed from today's models for reference only. It is <span className="font-semibold">not</span> a verified forecast and is not counted towards saved performance.
+      </div>
+    );
+  }
+  if (state === "live_preview") {
+    return (
+      <div
+        className="rounded-md border border-sky-500/40 bg-sky-500/[0.06] px-3 py-2 text-[11px] text-sky-200/90"
+        data-testid={`${testidPrefix}-live-preview-banner`}
+      >
+        <span className="font-semibold uppercase tracking-wide text-sky-100 mr-2">Live preview</span>
+        We couldn't persist the canonical snapshot right now ({reason || "unknown"}). The list below is the live computation — retry in a moment to lock it in.
+      </div>
+    );
+  }
+  return null;
+};
+
+
+// Idempotent canonical snapshot helper (Iter 276).
+//
+// Awaits POST /api/picks/snapshot and returns the server's canonical
+// response:
+//   • { snapshot: {...}, created, schema_version }   — new or existing
+//   • { snapshot: null, reason: "historical_no_prospective_snapshot" }
+//                                                    — past date, never archived
+//   • { snapshot: null, reason: "http_<status>" }    — persistence failed
+//
+// Preserves scoring metadata (tier, quality_score, historical_accuracy,
+// recent_N_accuracy, sample_size, red_flags, composite_score, …) by
+// forwarding every field of each pick — the backend `PickIn` model
+// is `extra="allow"` so unknown keys round-trip through POST → GET.
+const ensureCanonicalSnapshot = async (date, type, picks) => {
+  if (!date) return { snapshot: null, reason: "missing_date" };
+  try {
+    const r = await fetch(`${API_URL}/api/picks/snapshot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        date, type, list_key: "default",
+        picks: (picks || []).map((p) => ({
+          ...p,  // preserve scoring metadata verbatim
+          match_id: String(p.match_id || ""),
+          fixture_id: p.fixture_id != null ? Number(p.fixture_id) : null,
+          league_name: p.league_name || "",
+          league_country: p.league_country || "",
+          home: p.home || "",
+          away: p.away || "",
+          kickoff_iso: p.kickoff_iso || null,
+          market_type: p.market_type || "",
+          prediction: p.prediction || "",
+          confidence: Number(p.confidence) || 0,
+          risk_level: p.risk_level || null,
+          outcome: p.outcome === true ? true : p.outcome === false ? false : null,
+        })),
+      }),
+    });
+    if (!r.ok) return { snapshot: null, reason: `http_${r.status}` };
+    const j = await r.json();
+    return {
+      snapshot: j.snapshot || null,
+      created: !!j.created,
+      reason: j.reason || null,
+      schema_version: j.schema_version || 1,
+    };
+  } catch (e) {
+    return { snapshot: null, reason: "network_error" };
+  }
+};
+
 // Idempotent snapshot poster — safe to call on every mount.
 const snapshotPicks = (date, type, picks) => {
   if (!date || !picks?.length) return;
@@ -1293,6 +1374,8 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [outcomeMap, setOutcomeMap] = useState({}); // key → true|false|null
+  // Iter 276 — canonical state: "canonical" | "reconstructed" | "live_preview"
+  const [canonical, setCanonical] = useState({ state: "canonical", reason: null });
 
   // Merge server-settled outcomes onto the fresh elite payload so the
   // HitMissBar can score today's picks the moment the settler flips them.
@@ -1311,18 +1394,38 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
     setLoading(true);
     setError(null);
     setOutcomeMap({});
+    setCanonical({ state: "canonical", reason: null });
 
     (async () => {
       try {
         // 1. Fetch today's fresh elite selection (metadata + composite score).
         const res = await fetch(`${API_URL}/api/schedule/top20-elite?date=${date}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json();
+        const live = await res.json();
         if (cancelled) return;
-        setPayload(j);
 
-        // 2. Snapshot the fresh picks idempotently for hit-tracking.
-        snapshotPicks(date, "top20elite", j.picks || []);
+        // 2. Canonical snapshot (Iter 276): POST, await, use the SAVED
+        //    picks as the displayed identities so Performance + the list
+        //    agree. Scoring metadata round-trips via extra="allow".
+        const can = await ensureCanonicalSnapshot(date, "top20elite", live.picks || []);
+        if (cancelled) return;
+
+        if (can.snapshot) {
+          // Canonical identities from the archive — render those.
+          setPayload({ ...live, picks: can.snapshot.picks || [] });
+          setCanonical({ state: "canonical", reason: null });
+        } else if (can.reason === "historical_no_prospective_snapshot") {
+          // Past date never archived — show live picks but label as
+          // a reconstruction (never newly archived as a verified forecast).
+          setPayload(live);
+          setCanonical({ state: "reconstructed", reason: can.reason });
+        } else {
+          // Persistence failed — fall back to live preview so the UI
+          // keeps working; flag it so the user knows this isn't the
+          // canonical saved list.
+          setPayload(live);
+          setCanonical({ state: "live_preview", reason: can.reason });
+        }
 
         // 3. Pull the SERVER snapshot so we get any outcomes already
         //    stamped by the picks_snapshot_settler cron.
@@ -1370,6 +1473,12 @@ export const Top20EliteList = ({ date, onPickFixture }) => {
     <div className="space-y-3" data-testid="top20elite-container">
       {/* Rolling 30-day performance panel — same as Top 20 Picks */}
       <PerformancePanel type="top20elite" days={30} />
+
+      <CanonicalStateBanner
+        state={canonical.state}
+        reason={canonical.reason}
+        testidPrefix="top20elite"
+      />
 
       {/* Header / diagnostics */}
       <Card className="border-amber-500/20 bg-amber-500/[0.03]">
@@ -1537,6 +1646,7 @@ export const Top20MasterList = ({ date, onPickFixture }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [outcomeMap, setOutcomeMap] = useState({});
+  const [canonical, setCanonical] = useState({ state: "canonical", reason: null });
 
   const picksWithOutcomes = useMemo(() => {
     const arr = payload?.picks || [];
@@ -1553,15 +1663,30 @@ export const Top20MasterList = ({ date, onPickFixture }) => {
     setLoading(true);
     setError(null);
     setOutcomeMap({});
+    setCanonical({ state: "canonical", reason: null });
 
     (async () => {
       try {
         const res = await fetch(`${API_URL}/api/schedule/top20-master?week_start=${weekStart}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json();
+        const live = await res.json();
         if (cancelled) return;
-        setPayload(j);
-        snapshotPicks(weekStart, "top20master", j.picks || []);
+
+        // Iter 276 — await canonical snapshot and render the saved identities.
+        const can = await ensureCanonicalSnapshot(weekStart, "top20master", live.picks || []);
+        if (cancelled) return;
+
+        if (can.snapshot) {
+          setPayload({ ...live, picks: can.snapshot.picks || [] });
+          setCanonical({ state: "canonical", reason: null });
+        } else if (can.reason === "historical_no_prospective_snapshot") {
+          setPayload(live);
+          setCanonical({ state: "reconstructed", reason: can.reason });
+        } else {
+          setPayload(live);
+          setCanonical({ state: "live_preview", reason: can.reason });
+        }
+
         try {
           const snapRes = await fetch(`${API_URL}/api/picks/snapshot/top20master/${weekStart}?list_key=default`);
           if (snapRes.ok && !cancelled) {
@@ -1598,6 +1723,12 @@ export const Top20MasterList = ({ date, onPickFixture }) => {
   return (
     <div className="space-y-3" data-testid="top20master-container">
       <PerformancePanel type="top20master" days={30} />
+
+      <CanonicalStateBanner
+        state={canonical.state}
+        reason={canonical.reason}
+        testidPrefix="top20master"
+      />
 
       <Card className="border-emerald-500/20 bg-emerald-500/[0.03]">
         <CardContent className="p-4 flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
@@ -1763,6 +1894,7 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [outcomeMap, setOutcomeMap] = useState({});
+  const [canonical, setCanonical] = useState({ state: "canonical", reason: null });
 
   const legsWithOutcomes = useMemo(() => {
     const arr = payload?.picks || [];
@@ -1779,15 +1911,30 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
     setLoading(true);
     setError(null);
     setOutcomeMap({});
+    setCanonical({ state: "canonical", reason: null });
 
     (async () => {
       try {
         const res = await fetch(`${API_URL}/api/schedule/x5-elite?date=${date}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json();
+        const live = await res.json();
         if (cancelled) return;
-        setPayload(j);
-        snapshotPicks(date, "x5elite", j.picks || []);
+
+        // Iter 276 — canonical snapshot drives the display.
+        const can = await ensureCanonicalSnapshot(date, "x5elite", live.picks || []);
+        if (cancelled) return;
+
+        if (can.snapshot) {
+          setPayload({ ...live, picks: can.snapshot.picks || [] });
+          setCanonical({ state: "canonical", reason: null });
+        } else if (can.reason === "historical_no_prospective_snapshot") {
+          setPayload(live);
+          setCanonical({ state: "reconstructed", reason: can.reason });
+        } else {
+          setPayload(live);
+          setCanonical({ state: "live_preview", reason: can.reason });
+        }
+
         try {
           const snapRes = await fetch(`${API_URL}/api/picks/snapshot/x5elite/${date}?list_key=default`);
           if (snapRes.ok && !cancelled) {
@@ -1834,6 +1981,12 @@ export const X5EliteBuilder = ({ date, onPickFixture }) => {
   return (
     <div className="space-y-3" data-testid="x5elite-container">
       <PerformancePanel type="x5elite" days={30} />
+
+      <CanonicalStateBanner
+        state={canonical.state}
+        reason={canonical.reason}
+        testidPrefix="x5elite"
+      />
 
       {/* Header */}
       <Card className="border-amber-500/20 bg-amber-500/[0.03]">

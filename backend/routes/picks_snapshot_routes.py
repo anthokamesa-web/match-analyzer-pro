@@ -63,11 +63,17 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
 PICKS_COL = "daily_picks_snapshots"
+
+# Iter 276 — snapshot schema version.  Older docs that predate this
+# field are treated as v1 and read unchanged (no migration needed).
+# Incrementing this is the signal that scoring metadata may have
+# changed shape.
+PICKS_SCHEMA_VERSION = 2
 
 SnapshotType = Literal[
     "top20", "x5", "easywin", "top20elite", "x5elite",
@@ -84,6 +90,14 @@ SnapshotType = Literal[
 
 
 class PickIn(BaseModel):
+    # Iter 276 — forward-compatible: Elite/Master/x5-Elite selectors
+    # stamp scoring metadata (tier, quality_score, historical_accuracy,
+    # recent_N_accuracy, sample_size, red_flags, composite_score, …)
+    # per pick and we want that metadata to round-trip through
+    # POST → GET untouched so the canonical saved list shows the same
+    # badges as the live computation.  New keys never break.
+    model_config = ConfigDict(extra="allow")
+
     match_id: str
     fixture_id: Optional[int] = None  # Iter 275h — live-tracker lookup
     league_id: Optional[int | str] = None
@@ -115,6 +129,23 @@ def _filters_to_list_key(filters: Optional[Dict[str, Any]]) -> str:
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
 
 
+def _today_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _is_historical_date(date_iso: str) -> bool:
+    """True when `date_iso` is strictly before today (UTC).
+
+    Used to guarantee we never newly archive a past-date computation
+    as a prospective forecast — canonical membership is only created
+    for today / future dates.
+    """
+    try:
+        return date_iso < _today_iso()
+    except Exception:
+        return False
+
+
 def build_picks_router(db) -> APIRouter:
     router = APIRouter(prefix="/picks", tags=["picks-snapshots"])
 
@@ -123,14 +154,47 @@ def build_picks_router(db) -> APIRouter:
     @router.post("/snapshot")
     async def upsert_snapshot(body: SnapshotIn) -> Dict[str, Any]:
         """Idempotent: same (date, type, list_key) tuple is stored at
-        most once.  Subsequent calls return the existing snapshot."""
+        most once.  Subsequent calls return the existing snapshot
+        unchanged — scoring metadata + picks[] membership are
+        preserved verbatim even if the caller resends a different
+        live computation.
+
+        Iter 276 — historical guard: if the target date is strictly
+        before today (UTC) AND no snapshot exists yet, we refuse to
+        archive it — reconstructing a past-day forecast after the
+        fact is never a verified prospective pick.  The frontend
+        surfaces this via `reason == "historical_no_prospective_snapshot"`
+        and labels the UI as a reconstruction.
+
+        Returns
+        -------
+        { "snapshot": <doc or None>, "created": bool,
+          "reason": Optional[str], "schema_version": int }
+        """
         existing = await db[PICKS_COL].find_one(
             {"date": body.date, "type": body.type, "list_key": body.list_key}
         )
         if existing:
             existing["_id"] = str(existing["_id"])
-            return {"snapshot": existing, "created": False}
+            return {
+                "snapshot": existing,
+                "created": False,
+                "schema_version": existing.get("schema_version", 1),
+            }
 
+        if _is_historical_date(body.date):
+            return {
+                "snapshot": None,
+                "created": False,
+                "reason": "historical_no_prospective_snapshot",
+                "date": body.date,
+                "type": body.type,
+                "schema_version": PICKS_SCHEMA_VERSION,
+            }
+
+        # Dump each pick preserving extra scoring metadata (ConfigDict
+        # extra="allow") so tier / quality_score / historical_accuracy
+        # round-trip through POST → GET untouched.
         picks_to_store = [p.model_dump() for p in body.picks]
         if body.type == "x5":
             # The Schedule page builds its own x5 list when none is
@@ -141,13 +205,19 @@ def build_picks_router(db) -> APIRouter:
             "date": body.date,
             "type": body.type,
             "list_key": body.list_key,
+            "schema_version": PICKS_SCHEMA_VERSION,
+            "source": "prospective",
             "created_at": datetime.now(timezone.utc),
             "settled_at": None,
             "picks": picks_to_store,
         }
         ins = await db[PICKS_COL].insert_one(doc)
         doc["_id"] = str(ins.inserted_id)
-        return {"snapshot": doc, "created": True}
+        return {
+            "snapshot": doc,
+            "created": True,
+            "schema_version": PICKS_SCHEMA_VERSION,
+        }
 
     # ── GET /picks/snapshot/{type}/{date} ────────────────────────────
 
@@ -162,8 +232,20 @@ def build_picks_router(db) -> APIRouter:
             {"date": date, "type": snap_type, "list_key": list_key}
         )
         if not snap:
+            # Iter 276 — surface the historical-unavailable reason so
+            # the frontend can label past dates with no prospective
+            # snapshot as reconstruction rather than silently reshowing
+            # a freshly-computed list.
+            if _is_historical_date(date):
+                return {
+                    "snapshot": None,
+                    "reason": "no_prospective_snapshot",
+                    "date": date,
+                    "type": snap_type,
+                }
             return {"snapshot": None}
         snap["_id"] = str(snap["_id"])
+        snap.setdefault("schema_version", 1)  # legacy docs → v1 implicit
         if snap_type == "x5" and betway_supported:
             # Already-stored lists may predate the filter; hide
             # unsupported leagues on read (pass betway_supported=false
