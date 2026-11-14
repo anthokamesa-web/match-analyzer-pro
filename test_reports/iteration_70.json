@@ -1,0 +1,40 @@
+{
+  "summary": "Iter290 retest. All 3 fixes from iteration_69 work. #1: after a hard reload with a mixed slip (pre succeeded, live got a 422), no new POST is sent, polling of the successful bet_id resumes, and [data-testid=betslip-group-status-live] immediately shows 'Pre_placement_blocked' with the stored lastError. For a failed-only slip, checkout is enabled after the reload, which fixes the 10-minute lockout. #2: [data-testid=betslip-pre-placement-blocked] renders from the per-group status, both in-session and after a reload. #3: 3 retries in a row plus 1 retry after a reload left exactly 1 pending entry (same local bet_id) and sent the same submission_id on every POST. Regression checks pass: distinct submission_ids per group, which are persisted to subids and pending BEFORE the POST; allSettled partial failure; retained picks; the uncertain → dismiss CTA (re-enables checkout); the total-stake row; mobile checkout (y=715-751) sitting above the bottom nav. Backend: 34 passed and 1 skipped across the iter288/289/290 files. The same 3 failures as before remain in the outdated test_iter289_live_eligibility_http.py. Curl confirmed eligibility 5-state verdicts and the 422 with failed_legs. The idempotent:true and 409 checks are covered by the green iter288/iter290 pytest files. The frontend tests mocked POST/GET /api/betway/parlay with page.route, so no real bets were created.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/betway/eligibility", "issue": "Same as iter69: test_iter289_live_eligibility_http.py has 3 failures. Reason 'cache_reports_fixture_missing' is not in the allowed set, a live Nations League fixture returns league_supported, and an empty league returns 'league_supported' instead of 'unknown' (possible false-green)."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "BetSlipDrawer resume effect / pollSubmission", "issue": "STILL PRESENT: after a reload, pollSubmission(sub) runs over ALL groups, including the failed group with bet_id=null. It sends GET /api/betway/parlay/null every 2s (seen 4x in 6s for both the mixed and the failed-only case) for up to 10 minutes, and the pending entry is never cleared by the resume loop. This no longer blocks checkout (hydration marks the group failed), but it wastes requests and leaks a 10-minute loop. Fix: in pollSubmission, start stillOpen only from groups with a bet_id.", "selector": "n/a (network)", "priority": "MEDIUM"},
+      {"component": "Pre-placement blocked block", "issue": "The block now renders, but for the per-group path skipped_selections is [], so the per-leg failed_legs reasons (fixture_label + reason) are not shown. Only the generic message appears. The failed_legs are also not saved in the pending group, so they are lost after a reload.", "selector": "[data-testid=betslip-pre-placement-blocked]", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "Mixed slip: the successful group reaches a terminal state", "issue": "STILL PRESENT: once the pre group became 'placed', removePendingSubmission(localId) cleared the WHOLE pending entry, including the failed live group (pending=[] while live picks stay in the slip). After a reload, the failed group's status and lastError are gone. Retry still reuses the id through the subids map. Fix: only remove the groups that have finished, or keep failed groups in the entry.", "affected_selectors": ["[data-testid=betslip-group-status-live]"]},
+      {"flow": "Uncertain dismiss", "issue": "Dismissing removes the whole submission, including the failed group's record. This is acceptable, but note it."}
+    ],
+    "design_issues": [
+      {"screen": "Bet slip pick rows", "issues": ["Seeded picks with odds 1.8/2.4 still show '@ —' and combined odds '—' (same as iter69)."]}
+    ]
+  },
+  "test_report_links": ["/app/tests/iter290_retest_curl.sh", "/app/test_reports/pytest/iter290_retest.xml", "/app/backend/tests/test_iter290_mixed_slip_resilience.py"],
+  "action_items": [
+    "In pollSubmission, poll only groups where g.bet_id is truthy, so there are no GET /parlay/null calls after a reload.",
+    "On terminal completion of the successful groups, keep the failed groups in the pending entry instead of removing the whole entry.",
+    "Save failed_legs per group and map them into groupStatus.skipped_selections so the pre-placement block shows the per-leg reasons.",
+    "Update or fix test_iter289_live_eligibility_http.py, and consider returning 'unknown' for an empty league."
+  ],
+  "critical_code_review_comments": [
+    "BetSlipDrawer.js is now 1188 lines. Extract placeBet/pollSubmission/hydration into a useBetSlipSubmission hook.",
+    "groupStatus is keyed only by 'pre'/'live', so it collides across multiple pending submissions. The hydration effect also skips a key once it exists.",
+    "The fingerprint includes the stake, so changing the stake after a failure creates a new pending entry and leaves the old failed-only entry orphaned forever (it has no dismiss path unless it is uncertain)."
+  ],
+  "updated_files": ["/app/tests/iter290_retest_curl.sh"],
+  "success_rate": {"backend": "92% (34/37 run, 1 skipped; the 3 failures are in the outdated iter289 http test file)", "frontend": "~90% (all 3 retest items pass; the /parlay/null poll and pending removal of the failed group remain)"},
+  "seed_data_creation": "None server-side. Frontend tests mocked /api/betway/parlay. The one curl 422 call (submission_id TEST_retest_*) created no bet doc. testuser1 localStorage betslip keys were cleared inside throwaway browser contexts.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "To avoid real bets, use page.route on '**/api/betway/parlay' (POST): return 422 with detail.failed_legs for is_live and 200 {bet_id:'TEST_fakebet_*'} for pre. Mock GET '**/api/betway/parlay/TEST_fakebet_*' with a controllable status. Seed with ndaku_token plus nd::betslip::picks::24d159c5-23f0-4b77-bab6-e960d5074959. Count GET /parlay/null after a reload to verify the remaining fix."
+}

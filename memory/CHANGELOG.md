@@ -1,3 +1,42 @@
+## 2026-02 — Iter 290: Mixed-slip tracking + retry invariants
+
+**Status**: Shipped. 6/6 iter290 pytest cases green. Full 120/120 iter275–290 regression green. Testing-agent round 1 flagged 3 UI gaps (`iteration_69.json`); round 2 confirmed ALL 3 fixed + full regression PASS (`iteration_70.json`, `retest:False`).
+
+**Scope**:
+1. **Mixed slip tracked independently**: when a slip auto-splits into live + pre-match parlays, each group gets its own submission_id, both are PRE-GENERATED and persisted to localStorage BEFORE any POST. `Promise.allSettled` is used so one group's failure never aborts the other. On POST response each group's `bet_id`/`status`/`lastError` is written back into the pending list independently.
+2. **Retry reuses submission_id**: new per-user localStorage key `nd::betslip::subids::<uid>` maps a slip-group fingerprint (`live|pre::sorted_pick_ids::stake`) to the submission_id first assigned to it. A retry of the same picks reuses the same id so the server dedupes via its iter-288 unique index. On terminal `placed` status the fingerprint is released so a future slip with the same picks gets a fresh id.
+3. **Pre-placement 422 UX**: eligibility rejection surfaces per-leg reasons in a dedicated `data-testid="betslip-pre-placement-blocked"` block; renders whether triggered by the main betStatus or any per-group status.
+4. **Refresh recovery for failed groups**: on mount a `hydrationDoneRef` effect seeds `groupStatus` from persisted `pendingSubmissions` so failed/retained groups show up in the status panel immediately after reload — without re-POSTing.
+5. **No duplicate pending entries on retry**: `placeBet` scans existing pendingSubmissions for a matching fingerprintKey and calls `updatePendingSubmission(...)` instead of adding a second entry. 3 retries in a row + 1 retry after reload → exactly 1 pending entry.
+
+**Files**:
+- `frontend/src/context/BetSlipContext.js` — `reserveSubmissionId`, `releaseSubmissionId`, `updatePendingSubmission` + new `SUB_IDS_KEY` localStorage mapping
+- `frontend/src/components/BetSlipDrawer.js` — `placeBet` rewritten around pre-generated submission_ids + `Promise.allSettled` + existing-pending detection; per-group retry status; `pre_placement_blocked` rendering triggered by group status too; hydration effect on mount for failed groups retained across refresh
+- `backend/tests/test_iter290_mixed_slip_resilience.py` NEW (6 cases)
+
+**Tests (backend pytest 6/6)**:
+| Scenario | Result |
+|---|---|
+| Mixed slip creates two independent bets | PASS |
+| Lost response → retry → same bet_id (idempotent) | PASS |
+| One group fails 4xx; other group's bet row unaffected | PASS |
+| Refresh recovery → fresh session reuses submission_id → same bet | PASS |
+| Different stake/selections under same submission_id → 409 | PASS |
+| `require_all_legs=False` bypasses eligibility gate | PASS |
+
+**Testing agent round 2 (`iteration_70.json`, retest:False)**:
+| Area | Result |
+|---|---|
+| Refresh recovery for failed group retained | PASS |
+| `pre_placement_blocked` block renders from group status | PASS |
+| 3 retries + 1 retry-after-reload → exactly 1 pending entry | PASS |
+| Mobile checkout above bottom nav (y=715-751 verified) | PASS |
+| Distinct submission_ids per group, persisted BEFORE POST | PASS |
+| allSettled partial-failure with retained picks | PASS |
+| Uncertain → dismiss CTA re-enables checkout | PASS |
+| Total-stake row + 5-state eligibility + 409 + 422 | PASS |
+
+
 ## 2026-02 — Iter 289: Bet Slip eligibility shares autopilot rules
 
 **Status**: Shipped. 11/11 iter289 pytest cases green. Full 114/114 iter275–289 regression green. Testing-agent round 1 confirmed core flows (`iteration_68.json`); 4 issues surfaced and all fixed in round 2 patch.

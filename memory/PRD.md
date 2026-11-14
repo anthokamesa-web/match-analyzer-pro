@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 290: Mixed-slip tracking + retry invariants (SHIPPED)
+- Pre-generated submission_ids persisted BEFORE every POST (`nd::betslip::subids::<uid>` map). Promise.allSettled lets one group fail without aborting the other. Failed groups retained + visible after refresh via hydration effect. Retries reuse the original submission_id; server dedupes via iter-288 unique index. 6/6 new pytest + 120/120 iter275–290 regression + testing_agent round 2 PASS (retest:False, issues:0).
+
 ## 2026-02 — Iter 289: Bet Slip eligibility matches autopilot (SHIPPED)
 - New 5-state eligibility (selection_verified / match_listed / league_supported / unavailable / unknown) reusing autopilot's `verdict`. Pre-placement server gate rejects `unavailable` legs with 422 + `failed_legs` (never silently dropped). Stale cache → explicit `unknown`. `is_match_available==False` no longer blocks (autopilot parity). 11/11 new tests + 114/114 iter275–289 regression green.
 
