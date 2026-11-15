@@ -76,7 +76,7 @@ const matchDossier = (match, pred) => ({
 });
 
 const scheduleDossier = (fixture, m, leagueName, leagueCountry) => ({
-  fixture_id: fixture.match_id,
+  fixture_id: fixture.fixture_id ?? fixture.match_id,
   home_team: fixture.home_team?.name,
   away_team: fixture.away_team?.name,
   league: leagueName,
@@ -127,7 +127,8 @@ const predBTTS = {
   odds: 1.72,
 };
 const matchB_fixture = {
-  match_id: 200,
+  match_id: "d9f06bf0-uuid-schedule-row",
+  fixture_id: 200,
   home_team: { name: "Juventus" },
   away_team: { name: "Milan" },
   kickoff_iso: "2026-02-11T20:00:00+00:00",

@@ -1,3 +1,41 @@
+## 2026-02 — Iter 293: Plus button on every match-dossier selection
+
+**Status**: Shipped. 6/6 Node parity tests + 34/34 iter288–292 backend regression green. Testing-agent (`iteration_71.json`) PASS on all 7 UI flows (Today's Picks ↔ MatchDetails ↔ Schedule ↔ Live dossiers) with one critical bug caught + fixed (SchedulePage used `fixture.match_id` UUID instead of integer `fixture_id`, causing a duplicate in the basket). Second follow-up fix shipped for finished-match Quantum predictions still showing the plus.
+
+**Analysis**: Today's Picks (HomePage) already had an `AddToSlipButton` (exported from `BetSlipDrawer.js`) wired via `useBetSlip()`. MatchDetailsPage (dossier at `/match/<id>`), LiveMatchPage (dossier at `/live/<id>`) and SchedulePage (`/schedule`) showed prediction market cards WITHOUT any add-to-slip control.
+
+**Fix**:
+- Imported `AddToSlipButton` into all three dossier surfaces.
+- Dropped the same component next to the risk/engine/outcome badges on each market card. Component is unchanged → duplicate handling, toggle removal, data-testid naming (`add-to-slip-<fid>-<market>-<pick>`), toast messages, and the `useBetSlip()` basket are shared verbatim with Today's Picks.
+- SchedulePage's `FixtureRow` now receives `leagueName` / `leagueCountry` props so each pick carries full league context for autopilot eligibility.
+- LiveMatchPage passes `is_live: trulyLive` so live picks auto-split into the live parlay on placement.
+- Buttons hide on settled picks:
+  - MatchDetails: `!["hit","miss","void"].includes(pred.tracker) && tracker_status !== "finished"` (iter 293 follow-up fix for Quantum's empty tracker on finished matches).
+  - Schedule: `oc == null`.
+  - LiveMatch: always shown (live markets are rarely terminal).
+
+**Round-1 critical fix during testing**: SchedulePage was building `fixture_id: fixture.match_id` — a UUID — while every other surface used the integer `fixture_id`. Dedup via `pickId(fid, market, prediction)` failed and the same pick showed twice. One-line patch to `fixture.fixture_id ?? fixture.match_id` resolved it; testing-agent then confirmed parity across all four surfaces.
+
+**Files**:
+- `frontend/src/pages/MatchDetailsPage.js` — import + `AddToSlipButton` on every card (hidden when `pred.tracker ∈ {hit,miss,void}` or match finished)
+- `frontend/src/pages/LiveMatchPage.js` — import + `AddToSlipButton` with `is_live: trulyLive`
+- `frontend/src/pages/SchedulePage.js` — import + `AddToSlipButton` (hidden when `oc != null`); `FixtureRow` now takes `leagueName`/`leagueCountry`; `fixture.fixture_id ?? fixture.match_id` consistency fix
+- `frontend/tests/iter293_bet_slip_dossiers.mjs` NEW (6 Node parity tests)
+
+**Verification**:
+| Flow | Result |
+|---|---|
+| MatchDetails dossier shows + on every unsettled market | PASS |
+| LiveMatch dossier +, pick carries is_live:true | PASS |
+| Schedule dossier +, pick carries league/country | PASS |
+| Duplicate across Today's Picks + dossier + Schedule = 1 basket entry | PASS |
+| Cross-source 3-leg basket survives reload | PASS |
+| Toggle removal syncs state across all surfaces | PASS |
+| Toasts 'Added to slip' / 'Removed from slip' appear | PASS |
+| Mobile checkout (y=715-751) above bottom nav (~780) | PASS |
+| Finished Quantum matches hide the + | PASS (follow-up fix) |
+
+
 ## 2026-02 — Iter 292: 15-leg Bet Slip support + stale-slip reaper
 
 **Status**: Shipped. 6/6 iter292 pytest cases green. Full 130/130 iter275–292 regression green. Backend restart clean.

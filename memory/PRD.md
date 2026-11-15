@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 293: Plus button on every match-dossier selection (SHIPPED)
+- `AddToSlipButton` now rendered on every unsettled market card in MatchDetailsPage, LiveMatchPage and SchedulePage. Shared basket, shared dedup, shared toggle removal via `useBetSlip()`. One critical dedup bug (SchedulePage used UUID instead of fixture_id) caught + fixed during testing-agent round. 6/6 Node parity tests + 34/34 iter288–292 backend regression + full testing-agent verification PASS (`iteration_71.json`).
+
 ## 2026-02 — Iter 292: 15-leg Bet Slip + stale-slip reaper (SHIPPED)
 - Max slip length raised to 30. Server timeout formula bumped to `90 + leg_count*30` (≥ 540s for 15 legs). UI poll deadline bumped to 15 min. New reaper flips bets stuck in `pending`/`running` for > 20 min to `status=uncertain / stage=orphaned_runner` so the UI can stop spinning. All-or-nothing + duplicate-protection + autopilot-parity invariants preserved. 6/6 new tests + 130/130 iter275–292 regression green.
 

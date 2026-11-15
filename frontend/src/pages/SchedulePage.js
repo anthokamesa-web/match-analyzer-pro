@@ -959,7 +959,7 @@ const FixtureRow = ({ fixture, leagueName, leagueCountry, onClick }) => {
                     {oc == null && (
                       <AddToSlipButton
                         pick={{
-                          fixture_id: fixture.match_id,
+                          fixture_id: fixture.fixture_id ?? fixture.match_id,
                           home_team: fixture.home_team?.name,
                           away_team: fixture.away_team?.name,
                           league: leagueName,

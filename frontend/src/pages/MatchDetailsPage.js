@@ -516,8 +516,11 @@ const MatchDetailsPage = () => {
                     component Today's Picks uses on HomePage, so the
                     basket, duplicate-handling and remove behaviour are
                     identical.  Hidden once the market is settled
-                    (hit/miss/void). */}
-                {!["hit", "miss", "void"].includes(pred.tracker) && (
+                    (hit/miss/void) OR when the whole match is finished
+                    (iter 293 fix — Quantum engine doesn't always
+                    populate ``pred.tracker`` on finished matches). */}
+                {!["hit", "miss", "void"].includes(pred.tracker)
+                 && predictions?.tracker_status !== "finished" && (
                   <AddToSlipButton
                     pick={{
                       fixture_id: match.fixture_id || match.id,
