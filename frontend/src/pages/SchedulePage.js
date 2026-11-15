@@ -12,6 +12,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
+import { AddToSlipButton } from "../components/BetSlipDrawer";
 import { API } from "../App";
 import { Card, CardContent } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
@@ -725,6 +726,8 @@ const LeagueSection = ({ league, open, onToggle, accuracy, onPickFixture }) => {
             <FixtureRow
               key={f.match_id}
               fixture={f}
+              leagueName={league.league_name}
+              leagueCountry={league.league_country}
               onClick={() => onPickFixture(f, league.league_id)}
             />
           ))}
@@ -734,7 +737,7 @@ const LeagueSection = ({ league, open, onToggle, accuracy, onPickFixture }) => {
   );
 };
 
-const FixtureRow = ({ fixture, onClick }) => {
+const FixtureRow = ({ fixture, leagueName, leagueCountry, onClick }) => {
   const [marketsOpen, setMarketsOpen] = useState(false);
   const hasPrediction = fixture.has_prediction && fixture.markets.length > 0;
   // Iter 145bh — Lazily fetch Quantum picks once the user expands "Show markets".
@@ -951,6 +954,25 @@ const FixtureRow = ({ fixture, onClick }) => {
                     <Badge variant="outline" className={["text-[10px] py-0 px-1.5", RISK_COLORS[m.risk_level] || ""].join(" ")}>
                       {Math.round(m.confidence)}%
                     </Badge>
+                    {/* Iter 293 — Add-to-Slip on each schedule market
+                        (hidden once the market has an outcome). */}
+                    {oc == null && (
+                      <AddToSlipButton
+                        pick={{
+                          fixture_id: fixture.match_id,
+                          home_team: fixture.home_team?.name,
+                          away_team: fixture.away_team?.name,
+                          league: leagueName,
+                          country: leagueCountry,
+                          kickoff: fixture.kickoff_iso,
+                          market_type: m.market_type,
+                          prediction: m.prediction,
+                          confidence: m.confidence,
+                          risk_level: m.risk_level,
+                          odds: m.odds,
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
                 <div className="text-sm font-semibold mt-1 truncate">{m.prediction}</div>

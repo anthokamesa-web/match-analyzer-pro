@@ -16,6 +16,7 @@ import { readGoalPrefsLocal } from "../components/GoalAlertSettings";
 import { HlsVideoPlayer } from "../components/HlsVideoPlayer";
 import WhereToWatchSection from "../components/WhereToWatchSection";
 import PenaltyShootout from "../components/PenaltyShootout";
+import { AddToSlipButton } from "../components/BetSlipDrawer";
 
 // Hosts known to enforce a referrer/parent-origin check at runtime.
 // For these we route the iframe through our backend's referrer-spoofing
@@ -882,6 +883,23 @@ const LiveMatchPage = () => {
                         <Badge className={`${getRiskColor(m.risk_level)} text-xs`}>
                           {m.risk_level}
                         </Badge>
+                        {/* Iter 293 — Add-to-Slip on each live market. */}
+                        <AddToSlipButton
+                          pick={{
+                            fixture_id: match.fixture_id || match.id,
+                            home_team: match.home_team?.name,
+                            away_team: match.away_team?.name,
+                            league: match.league?.name,
+                            country: match.league?.country,
+                            kickoff: match.date,
+                            market_type: m.market_type,
+                            prediction: m.prediction,
+                            confidence: m.confidence,
+                            risk_level: m.risk_level,
+                            odds: m.odds,
+                            is_live: trulyLive,
+                          }}
+                        />
                       </div>
                     </div>
                   </CardHeader>

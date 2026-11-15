@@ -17,6 +17,7 @@ import FollowTeamButton from "../components/FollowTeamButton";
 import WhyPanel from "../components/WhyPanel";
 import EngineComparisonPanel from "../components/EngineComparisonPanel";
 import HitTrackerBadge from "../components/HitTrackerBadge";
+import { AddToSlipButton } from "../components/BetSlipDrawer";
 import { HelpCircle, Flame } from "lucide-react";
 
 const confTone = (c) =>
@@ -510,6 +511,29 @@ const MatchDetailsPage = () => {
                 <span className={`text-[10px] font-bold tracking-[0.06em] uppercase px-2 py-0.5 rounded-md border ${riskTone(pred.risk_level)}`}>
                   {pred.risk_level} risk
                 </span>
+                {/* Iter 293 — Add-to-Slip button on every market in the
+                    match dossier.  Reuses the same ``AddToSlipButton``
+                    component Today's Picks uses on HomePage, so the
+                    basket, duplicate-handling and remove behaviour are
+                    identical.  Hidden once the market is settled
+                    (hit/miss/void). */}
+                {!["hit", "miss", "void"].includes(pred.tracker) && (
+                  <AddToSlipButton
+                    pick={{
+                      fixture_id: match.fixture_id || match.id,
+                      home_team: match.home_team?.name,
+                      away_team: match.away_team?.name,
+                      league: match.league?.name,
+                      country: match.league?.country,
+                      kickoff: match.date,
+                      market_type: pred.market_type,
+                      prediction: pred.prediction,
+                      confidence: pred.confidence,
+                      risk_level: pred.risk_level,
+                      odds: pred.odds,
+                    }}
+                  />
+                )}
               </div>
               <div className="flex items-baseline justify-between mb-3 gap-3">
                 <span className="font-display text-xl sm:text-2xl font-bold truncate">{pred.prediction}</span>
