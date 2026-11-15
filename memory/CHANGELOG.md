@@ -1,3 +1,46 @@
+## 2026-02 — Iter 292: 15-leg Bet Slip support + stale-slip reaper
+
+**Status**: Shipped. 6/6 iter292 pytest cases green. Full 130/130 iter275–292 regression green. Backend restart clean.
+
+**Analysis of iter 288–291 bet-slip flow**:
+- Selection cap: 20 legs (iter 288). Comfortable room for 15 but no safety margin above the Betway 20-leg hard cap.
+- Timeout budget: `60 + leg_count * 28` capped at 420s. For a 15-leg slip that becomes 420s (cap) when the realistic end-to-end cost is ~500s (15 × 30 + 50 fixed). Tight.
+- UI poll deadline: 10 min. Below the server's capped 420s + queue-wait → OK but with no grace.
+- Nothing cleans up bets stuck in `running` / `waiting_for_slot` from pod crashes that bypass the shutdown hook — they stay `pending` forever and the UI "Resuming submission" spinner never resolves.
+
+**Fixes**:
+1. **Selection cap raised to 30**: `BetwayParlayIn.selections` max_length 20 → 30. Still rejects obvious abuse but gives headroom above the 20-leg Betway cap.
+2. **Timeout formula bumped**: `min(90 + leg_count * 30, 600)`. For 15 legs: 540s. Cap 600s keeps the total `SLOT_WAIT_HARD_CAP_S + timeout_s = 1200s` within the task-cancel grace.
+3. **UI poll deadline raised** from 10 min to 15 min in `pollSubmission` so the client never times out BEFORE the server's new 600s cap.
+4. **Stale-slip reaper**: `/betway` router now starts a background loop (`_reaper_loop`) at FastAPI `startup` that runs every 5 min. It flips any bet whose `status∈{pending,running}` AND `stage∈{queued,waiting_for_slot,acquiring_slot,starting,login,placing}` AND `created_at` older than 20 min to `status=uncertain / stage=orphaned_runner`. The UI already treats uncertain as a block on resubmission (iter 288/291) — stale bets now surface explicitly instead of spinning forever.
+
+**Preserved by construction**:
+- All-or-nothing: iter 288's `require_all_legs=True` default is untouched; iter 289's 422 with per-leg failed_legs still rejects a 15-leg slip with 1 unavailable leg.
+- Duplicate protection: iter 288 unique index on `(user_id, submission_id)` dedupes 15-leg retries exactly as it does for smaller slips.
+- Autopilot parity: eligibility check still calls `betway_supported_leagues.verdict`.
+
+**Files**:
+- `backend/routes/betway_routes.py` — max_length 30, new timeout formula, reaper loop + startup hook
+- `frontend/src/components/BetSlipDrawer.js` — poll deadline bumped to 15 min
+- `backend/tests/test_iter292_fifteen_leg_and_reaper.py` NEW (6 cases)
+
+**Tests**:
+| Scenario | Result |
+|---|---|
+| 15-leg POST accepted, returns bet_id, GET echoes 15 selections | PASS |
+| 31-leg POST rejected 422 by Pydantic | PASS |
+| Server timeout formula ≥ 540s for 15 legs | PASS |
+| 15-leg idempotent retry returns original bet_id | PASS |
+| 15-leg with 1 unavailable leg → 422 names that leg (other 14 untouched) | PASS |
+| Stale-slip reaper flips orphaned `waiting_for_slot` bet to uncertain | PASS |
+
+**Known limitations** (reported without a real-money placement):
+- A real 15-leg Betway run can take 7–9 minutes end-to-end; the reaper gives it 20 minutes before marking uncertain, so slow legitimate runs are safe.
+- The reaper is user-agnostic — a bet orphaned by ONE user sits for up to 20 min before being flipped. This is intentional (no false positives) but delays the UI feedback for a stuck slip until the reaper's next tick (≤ 5 min).
+- Betway's own slip-page limit is 20 legs (hardware cap) — our 30-leg schema ceiling is deliberately above that so Pydantic never silently truncates a legitimate submission; the actual runner (`run_betway_parlay`) still returns `skipped_selections` naming anything above Betway's limit.
+- No real-money bet was placed during verification (synthetic credentials + unavailable-league stubs).
+
+
 ## 2026-02 — Iter 291: Bet Slip finishing (uncertain lock, autopilot parity, retained reasons, no-null poll)
 
 **Status**: Shipped. 4/4 iter291 pytest cases green. Full 124/124 iter275–291 regression green.

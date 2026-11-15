@@ -345,7 +345,7 @@ export const BetSlipDrawer = () => {
   // terminal, applying partial-failure rules per group.
   const pollSubmission = async (submission) => {
     const { groups } = submission;
-    const deadline = Date.now() + 10 * 60 * 1000; // UI gives up polling after 10 min
+    const deadline = Date.now() + 15 * 60 * 1000; // Iter 292 — 15 min covers 10 min server budget + 5 min grace
     // Iter 291 — skip groups without a bet_id up front; they are
     // "retry me" entries, not actual Betway bets.
     const pollableGroups = groups.filter((g) => !!g.bet_id);

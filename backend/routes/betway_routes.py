@@ -60,7 +60,10 @@ class BetwaySelection(BaseModel):
 class BetwayParlayIn(BaseModel):
     stake: float = Field(gt=0, le=10000)
     bet_type: str = Field(default="accumulator", pattern="^(single|accumulator|parlay)$")
-    selections: List[BetwaySelection] = Field(min_length=1, max_length=20)
+    # Iter 292 — raise cap to 30 legs so the 20-leg Betway hard cap
+    # sits comfortably inside with headroom.  Also matches the
+    # eligibility/odds routes (50 / 200).
+    selections: List[BetwaySelection] = Field(min_length=1, max_length=30)
     accepted_disclaimer: bool
     action: str = Field(default="place", pattern="^(place|booking_code)$")
     # True iff every selection in this parlay is live.  Mixed slips are
@@ -177,12 +180,70 @@ def build_betway_router(db) -> APIRouter:
         except Exception as e:
             logger.warning(f"[betway] index startup wire failed: {e}")
 
+    # Iter 292 — stale-slip reaper.  A bet stuck in ``pending`` /
+    # ``running`` / ``waiting_for_slot`` / ``acquiring_slot`` /
+    # ``starting`` for more than 20 min is almost certainly an
+    # orphaned runner (worker died, pod restart without the shutdown
+    # hook firing, etc.).  Flip it to ``uncertain`` so the client can
+    # NEVER auto-retry and the user is told to check Betway.  Runs at
+    # startup and every 5 min thereafter.
+    STALE_AFTER_SECS = 20 * 60
+
     # Iter 288 fix — track in-flight parlay worker tasks so we can
     # cancel them on FastAPI shutdown instead of blocking uvicorn for
     # 30s (the default stopwaitsecs).  Workers' ``finally`` blocks
     # still fire so the bet doc is marked ``uncertain`` with a
     # ``server_shutdown`` stage, not left running forever.
     _inflight_parlay_tasks: "set[asyncio.Task]" = set()
+
+    async def _reap_stale_bets():
+        from datetime import datetime, timezone, timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=STALE_AFTER_SECS)).isoformat()
+        try:
+            res = await db.betway_bets.update_many(
+                {
+                    "status": {"$in": ["pending", "running"]},
+                    "stage": {"$in": [
+                        "queued", "waiting_for_slot", "acquiring_slot",
+                        "starting", "login", "placing",
+                    ]},
+                    "created_at": {"$lt": cutoff},
+                },
+                {"$set": {
+                    "status": "uncertain",
+                    "stage": "orphaned_runner",
+                    "message": (
+                        "This slip exceeded the 20-minute placement budget "
+                        "with no response — treat as uncertain and check "
+                        "your Betway account before resubmitting."
+                    ),
+                    "progress": {
+                        "phase": "orphaned_runner",
+                        "detail": "Stale slip reaper marked this as uncertain.",
+                    },
+                    "settled_at": datetime.now(timezone.utc).isoformat(),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }},
+            )
+            n = getattr(res, "modified_count", 0)
+            if n:
+                logger.info(f"[betway] stale-slip reaper flipped {n} bet(s) to uncertain")
+        except Exception as e:
+            logger.warning(f"[betway] stale-slip reaper err: {e}")
+
+    async def _reaper_loop():
+        while True:
+            await _reap_stale_bets()
+            await asyncio.sleep(300)  # every 5 min
+
+    try:
+        from server import app as _app_reap
+        @_app_reap.on_event("startup")
+        async def _spawn_reaper():
+            asyncio.create_task(_reaper_loop())
+    except Exception as e:
+        logger.warning(f"[betway] reaper startup wire failed: {e}")
+
 
     try:
         from server import app as _app_sd  # local import to avoid cycles
@@ -478,8 +539,16 @@ def build_betway_router(db) -> APIRouter:
 
             # Compute placement timeout (post-lock only).  Each leg
             # needs ~10-12s end-to-end + ~40s fixed login/confirm.
+            # Iter 292 — timeout budget scales with leg count.
+            # Each leg needs ~10-12s end-to-end (navigate → score
+            # card → click odds → wait for slip entry).  Plus
+            # ~40-50s fixed (login + place-bet confirmation).  At 15
+            # legs we need ~450s of placement time + a 90s floor:
+            # ``90 + (15 * 30) = 540s`` (9 minutes).  Cap at 600s
+            # so ``SLOT_WAIT_HARD_CAP_S + timeout_s`` stays under
+            # the 20-min BackgroundTask ceiling.
             leg_count = max(1, len(payload_.selections))
-            timeout_s = min(60 + (leg_count * 28), 420)
+            timeout_s = min(90 + (leg_count * 30), 600)
 
             try:
                 # PHASE 1: Acquire the Browserless slot — bounded by a

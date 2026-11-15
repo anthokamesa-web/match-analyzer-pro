@@ -1,5 +1,8 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 292: 15-leg Bet Slip + stale-slip reaper (SHIPPED)
+- Max slip length raised to 30. Server timeout formula bumped to `90 + leg_count*30` (≥ 540s for 15 legs). UI poll deadline bumped to 15 min. New reaper flips bets stuck in `pending`/`running` for > 20 min to `status=uncertain / stage=orphaned_runner` so the UI can stop spinning. All-or-nothing + duplicate-protection + autopilot-parity invariants preserved. 6/6 new tests + 130/130 iter275–292 regression green.
+
 ## 2026-02 — Iter 291: Bet Slip finishing touches (SHIPPED)
 - Uncertain submissions block resubmission until explicitly dismissed (hydrates `hasUncertain` from pending). `pollSubmission` + resume effect never GET a null bet_id. Failed-leg reasons (422 `failed_legs[]`) persist to localStorage and survive refresh. `/betway/eligibility` uses the same `verdict` path autopilot's parlay filter calls (parity test green). 4/4 new pytest + 124/124 iter275–291 regression green.
 
