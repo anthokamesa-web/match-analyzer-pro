@@ -3161,6 +3161,36 @@ def is_availability_degraded() -> Tuple[bool, Optional[str]]:
     return False, None
 
 
+def _resolve_alias_to_canonical(league_name: Optional[str]) -> Optional[str]:
+    """Iter 301 — Return the canonical ``betway_name`` for a
+    provider-side alias, or ``None`` when the input is already the
+    canonical name OR no seed row covers it.
+
+    Scoped to the INTL / CLUBS rows shipped in
+    ``betway_leagues_seed`` so we never cross confederations: each
+    alias belongs to exactly one row and maps to exactly one
+    ``betway_name``.
+    """
+    if not league_name:
+        return None
+    try:
+        from betway_leagues_seed import INTL
+    except Exception:
+        return None
+    q = _normalize_team(league_name)
+    for row in list(INTL):
+        canonical = row.get("betway_name") or ""
+        if not canonical:
+            continue
+        if _normalize_team(canonical) == q:
+            return None  # already canonical
+        for alias in row.get("app_aliases") or []:
+            if _normalize_team(alias) == q:
+                return canonical
+    return None
+
+
+
 
 def is_match_available(
     home_team: str, away_team: str, league_name: Optional[str],
@@ -3178,6 +3208,19 @@ def is_match_available(
         return None
     if not (home_team and away_team and league_name):
         return None
+
+    # Iter 301 — Resolve provider-side aliases to the canonical
+    # Betway name BEFORE looking up a cache bucket.  Without this
+    # ``is_match_available("Honduras", "Mexico", "CONCACAF Nations
+    # League - Qualification", country="World")`` misses because
+    # the cache was populated under the canonical "CONCACAF Nations
+    # League Qualifying" key.  Keeps UEFA, CONCACAF, CAF and finals
+    # vs qualifiers distinct by looking up the row whose
+    # ``app_aliases`` matches the query and mapping to that row's
+    # ``betway_name`` only — no cross-confederation collapse.
+    _resolved_name = _resolve_alias_to_canonical(league_name)
+    if _resolved_name and _resolved_name != league_name:
+        league_name = _resolved_name
 
     # Resolve which league key (if any) we'd use for lookup.
     # 2026-02 (scoped-identity fix) — probe the composite identity

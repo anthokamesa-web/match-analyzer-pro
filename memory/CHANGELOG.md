@@ -1,3 +1,33 @@
+## 2026-02 — Iter 301: Close remaining Daily Autopilot intl gaps + diagnostic flexibility
+
+**Backend**
+- `betway_league_filter.league_betway_eligibility_reason(name, country) -> (ok, reason)` — new API returning the actual live catalog verdict (`ok` / `missing_league_name` / `country_excluded` / `league_not_in_catalog` / `catalog_load_failed`). `is_league_betway_eligible` now delegates to it and automatically resolves every alias shipped in `betway_leagues_seed.INTL` against the catalog, so provider-side spellings (`Africa Cup of Nations - Qualification`, `UEFA Nations League - Qualification`, `CONCACAF Nations League - Qualification`, `UEFA Euro Championship - Qualification`, `AFCON Qualifying/Qualifiers`) pass the schedule filter without catalog duplication.
+- `betway_availability._resolve_alias_to_canonical(league_name)` — new helper that maps provider-side spellings to the canonical Betway row's `betway_name` before the availability cache probes a bucket. Scoped to INTL seed rows so UEFA, CONCACAF, CAF and finals/qualifiers remain DISTINCT (each alias string resolves to exactly one canonical). `is_match_available` resolves aliases FIRST, then walks the composite-identity scoped cache.
+- Idempotent whitelist growth (`add_missing_intl_rows`) preserves `manually_disabled=True` rows, never overwrites user-edited data, and reports `user-disabled` entries in `skipped`.
+
+**`/api/autopilot/fixture-diagnostic` improvements**
+- Matches the fixture on `match_id` (string), `fixture_id` (string OR int), and `id` (UUID string) — all common Mongo shapes.
+- Reads nested `league.{name, country}` and `country.{name}` objects (API-Sports style) in addition to flat `league` / `country` strings.
+- Runs the Betway catalog filter, whitelist, and availability stages EVEN when the fixture isn't in the schedule, so operators see the actual downstream reason.
+- Reports the real catalog reason string (`ok` / `league_not_in_catalog` / `country_excluded`) instead of a synthesised "league_not_in_catalog" default.
+- Always returns a `raw` block with league/country/teams/kickoff/status once the fixture is found.
+
+**Tests (fully isolated — every mutation restored)**
+- `tests/test_iter301_intl_alias_discovery_to_placement.py` — 11 scenarios:
+  - catalog filter accepts every verified intl alias with reason `ok`,
+  - catalog filter keeps confederations distinct (`FIFA Nations League` fails),
+  - catalog filter country-excluded reason propagates,
+  - availability alias resolver maps provider spellings to canonical,
+  - availability resolver does NOT cross confederations (each alias → exactly one canonical),
+  - fixture diagnostic matches numeric `fixture_id`, UUID `id`, nested league fields,
+  - fixture diagnostic reports actual catalog rejection reason,
+  - whitelist backfill preserves `manually_disabled` rows,
+  - whitelist backfill never resurrects user-deleted rows,
+  - alias → candidate → stubbed placement (NO real bet placed).
+- Scoped `cleanup_matches` and `cleanup_whitelist` fixtures snapshot + restore every doc touched, including deleted rows; monkey-patches to `betway_leagues_seed.INTL` are restored on test teardown.
+- All 118 iter297–301 + identity/availability-scope regression tests green.
+
+
 ## 2026-02 — Iter 300: Fixture diagnostic + intl competition identity + discovery/placement path
 
 **Backend — new `GET /api/autopilot/fixture-diagnostic`** (`routes/autopilot_routes.py`)

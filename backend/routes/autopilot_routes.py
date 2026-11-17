@@ -1554,7 +1554,9 @@ def build_autopilot_router(db) -> APIRouter:
         ``first_rejection``.  Preview vs live-tick date differences
         are surfaced on ``date_views``.
         """
-        from betway_league_filter import is_league_betway_eligible
+        from betway_league_filter import (
+            is_league_betway_eligible, league_betway_eligibility_reason,
+        )
         from betway_supported_leagues import get_history as _wl_history, verdict as _wl_verdict
         from betway_availability import is_match_available
 
@@ -1575,20 +1577,39 @@ def build_autopilot_router(db) -> APIRouter:
             return entry
 
         # ── 1) matches collection ────────────────────────────────
+        # Iter 301 — resolve a fixture by any of:
+        #   * ``match_id`` (string),
+        #   * ``fixture_id`` (numeric or string),
+        #   * ``id`` (UUID string / Mongo UUID),
+        #   * numeric variant converted to int.
+        or_clauses: List[Dict[str, Any]] = [
+            {"match_id": fixture_id},
+            {"fixture_id": fixture_id},
+            {"id": fixture_id},
+        ]
+        try:
+            fid_int = int(str(fixture_id).strip())
+            or_clauses += [
+                {"fixture_id": fid_int},
+                {"match_id": str(fid_int)},
+            ]
+        except (ValueError, TypeError):
+            pass
         match_doc = await db.matches.find_one(
-            {"$or": [{"match_id": fixture_id}, {"fixture_id": fixture_id}]},
-            {
-                "_id": 0, "match_id": 1, "fixture_id": 1,
-                "league": 1, "league_name": 1, "country": 1,
-                "league_country": 1, "kickoff_iso": 1, "kickoff_utc": 1,
-                "home_team": 1, "away_team": 1, "status": 1,
-            },
+            {"$or": or_clauses},
+            {"_id": 0},  # include everything so nested league.* is visible
         )
         _add(
             "matches_collection",
             match_doc is not None,
             "found" if match_doc else "fixture_id_not_in_matches",
-            raw={k: match_doc.get(k) for k in match_doc} if match_doc else None,
+            raw={
+                k: match_doc.get(k) for k in (
+                    "match_id", "fixture_id", "id",
+                    "league", "league_name", "country", "league_country",
+                    "status", "kickoff_iso", "kickoff_utc",
+                )
+            } if match_doc else None,
         )
         if match_doc is None:
             return {
@@ -1600,16 +1621,38 @@ def build_autopilot_router(db) -> APIRouter:
                 "aborted": True,
             }
 
+        # Iter 301 — flatten nested ``league`` / ``country`` objects.
+        def _lkup(d: Dict[str, Any], *keys) -> Optional[str]:
+            for k in keys:
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return None
+
+        league_obj = match_doc.get("league") if isinstance(match_doc.get("league"), dict) else None
+        country_obj = match_doc.get("country") if isinstance(match_doc.get("country"), dict) else None
+
         raw_league = (
-            match_doc.get("league")
-            or match_doc.get("league_name")
-            or ""
-        )
+            _lkup(league_obj, "name", "league_name") if league_obj else None
+        ) or _lkup(match_doc, "league", "league_name") or ""
         raw_country = (
-            match_doc.get("country")
-            or match_doc.get("league_country")
-            or ""
-        )
+            _lkup(league_obj, "country", "country_name") if league_obj else None
+        ) or (
+            _lkup(country_obj, "name", "country_name") if country_obj else None
+        ) or _lkup(match_doc, "country", "league_country") or ""
+
+        home_name_raw = match_doc.get("home_team")
+        away_name_raw = match_doc.get("away_team")
+        home_name = home_name_raw.get("name") if isinstance(home_name_raw, dict) else (home_name_raw or "")
+        away_name = away_name_raw.get("name") if isinstance(away_name_raw, dict) else (away_name_raw or "")
+        raw_block = {
+            "league": raw_league,
+            "country": raw_country,
+            "home_team": home_name,
+            "away_team": away_name,
+            "kickoff": match_doc.get("kickoff_iso") or match_doc.get("kickoff_utc"),
+            "status": match_doc.get("status"),
+        }
 
         # ── 2) schedule predictions for the chosen date ──────────
         schedule = await get_day_schedule(db, target_date, engine="standard")
@@ -1659,6 +1702,41 @@ def build_autopilot_router(db) -> APIRouter:
                             break
             except Exception:
                 pass
+            # Iter 301 — still run the DOWNSTREAM filters so the
+            # operator can see WHY the fixture would drop even if
+            # it reached the schedule.  These stages depend only on
+            # the match doc + Betway state, not on the schedule.
+            cat_ok, cat_reason = league_betway_eligibility_reason(raw_league, raw_country)
+            _add(
+                "betway_catalog_filter",
+                cat_ok,
+                cat_reason,
+                raw_league=raw_league,
+                raw_country=raw_country,
+            )
+            hist = await _wl_history(db)
+            allowed, wl_reason = _wl_verdict(hist, raw_league, raw_country)
+            _add(
+                "betway_supported_whitelist",
+                bool(allowed),
+                wl_reason,
+                raw_league=raw_league,
+                raw_country=raw_country,
+            )
+            avail = is_match_available(home_name, away_name, raw_league, country=raw_country)
+            avail_reason = (
+                "listed_fresh" if avail is True
+                else "not_listed" if avail is False
+                else "availability_unknown_or_stale"
+            )
+            _add(
+                "match_availability",
+                avail is True,
+                avail_reason,
+                home_team=home_name,
+                away_team=away_name,
+                availability=avail,
+            )
             return {
                 "fixture_id": fixture_id,
                 "date_utc": target_date,
@@ -1668,6 +1746,7 @@ def build_autopilot_router(db) -> APIRouter:
                     "preview_date": preview_date, "live_date": live_date,
                     "preview_widens_to_48h": preview_date != live_date,
                 },
+                "raw": raw_block,
                 "aborted": True,
             }
 
@@ -1716,11 +1795,14 @@ def build_autopilot_router(db) -> APIRouter:
         )
 
         # ── 4) Betway catalog filter ─────────────────────────────
-        cat_ok = bool(is_league_betway_eligible(raw_league, raw_country))
+        # Iter 301 — surface the ACTUAL live filter reason instead
+        # of a synthesised True/False, so the operator can tell
+        # "league_not_in_catalog" from "country_excluded".
+        cat_ok, cat_reason = league_betway_eligibility_reason(raw_league, raw_country)
         _add(
             "betway_catalog_filter",
             cat_ok,
-            "ok" if cat_ok else "league_not_in_catalog",
+            cat_reason,
             raw_league=raw_league,
             raw_country=raw_country,
         )
@@ -1737,12 +1819,6 @@ def build_autopilot_router(db) -> APIRouter:
         )
 
         # ── 6) fresh match availability ──────────────────────────
-        home_name = (match_doc.get("home_team") or {}).get("name") \
-                    if isinstance(match_doc.get("home_team"), dict) \
-                    else match_doc.get("home_team") or ""
-        away_name = (match_doc.get("away_team") or {}).get("name") \
-                    if isinstance(match_doc.get("away_team"), dict) \
-                    else match_doc.get("away_team") or ""
         avail = is_match_available(home_name, away_name, raw_league, country=raw_country)
         avail_reason = (
             "listed_fresh" if avail is True
@@ -1768,14 +1844,7 @@ def build_autopilot_router(db) -> APIRouter:
                 "live_date": live_date,
                 "preview_widens_to_48h": False,
             },
-            "raw": {
-                "league": raw_league,
-                "country": raw_country,
-                "home_team": home_name,
-                "away_team": away_name,
-                "kickoff": match_doc.get("kickoff_iso") or match_doc.get("kickoff_utc"),
-                "status": match_doc.get("status"),
-            },
+            "raw": raw_block,
             "aborted": first_rejection is not None,
         }
 

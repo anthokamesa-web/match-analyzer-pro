@@ -1,5 +1,12 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 301: Catalog alias resolution + availability resolver + diagnostic flexibility (SHIPPED)
+- `league_betway_eligibility_reason()` + alias-aware catalog filter resolves provider-side spellings (AFCON Qualification, UEFA Nations League Qualification, CONCACAF Nations League Qualification, Euro Qualification, …) to the canonical catalog row without duplicating entries; `betway_availability._resolve_alias_to_canonical` does the same before probing the scoped-identity cache. UEFA / CONCACAF / CAF and finals vs qualifiers stay distinct — each alias maps to exactly one canonical row.
+- `/api/autopilot/fixture-diagnostic` reads numeric `fixture_id`, UUID `id`, nested `league.name/country` objects; runs downstream filters even when the schedule is missing the fixture; reports the ACTUAL live catalog reason string.
+- Idempotent whitelist growth preserves `manually_disabled` user edits and never resurrects deleted rows.
+- 11-scenario pytest suite with scoped cleanup fixtures that snapshot + restore every mutation (no residue on shared dev DB); 118/118 iter297–301 + identity/availability-scope regression tests green.
+
+
 ## 2026-02 — Iter 300: Fixture diagnostic + international competition identity (SHIPPED)
 - New read-only `GET /api/autopilot/fixture-diagnostic?fixture_id=&date_utc=` walks 6 pipeline stages (matches → schedule → ranking → catalog filter → whitelist → availability), reports the first rejection, raw league/country names, and preview-vs-live-tick date differences. Never places a bet, never writes.
 - `betway_league_catalog` + `betway_leagues_seed` now carry DISTINCT rows for AFCON finals vs qualifying, UEFA Nations League vs CONCACAF Nations League (+ their qualifiers), and Euro Championship vs Euro Qualifying with verified provider-side aliases (`Africa Cup of Nations - Qualification`, `UEFA Nations League - Qualification`, etc.). Finals rows never carry qualifier aliases.

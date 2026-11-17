@@ -105,46 +105,75 @@ def is_league_betway_eligible(league_name: Optional[str], country: Optional[str]
     """Hard yes/no gate against the curated Betway catalog + auto-
     discovered extensions.
 
-    Country is required for a match when the catalog entry declares a
-    country (avoids Brazil Serie A vs Italy Serie A cross-matches).
-    Match rules, in order:
+    See :func:`league_betway_eligibility_reason` for a version that
+    also returns the first-reject reason (used by the fixture
+    diagnostic to surface the actual live filter verdict).
+    """
+    verdict, _reason = league_betway_eligibility_reason(league_name, country)
+    return verdict
 
-      1. Country excluded via `is_country_excluded` (Russia) → False.
-      2. Country + normalised name EXACT match against a catalog entry
-         → True.
-      3. Country match + one normalised name is a *contiguous prefix or
-         suffix* of the other AND length delta ≤ 6 characters → True.
-      4. World-scoped catalog entries (country == "world") match any
-         input country using rule 2 or 3.
-      5. Extensions cache checked with the same rules.
-      6. Everything else → False.
+
+def league_betway_eligibility_reason(
+    league_name: Optional[str], country: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Iter 301 — ``(verdict, reason)`` form.  Reasons:
+
+    * ``"ok"`` — matched the catalog or an extension.
+    * ``"missing_league_name"`` — caller passed an empty league name.
+    * ``"country_excluded"`` — country is blacklisted.
+    * ``"league_not_in_catalog"`` — neither the raw name, any of its
+      verified aliases, nor the auto-discovered extensions matched.
+    * ``"catalog_load_failed"`` — defensive; catalog import blew up.
+
+    The reason propagates verbatim to the fixture diagnostic so
+    operators can see WHY a pick dropped out of the autopilot
+    pipeline instead of just "False".
     """
     if not league_name:
-        return False
+        return False, "missing_league_name"
     try:
         from betway_league_catalog import BETWAY_KNOWN_LEAGUES, is_country_excluded
+        from betway_leagues_seed import INTL
     except Exception:
-        return False
+        return False, "catalog_load_failed"
 
     if country and is_country_excluded(country):
-        return False
+        return False, "country_excluded"
 
     q = _norm(league_name)
     if not q:
-        return False
+        return False, "missing_league_name"
     country_lc = (country or "").strip().lower()
     country_n = _norm(country_lc)
 
-    # Some feeds embed the country in the league string ("Liga
-    # Profesional Argentina").  Try both the raw query and the country-
-    # stripped query so the catalog entry "Liga Profesional" still
-    # matches.
     q_alts = [q]
     if country_n and country_n != "world":
         if q.endswith(country_n) and len(q) > len(country_n):
             q_alts.append(q[: -len(country_n)])
         if q.startswith(country_n) and len(q) > len(country_n):
             q_alts.append(q[len(country_n):])
+
+    # Iter 300 / 301 — expand the candidate queries using the
+    # verified aliases shipped in ``betway_leagues_seed.INTL``.
+    # Catalog rows themselves don't carry aliases (kept minimal),
+    # so a provider like API-Sports sending
+    # ``"Africa Cup of Nations - Qualification"`` wouldn't match
+    # catalog's ``"Africa Cup of Nations Qualifying"`` by prefix/
+    # suffix (delta 2 but the diverging tail blocks the rule).
+    # Resolving provider-side aliases to the canonical name FIRST
+    # lets the same catalog entry serve every known spelling.
+    try:
+        for row in list(INTL):
+            aliases = row.get("app_aliases") or []
+            canonical_n = _norm(row.get("betway_name") or "")
+            if not canonical_n:
+                continue
+            for alias in aliases:
+                if _norm(alias) == q:
+                    q_alts.append(canonical_n)
+                    break
+    except Exception:
+        pass
 
     for entry in BETWAY_KNOWN_LEAGUES:
         entry_country = (entry.get("country") or "").strip().lower()
@@ -158,15 +187,15 @@ def is_league_betway_eligible(league_name: Optional[str], country: Optional[str]
 
         for cand in q_alts:
             if entry_name_n == cand:
-                return True
+                return True, "ok"
             if _prefix_suffix_close(entry_name_n, cand, max_delta=6):
-                return True
+                return True, "ok"
 
     # Rule 5 — auto-discovered extensions (Iter 275e).
     if _extension_match(country_lc, q_alts):
-        return True
+        return True, "ok"
 
-    return False
+    return False, "league_not_in_catalog"
 
 
 def _prefix_suffix_close(a: str, b: str, *, max_delta: int) -> bool:
