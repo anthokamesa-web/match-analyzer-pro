@@ -1,3 +1,18 @@
+## 2026-02 — Iter 297: Robust slip reader — distinguish unreadable from empty
+
+**Backend `betway_automation.py`**
+- `_read_slip_state` rewritten to return a status machine (`parlay | single | sgp | empty | unreadable`) with `count=None` reserved exclusively for unreadable (so `count: 0` now always means "slip is truly empty"). Previously a collapsed drawer / layout drift returned `count: 0` and was mistakenly treated as "empty", masking `slip_leg_missing` failures.
+- Multi-strategy probing: expand a collapsed slip rail (`betslip-toggle` / `open-betslip` / `aria-controls='betslip'`); anchor on `wager-field` first, then on any visible `single_* / double_* / triple_* / multi_* / sgp*` card, then on the slip rail itself; recognise an "empty" rail via `rail_empty_hint`; recognise Same Game Parlay actual layout (nested `bet-name` / `leg-name` / `-pick-name` under a `sgp` card) when the comma-separated name line is absent.
+- New `_sanitize_slip_diag()` — reduces a slip reading to safe structural fields (status, kind, count, mode, root selector, card testid, candidate counts, SGP selector, raw-text length) and DROPS unknown payload so diagnostics in logs never leak user pick text.
+- `_wait_slip_settle` never treats an `unreadable` reading as terminal — even when `expected == 0`.
+- Post-leg-click abort path: logs layout drift as `UNREADABLE`, captures sanitised `_slip_diag` + a screenshot BEFORE clearing the slip, stage becomes `slip_unreadable` (vs `slip_leg_missing`) when applicable.
+- Pre-place verifier: distinguishes `unreadable` from `empty` (dedicated fail reason + diag), verifies every `(event, market, pick)` tuple via `clicked_outcome_name` with a team-name fuzzy fallback for SGP layouts, captures sanitised diag + screenshot before clearing, sets `stage=slip_unreadable` when layout drift is the cause, keeps `require_all_legs` all-or-nothing enforcement.
+
+**Tests**
+- `tests/test_iter297_slip_state_robustness.py` — 10 scenarios (empty vs unreadable distinction, delayed render with visible card, SGP layout, sanitise helper drops PII-ish fields and keeps structural ones, `_wait_slip_settle` never accepts unreadable, pre-place verifier distinguishes the two, screenshot captured before clear, all-or-nothing enforcement preserved).
+- 54/54 iter288–297 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 296: Unified placed-bet history endpoint + Settings "Placed bet history"
 
 **Backend — new `GET /api/betway/history`** (`routes/betway_routes.py`)

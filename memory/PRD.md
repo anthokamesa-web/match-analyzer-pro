@@ -1,5 +1,11 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 297: Robust slip reader — unreadable vs empty (SHIPPED)
+- `betway_automation._read_slip_state` rewritten with a status machine (`parlay / single / sgp / empty / unreadable`) + multi-strategy probing (expand collapsed rail, anchor on wager-field → visible card → slip rail → explicit empty hint), real Same-Game-Parlay layout support (nested `bet-name` under `sgp*` cards). `count: None` reserved exclusively for unreadable; `_wait_slip_settle` never accepts unreadable as terminal.
+- New `_sanitize_slip_diag` strips free-text payload from diagnostics. Post-click abort + pre-place verifier now capture sanitised diag + screenshot BEFORE clearing the slip, with a dedicated `stage=slip_unreadable` distinct from `slip_leg_missing` / `slip_verify_failed` / `empty`. `require_all_legs` all-or-nothing preserved; per-leg (event, market, pick) verification kept.
+- 10-scenario pytest suite (`test_iter297_slip_state_robustness.py`); 54/54 iter288–297 bet-slip tests green.
+
+
 ## 2026-02 — Iter 296: Unified placed-bet history + Settings view (SHIPPED)
 - New authenticated `GET /api/betway/history` merges confirmed bets from `betway_bets` + `auto_bet_tickets` + `x5_rollover_days` + `t20_rollover_days` — failed / rejected / booking-only / dry-run entries filtered out, partial slips reduced to the legs Betway actually accepted, cursor-paginated by `placed_at`, each leg enriched via shared hit tracker with new `unknown` state for unavailable results.
 - `HitTrackerBadge` gains `unknown` variant; new `components/BetwayPlacedHistory.js` rendered under `Settings → Betway` with Refresh + "Load older bets" + per-row source pill / stake / receipt / combined-odds / per-leg scores + hit badges.

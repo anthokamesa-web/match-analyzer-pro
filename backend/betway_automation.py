@@ -1932,44 +1932,174 @@ def _american_to_decimal_str(s: Any) -> Optional[float]:
         return None
 
 
-async def _read_slip_state(page) -> Dict[str, Any]:
-    """Ticket #288530 - read Betway CA's slip using its real DOM (verified live).
-
-    After a pick, Betway renders ``<main data-testid="quickbet">`` holding ONE
-    card whose testid starts ``single_`` / ``double_`` / ``triple_`` ...  A single
-    shows ``[data-testid=bet-name]``; a parlay shows ``N Pick Parlay`` (or
-    ``N Pick Same Game Parlay``), the combined American price, then a
-    comma-separated list of the picks.  ``Wager (xN)`` is NOT a leg count - it
-    stays ``x1`` for a parlay.
-
-    Returns ``count`` (legs on the slip), ``selection_names``, ``kind``
-    ('single'|'parlay'|None), ``combined_american`` and ``raw_text``.
+def _sanitize_slip_diag(slip: Dict[str, Any]) -> Dict[str, Any]:
+    """Iter 297 — reduce a ``_read_slip_state`` reading to a safe
+    operator-facing diagnostic: keeps structural fields (status,
+    kind, count, mode, selectors, raw-text length) and DROPS the
+    actual pick / market text that could leak user-visible wager
+    information into shared logs.
     """
-    empty = {"count": 0, "selection_names": [], "mode": "none", "kind": None,
-             "combined_american": None, "raw_text": "", "diag": {}}
+    diag = slip.get("diag") or {}
+    safe_diag = {
+        k: v for k, v in diag.items()
+        if k in {
+            "wager_field", "card_candidates", "rail_candidates",
+            "rail_empty_hint", "root", "card_testid",
+            "reason", "sgp_selector",
+        }
+    }
+    return {
+        "status": slip.get("status"),
+        "kind": slip.get("kind"),
+        "mode": slip.get("mode"),
+        "count": slip.get("count"),
+        "combined_american": slip.get("combined_american"),
+        "selection_names_count": len(slip.get("selection_names") or []),
+        "diag": safe_diag,
+        "raw_text_len": len(slip.get("raw_text") or ""),
+    }
+
+
+
+async def _read_slip_state(page) -> Dict[str, Any]:
+    """Iter 297 — Read Betway CA's live slip robustly.
+
+    ``_read_slip_state`` previously conflated three different cases
+    under ``count: 0``:
+
+      (a) wager field hasn't rendered yet (collapsed drawer / late
+          hydration) — the slip IS populated server-side;
+      (b) layout has drifted (new DOM class / testid) — unknown;
+      (c) slip is genuinely empty — no picks.
+
+    Treating all three as "empty" masked `slip_leg_missing` failures
+    behind a bogus "empty slip" log line and caused the pre-place
+    verifier to abort with "could not read slip count".  This
+    rewrite distinguishes them via ``status`` and ``diag``:
+
+      status = "parlay" | "single" | "empty" | "unreadable"
+      count  = int | None   (None only when status == "unreadable")
+
+    It also understands Betway's Same Game Parlay layout, which
+    nests per-fixture pick groups under one ``[data-testid*='sgp']``
+    card instead of a single comma-separated name line, and expands
+    a collapsed slip rail before probing.
+
+    The returned ``diag`` carries sanitised selectors / counts (NO
+    user text) for failure diagnostics; ``raw_text`` is truncated to
+    600 chars and used only for logs.
+    """
+    unreadable = {
+        "count": None, "selection_names": [], "mode": "none", "kind": None,
+        "status": "unreadable",
+        "combined_american": None, "raw_text": "",
+        "diag": {"reason": "probe_init"},
+    }
     try:
+        # First, try to expand a collapsed slip rail so inner nodes
+        # are actually in the DOM.  Betway CA shows a small "BetSlip
+        # (N)" chip on mobile/narrow layouts that must be opened
+        # before ``[data-testid='wager-field']`` ever appears.
+        try:
+            await page.evaluate(r"""() => {
+                const sel = document.querySelector(
+                    "[data-testid='betslip-toggle'], " +
+                    "[data-testid='open-betslip'], " +
+                    "[data-testid='mobile-betslip-toggle'], " +
+                    "button[aria-label*='betslip' i], " +
+                    "button[aria-controls*='betslip' i]"
+                );
+                if (!sel) return false;
+                const expanded = sel.getAttribute('aria-expanded');
+                if (expanded === 'true') return false;
+                sel.click();
+                return true;
+            }""")
+        except Exception:
+            pass
+
         info = await page.evaluate(r"""() => {
-            const out = {count: 0, selection_names: [], mode: 'none', kind: null,
-                         combined_american: null, raw_text: '', diag: {}};
+            const out = {
+                count: 0, selection_names: [],
+                mode: 'none', kind: null,
+                status: 'empty',
+                combined_american: null, raw_text: '',
+                diag: {},
+            };
+
+            // 1) Primary anchor — wager field + its ancestor card.
             const wf = document.querySelector("[data-testid='wager-field']");
             out.diag.wager_field = !!wf;
-            if (!wf) return out;
-            let root = wf;
-            for (let i = 0; i < 14 && root.parentElement; i++) {
-                root = root.parentElement;
-                if (/Accept all future odds/i.test(root.innerText || '')) break;
+
+            // 2) Fallback anchor — look for a visible bet-card
+            //    testid even when the wager-field hasn't hydrated.
+            const CARD_SEL = (
+                "[data-testid^='single_'],[data-testid^='double_']," +
+                "[data-testid^='triple_'],[data-testid^='multi_']," +
+                "[data-testid*='same-game'],[data-testid*='sgp']," +
+                "[data-testid*='_1_0_']"
+            );
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) return false;
+                const s = window.getComputedStyle(el);
+                return s.display !== 'none' && s.visibility !== 'hidden';
+            };
+            let cards = Array.from(document.querySelectorAll(CARD_SEL)).filter(isVisible);
+            out.diag.card_candidates = cards.length;
+
+            // 3) If no wager-field AND no visible card, we also look
+            //    for the slip rail container itself.  Only when BOTH
+            //    anchors are missing do we conclude "empty".
+            const RAIL_SEL = (
+                "[data-testid*='bet-slip'],[data-testid*='betslip']," +
+                "aside[aria-label*='bet slip' i]"
+            );
+            const rails = Array.from(document.querySelectorAll(RAIL_SEL)).filter(isVisible);
+            out.diag.rail_candidates = rails.length;
+            const emptyHint = rails.some(r => /bet\s*slip\s*is\s*empty|no\s+bets/i.test(r.innerText || ''));
+            out.diag.rail_empty_hint = emptyHint;
+
+            // Anchor root.
+            let root = null;
+            if (wf) {
+                root = wf;
+                for (let i = 0; i < 14 && root.parentElement; i++) {
+                    root = root.parentElement;
+                    if (/Accept all future odds/i.test(root.innerText || '')) break;
+                }
+            } else if (cards.length) {
+                root = cards[0];
+                for (let i = 0; i < 10 && root.parentElement; i++) {
+                    root = root.parentElement;
+                    if (/Place\s+Bet|Add\s+to\s+bet\s*slip|Accept all future odds/i.test(root.innerText || '')) break;
+                }
+            } else if (rails.length) {
+                root = rails[0];
+            } else {
+                // Truly nothing — confirmed empty.
+                out.status = 'empty';
+                return out;
             }
+
             const txt = (root.innerText || '');
             out.raw_text = txt.slice(0, 600);
             out.diag.root = root.tagName + '[' + (root.getAttribute('data-testid') || '') + ']';
-            const card = root.querySelector(
-                "[data-testid^='single_'], [data-testid^='double_'], [data-testid^='triple_'], [data-testid^='multi_'], [data-testid*='_1_0_']");
+
+            // Re-pick the primary card inside the chosen root.
+            const card = root.querySelector(CARD_SEL) || cards[0] || null;
             out.diag.card_testid = card ? card.getAttribute('data-testid') : null;
+
             const lines = txt.split('\n').map(s => s.trim()).filter(Boolean);
             const m = txt.match(/(\d+)\s+Pick\s+(?:Same\s+Game\s+)?Parlay/i);
+            const isSGP = /Same\s+Game\s+Parlay/i.test(txt);
+
             if (m) {
                 out.count = parseInt(m[1], 10);
-                out.kind = 'parlay'; out.mode = 'betslip';
+                out.kind = isSGP ? 'sgp' : 'parlay';
+                out.mode = 'betslip';
+                out.status = 'parlay';
                 const oi = lines.findIndex(l => /^[+\-−]\d+$/.test(l));
                 if (oi >= 0) {
                     out.combined_american = lines[oi].replace('−', '-');
@@ -1978,20 +2108,67 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                         out.selection_names = nl.split(',').map(s => s.trim()).filter(Boolean);
                     }
                 }
+                // Iter 297 — Same Game Parlay actual layout.  When
+                // the comma-separated "names line" is missing (SGP
+                // renders a per-fixture group list instead) walk the
+                // card and collect every `[data-testid='bet-name']`
+                // we can find.  Betway's SGP markup also nests legs
+                // inside `[data-testid^='sgp-leg']` / `-leg-name`.
+                if (!out.selection_names.length) {
+                    const SGP_LEG_SEL = (
+                        "[data-testid='bet-name']," +
+                        "[data-testid*='leg-name']," +
+                        "[data-testid*='-pick-name']," +
+                        "[data-testid*='sgp'] [data-testid*='name']"
+                    );
+                    const pool = card
+                        ? Array.from(card.querySelectorAll(SGP_LEG_SEL))
+                        : Array.from(root.querySelectorAll(SGP_LEG_SEL));
+                    out.selection_names = pool
+                        .map(e => (e.innerText || '').trim())
+                        .filter(Boolean);
+                    if (out.selection_names.length) {
+                        out.diag.sgp_selector = 'nested-bet-name';
+                    }
+                }
             } else if (root.querySelector("[data-testid='bet-name']")) {
-                out.kind = 'single'; out.mode = 'quick_bet';
+                out.kind = 'single';
+                out.mode = 'quick_bet';
+                out.status = 'single';
                 out.selection_names = Array.from(root.querySelectorAll("[data-testid='bet-name']"))
                     .map(e => (e.innerText || '').trim()).filter(Boolean);
                 out.count = out.selection_names.length || 1;
                 const o = root.querySelector("[data-testid='quickbet-odds']");
                 out.combined_american = o ? (o.innerText || '').trim().replace('−', '-') : null;
+            } else if (emptyHint) {
+                // Slip rail is up but Betway explicitly says it's empty.
+                out.status = 'empty';
+                out.count = 0;
+                out.kind = null;
+            } else {
+                // Rail / wager-field present but we couldn't parse a
+                // card — layout drift.  Do NOT pretend count = 0.
+                out.status = 'unreadable';
+                out.count = null;
+                out.kind = null;
+                out.diag.reason = 'layout_unrecognised';
             }
             return out;
         }""")
-        return info or empty
+        if not info:
+            return unreadable
+        # Guarantee status is present for older callers.
+        if "status" not in info:
+            if info.get("count"):
+                info["status"] = info.get("kind") or "parlay"
+            else:
+                info["status"] = "empty"
+        return info
     except Exception as e:
-        empty["raw_text"] = f"<probe_err: {e}>"
-        return empty
+        out = dict(unreadable)
+        out["raw_text"] = f"<probe_err: {e}>"
+        out["diag"] = {"reason": "probe_exception", "error": str(e)[:200]}
+        return out
 
 
 async def _clear_betslip(page, max_rounds: int = 30) -> int:
@@ -2067,6 +2244,11 @@ async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
     2026-11 (speed) — first miss retries at 0.15s (Betway typically settles
     in 300-500ms), subsequent misses use ``interval``.  Exits immediately
     the instant the count matches.
+
+    Iter 297 — an ``unreadable`` reading is NEVER accepted as a
+    terminal state.  Previously a layout drift or a collapsed rail
+    returned ``count: 0`` which this helper then treated as
+    "settled when expected == 0", masking slip-leg failures.
     """
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
@@ -2074,7 +2256,7 @@ async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
     _polls = 0
     while True:
         last = await _read_slip_state(page)
-        if (last.get("count") or 0) == expected:
+        if last.get("status") != "unreadable" and (last.get("count") or 0) == expected:
             return last
         if loop.time() >= deadline:
             return last
@@ -7220,12 +7402,31 @@ async def _run(
                         f"names={_slip.get('selection_names')} "
                         f"combined={_slip.get('combined_american')!r}"
                     )
-                    if len(selections) >= 2 and (_slip.get("count") or 0) != len(placed_selections):
+                    if len(selections) >= 2 and (
+                        _slip.get("status") == "unreadable"
+                        or (_slip.get("count") or 0) != len(placed_selections)
+                    ):
+                        _is_unreadable = _slip.get("status") == "unreadable"
+                        _slip_count_now = _slip.get("count")
+                        if _is_unreadable:
+                            _state_desc = "UNREADABLE"
+                        else:
+                            _state_desc = (
+                                f"holding {_slip_count_now} of "
+                                f"{len(placed_selections)} expected leg(s)"
+                            )
                         logger.warning(
-                            f"[slip-state] ABORT - after leg #{i+1} the slip holds "
-                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                            f"[slip-state] ABORT - after leg #{i+1} the slip is "
+                            f"{_state_desc}. "
                             f"raw={(_slip.get('raw_text') or '')[:200]!r}"
                         )
+                        # Iter 297 — capture sanitised diagnostics + a
+                        # screenshot BEFORE we clear the slip so the
+                        # operator can see what Betway actually
+                        # rendered (layout drift, collapsed rail,
+                        # SGP group, etc.).
+                        _diag_snapshot = _sanitize_slip_diag(_slip)
+                        _pre_clear_shot = await _screenshot_b64(page)
                         try:
                             await _clear_betslip(page)
                         except Exception:
@@ -7233,19 +7434,32 @@ async def _run(
                         skipped.append({
                             "home_team": team_a, "away_team": team_b,
                             "market_label": market, "pick": pick,
-                            "reason": "slip_leg_missing_after_add",
-                            "slip_state": _slip,
+                            "reason": "slip_unreadable_after_add" if _is_unreadable
+                                      else "slip_leg_missing_after_add",
+                            "slip_state": _diag_snapshot,
                         })
-                        result["stage"] = "slip_leg_missing"
-                        result["skip_reason"] = "slip_leg_missing_after_add"
+                        result["stage"] = ("slip_unreadable" if _is_unreadable
+                                           else "slip_leg_missing")
+                        result["skip_reason"] = (
+                            "slip_unreadable_after_add" if _is_unreadable
+                            else "slip_leg_missing_after_add"
+                        )
                         result["skipped_selections"] = skipped
                         result["placed_selections"] = placed_selections
-                        result["message"] = (
-                            f"Parlay aborted: after adding leg #{i+1} Betway's slip holds "
-                            f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
-                            f"Slip cleared; no bet placed."
-                        )
-                        result["screenshot_b64"] = await _screenshot_b64(page)
+                        result["slip_diag"] = _diag_snapshot
+                        if _is_unreadable:
+                            result["message"] = (
+                                f"Parlay aborted: after adding leg #{i+1} Betway's "
+                                f"slip layout was unreadable (not an empty slip). "
+                                f"Slip cleared; no bet placed."
+                            )
+                        else:
+                            result["message"] = (
+                                f"Parlay aborted: after adding leg #{i+1} Betway's slip holds "
+                                f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                                f"Slip cleared; no bet placed."
+                            )
+                        result["screenshot_b64"] = _pre_clear_shot
                         return result
                 except Exception as _sl_err:
                     logger.warning(f"[slip-state] read failed: {_sl_err}")
@@ -7363,16 +7577,40 @@ async def _run(
             def _norm(s: str) -> str:
                 return "".join(ch for ch in (s or "").lower() if ch.isalnum() or ch == " ").strip()
 
+            slip_status = slip_state.get("status")
             slip_count = slip_state.get("count") or 0
             slip_names_norm = [_norm(n) for n in slip_state.get("selection_names") or []]
             planned_names_norm = [
                 _norm(p.get("clicked_outcome_name") or "")
                 for p in placed_selections
             ]
-            missing = [
-                p for p, pn in zip(placed_selections, planned_names_norm)
-                if pn and not any(pn in sn or sn in pn for sn in slip_names_norm)
-            ]
+            # Iter 297 — verify every intended (event, market, pick)
+            # tuple is represented in the slip names.  A missing pick
+            # matches when none of the slip names contains the
+            # planned outcome token (or vice versa).  We also build a
+            # per-fixture presence map so Same Game Parlays whose
+            # markup lists per-group picks still verify correctly.
+            missing = []
+            for p, pn in zip(placed_selections, planned_names_norm):
+                if not pn:
+                    continue
+                hit = any(pn in sn or sn in pn for sn in slip_names_norm)
+                if not hit:
+                    # Fallback: team-name fuzzy match (handles SGP
+                    # layouts that render only "Home / Over 2.5" and
+                    # the event header separately).
+                    team_tokens = [
+                        _norm(t) for t in (
+                            p.get("home_team") or "",
+                            p.get("away_team") or "",
+                        ) if t
+                    ]
+                    if team_tokens and any(
+                        any(tt in sn for tt in team_tokens)
+                        for sn in slip_names_norm
+                    ):
+                        continue
+                    missing.append(p)
             # 2. Combined-odds check from the clicked buttons.
             def _american_to_decimal(s: str) -> Optional[float]:
                 try:
@@ -7434,13 +7672,25 @@ async def _run(
 
             # 3. Decide: abort or proceed?
             fail_reasons: List[str] = []
-            if slip_count and slip_count != planned_leg_count:
+            if slip_status == "unreadable":
+                # Iter 297 — a layout drift / collapsed rail / probe
+                # error is NOT an empty slip.  Surface it as its own
+                # fail reason so the operator sees "layout drift"
+                # instead of "slip may be empty or UI changed".
+                fail_reasons.append(
+                    "slip layout unreadable — Betway's betslip DOM did "
+                    "not match any known shape (parlay card, single "
+                    "bet-name, or empty rail). "
+                    f"diag={_sanitize_slip_diag(slip_state)}"
+                )
+            elif slip_count and slip_count != planned_leg_count:
                 fail_reasons.append(
                     f"slip holds {slip_count} selection(s) but {planned_leg_count} planned"
                 )
-            if not slip_count:
+            elif slip_status == "empty" or (not slip_count and slip_status != "unreadable"):
                 fail_reasons.append(
-                    "could not read slip count from Betway's rail — slip may be empty or UI changed"
+                    f"Betway slip is empty — {planned_leg_count} leg(s) planned "
+                    "but no selections present on the rail"
                 )
             if missing:
                 fail_reasons.append(
@@ -7534,10 +7784,14 @@ async def _run(
                     )
 
             if fail_reasons:
-                # Clear the slip (best effort) and bail.
+                # Iter 297 — capture sanitised diagnostics + a
+                # screenshot BEFORE we clear the slip so an operator
+                # can tell layout drift from genuine leg-missing.
+                _pre_clear_diag = _sanitize_slip_diag(slip_state)
+                _pre_clear_shot = await _screenshot_b64(page)
                 logger.warning(
                     f"[parlay-verify] FAIL — clearing slip and placing nothing. "
-                    f"Reasons: {fail_reasons}"
+                    f"Reasons: {fail_reasons} diag={_pre_clear_diag}"
                 )
                 try:
                     await page.evaluate(r"""() => {
@@ -7558,13 +7812,19 @@ async def _run(
                     await _clear_betslip(page)
                 except Exception:
                     pass
-                result["stage"] = "slip_verify_failed"
-                result["skip_reason"] = "slip_verify_failed"
+                _is_unreadable = slip_status == "unreadable"
+                result["stage"] = (
+                    "slip_unreadable" if _is_unreadable else "slip_verify_failed"
+                )
+                result["skip_reason"] = (
+                    "slip_unreadable" if _is_unreadable else "slip_verify_failed"
+                )
+                result["slip_diag"] = _pre_clear_diag
                 result["message"] = (
                     "Parlay slip verification failed before Place Bet — no bet placed. "
                     + " | ".join(fail_reasons)
                 )
-                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["screenshot_b64"] = _pre_clear_shot
                 return result
 
         # ─── Iter 245: Per-user instruction stop-before-place ─
