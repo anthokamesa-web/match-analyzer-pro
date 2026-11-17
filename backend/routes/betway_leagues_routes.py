@@ -75,6 +75,16 @@ def build_betway_leagues_router(db) -> APIRouter:
         if not payload.is_international and not (payload.country or "").strip():
             raise HTTPException(400,
                                 "country required for non-international leagues")
+        # Iter 302 — re-adding a league clears its tombstone so the
+        # soft-delete record no longer blocks startup backfill.
+        try:
+            await bsl.clear_tombstone(
+                db,
+                betway_name=payload.betway_name,
+                country=payload.country,
+            )
+        except Exception:
+            pass
         return await bsl.add_league(
             db,
             betway_name=payload.betway_name,

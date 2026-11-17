@@ -35,6 +35,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 COLLECTION = "betway_supported_leagues"
+# Iter 302 — soft-delete tombstones live here so a user "delete"
+# on the admin page is remembered across restarts and is not
+# resurrected by ``add_missing_intl_rows`` on the next boot.
+TOMBSTONE_COLLECTION = "betway_supported_leagues_tombstones"
 _CACHE_TTL_S = 60                # whitelist re-reads every minute
 _MATCH_NOT_FOUND_LIMIT = 2
 _REACHED_STAGES = {
@@ -542,7 +546,25 @@ async def add_missing_intl_rows(db) -> Dict[str, Any]:
     already = 0
     skipped_names: List[str] = []
     now = datetime.now(timezone.utc).isoformat()
+
+    # Iter 302 — fetch tombstones ONCE so we can skip rows the user
+    # previously deleted.  Resurrecting them on every boot would
+    # undo the admin's intent silently.
+    try:
+        tombstones = {
+            (d["betway_name"], d.get("country")): True
+            async for d in db[TOMBSTONE_COLLECTION].find(
+                {}, {"_id": 0, "betway_name": 1, "country": 1},
+            )
+        }
+    except Exception:
+        tombstones = {}
+
     for s in INTL_ROWS:
+        tomb_key = (s["betway_name"], s.get("country"))
+        if tomb_key in tombstones:
+            skipped_names.append(s["betway_name"] + " (user-deleted)")
+            continue
         existing = await db[COLLECTION].find_one(
             {"betway_name": s["betway_name"], "country": s.get("country")},
             {"_id": 1, "manually_disabled": 1},
@@ -806,8 +828,59 @@ async def set_disabled(db, *, betway_name: str, country: Optional[str],
 
 
 async def delete_league(db, *, betway_name: str, country: Optional[str]) -> int:
+    """Iter 302 — soft-delete: leave a tombstone so the startup
+    backfill (``add_missing_intl_rows``) never resurrects the row
+    on the next boot.
+
+    The tombstone collection is keyed by ``(betway_name, country)``
+    so the user's choice survives across restarts and across intl
+    seed-row updates.  A subsequent "add" via the admin page still
+    recreates the row (and clears the tombstone) — see
+    ``upsert_league``.
+    """
     res = await db[COLLECTION].delete_one(
         {"betway_name": betway_name, "country": country},
     )
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        await db[TOMBSTONE_COLLECTION].update_one(
+            {"betway_name": betway_name, "country": country},
+            {"$set": {
+                "betway_name": betway_name,
+                "country": country,
+                "deleted_at": now,
+            }},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(
+            f"[betway-supported] tombstone write failed for "
+            f"{betway_name!r} ({country!r}): {e}"
+        )
     _cache.pop("data", None)
     return res.deleted_count
+
+
+async def is_user_deleted(db, *, betway_name: str, country: Optional[str]) -> bool:
+    """Iter 302 — True when a tombstone is present for
+    ``(betway_name, country)``."""
+    try:
+        doc = await db[TOMBSTONE_COLLECTION].find_one(
+            {"betway_name": betway_name, "country": country},
+            {"_id": 1},
+        )
+        return doc is not None
+    except Exception:
+        return False
+
+
+async def clear_tombstone(db, *, betway_name: str, country: Optional[str]) -> int:
+    """Iter 302 — clear a tombstone (admin "add" re-enables a row
+    the user previously deleted)."""
+    try:
+        res = await db[TOMBSTONE_COLLECTION].delete_one(
+            {"betway_name": betway_name, "country": country},
+        )
+        return res.deleted_count
+    except Exception:
+        return 0

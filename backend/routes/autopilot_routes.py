@@ -1661,12 +1661,23 @@ def build_autopilot_router(db) -> APIRouter:
             else schedule.dict()
         )
         sched_leagues = payload.get("leagues") or []
+        # Iter 302 — accept numeric or string fixture IDs across all
+        # possible fields (match_id / fixture_id / id).
+        _wanted_ids = {str(fixture_id), str(match_doc.get("match_id") or ""),
+                        str(match_doc.get("fixture_id") or ""),
+                        str(match_doc.get("id") or "")}
+        _wanted_ids.discard("")
         fixture_in_schedule: Optional[Dict[str, Any]] = None
         league_in_schedule: Optional[Dict[str, Any]] = None
         for lg in sched_leagues:
             for fx in lg.get("fixtures") or []:
-                if str(fx.get("match_id")) == str(fixture_id) or \
-                   str(fx.get("fixture_id")) == str(fixture_id):
+                fx_ids = {
+                    str(fx.get("match_id") or ""),
+                    str(fx.get("fixture_id") or ""),
+                    str(fx.get("id") or ""),
+                }
+                fx_ids.discard("")
+                if fx_ids & _wanted_ids:
                     fixture_in_schedule = fx
                     league_in_schedule = lg
                     break
@@ -1697,7 +1708,13 @@ def build_autopilot_router(db) -> APIRouter:
                 )
                 for lg in tpayload.get("leagues") or []:
                     for fx in lg.get("fixtures") or []:
-                        if str(fx.get("match_id")) == str(fixture_id):
+                        fx_ids = {
+                            str(fx.get("match_id") or ""),
+                            str(fx.get("fixture_id") or ""),
+                            str(fx.get("id") or ""),
+                        }
+                        fx_ids.discard("")
+                        if fx_ids & _wanted_ids:
                             preview_date = tomorrow
                             break
             except Exception:
@@ -1753,8 +1770,21 @@ def build_autopilot_router(db) -> APIRouter:
         # ── 3) ranking (confidence / kickoff / markets) ──────────
         cfg = await _load_config(db, user["id"])
         ranked = rank_candidates({"leagues": sched_leagues}, cfg, now=now)
+        # Iter 302 — a fixture's match_id in the schedule may be a
+        # string while the matches collection stored a numeric
+        # fixture_id (or vice versa).  Accept EITHER identifier when
+        # mapping ranked candidates back to the probed fixture.
+        candidate_ids = {
+            str(fixture_id),
+            str(match_doc.get("match_id") or ""),
+            str(match_doc.get("fixture_id") or ""),
+            str(match_doc.get("id") or ""),
+            str(fixture_in_schedule.get("match_id") or ""),
+            str(fixture_in_schedule.get("fixture_id") or ""),
+        }
+        candidate_ids.discard("")
         ranked_hit = next(
-            (c for c in ranked if str(c.match_id) == str(fixture_id)),
+            (c for c in ranked if str(c.match_id) in candidate_ids),
             None,
         )
         rank_reason = "not_ranked"

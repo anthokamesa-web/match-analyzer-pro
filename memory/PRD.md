@@ -1,5 +1,12 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 302: Cache spelling resilience + numeric-ID ranking + soft-delete (SHIPPED)
+- `is_match_available` tries every candidate spelling (original, canonical, every alias of the matching INTL row) so the cache resolves regardless of which spelling landed first. UEFA / CONCACAF / CAF stay DISTINCT — each alias scoped to one seed row.
+- Fixture-diagnostic ranking and schedule scans accept numeric `fixture_id`, string `match_id`, and UUID `id` interchangeably.
+- `delete_league` now soft-deletes to `betway_supported_leagues_tombstones`; `add_missing_intl_rows` honours the tombstone and never resurrects user-deleted rows; admin `/add` clears the tombstone on re-add.
+- 9-scenario pytest suite with scoped `_restore_availability_cache` + `cleanup_whitelist` (whitelist + tombstone) fixtures; 127/127 iter297–302 + identity regression tests green.
+
+
 ## 2026-02 — Iter 301: Catalog alias resolution + availability resolver + diagnostic flexibility (SHIPPED)
 - `league_betway_eligibility_reason()` + alias-aware catalog filter resolves provider-side spellings (AFCON Qualification, UEFA Nations League Qualification, CONCACAF Nations League Qualification, Euro Qualification, …) to the canonical catalog row without duplicating entries; `betway_availability._resolve_alias_to_canonical` does the same before probing the scoped-identity cache. UEFA / CONCACAF / CAF and finals vs qualifiers stay distinct — each alias maps to exactly one canonical row.
 - `/api/autopilot/fixture-diagnostic` reads numeric `fixture_id`, UUID `id`, nested `league.name/country` objects; runs downstream filters even when the schedule is missing the fixture; reports the ACTUAL live catalog reason string.

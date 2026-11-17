@@ -3218,11 +3218,79 @@ def is_match_available(
     # vs qualifiers distinct by looking up the row whose
     # ``app_aliases`` matches the query and mapping to that row's
     # ``betway_name`` only — no cross-confederation collapse.
-    _resolved_name = _resolve_alias_to_canonical(league_name)
-    if _resolved_name and _resolved_name != league_name:
-        league_name = _resolved_name
+    #
+    # Iter 302 — The cache may have been populated under EITHER
+    # spelling (canonical OR alias), depending on which one the
+    # calendar scraper saw first.  We now try every candidate
+    # spelling returned by ``_candidate_league_spellings`` (the
+    # original, the canonical, and every known alias of the
+    # canonical row) and short-circuit on the first True.  Still
+    # scoped to a single seed row — a UEFA alias can never resolve
+    # a CONCACAF row.
+    _candidate_names = _candidate_league_spellings(league_name)
+    for _ln in _candidate_names:
+        _res = _is_match_available_single(
+            home_team, away_team, _ln, country=country,
+        )
+        if _res is True:
+            return True
+        # Remember the first "not listed" verdict as a fallback, but
+        # keep probing in case another spelling is actually listed.
+    # None of the spellings returned True.  If any spelling found a
+    # cached bucket and returned False, return False; otherwise
+    # ``None`` ("unknown / stale").
+    for _ln in _candidate_names:
+        _res = _is_match_available_single(
+            home_team, away_team, _ln, country=country,
+        )
+        if _res is False:
+            return False
+    return None
 
-    # Resolve which league key (if any) we'd use for lookup.
+
+def _candidate_league_spellings(league_name: Optional[str]) -> List[str]:
+    """Iter 302 — every spelling we should try when probing the
+    availability cache.  Order: original input first, then the
+    canonical name, then every alias of that canonical row.
+    Scoped to ONE seed row so confederations never cross.
+    """
+    if not league_name:
+        return []
+    names: List[str] = [league_name]
+    try:
+        from betway_leagues_seed import INTL
+    except Exception:
+        return names
+    q = _normalize_team(league_name)
+    for row in list(INTL):
+        canonical = row.get("betway_name") or ""
+        if not canonical:
+            continue
+        canonical_n = _normalize_team(canonical)
+        aliases = row.get("app_aliases") or []
+        # Match on canonical OR any alias of this row.
+        matched = (canonical_n == q) or any(
+            _normalize_team(a) == q for a in aliases
+        )
+        if not matched:
+            continue
+        # Add the canonical + every alias — single-row scope.
+        if canonical not in names:
+            names.append(canonical)
+        for a in aliases:
+            if a not in names:
+                names.append(a)
+        break  # one row, no cross-confederation leaks
+    return names
+
+
+def _is_match_available_single(
+    home_team: str, away_team: str,
+    league_name: Optional[str] = None,
+    country: Optional[str] = None,
+) -> Optional[bool]:
+    """Original single-spelling probe, extracted so the multi-
+    spelling wrapper above can iterate."""
     # 2026-02 (scoped-identity fix) — probe the composite identity
     # cache key first so Italy/Serie A and Brazil/Serie A route to
     # the correct (country-distinct) bucket.

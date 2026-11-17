@@ -1,3 +1,26 @@
+## 2026-02 — Iter 302: Cache spelling resilience + numeric-ID ranking + soft-delete
+
+**Backend**
+- `betway_availability.is_match_available` now walks EVERY candidate league spelling (`_candidate_league_spellings`) and short-circuits on the first TRUE / FALSE verdict. The cache may have been populated under either the canonical spelling or a provider alias — probes now hit regardless of which one landed first. Single-row scope preserved: a UEFA alias never resolves a CONCACAF bucket.
+- `_candidate_league_spellings(league_name)` — new helper returning the original, the canonical, and every verified alias of the ONE matching `INTL` seed row (first match wins; break stops cross-confederation leak).
+- `routes/autopilot_routes.fixture_diagnostic` — ranking + schedule scan now match on ANY of `match_id` / `fixture_id` / `id`, converting strings and ints. A numeric `fixture_id` on a schedule emitting a string `match_id` (or vice versa) no longer causes a false `not_ranked`.
+- `betway_supported_leagues.delete_league` is now SOFT: writes a tombstone to `betway_supported_leagues_tombstones` keyed by `(betway_name, country)`. `add_missing_intl_rows` checks the tombstone collection BEFORE inserting; tombstoned rows are reported as `"<name> (user-deleted)"` in `skipped` and are NEVER resurrected. `clear_tombstone` / `is_user_deleted` are public; admin `/add` route now clears the tombstone so a user-re-added league re-enables on next backfill.
+
+**Tests (fully isolated — every mutation restored)**
+- `tests/test_iter302_cache_spelling_and_softdelete.py` — 9 scenarios:
+  - cache seeded under CANONICAL + probed with ALIAS resolves,
+  - cache seeded under ALIAS + probed with CANONICAL resolves,
+  - UEFA cache + CONCACAF probe does NOT cross,
+  - candidate spelling list stays single-row scoped,
+  - diagnostic ranking accepts numeric fixture IDs,
+  - `delete_league` lays a tombstone (survives backfill),
+  - `add_missing_intl_rows` skips tombstoned rows and reports `user-deleted`; admin re-add clears the tombstone,
+  - end-to-end alias path with stubbed placement worker (cache seeded under canonical),
+  - end-to-end alias path with cache seeded under alias.
+- `_restore_availability_cache` snapshots `_CACHE["leagues"]` + `updated_at` and restores on teardown; `cleanup_whitelist` snapshots both the whitelist row AND its tombstone; INTL monkey-patches restored.
+- All 127 iter297–302 + identity/availability-scope regression tests green; backend health 200.
+
+
 ## 2026-02 — Iter 301: Close remaining Daily Autopilot intl gaps + diagnostic flexibility
 
 **Backend**
