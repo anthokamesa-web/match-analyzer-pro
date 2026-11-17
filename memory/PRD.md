@@ -1,5 +1,10 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 295: Unconfirmed placements marked uncertain + readable per-leg prices on same-game slips (SHIPPED)
+- `betway_automation._run`: `no_confirmation` branch now sets `uncertain=True` + `success=False` so the route handler writes `status=uncertain` (prevents the UI from showing `failed` while the bet may still be sitting on Betway's server); added `place_clicked=True` flag + outer-except handler that propagates `uncertain=True` on any post-click crash. Same-game parlay gate additionally rejects slips with any unreadable per-leg price when `require_all_legs=True`.
+- 6 new pytest scenarios in `test_iter295_uncertain_and_same_game_prices.py`; 41/41 iter288–295 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 294: Same-game parlays + Browserless timeout floor (SHIPPED)
 - Backend `betway_automation.py`: Browserless session timeout floor raised to `PARLAY_WORKER_MAX_S + 30 s` (630_000 ms) with `_with_browserless_timeout` now lifting short configured / existing URL timeouts up to that floor; `_clear_betslip` default `max_rounds` raised 10 → 30; same-game slip detection (2+ legs sharing `match_id`) skips product-of-odds expected-combined check in the `require_all_legs` gate and in all odds-fallback paths — the readable-price + leg-count + selection checks are preserved.
 - Frontend `BetSlipDrawer.js`: per-group same-game detection; combined odds + potential return + profit rows hidden for same-game groups and replaced with an amber "Final odds set by Betway's Same Game Parlay quote" note. Non-same-game groups unchanged. "Incomplete odds" note no longer fires for same-game groups.

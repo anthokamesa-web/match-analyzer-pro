@@ -1,3 +1,15 @@
+## 2026-02 — Iter 295: Mark unconfirmed placements uncertain + require readable per-leg prices on same-game slips
+
+**Backend `betway_automation.py`**
+- `_run` now sets `result["uncertain"] = True` AND `result["success"] = False` on the `no_confirmation` branch (neither DOM receipt nor <400 /wager response within 20 s). The route handler already maps `uncertain=True` → `status=uncertain`, so the bet doc never falsely reports `failed` when the bet may actually be on Betway's server.
+- Added `result["place_clicked"] = True` immediately after a successful Place Bet click. The outer `except Exception as e:` handler now consults this flag and flips to `uncertain=True` on any post-click crash so a mid-placement exception is reported as uncertain, not failed.
+- Same-game parlay gate (`require_all_legs=True`) additionally requires every per-leg `clicked_button_odds` to parse to a readable decimal (`> 1.0`). A single unreadable leg aborts with `cannot verify same-game parlay price: N leg(s) with unreadable per-leg price (require_all_legs=True): …` — stops a silent SGP placement when per-leg pricing is missing.
+
+**Tests**
+- `tests/test_iter295_uncertain_and_same_game_prices.py` — 6 unit scenarios pinning (a) `no_confirmation` sets `uncertain`, (b) `place_clicked` flag + outer-except propagation, (c) same-game gate rejects unreadable per-leg prices, (d) `_valid_price` boundary semantics, (e) route-level status mapping.
+- 41/41 iter288–295 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 294: Same-game parlays + Browserless timeout floor
 
 **Backend — `betway_automation.py`**

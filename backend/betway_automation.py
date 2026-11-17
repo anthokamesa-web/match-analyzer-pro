@@ -7477,11 +7477,39 @@ async def _run(
                     # the readable-price check (Betway must have printed
                     # a sane combined price on the slip) and the leg-
                     # count / selection checks above.
+                    #
+                    # Iter 295 — additionally, EVERY leg on a same-game
+                    # slip must have a readable per-leg price.  Without
+                    # per-leg prices we have no way to spot a mis-
+                    # clicked market/outcome (the SGP combined quote
+                    # alone is not enough signal).  If any per-leg
+                    # ``clicked_button_odds`` fails ``_valid_price`` we
+                    # ABORT with ``require_all_legs=True``.
                     if not _valid_price(live_combined):
                         fail_reasons.append(
                             "cannot verify same-game parlay price: live "
                             "Betway combined odds unreadable / invalid "
                             "from the slip (require_all_legs=True)"
+                        )
+                    _bad_leg_ix = [
+                        i for i, d in enumerate(per_leg_decimals)
+                        if not _valid_price(d)
+                    ]
+                    if _bad_leg_ix:
+                        _bad_names = []
+                        for i in _bad_leg_ix:
+                            try:
+                                _p = placed_selections[i]
+                                _bad_names.append(
+                                    f"#{i + 1} {_p.get('clicked_outcome_name') or _p.get('home_team')}"
+                                )
+                            except Exception:
+                                _bad_names.append(f"#{i + 1}")
+                        fail_reasons.append(
+                            "cannot verify same-game parlay price: "
+                            f"{len(_bad_leg_ix)} leg(s) with unreadable "
+                            "per-leg price (require_all_legs=True): "
+                            + ", ".join(_bad_names)
                         )
                 elif not _valid_price(expected_combined):
                     fail_reasons.append(
@@ -8043,6 +8071,14 @@ async def _run(
             result["dom_probe"] = await _dom_probe(page)
             return result
 
+        # Iter 295 — from this point on the Place Bet button has
+        # been clicked, which means the bet MAY now be sitting on
+        # Betway's server regardless of what we observe in the
+        # remaining 20 s confirmation window.  Mark it so the
+        # outer exception handler can flip ``uncertain=True``
+        # instead of reporting the bet as plain ``failed``.
+        result["place_clicked"] = True
+
         # Wait for DOM confirmation OR network signal, whichever lands first.
         confirm_sel = None
         _deadline = asyncio.get_event_loop().time() + 20.0
@@ -8071,7 +8107,16 @@ async def _run(
         )
 
         if not confirm_sel and not network_ok:
+            # Iter 295 — Unconfirmed placement.  We clicked Place Bet
+            # and never got a DOM receipt OR a <400 /wager network
+            # response.  The bet MAY have gone through on Betway's
+            # side; we MUST NOT tell the user "failed" (they might
+            # then re-submit and get charged twice).  Mark the
+            # result ``uncertain`` so the route handler writes
+            # ``status=uncertain`` to the bet doc.
             result["stage"] = "no_confirmation"
+            result["uncertain"] = True
+            result["success"] = False
             result["message"] = (
                 "Did not see a bet confirmation (DOM or network) within 20s. "
                 "The bet may still have been placed — please check your Betway account."
@@ -8136,6 +8181,16 @@ async def _run(
             result["screenshot_b64"] = await _screenshot_b64(page)
             result["dom_probe"] = await _dom_probe(page)
         result["message"] = f"Automation crashed: {e}"
+        # Iter 295 — if the crash happened AFTER we clicked Place
+        # Bet, the bet may already be sitting on Betway's server.
+        # Flip to ``uncertain`` so the user is prompted to check
+        # their Betway account instead of retrying and double-
+        # charging themselves.
+        if result.get("place_clicked"):
+            result["uncertain"] = True
+            result["success"] = False
+            if "stage" not in result or not result["stage"]:
+                result["stage"] = "no_confirmation"
         return result
 
     finally:
