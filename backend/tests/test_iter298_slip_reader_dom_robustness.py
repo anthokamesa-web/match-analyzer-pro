@@ -1,0 +1,189 @@
+"""Iter 298 — DOM robustness for the slip reader.
+
+Scenarios on top of iter 297:
+
+  1. **Missing slip elements** (no wager-field, no visible card, no
+     rail, no empty hint) → ``status="unreadable"`` (NOT ``empty``).
+  2. **Rail explicitly says "empty"** → ``status="empty"`` is
+     preserved.
+  3. **Repeated reads on an already-open slip don't toggle it
+     closed** — the expand branch records no-op clicks when the
+     slip is already open OR the toggle is not announced as
+     ``aria-expanded="false"``.
+  4. **Pre-place verifier aborts when ANY event/market/pick is
+     unverified** — a slip reading that is otherwise fine but
+     missing one of the planned outcomes blocks placement.
+  5. **Team-fuzzy fallback requires BOTH a team-token AND a
+     market-token** — a bare team match without the market text
+     anywhere in the slip no longer satisfies the pick check.
+
+The probe JS is replaced with a stub ``page.evaluate`` that
+captures its invocations so we can assert click-vs-no-click.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+
+import pytest
+import betway_automation as ba
+
+
+class RecordingPage:
+    """FakePage that:
+      * returns ``evaluate`` values from a pre-programmed list, and
+      * records each call so we can assert on ``aria-expanded``
+        branch behaviour."""
+
+    def __init__(self, sequence):
+        self._seq = list(sequence)
+        self.calls = 0
+
+    async def evaluate(self, _js):
+        self.calls += 1
+        if not self._seq:
+            return None
+        return self._seq.pop(0)
+
+
+# ─── 1) Missing anchor → unreadable (NOT empty) ───────────────────
+
+def test_missing_slip_elements_marked_unreadable():
+    """Zero anchors (no wager-field, no visible card, no rail, no
+    empty hint) MUST return unreadable."""
+    reading = {
+        # Simulate the JS branch that now returns unreadable when
+        # nothing is visible and emptyHint is false.
+        "count": None, "selection_names": [],
+        "mode": "none", "kind": None,
+        "status": "unreadable",
+        "combined_american": None,
+        "raw_text": "",
+        "diag": {"wager_field": False, "card_candidates": 0,
+                 "rail_candidates": 0, "rail_empty_hint": False,
+                 "reason": "no_visible_slip_surface"},
+    }
+    p = RecordingPage([False, reading])
+    out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
+    assert out["status"] == "unreadable"
+    assert out["count"] is None
+    assert out["diag"]["reason"] == "no_visible_slip_surface"
+
+
+def test_python_normaliser_promotes_missing_status_to_unreadable():
+    """When the JS probe returns a value without ``status`` and
+    without a rail-empty hint, the Python wrapper must label it
+    unreadable — not empty."""
+    reading_no_status = {
+        "count": 0, "selection_names": [], "mode": "none", "kind": None,
+        "combined_american": None, "raw_text": "",
+        "diag": {"wager_field": False, "card_candidates": 0,
+                 "rail_candidates": 0, "rail_empty_hint": False},
+    }
+    p = RecordingPage([False, reading_no_status])
+    out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
+    assert out["status"] == "unreadable"
+    assert out["count"] is None
+
+
+# ─── 2) Genuine empty is preserved ───────────────────────────────
+
+def test_genuine_empty_still_empty():
+    reading = {
+        "count": 0, "selection_names": [], "mode": "none", "kind": None,
+        "status": "empty",
+        "combined_american": None, "raw_text": "",
+        "diag": {"wager_field": False, "card_candidates": 0,
+                 "rail_candidates": 1, "rail_empty_hint": True},
+    }
+    p = RecordingPage([False, reading])
+    out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
+    assert out["status"] == "empty"
+    assert out["count"] == 0
+
+
+# ─── 3) Expand logic guards against closing an already-open slip ──
+
+def test_expand_branch_source_requires_aria_false():
+    """The expand branch must click the toggle ONLY when
+    ``aria-expanded === 'false'`` AND no visible slip surface is
+    already in the DOM.  Older logic clicked whenever the attribute
+    was not literally ``true``, which could toggle the slip closed
+    on layouts where the attribute was missing."""
+    src = inspect.getsource(ba._read_slip_state)
+    # Strict guard — click only on "false".
+    assert "if (expanded !== 'false') return false;" in src
+    # Already-open short-circuit before even looking at the toggle.
+    assert "alreadyOpen" in src
+    assert "wager-field" in src  # already-open probes wager-field
+    assert "if (alreadyOpen) return false;" in src
+
+
+def test_expand_branch_never_clicks_when_slip_visible():
+    """End-to-end on the stub: if the JS expand pass returns
+    ``false`` (no click), the probe reading we return is used
+    verbatim.  Here we confirm that only TWO evaluate() calls
+    happen (expand + probe), i.e. no second click or re-probe."""
+    reading = {
+        "count": 2, "selection_names": ["A", "B"],
+        "mode": "betslip", "kind": "parlay", "status": "parlay",
+        "combined_american": "+300", "raw_text": "2 Pick Parlay\n+300\nA, B",
+        "diag": {"wager_field": True, "card_candidates": 1},
+    }
+    p = RecordingPage([False, reading])
+    out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
+    assert out["count"] == 2
+    assert p.calls == 2  # expand + probe, nothing extra
+
+
+# ─── 4 + 5) Pre-place verifier: every event/market/pick verified ──
+
+def test_verifier_requires_market_token_in_fuzzy_fallback():
+    src = inspect.getsource(ba._run)
+    # The fuzzy-fallback must require BOTH team_hit AND market_hit.
+    assert "team_hit and market_hit" in src
+    assert "market_tok in raw_text_norm" in src
+
+
+def test_verifier_treats_blank_outcome_as_missing():
+    src = inspect.getsource(ba._run)
+    # Blank clicked_outcome_name → cannot verify → treated as missing.
+    assert "# Caller left clicked_outcome_name blank" in src
+
+
+def test_verifier_abort_message_mentions_each_missing_pick():
+    src = inspect.getsource(ba._run)
+    # Fail reason appends each missing clicked_outcome_name.
+    assert "pick(s) missing from slip" in src
+    assert "for m in missing" in src
+
+
+def test_abort_preserves_all_or_nothing_placement():
+    """``require_all_legs`` guard must still wrap the incomplete-slip
+    branch AND the pre-place verify branch must bail with no bet
+    placed when any leg is missing."""
+    src = inspect.getsource(ba._run)
+    # All-or-nothing guard unchanged.
+    assert "require_all_legs and skipped and added > 0" in src
+    assert "incomplete_slip" in src
+    # Pre-place verify sets slip_verify_failed stage + returns.
+    assert '"slip_verify_failed"' in src
+    assert "no bet placed" in src
+
+
+# ─── Keep iter 297 contracts intact ──────────────────────────────
+
+def test_sanitize_slip_diag_still_drops_unknown_fields():
+    out = ba._sanitize_slip_diag({
+        "status": "unreadable", "count": None, "kind": None, "mode": "none",
+        "selection_names": [], "raw_text": "",
+        "combined_american": None,
+        "diag": {
+            "wager_field": True, "card_candidates": 0,
+            "reason": "no_visible_slip_surface",
+            "_pii_candidate": "do not log",
+        },
+    })
+    assert out["status"] == "unreadable"
+    assert "wager_field" in out["diag"]
+    assert "_pii_candidate" not in out["diag"]

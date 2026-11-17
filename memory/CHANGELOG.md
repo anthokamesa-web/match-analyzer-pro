@@ -1,3 +1,16 @@
+## 2026-02 — Iter 298: Slip reader — missing elements marked unreadable + guard against toggle-close
+
+**Backend `betway_automation.py`**
+- `_read_slip_state` JS probe: no visible slip surface (no wager-field, no visible bet card, no slip rail) AND no positive empty hint now returns `status="unreadable"` with `count=null` and `diag.reason="no_visible_slip_surface"`. Previously this branch returned `status="empty"`, hiding `slip_leg_missing` behind "slip is empty".
+- Python wrapper: when the probe returns without a `status` field, missing/zero `count` now promotes to `unreadable` unless `diag.rail_empty_hint` is explicitly true.
+- **Expand toggle anti-close guard** — the probe first checks `alreadyOpen` (visible wager-field / visible bet card / visible slip rail with non-empty text) and skips the click entirely. The toggle is clicked ONLY when `aria-expanded === "false"`; missing / unknown attribute values are treated as "already open" so a repeated read never toggles the slip closed on layouts without `aria-expanded`.
+- **Pre-place verifier** — every intended (event, market, pick) must be verified: blank `clicked_outcome_name` is treated as missing (can't verify → abort); fuzzy team-name fallback now ALSO requires the market token to appear in the slip text, so a bare team match without the market no longer satisfies the pick check; abort message still enumerates every missing pick; `require_all_legs` all-or-nothing enforcement preserved.
+
+**Tests**
+- `tests/test_iter298_slip_reader_dom_robustness.py` — 10 DOM scenarios (missing elements → unreadable, Python normaliser promotes, genuine empty preserved, expand-branch source requires `aria-expanded === 'false'`, no extra evaluate calls on already-open slip, verifier requires market token in fuzzy fallback, blank outcome → missing, abort message per leg, all-or-nothing preserved, sanitised diag still drops PII fields).
+- All 20 iter297 + iter298 slip-reader tests green; 54 iter288–298 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 297: Robust slip reader — distinguish unreadable from empty
 
 **Backend `betway_automation.py`**

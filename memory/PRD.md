@@ -1,5 +1,12 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 298: Missing slip elements marked unreadable + anti-close toggle guard (SHIPPED)
+- `_read_slip_state`: no visible anchor + no empty hint → `status="unreadable"` (was "empty"); Python wrapper promotes status-less probes without an empty hint to unreadable.
+- Expand toggle only clicks when `aria-expanded === "false"` AND no visible slip surface exists, preventing repeated reads from toggling the slip closed on layouts without aria.
+- Pre-place verifier aborts when any (event, market, pick) tuple is unverified: blank outcome treated as missing, fuzzy team fallback requires BOTH team-token AND market-token, abort message enumerates each missing pick; `require_all_legs` all-or-nothing preserved.
+- 10 new DOM pytest scenarios in `test_iter298_slip_reader_dom_robustness.py`; 20/20 iter297+298 slip-reader tests green; 54/54 iter288–298 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 297: Robust slip reader — unreadable vs empty (SHIPPED)
 - `betway_automation._read_slip_state` rewritten with a status machine (`parlay / single / sgp / empty / unreadable`) + multi-strategy probing (expand collapsed rail, anchor on wager-field → visible card → slip rail → explicit empty hint), real Same-Game-Parlay layout support (nested `bet-name` under `sgp*` cards). `count: None` reserved exclusively for unreadable; `_wait_slip_settle` never accepts unreadable as terminal.
 - New `_sanitize_slip_diag` strips free-text payload from diagnostics. Post-click abort + pre-place verifier now capture sanitised diag + screenshot BEFORE clearing the slip, with a dedicated `stage=slip_unreadable` distinct from `slip_leg_missing` / `slip_verify_failed` / `empty`. `require_all_legs` all-or-nothing preserved; per-leg (event, market, pick) verification kept.

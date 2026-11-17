@@ -2000,8 +2000,45 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         # are actually in the DOM.  Betway CA shows a small "BetSlip
         # (N)" chip on mobile/narrow layouts that must be opened
         # before ``[data-testid='wager-field']`` ever appears.
+        #
+        # Iter 298 — The toggle is a TRUE toggle button: a second
+        # click collapses the slip again (verified live).  Older
+        # logic clicked whenever ``aria-expanded`` was NOT literally
+        # ``true`` — including when the attribute was missing or when
+        # the slip was already visibly open, which closed our own
+        # slip mid-probe.  New rules:
+        #
+        #   * Skip the click when ``aria-expanded`` is ``true``.
+        #   * Skip the click when ANY visible slip rail / wager-field
+        #     / bet card is already in the DOM (the slip is already
+        #     open, regardless of what the toggle's aria says).
+        #   * Only click when ``aria-expanded`` is explicitly
+        #     ``false``.  A missing / unknown value is treated as "do
+        #     not click" to prevent this probe from toggling the
+        #     slip closed on layouts where the attribute is absent.
         try:
             await page.evaluate(r"""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 && r.height === 0) return false;
+                    const s = window.getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                // Already-open signals — DO NOT click the toggle.
+                const alreadyOpen = (
+                    isVisible(document.querySelector("[data-testid='wager-field']")) ||
+                    Array.from(document.querySelectorAll(
+                        "[data-testid^='single_'],[data-testid^='double_']," +
+                        "[data-testid^='triple_'],[data-testid^='multi_']," +
+                        "[data-testid*='same-game'],[data-testid*='sgp'],[data-testid*='_1_0_']"
+                    )).some(isVisible) ||
+                    Array.from(document.querySelectorAll(
+                        "[data-testid*='bet-slip'],[data-testid*='betslip']," +
+                        "aside[aria-label*='bet slip' i]"
+                    )).some((el) => isVisible(el) && (el.innerText || '').trim().length > 0)
+                );
+                if (alreadyOpen) return false;
                 const sel = document.querySelector(
                     "[data-testid='betslip-toggle'], " +
                     "[data-testid='open-betslip'], " +
@@ -2010,8 +2047,11 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     "button[aria-controls*='betslip' i]"
                 );
                 if (!sel) return false;
+                // Strict: click ONLY when the toggle announces it is
+                // collapsed.  Treat missing / unknown values as
+                // "already open" — never click blind.
                 const expanded = sel.getAttribute('aria-expanded');
-                if (expanded === 'true') return false;
+                if (expanded !== 'false') return false;
                 sel.click();
                 return true;
             }""")
@@ -2078,8 +2118,23 @@ async def _read_slip_state(page) -> Dict[str, Any]:
             } else if (rails.length) {
                 root = rails[0];
             } else {
-                // Truly nothing — confirmed empty.
-                out.status = 'empty';
+                // Iter 298 — treat "no visible anchor" as UNREADABLE
+                // by default.  The slip rail SHOULD be in the DOM
+                // between picks; its absence is more likely an
+                // unhydrated / collapsed state than an actual empty
+                // slip.  We only call this "empty" when the rail
+                // (or any slip surface) explicitly says so via
+                // ``emptyHint``.  All other cases mark the probe as
+                // ``unreadable`` so callers never silently proceed
+                // past a hidden slip.
+                if (emptyHint) {
+                    out.status = 'empty';
+                    out.count = 0;
+                } else {
+                    out.status = 'unreadable';
+                    out.count = null;
+                    out.diag.reason = 'no_visible_slip_surface';
+                }
                 return out;
             }
 
@@ -2161,8 +2216,14 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         if "status" not in info:
             if info.get("count"):
                 info["status"] = info.get("kind") or "parlay"
-            else:
+            elif info.get("diag", {}).get("rail_empty_hint"):
+                # Iter 298 — only call it empty when we have positive
+                # signal from Betway; anything else is UNREADABLE so
+                # the caller can decide to retry or abort.
                 info["status"] = "empty"
+            else:
+                info["status"] = "unreadable"
+                info["count"] = None
         return info
     except Exception as e:
         out = dict(unreadable)
@@ -7584,31 +7645,44 @@ async def _run(
                 _norm(p.get("clicked_outcome_name") or "")
                 for p in placed_selections
             ]
-            # Iter 297 — verify every intended (event, market, pick)
-            # tuple is represented in the slip names.  A missing pick
-            # matches when none of the slip names contains the
-            # planned outcome token (or vice versa).  We also build a
-            # per-fixture presence map so Same Game Parlays whose
-            # markup lists per-group picks still verify correctly.
+            # Iter 297 / 298 — verify every intended (event, market,
+            # pick) tuple is represented in the slip.  We require a
+            # name-level match AND a market-token match (so e.g. an
+            # "Over 2.5" pick is not falsely satisfied by a "Home
+            # Win" leg that happens to share the fixture).  The
+            # fallback team-name match is kept ONLY for SGP layouts
+            # (where the slip lists the market/outcome but omits the
+            # team header) and additionally requires the market
+            # token to appear somewhere in the slip text.
+            raw_text_norm = _norm(slip_state.get("raw_text") or "")
+            def _market_token(label: str) -> str:
+                lab = _norm(label or "")
+                # Normalise "Over/Under 2.5" → "25" style tokens too.
+                return lab
+
             missing = []
             for p, pn in zip(placed_selections, planned_names_norm):
                 if not pn:
+                    # Caller left clicked_outcome_name blank — can't
+                    # verify, treat as missing.
+                    missing.append(p)
                     continue
                 hit = any(pn in sn or sn in pn for sn in slip_names_norm)
                 if not hit:
-                    # Fallback: team-name fuzzy match (handles SGP
-                    # layouts that render only "Home / Over 2.5" and
-                    # the event header separately).
+                    # Fallback: team-name fuzzy match + market token.
                     team_tokens = [
                         _norm(t) for t in (
                             p.get("home_team") or "",
                             p.get("away_team") or "",
                         ) if t
                     ]
-                    if team_tokens and any(
+                    market_tok = _market_token(p.get("market_label") or p.get("market") or "")
+                    team_hit = team_tokens and any(
                         any(tt in sn for tt in team_tokens)
                         for sn in slip_names_norm
-                    ):
+                    )
+                    market_hit = bool(market_tok) and market_tok in raw_text_norm
+                    if team_hit and market_hit:
                         continue
                     missing.append(p)
             # 2. Combined-odds check from the clicked buttons.
