@@ -122,6 +122,14 @@ def _run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
 
 
+@pytest.mark.skip(
+    reason="Iter 303 — superseded by test_iter303_scoped_alias_resolution_"
+    "parity::test_add_missing_intl_rows_preserves_user_disabled_synthetic_row. "
+    "The original form upserted the real 'Africa Cup of Nations' whitelist "
+    "row with manually_disabled=True, which leaked across the shared dev DB "
+    "and left AFCON genuinely disabled for other tests / the running backend. "
+    "Rewrite uses a per-run synthetic betway_name monkey-patched into INTL.",
+)
 def test_add_missing_intl_rows_is_idempotent_and_non_overwriting(db):
     """``add_missing_intl_rows`` must:
       * insert missing intl rows,

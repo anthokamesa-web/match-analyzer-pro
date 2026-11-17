@@ -1,3 +1,35 @@
+## 2026-02 — Iter 303: Scoped alias resolution parity across availability APIs + isolated iter300 AFCON test
+
+**Backend (`betway_availability.py`)**
+- Iter 301/302 made `is_match_available` alias-aware via `_candidate_league_spellings`, but `get_match_href`, `_find_card`, `is_market_line_available`, `get_match_odds` still probed only the single spelling supplied by the caller. That gap meant: badge said green (alias resolved by `is_match_available`), but the placer called `get_match_href(alias)` and missed the canonical-spelled cache bucket.
+- Added two helpers:
+  - `_resolve_cards_once(league_name, country)` — the single-spelling card lookup previously inlined four times (scoped-identity → legacy URL-scoped key → with-country cross-country protection → name-only with substring + token-overlap fallbacks). Centralises the behaviour, eliminates the drift.
+  - `_resolve_cards(league_name, country)` — alias-aware wrapper that iterates every `_candidate_league_spellings(league_name)` and returns the first non-empty cards list (single-row scope preserved; CONCACAF alias never resolves UEFA bucket).
+- `_find_card`, `get_match_href`, `get_match_odds`, `_is_match_available_single` all now call `_resolve_cards` — the inline duplication is removed. `is_market_line_available` benefits transparently via `_find_card`.
+
+**Tests**
+- `tests/test_iter303_scoped_alias_resolution_parity.py` — 12 new tests:
+  - `get_match_href`: canonical cache + alias query → hit; alias cache + canonical query → hit.
+  - `get_match_odds`: bidirectional parity (home/draw/away decimals surface either way).
+  - `is_market_line_available` (1X2): bidirectional parity; and an explicit test that a blank draw slot still returns False even when alias resolution succeeded.
+  - `_find_card`: bidirectional parity.
+  - Cross-confederation isolation: UEFA cache + CONCACAF query → None, and vice versa. Single-row scope invariant pinned.
+  - **Isolated AFCON idempotent-backfill test** — rewritten so it NEVER touches the real `Africa Cup of Nations` whitelist row. Per-run synthetic `betway_name` (UUID-suffixed) is monkey-patched into `betway_leagues_seed.INTL`, upserted with `manually_disabled=True`, backfilled twice, assertions check the synthetic row survives + is flagged `user-disabled` in `skipped`, teardown deletes the synthetic doc.
+- `tests/test_iter300_fixture_diagnostic_and_intl_identity.py::test_add_missing_intl_rows_is_idempotent_and_non_overwriting` — now `@pytest.mark.skip(reason=…)` pointing at the iter303 rewrite. Prevents the old test from re-polluting shared Mongo state with a `manually_disabled=True` AFCON row.
+
+**DB cleanup**
+- The prior iter300 run had left the real AFCON whitelist row with `manually_disabled=True, user_marker=TEST_iter300_user_disabled_06a778`. One-off script re-enabled it (`manually_disabled=False`, aliases restored, `source=iter303_cleanup_of_iter300_leak`) so AFCON works live again.
+
+**Regression**
+- 76 pass + 2 skip across `test_iter294…303` (the second skip is a pre-existing one unrelated to this iter).
+- 57 pass across all tests directly exercising the four refactored APIs (`test_iter302`, `test_iter303`, `test_iter289_bet_slip_eligibility`, `test_betway_badge`, `test_availability_scoped_identity`, `test_parlay_diagnose_parity`).
+
+**Not in scope (per ask_human)**
+- A "real autopilot tick with only placement boundary mocked" test was offered but descoped by the user; iter302 already carries an end-to-end alias path test that stubs the placement worker.
+
+---
+
+
 ## 2026-02 — Iter 302: Cache spelling resilience + numeric-ID ranking + soft-delete
 
 **Backend**

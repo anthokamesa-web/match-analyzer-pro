@@ -3248,6 +3248,71 @@ def is_match_available(
     return None
 
 
+def _resolve_cards_once(
+    league_name: Optional[str], country: Optional[str],
+) -> Optional[List[Dict[str, Any]]]:
+    """Iter 303 — resolve ``_CACHE["leagues"]`` cards for ONE league
+    spelling.  Preserves all the cross-country protections from
+    the previously-duplicated inline logic in ``_find_card``,
+    ``get_match_href``, ``get_match_odds`` and
+    ``_is_match_available_single``:
+
+    * Scoped-identity cache probed first (country-distinct).
+    * Legacy URL-scoped key probed next.
+    * With an explicit country, the plain name-only cache is NEVER
+      consulted — prevents Nigeria/Premier League hitting England's
+      "premier league" bucket.
+    * Substring + token-overlap fallbacks only run when NO country
+      was supplied (same gate every public function used before).
+
+    Returns the cards list on hit, ``None`` on miss / cross-country
+    protection trigger.
+    """
+    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
+    norm_league = None
+    country_scoped = False
+    if country:
+        norm_league = _country_scoped_league_key(league_name, country)
+        if norm_league:
+            country_scoped = True
+    if country and scoped_cards is None and not country_scoped:
+        return None
+    if not norm_league:
+        norm_league = _normalize_team(league_name or "")
+    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
+    if cards is None and not country:
+        for k, v in _CACHE["leagues"].items():
+            if norm_league in k or k in norm_league:
+                cards = v
+                break
+        if cards is None:
+            cards = _token_overlap_lookup(norm_league)
+    return cards
+
+
+def _resolve_cards(
+    league_name: Optional[str], country: Optional[str],
+) -> Optional[List[Dict[str, Any]]]:
+    """Iter 303 — alias-aware card resolver.  Iterates every candidate
+    spelling for ``league_name`` (original, canonical, every known
+    alias of the matching seed row) and returns the first non-empty
+    cards list.  Scoped to ONE seed row, so a CONCACAF alias never
+    resolves a UEFA bucket.
+
+    Mirrors the multi-spelling probe ``is_match_available`` uses —
+    now applied uniformly to ``get_match_href``, ``get_match_odds``,
+    ``_find_card`` (and thus ``is_market_line_available``) so the
+    cache being populated under EITHER the canonical or the alias
+    spelling (depending on which one the scraper landed on first)
+    no longer leads to a green availability badge with a href miss.
+    """
+    for ln in _candidate_league_spellings(league_name):
+        cards = _resolve_cards_once(ln, country)
+        if cards:
+            return cards
+    return None
+
+
 def _candidate_league_spellings(league_name: Optional[str]) -> List[str]:
     """Iter 302 — every spelling we should try when probing the
     availability cache.  Order: original input first, then the
@@ -3291,42 +3356,11 @@ def _is_match_available_single(
 ) -> Optional[bool]:
     """Original single-spelling probe, extracted so the multi-
     spelling wrapper above can iterate."""
-    # 2026-02 (scoped-identity fix) — probe the composite identity
-    # cache key first so Italy/Serie A and Brazil/Serie A route to
-    # the correct (country-distinct) bucket.
-    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
-    norm_league = None
-    country_scoped = False
-    if country:
-        norm_league = _country_scoped_league_key(league_name, country)
-        if norm_league:
-            country_scoped = True
-    # 2026-02 scoping hardening — with an EXPLICIT country supplied,
-    # we must never resolve from the name-only cache that could
-    # belong to a different country.  If both scoped identity lookup
-    # and the legacy URL-based scoped key missed, answer "unknown"
-    # rather than fall through to ``_normalize_team(league_name)``
-    # which would cross-country match (e.g. Nigeria/Premier League →
-    # England-only "premier league" cache bucket).
-    if country and scoped_cards is None and not country_scoped:
-        return None
-    if not norm_league:
-        norm_league = _normalize_team(league_name)
-
-    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None and not country:
-        for k, v in _CACHE["leagues"].items():
-            if norm_league in k or k in norm_league:
-                cards = v
-                break
-        # Substring missed (e.g. "conmebol sudamericana" vs
-        # "copa sudamericana conmebol competitions") — try token overlap.
-        if cards is None:
-            cards = _token_overlap_lookup(norm_league)
-    # League genuinely not in our Betway map → None (don't show badge)
+    # Iter 303 — delegate card resolution to the shared helper so
+    # scoped + alias behaviour matches ``get_match_href`` exactly.
+    cards = _resolve_cards_once(league_name, country)
     if not cards:
         return None
-
     # League is mapped — match the specific fixture against the cards.
     href = get_match_href(home_team, away_team, league_name, country=country)
     return href is not None
@@ -3342,28 +3376,8 @@ def _find_card(home_team: str, away_team: str,
     age = time.time() - _CACHE["updated_at"]
     if age > STALENESS_UNKNOWN_S:
         return None
-    # 2026-02 (scoped-identity fix) — probe composite identity first.
-    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
-    norm_league = None
-    country_scoped = False
-    if country:
-        norm_league = _country_scoped_league_key(league_name, country)
-        if norm_league:
-            country_scoped = True
-    # 2026-02 scoping hardening — explicit country must not leak
-    # through the plain name-only cache key when scoped lookups miss.
-    if country and scoped_cards is None and not country_scoped:
-        return None
-    if not norm_league:
-        norm_league = _normalize_team(league_name)
-    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None and not country:
-        for k, v in _CACHE["leagues"].items():
-            if norm_league in k or k in norm_league:
-                cards = v
-                break
-        if cards is None:
-            cards = _token_overlap_lookup(norm_league)
+    # Iter 303 — alias-aware card resolution (was inline per-spelling).
+    cards = _resolve_cards(league_name, country)
     if not cards:
         return None
     nh, na = _normalize_team(home_team), _normalize_team(away_team)
@@ -3460,41 +3474,11 @@ def get_match_href(
         return None
     if not league_name:
         return None
-    # Country-scoped exact cache key takes precedence.  When the
-    # country-scoped lookup yields a real key (e.g. Brazil Serie A
-    # disambiguates from Italy Serie A), we use that AND skip the
-    # substring fallback so we don't accidentally cross-match.
-    # Otherwise — when the country is generic ("World") or the league
-    # isn't in the country map — fall through to the plain normalised
-    # key with substring fallback enabled.
-    # 2026-02 (scoped-identity fix) — probe composite identity first.
-    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
-    norm_league = None
-    country_scoped = False
-    if country:
-        norm_league = _country_scoped_league_key(league_name, country)
-        if norm_league:
-            country_scoped = True
-    # 2026-02 scoping hardening — an explicit country must never
-    # resolve through the plain normalised league-name key, which
-    # would cross countries (e.g. Nigeria/Premier League hitting an
-    # England-only "premier league" bucket).
-    if country and scoped_cards is None and not country_scoped:
-        return None
-    if not norm_league:
-        norm_league = _normalize_team(league_name)
-    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None:
-        # Substring fallback — only runs when NO country was supplied.
-        # With an explicit country we would otherwise cross-country
-        # match the name-only cache entries above.
-        if not country_scoped and not country:
-            for k, v in _CACHE["leagues"].items():
-                if norm_league in k or k in norm_league:
-                    cards = v
-                    break
-            if cards is None:
-                cards = _token_overlap_lookup(norm_league)
+    # Iter 303 — alias-aware card resolution.  Previously duplicated
+    # the scoped/legacy/substring lookup inline and only probed the
+    # single spelling supplied by the caller; that meant a canonical
+    # cache bucket + an alias query (or vice-versa) silently missed.
+    cards = _resolve_cards(league_name, country)
     if not cards:
         return None
     best_score = 0
@@ -3521,25 +3505,8 @@ def get_match_odds(
     age = time.time() - (_CACHE["updated_at"] or 0)
     if _CACHE["updated_at"] == 0 or age > STALENESS_UNKNOWN_S:
         return None
-    # 2026-02 (scoped-identity fix) — probe composite identity first.
-    scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
-    norm_league = None
-    country_scoped = False
-    if country:
-        norm_league = _country_scoped_league_key(league_name, country)
-        if norm_league:
-            country_scoped = True
-    if not norm_league:
-        norm_league = _normalize_team(league_name)
-    cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
-    if cards is None:
-        if not country_scoped:
-            for k, v in _CACHE["leagues"].items():
-                if norm_league in k or k in norm_league:
-                    cards = v
-                    break
-            if cards is None:
-                cards = _token_overlap_lookup(norm_league)
+    # Iter 303 — alias-aware card resolution (matches get_match_href).
+    cards = _resolve_cards(league_name, country)
     if not cards:
         return None
     best_score = 0
