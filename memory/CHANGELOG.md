@@ -1,3 +1,22 @@
+## 2026-02 — Iter 303b: Multi-group aggregation + real-tick autopilot test
+
+**Backend (`betway_availability.py`)**
+- `_resolve_cards` was short-circuiting on the FIRST non-empty cache group. When the scraper landed both the canonical and the alias URL for the same verified competition (two separate buckets), fixtures that only lived in the second group were missed even though they were cached.
+- Rewrote `_resolve_cards` to **aggregate** across every non-empty bucket belonging to the same seed row. Country/confederation isolation is still enforced because `_candidate_league_spellings` returns single-row aliases and `_resolve_cards_once` enforces the explicit-country cross-country protection on each candidate. Aggregation dedupes by `(href, normalised home, normalised away)` so a fixture scraped into both buckets only shows up once.
+
+**Tests (`tests/test_iter303_scoped_alias_resolution_parity.py`)** — 8 added, 20 total
+- Two-group setup helper `_seed_scoped_row_append` that APPENDS to the correct cache key instead of overwriting.
+- Target-in-second-group: `get_match_href`, `get_match_odds`, `is_market_line_available`, `is_match_available` all find the target.
+- Target-in-first-group mirror case for `get_match_odds` (odds come back from the correct card).
+- Shared-fixture dedup (same href in both buckets → single aggregated card).
+- Cross-confederation isolation survives aggregation (CONCACAF alias query never pulls UEFA buckets).
+- **End-to-end `run_tick` test** with placement boundary mocked: seeds autopilot_config + auto_bet_config, stubs `get_day_schedule` to return a `ScheduleDayDTO` spelled with the AFCON alias, stubs `_apply_eligibility_filters` to pass through, stubs `is_availability_degraded` to False, and **mocks `routes.auto_bet_routes._place_worker`** so the Playwright worker is captured but never fires. Asserts the tick enqueues an `auto_bet_tickets` row for Nigeria vs Benin with the alias-spelled league AND that the mocked worker was invoked with the matching `bet_id`. All writes torn down.
+
+**Regression**: 120 pass + 2 skip across all iter294–303 and alias-API tests.
+
+---
+
+
 ## 2026-02 — Iter 303: Scoped alias resolution parity across availability APIs + isolated iter300 AFCON test
 
 **Backend (`betway_availability.py`)**

@@ -3295,22 +3295,43 @@ def _resolve_cards(
 ) -> Optional[List[Dict[str, Any]]]:
     """Iter 303 — alias-aware card resolver.  Iterates every candidate
     spelling for ``league_name`` (original, canonical, every known
-    alias of the matching seed row) and returns the first non-empty
-    cards list.  Scoped to ONE seed row, so a CONCACAF alias never
-    resolves a UEFA bucket.
+    alias of the matching seed row) and AGGREGATES fixtures across
+    every non-empty cache group that belongs to the same verified
+    competition.  Scoped to ONE seed row so country/confederation
+    isolation is preserved: a CONCACAF alias never collects UEFA
+    buckets (``_candidate_league_spellings`` returns single-row
+    aliases; ``_resolve_cards_once`` enforces the explicit-country
+    cross-country protection on each candidate).
 
-    Mirrors the multi-spelling probe ``is_match_available`` uses —
-    now applied uniformly to ``get_match_href``, ``get_match_odds``,
-    ``_find_card`` (and thus ``is_market_line_available``) so the
-    cache being populated under EITHER the canonical or the alias
-    spelling (depending on which one the scraper landed on first)
-    no longer leads to a green availability badge with a href miss.
+    The earlier revision short-circuited on the first non-empty
+    bucket.  That failed when the scraper landed both the canonical
+    AND the alias URL as separate cache groups: if the target
+    fixture only lived in the second group, the first (non-empty
+    but unrelated) group masked it and the ``_find_card`` /
+    ``get_match_href`` search returned miss.  Aggregating across
+    groups lets the caller's own home/away matcher pick the right
+    card regardless of which bucket it was scraped into.
+
+    Dedup keyed by (href, normalised home, normalised away) so a
+    fixture scraped into both buckets only shows up once.
     """
+    aggregated: List[Dict[str, Any]] = []
+    seen: set = set()
     for ln in _candidate_league_spellings(league_name):
         cards = _resolve_cards_once(ln, country)
-        if cards:
-            return cards
-    return None
+        if not cards:
+            continue
+        for c in cards:
+            k = (
+                c.get("href") or "",
+                _normalize_team(c.get("home") or ""),
+                _normalize_team(c.get("away") or ""),
+            )
+            if k in seen:
+                continue
+            seen.add(k)
+            aggregated.append(c)
+    return aggregated or None
 
 
 def _candidate_league_spellings(league_name: Optional[str]) -> List[str]:
