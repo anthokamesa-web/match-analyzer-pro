@@ -150,6 +150,14 @@ def _canonical_selection_hash(stake: float, selections: List[Any],
             str(sdict.get("market_label") or ""),
             str(sdict.get("pick") or ""),
             bool(sdict.get("is_live")),
+            # Iter 304b — identity fields.  Two submissions that
+            # differ ONLY on market_period / line / outcome_tag are
+            # genuinely different parlays and must hash differently
+            # so the same submission_id can't be reused to place a
+            # distinct slip by accident.
+            str(sdict.get("market_period") or ""),
+            "" if sdict.get("line") is None else f"{float(sdict['line']):.4f}",
+            str(sdict.get("outcome_tag") or ""),
         ])
     raw = _json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

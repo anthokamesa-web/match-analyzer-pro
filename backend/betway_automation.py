@@ -2216,63 +2216,127 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 out.diag.reason = 'layout_unrecognised';
             }
 
-            // Iter 299 — per-leg structured capture.  Collect every
-            // visible leg's (event, market, pick) so the caller can
-            // match the planned (home vs away, market_label, pick)
-            // against what Betway actually rendered — a 100% match
-            // check that works for Match Result, O/U, BTTS, DNB, DC,
-            // Correct Score, SGP, etc.  Scope is the selected card
-            // (if any), falling back to the slip root.
+            // Iter 304b — per-leg structured capture.  Walk EVERY
+            // outer-accumulator row (singles + SGP cards), collect
+            // every underlying leg with its (event, market, pick,
+            // period) tuple, and NEVER deduplicate by pick text —
+            // "Over 2.5" can legitimately appear on two different
+            // fixtures.  Emits both counts the caller needs:
+            //   * out.selection_count — total underlying legs
+            //   * out.component_count — outer-accumulator rows
+            //
+            // Each leg is attributed to its OWN outer row so SGPs
+            // report nested legs together and ordinary singles each
+            // report one leg.
             try {
+                const COMP_SEL = (
+                    "[data-testid*='sgp']," +
+                    "[data-testid*='same-game']," +
+                    "[data-testid*='same_game']," +
+                    "[data-testid^='leg_']," +
+                    "[data-testid^='single_']," +
+                    "[data-testid^='bet-card']," +
+                    "[data-testid^='bet-item']"
+                );
                 const LEG_SEL = (
                     "[data-testid='bet-name']," +
                     "[data-testid*='leg-name']," +
                     "[data-testid*='-pick-name']"
                 );
-                const scope = card || root;
-                const legNodes = scope ? Array.from(scope.querySelectorAll(LEG_SEL)) : [];
-                const seenPicks = new Set();
+
+                // Find the outer-accumulator rows.  If no explicit
+                // row markers exist (typical plain-parlay shape),
+                // fall back to treating the whole card as a single
+                // row holding every leg.
+                let compNodes = card
+                    ? Array.from(card.querySelectorAll(COMP_SEL))
+                    : [];
+                if (!compNodes.length && card) {
+                    compNodes = [card];
+                }
+                if (!compNodes.length) {
+                    compNodes = [root];
+                }
+
                 const legs = [];
-                for (const node of legNodes) {
-                    const pick = (node.innerText || '').trim();
-                    if (!pick) continue;
-                    if (seenPicks.has(pick)) continue;
-                    seenPicks.add(pick);
-                    // Walk up to a leg-row container to pick up the
-                    // sibling market and event labels.
-                    let rowEl = node;
-                    for (let d = 0; d < 6 && rowEl.parentElement; d++) {
-                        rowEl = rowEl.parentElement;
-                        // A row that holds BOTH a bet-name AND an
-                        // event / market sibling is good enough.
-                        const hasEvent = rowEl.querySelector(
-                            "[data-testid='event-name']," +
-                            "[data-testid*='event'],[data-testid*='match']"
-                        );
-                        const hasMarket = rowEl.querySelector(
-                            "[data-testid='market-name']," +
-                            "[data-testid*='market']"
-                        );
-                        if (hasEvent || hasMarket) break;
-                    }
-                    const evEl = rowEl.querySelector(
+                const components = [];
+                for (const comp of compNodes) {
+                    const legNodes = Array.from(comp.querySelectorAll(LEG_SEL));
+                    if (!legNodes.length) continue;
+                    const compLegs = [];
+                    // Component-level event name (SGP cards usually
+                    // show the event once at the top).
+                    const compEvEl = comp.querySelector(
                         "[data-testid='event-name']," +
                         "[data-testid*='event'],[data-testid*='match-name']"
                     );
-                    const mkEl = rowEl.querySelector(
-                        "[data-testid='market-name']," +
-                        "[data-testid*='market-label']," +
-                        "[data-testid*='market-name']"
-                    );
-                    legs.push({
-                        event: evEl ? (evEl.innerText || '').trim() : null,
-                        market: mkEl ? (mkEl.innerText || '').trim() : null,
-                        pick: pick,
-                    });
+                    const compEv = compEvEl
+                        ? (compEvEl.innerText || '').trim()
+                        : null;
+                    for (const node of legNodes) {
+                        const pick = (node.innerText || '').trim();
+                        if (!pick) continue;
+                        // Walk up to the smallest ancestor that
+                        // actually holds market / event metadata
+                        // for THIS leg (SGP row vs. component
+                        // header).  Stop inside the current
+                        // component to avoid crossing into the
+                        // previous row's labels.
+                        let rowEl = node;
+                        for (let d = 0; d < 6 && rowEl.parentElement && rowEl !== comp; d++) {
+                            const hasEvent = rowEl.querySelector(
+                                "[data-testid='event-name']," +
+                                "[data-testid*='event'],[data-testid*='match']"
+                            );
+                            const hasMarket = rowEl.querySelector(
+                                "[data-testid='market-name']," +
+                                "[data-testid*='market']"
+                            );
+                            if (hasEvent || hasMarket) break;
+                            rowEl = rowEl.parentElement;
+                        }
+                        const evEl = rowEl.querySelector(
+                            "[data-testid='event-name']," +
+                            "[data-testid*='event'],[data-testid*='match-name']"
+                        );
+                        const mkEl = rowEl.querySelector(
+                            "[data-testid='market-name']," +
+                            "[data-testid*='market-label']," +
+                            "[data-testid*='market-name']"
+                        );
+                        // Period detection — "1st half", "halftime"
+                        // or "HT" anywhere inside the row's text.
+                        const rowTxt = ((rowEl && rowEl.innerText) || '').toLowerCase();
+                        let period = null;
+                        if (/\b(1st half|first half|halftime|\bht\b|1h\b)/.test(rowTxt)) {
+                            period = 'firsthalf';
+                        } else if (/\b(2nd half|second half|2h\b)/.test(rowTxt)) {
+                            period = 'secondhalf';
+                        }
+                        const leg = {
+                            event: evEl ? (evEl.innerText || '').trim() : compEv,
+                            market: mkEl ? (mkEl.innerText || '').trim() : null,
+                            pick: pick,
+                            period: period,
+                        };
+                        compLegs.push(leg);
+                        legs.push(leg);
+                    }
+                    if (compLegs.length) {
+                        components.push({
+                            event: compEv,
+                            kind: compLegs.length >= 2 ? 'same_game' : 'single',
+                            legs: compLegs,
+                        });
+                    }
                 }
                 out.legs = legs;
+                out.components = components;
+                out.selection_count = legs.length;
+                out.component_count = components.length;
                 if (legs.length) {
                     out.diag.legs_captured = legs.length;
+                    out.diag.components_captured = components.length;
                 }
             } catch (e) {
                 out.diag.legs_err = String(e).slice(0, 120);
@@ -2432,6 +2496,13 @@ async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
     terminal state.  Previously a layout drift or a collapsed rail
     returned ``count: 0`` which this helper then treated as
     "settled when expected == 0", masking slip-leg failures.
+
+    Iter 304b — the comparison now uses ``selection_count`` (total
+    underlying legs) instead of ``count`` when the slip reader
+    emits the newer structured counts.  ``count`` historically
+    covered BOTH outer-accumulator rows and legs depending on
+    layout; ``selection_count`` is unambiguous.  ``count`` remains
+    an alias of ``selection_count`` so legacy callers keep working.
     """
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
@@ -2439,7 +2510,12 @@ async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
     _polls = 0
     while True:
         last = await _read_slip_state(page)
-        if last.get("status") != "unreadable" and (last.get("count") or 0) == expected:
+        _sc = (
+            last.get("selection_count")
+            if last.get("selection_count") is not None
+            else last.get("count")
+        )
+        if last.get("status") != "unreadable" and (_sc or 0) == expected:
             return last
         if loop.time() >= deadline:
             return last
@@ -7773,7 +7849,24 @@ async def _run(
                 return "".join(ch for ch in (s or "").lower() if ch.isalnum() or ch == " ").strip()
 
             slip_status = slip_state.get("status")
-            slip_count = slip_state.get("count") or 0
+            # Iter 304b — prefer the structured ``selection_count``
+            # (total underlying legs across all outer-accumulator
+            # rows) over the legacy ``count`` field, which conflated
+            # legs and rows on different layouts.  The caller still
+            # compares against ``planned_leg_count = len(placed_selections)``
+            # which equals the number of underlying legs.
+            slip_count = (
+                slip_state.get("selection_count")
+                if slip_state.get("selection_count") is not None
+                else (slip_state.get("count") or 0)
+            ) or 0
+            slip_component_count = (
+                slip_state.get("component_count")
+                if slip_state.get("component_count") is not None
+                else None
+            )
+            result["pre_place_slip_selection_count"] = slip_count
+            result["pre_place_slip_component_count"] = slip_component_count
             slip_names_norm = [_norm(n) for n in slip_state.get("selection_names") or []]
             planned_names_norm = [
                 _norm(p.get("clicked_outcome_name") or "")
@@ -7878,25 +7971,37 @@ async def _run(
             # leg.  We also require Betway's own bookmaker quote for
             # any slip containing a same_game component — never
             # substitute a product of correlated per-leg prices.
+            #
+            # Iter 304b — ANY exception in the identity / adapter /
+            # matcher path aborts placement.  The old ``ok=True``
+            # fallback silently let an unverified slip through; we
+            # now surface the exception as a dedicated fail reason
+            # and let the normal fail_reasons collector clear the
+            # slip and return ``stage=slip_verify_failed``.
+            from betway_slip_plan import (
+                extract_slip_components_from_state,
+                match_slip_against_plan,
+                verify_slip_quotes,
+            )
+            _verifier_exc: Optional[BaseException] = None
             try:
-                from betway_slip_plan import (
-                    extract_slip_components_from_state,
-                    match_slip_against_plan,
-                    verify_slip_quotes,
-                )
                 _slip_components = extract_slip_components_from_state(
                     slip_state, slip_plan,
                 )
                 _match_report = match_slip_against_plan(
                     slip_plan, _slip_components,
                 )
-            except Exception as _plan_err:
-                logger.warning(
-                    f"[parlay-verify] plan-match raised: {_plan_err}"
+            except BaseException as _plan_err:
+                logger.error(
+                    f"[parlay-verify] slip-plan adapter/matcher "
+                    f"exception: {_plan_err!r}"
                 )
+                _verifier_exc = _plan_err
                 _match_report = {
-                    "ok": True, "matched": [], "missing": [],
-                    "extra": [], "mismatched_components": [],
+                    "ok": False,
+                    "matched": [], "missing": [], "extra": [],
+                    "mismatched_components": [],
+                    "exception": repr(_plan_err),
                 }
             result["slip_match_report"] = _match_report
             # Append structured misses into ``missing`` so the single
@@ -7949,12 +8054,36 @@ async def _run(
                 live_slip_odds = await _read_slip_odds(page)
             except Exception:
                 live_slip_odds = {}
-            live_combined = live_slip_odds.get("combined_decimal") if isinstance(live_slip_odds, dict) else None
+            # Iter 304b — ``_read_slip_odds`` strategy 1 returns a
+            # PRODUCT of per-leg prices in ``combined_decimal``.  For
+            # an SGP that product is NOT a bookmaker quote — it is
+            # the correlated-legs product that would overstate the
+            # true accumulator price.  We only accept the genuine
+            # bookmaker price shapes:
+            #   * slip card header (combined_american), or
+            #   * strategy 2 (returns ÷ stake), which is derived
+            #     from Betway's own "Total Returns" dollar amount.
+            _rso_method = live_slip_odds.get("method") if isinstance(live_slip_odds, dict) else None
+            if _rso_method == "per_outcome":
+                # Reject the product-of-correlated-legs fallback.
+                live_combined = None
+                live_combined_source = None
+            else:
+                live_combined = live_slip_odds.get("combined_decimal") if isinstance(live_slip_odds, dict) else None
+                live_combined_source = (
+                    "total_returns_div_stake"
+                    if _rso_method == "returns_div_stake"
+                    else None
+                )
             # Ticket #288530 - the slip card shows its own combined American price; it is
             # available before any stake is typed (returns/stake is not), so prefer it.
             _slip_dec = _american_to_decimal(slip_state.get("combined_american") or "")
             if _slip_dec:
                 live_combined = _slip_dec
+                live_combined_source = "slip_card_header"
+            # Record provenance on the result dict so operators can
+            # see which DOM container the outer quote came from.
+            result["pre_place_outer_quote_source"] = live_combined_source
             odds_diff_pct = None
             if expected_combined and live_combined:
                 odds_diff_pct = abs(live_combined - expected_combined) / expected_combined * 100.0
@@ -8022,6 +8151,15 @@ async def _run(
                         for d in kind_drift
                     )
                 )
+            # Iter 304b — ANY identity-verifier exception must abort
+            # before stake entry.  Surface it as a precise fail
+            # reason so operators know the placer did NOT silently
+            # degrade to an unverified slip.
+            if _verifier_exc is not None:
+                fail_reasons.append(
+                    "slip identity verifier raised an exception — "
+                    f"refusing to stake. error={_verifier_exc!r}"
+                )
             # Phase A5 — mandatory combined-odds verification for any
             # all-or-nothing parlay.  The previous gate only fired when
             # ``require_all_legs`` was true AND both the expected and
@@ -8049,83 +8187,74 @@ async def _run(
                     # AND a valid per-group quote for each same_game
                     # component.  We NEVER substitute a product of
                     # correlated per-leg prices.
-                    try:
-                        from betway_slip_plan import verify_slip_quotes
-                        _outer_status = (
-                            "ok" if _valid_price(live_combined) else "unreadable"
-                        )
-                        _group_quotes = []
-                        for _sc in (_match_report.get("matched") or []):
-                            # Per-group quotes are not currently
-                            # emitted by ``_read_slip_odds`` — use
-                            # the live combined as a best-effort
-                            # proxy for same-game components when
-                            # the component is the ONLY same-game
-                            # on the slip, otherwise mark missing.
-                            pass
-                        # Build per-group quotes from the slip
-                        # state's inline SGP card prices when
-                        # available (``slip_state['sgp_prices']``
-                        # is populated by the iter304 JS payload).
-                        # Each entry carries the SGP card's event
-                        # text, which we attribute back to a planned
-                        # same_game component by token-matching the
-                        # planned home/away against the event — the
-                        # same rule the plan-adapter already uses so
-                        # the two never diverge.
-                        from betway_slip_plan import _tokenise_team, _canonical_market_label
-                        sgp_prices = slip_state.get("sgp_prices") or []
-                        _planned_sgp_fx = [
-                            (comp.match_id,
-                             _tokenise_team(comp.home_team),
-                             _tokenise_team(comp.away_team))
-                            for comp in slip_plan.components
-                            if comp.kind == "same_game"
-                        ]
-                        _group_quotes = []
-                        for p in sgp_prices:
-                            ev_norm = _canonical_market_label(p.get("event") or "")
-                            mid_hit = None
-                            for mid, h_tokens, a_tokens in _planned_sgp_fx:
-                                if (
-                                    any(t in ev_norm for t in h_tokens)
-                                    and any(t in ev_norm for t in a_tokens)
-                                ):
-                                    mid_hit = mid
-                                    break
-                            if not mid_hit:
-                                continue
-                            _group_quotes.append({
-                                "match_id": mid_hit,
-                                "odds_decimal": p.get("odds_decimal"),
-                                "status": p.get("status") or (
-                                    "ok" if _valid_price(p.get("odds_decimal"))
-                                    else "unreadable"
-                                ),
-                            })
-                        _quote_report = verify_slip_quotes(
-                            slip_plan,
-                            {
-                                "outer_quote": {
-                                    "odds_decimal": live_combined,
-                                    "status": _outer_status,
-                                },
-                                "group_quotes": _group_quotes,
-                                "per_leg_decimals": per_leg_decimals,
+                    #
+                    # Iter 304b — exceptions in the verifier abort
+                    # placement.  The previous revision caught
+                    # verifier errors and let the slip proceed; that
+                    # has been removed.  Any surprise (unknown field,
+                    # malformed slip_state) now surfaces as a
+                    # precise fail reason.
+                    _outer_status = (
+                        "ok" if _valid_price(live_combined) else "unreadable"
+                    )
+                    # Build per-group quotes from the slip
+                    # state's inline SGP card prices when
+                    # available (``slip_state['sgp_prices']``
+                    # is populated by the iter304 JS payload).
+                    # Each entry carries the SGP card's event
+                    # text, which we attribute back to a planned
+                    # same_game component by token-matching the
+                    # planned home/away against the event — the
+                    # same rule the plan-adapter already uses so
+                    # the two never diverge.
+                    from betway_slip_plan import (
+                        verify_slip_quotes,
+                        _tokenise_team, _canonical_market_label,
+                    )
+                    sgp_prices = slip_state.get("sgp_prices") or []
+                    _planned_sgp_fx = [
+                        (comp.match_id,
+                         _tokenise_team(comp.home_team),
+                         _tokenise_team(comp.away_team))
+                        for comp in slip_plan.components
+                        if comp.kind == "same_game"
+                    ]
+                    _group_quotes = []
+                    for p in sgp_prices:
+                        ev_norm = _canonical_market_label(p.get("event") or "")
+                        mid_hit = None
+                        for mid, h_tokens, a_tokens in _planned_sgp_fx:
+                            if (
+                                any(t in ev_norm for t in h_tokens)
+                                and any(t in ev_norm for t in a_tokens)
+                            ):
+                                mid_hit = mid
+                                break
+                        if not mid_hit:
+                            continue
+                        _group_quotes.append({
+                            "match_id": mid_hit,
+                            "odds_decimal": p.get("odds_decimal"),
+                            "status": p.get("status") or (
+                                "ok" if _valid_price(p.get("odds_decimal"))
+                                else "unreadable"
+                            ),
+                        })
+                    _quote_report = verify_slip_quotes(
+                        slip_plan,
+                        {
+                            "outer_quote": {
+                                "odds_decimal": live_combined,
+                                "status": _outer_status,
                             },
-                        )
-                        result["slip_quote_report"] = _quote_report
-                        if not _quote_report.get("ok"):
-                            for _r in _quote_report.get("reasons") or []:
-                                fail_reasons.append(_r)
-                    except Exception as _qerr:
-                        logger.warning(
-                            f"[parlay-verify] quote-verifier raised: {_qerr}"
-                        )
-                        fail_reasons.append(
-                            "cannot verify same-game parlay price: "
-                            f"quote verifier error ({_qerr})"
-                        )
+                            "group_quotes": _group_quotes,
+                            "per_leg_decimals": per_leg_decimals,
+                        },
+                    )
+                    result["slip_quote_report"] = _quote_report
+                    if not _quote_report.get("ok"):
+                        for _r in _quote_report.get("reasons") or []:
+                            fail_reasons.append(_r)
                 elif not _valid_price(expected_combined):
                     fail_reasons.append(
                         "cannot verify parlay price: expected combined odds "

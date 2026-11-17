@@ -231,11 +231,22 @@ class UnsupportedCombinationError(ValueError):
 
 def _selection_to_identity(sel: Dict[str, Any]) -> SelectionIdentity:
     mid = str(sel.get("match_id") or "").strip()
+    # Iter 304 — apply the SAME legacy inference the slip-reader
+    # adapter uses so a client that only sends ``pick="Over 2.5"``
+    # produces the same identity as the slip reader will extract
+    # from the SAME pick text.  Explicit ``line`` wins; otherwise
+    # we parse it from the pick (and ``2.5`` out of "Over 2.5").
+    explicit_line = _coerce_line(sel.get("line"))
+    inferred_line = (
+        explicit_line
+        if explicit_line is not None
+        else _parse_line_from_pick(sel.get("pick"))
+    )
     return SelectionIdentity(
         match_id=mid,
         market_label=_canonical_market_label(sel.get("market_label") or sel.get("market")),
         period=_normalise_period(sel.get("market_period")),
-        line=_coerce_line(sel.get("line")),
+        line=inferred_line,
         # ``outcome_tag`` is what BetwayParlayIn callers may supply;
         # ``pick`` is the display label we fall back to.
         outcome_tag=_normalise_outcome_label(

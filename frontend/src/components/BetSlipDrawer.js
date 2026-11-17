@@ -76,6 +76,15 @@ export const BetSlipDrawer = () => {
           league: p.league,
           country: p.country,
           is_live: !!p.is_live,
+          // Iter 304b — identity fields.  The server planner uses
+          // these to build a strict ``(match_id, market_label,
+          // period, line, outcome_tag)`` identity tuple; omitting
+          // them forces legacy inference from pick text which has
+          // already caused "Over 2.5" + line=None vs line=2.5
+          // mismatches between the planner and the slip reader.
+          market_period: p.market_period ?? null,
+          line: p.line ?? null,
+          outcome_tag: p.outcome_tag ?? null,
         }));
         // Eligibility is the source of truth; we also fetch odds in
         // parallel so the per-group payout row keeps rendering.
@@ -626,6 +635,10 @@ export const BetSlipDrawer = () => {
             league: p.league ?? null,
             country: p.country ?? null,
             is_live: !!p.is_live,
+            // Iter 304b — identity fields on the placement payload.
+            market_period: p.market_period ?? null,
+            line: p.line ?? null,
+            outcome_tag: p.outcome_tag ?? null,
           })),
         };
         // Lightweight retry on network error — the server dedupes by

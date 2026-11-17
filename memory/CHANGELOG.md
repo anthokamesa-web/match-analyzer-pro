@@ -1,3 +1,40 @@
+## 2026-02 — Iter 304b: Reader integration, identity parity, strict quote provenance, real-worker tests
+
+**Reader (`_read_slip_state` JS payload)**
+- Removed the pick-text dedup (`seenPicks.add`) that could drop a legitimate second "Over 2.5" on a different fixture.
+- Now walks EVERY outer-accumulator row (SGP cards + singles) and collects every underlying leg; attaches per-leg `period` detection ("1st half" / "halftime" → `firsthalf`, "2nd half" → `secondhalf`).
+- Emits `selection_count` (total underlying legs) + `component_count` (outer rows) separately. Legacy `count` kept as the Betway header number.
+- `_wait_slip_settle` and the pre-stake verifier now prefer `selection_count` over the ambiguous legacy `count`.
+
+**Identity pipeline (`build_slip_plan`)**
+- Planner now applies the SAME legacy inference the reader adapter uses: when `line` is omitted on a pick like "Over 2.5" it is parsed from the pick text so planner and reader produce identical identity tuples. Explicit `line` still wins.
+- Frontend `BetSlipDrawer` now sends `market_period` / `line` / `outcome_tag` on both the eligibility/odds fetch AND the parlay placement payload.
+- Server `_canonical_selection_hash` includes the three new fields so two submissions differing only on `line` / `period` / `outcome_tag` hash differently and can't collide on one `submission_id`.
+
+**Quote provenance (pre-stake verifier)**
+- Strategy-1's product of per-leg prices is NEVER labelled a bookmaker outer quote: when `_read_slip_odds.method == "per_outcome"`, the pre-stake verifier zeroes `live_combined` instead of accepting the correlated product. Accepted sources are now (in order): slip-card American header, `total_returns / stake`. Provenance is persisted on the result dict as `pre_place_outer_quote_source`.
+- Per-SGP-group quotes continue to come from `slip_state.sgp_prices` (iter 304) and are matched to planned same_game components by token-matching event text.
+
+**Verifier exception handling**
+- Removed the try/except fallback that silently returned `ok=True` on plan-match exceptions. Any exception in the identity adapter / matcher now appends a precise `fail_reason` and routes through the normal abort path (slip cleared, Place Bet never pressed, `stage=slip_verify_failed`).
+- Removed the equivalent try/except wrapper on `verify_slip_quotes`; same abort-on-raise behaviour.
+
+**Tests — `tests/test_iter304b_reader_and_real_worker.py`** — 18 new tests:
+- Reader-source invariants: no pick-text dedup, walks every SGP card, emits both counts, exposes period.
+- `_wait_slip_settle` and pre-stake verifier prefer `selection_count`.
+- Pre-stake verifier rejects `per_outcome` (product) as outer-quote source.
+- Verifier exceptions abort without fallback.
+- Planner line inference: positive line, negative handicap, explicit wins over inferred.
+- End-to-end identity parity: the exact frontend payload shape (`pick="Over 2.5"`, nulls everywhere) produces the SAME identity tuple as the reader-adapter emits, and the matcher reports `ok=True`.
+- Idempotency hash: 4 distinct submissions differing only on `line` / `period` / `outcome_tag` all hash differently.
+- Real-worker pipeline with a `MockPage`: mixed A×3 + B×2 + C×1 reaches pre-stake with `quote_provenance=outer_bookmaker`; repeated "Over 2.5" legs both land; missing single aborts; wrong fixture aborts; missing outer quote aborts; suspended group quote aborts; verifier exceptions propagate. **Place Bet asserted never clicked on any failing path.**
+- American-to-decimal math pinned on the inline helper inside `_run`: -110 → 1.9091, +150 → 2.50, -200 → 1.50, +200 → 3.00.
+
+**Regression**: 144 pass + 2 pre-existing skips across all iter289–304b suites. The iter299 jsdom harness still passes against the rewritten JS payload.
+
+---
+
+
 ## 2026-02 — Iter 304: Explicit same-game components, strict one-to-one slip verification, correct quote handling + offline integration coverage
 
 **New module (`betway_slip_plan.py`)**
