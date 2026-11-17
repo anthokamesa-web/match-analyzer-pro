@@ -55,6 +55,18 @@ class BetwaySelection(BaseModel):
     # and the user is betting on the in-play market.  The placement bot
     # jumps to Betway's IN-PLAY page rather than the pre-match hub.
     is_live: bool = False
+    # Iter 304 — explicit identity fields used for one-to-one slip
+    # matching.  None means "use the market_label / pick defaults";
+    # the planner normalises everything before comparison, so legacy
+    # clients that don't set these keep working.
+    #   * market_period: "fulltime" (default) | "firsthalf" | "secondhalf" | custom
+    #   * line:          over/under / handicap line (e.g. 2.5, -1.5)
+    #   * outcome_tag:   canonical outcome identity (e.g. "over", "yes",
+    #                    "home") — if omitted the planner derives it
+    #                    from ``pick`` via the same alias table.
+    market_period: Optional[str] = None
+    line: Optional[float] = None
+    outcome_tag: Optional[str] = None
 
 
 class BetwayParlayIn(BaseModel):
@@ -370,6 +382,31 @@ def build_betway_router(db) -> APIRouter:
         # Bet Slip submissions get a 422 listing each failed leg with
         # its machine reason so the UI can explain what's wrong.
         from betway_eligibility import check_many, is_placeable
+
+        # Iter 304 — reject unsupported combinations synchronously
+        # so the client sees the precise reason BEFORE the background
+        # worker spins up a Browserless session.  Matching behaviour
+        # in the worker guarantees defence in depth (duplicate
+        # outcomes / mutually-exclusive legs would be rejected
+        # again at _run entry), but this early rejection keeps the
+        # UX snappy on obviously-invalid slips.
+        try:
+            from betway_slip_plan import (
+                build_slip_plan,
+                UnsupportedCombinationError,
+            )
+            _preview_plan = build_slip_plan(
+                [s.model_dump() for s in payload.selections]
+            )
+        except UnsupportedCombinationError as _plan_exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": str(_plan_exc),
+                    "skip_reason": "unsupported_combination",
+                    "slip_plan_error": _plan_exc.details,
+                },
+            )
 
         eligibility_results = await check_many(
             db, [s.model_dump() for s in payload.selections]

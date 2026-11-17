@@ -92,15 +92,24 @@ def test_place_clicked_flag_set_after_successful_click():
 # ──────────────────────────────────────────────────────────────────
 
 def test_same_game_gate_rejects_unreadable_per_leg_price_via_source():
+    # Iter 304 — the SGP price gate moved from inline `_bad_leg_ix`
+    # enumeration in `_run` to the plan-driven
+    # `betway_slip_plan.verify_slip_quotes` helper, which refuses to
+    # stake any slip containing a same_game component without
+    # Betway's own outer accumulator quote AND a valid per-group
+    # quote for each same_game component.  The equivalent assertions
+    # now target the delegating call + the helper itself.
     src = inspect.getsource(ba._run)
-    # The same-game branch must enumerate per_leg_decimals and abort
-    # when any entry fails _valid_price.  The user-facing failure
-    # message appears across two adjacent string literals, so check
-    # for them separately.
-    assert "_bad_leg_ix" in src
+    assert "verify_slip_quotes" in src, (
+        "SGP quote gate must delegate to betway_slip_plan.verify_slip_quotes"
+    )
     assert "per_leg_decimals" in src
-    assert "with unreadable " in src
-    assert "per-leg price" in src
+    # And the helper itself must still reject unreadable / suspended
+    # group quotes rather than falling back to per-leg products.
+    import betway_slip_plan as _bsp
+    helper_src = inspect.getsource(_bsp.verify_slip_quotes)
+    assert "same-game component" in helper_src
+    assert "never substitute" in helper_src or "substitute a product" in helper_src
 
 
 def test_valid_price_helper_semantics_matches_gate():

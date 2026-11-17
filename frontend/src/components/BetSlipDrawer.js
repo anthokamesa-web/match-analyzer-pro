@@ -198,6 +198,52 @@ export const BetSlipDrawer = () => {
   const allLegsHaveOdds =
     picks.length > 0 && combinedDecimal.knownLegs === picks.length;
 
+  // Iter 304 — client-side mirror of the server's SlipPlan.
+  // Groups picks by canonical fixture_id into components; 2+ picks
+  // on the same fixture become one "Same Game Parlay" component,
+  // a single pick becomes an ordinary component.  Order preserved.
+  // ``component_count`` is the number of outer-accumulator rows;
+  // ``selection_count`` is the total number of underlying legs.
+  // The server builds its own plan from the submitted selections
+  // and may reject with an UnsupportedCombinationError — the UI
+  // surfaces those precise reasons in the failure banner below.
+  const slipPlan = useMemo(() => {
+    const order = [];
+    const byFx = new Map();
+    for (const p of picks) {
+      const fid = String(p.fixture_id || "");
+      if (!fid) continue;
+      if (!byFx.has(fid)) {
+        byFx.set(fid, []);
+        order.push(fid);
+      }
+      byFx.get(fid).push(p);
+    }
+    const components = order.map((fid) => {
+      const ps = byFx.get(fid);
+      return {
+        match_id: fid,
+        kind: ps.length >= 2 ? "same_game" : "single",
+        home_team: ps[0].home_team,
+        away_team: ps[0].away_team,
+        league: ps[0].league,
+        picks: ps,
+      };
+    });
+    return {
+      components,
+      component_count: components.length,
+      selection_count: picks.length,
+      has_same_game: components.some((c) => c.kind === "same_game"),
+    };
+  }, [picks]);
+
+  // Iter 304 — precise failure reasons from the last submission's
+  // server plan report (``slip_match_report`` + ``slip_quote_report``
+  // + ``slip_plan_error``).  Keyed by submission bet_id so a
+  // subsequent clean submission clears old banners.
+  const [planFailure, setPlanFailure] = useState(null);
+
   const removeUnavailable = () => {
     if (unavailableIds.length === 0) return;
     unavailableIds.forEach((id) => removePick(id));
@@ -662,6 +708,49 @@ export const BetSlipDrawer = () => {
       });
       updatePendingSubmission(submissionLocalId, { groups: liveGroups });
 
+      // Iter 304 — collect precise plan-related failure reasons
+      // from each failed group's error payload (unsupported-
+      // combination, slip-match drift, quote-verification failure)
+      // and pin them on ``planFailure`` so the banner above the
+      // picks list shows them.  Successful submissions clear it.
+      const planReasons = [];
+      settled.forEach((r, i) => {
+        if (r.status !== "rejected") return;
+        const prepared = groupsPrepared[i];
+        const detail = r.reason?.response?.data?.detail;
+        const payload = typeof detail === "object" ? detail : {};
+        const label = prepared?.label || "slip";
+        if (payload.skip_reason === "unsupported_combination" && payload.message) {
+          planReasons.push(`[${label}] ${payload.message}`);
+        }
+        const missing = payload.slip_match_report?.missing || [];
+        const extra = payload.slip_match_report?.extra || [];
+        const drift = payload.slip_match_report?.mismatched_components || [];
+        missing.forEach((m) =>
+          planReasons.push(
+            `[${label}] missing on slip — ${(m.identity?.market_label) || "?"} / ${(m.identity?.outcome_tag) || "?"} on match ${(m.identity?.match_id) || "?"}`
+          )
+        );
+        extra.forEach((e) =>
+          planReasons.push(
+            `[${label}] extra on slip — ${(e.identity?.market_label) || "?"} / ${(e.identity?.outcome_tag) || "?"} on match ${(e.identity?.match_id) || "?"}`
+          )
+        );
+        drift.forEach((d) =>
+          planReasons.push(
+            `[${label}] component drift on match ${d.match_id} — planned ${d.expected_kind}, got ${d.actual_kind}`
+          )
+        );
+        (payload.slip_quote_report?.reasons || []).forEach((reason) =>
+          planReasons.push(`[${label}] ${reason}`)
+        );
+      });
+      if (planReasons.length > 0) {
+        setPlanFailure({ title: "Submission rejected", reasons: planReasons });
+      } else if (liveGroups.every((g) => g.bet_id)) {
+        setPlanFailure(null);
+      }
+
       const successfulGroups = liveGroups.filter((g) => g.bet_id);
       const failedGroups = liveGroups.filter((g) => !g.bet_id);
 
@@ -894,11 +983,84 @@ export const BetSlipDrawer = () => {
                 Tap <span className="font-bold text-foreground">+</span> on any pick above to add it.
               </div>
             ) : (
-              picks.map((p) => {
-                const avail = pickAvailability[p.id];
-                const onBetway = avail === true;
-                const offBetway = avail === false;
-                return (
+              <>
+                {/* Iter 304 — plan summary.  Shows the outer-
+                    accumulator row count vs the underlying selection
+                    total.  Mirrors the server-side SlipPlan so the
+                    user can see exactly what Betway will receive.  */}
+                <div
+                  className="mb-2 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground"
+                  data-testid="betslip-plan-summary"
+                >
+                  <span>
+                    {slipPlan.component_count} component
+                    {slipPlan.component_count === 1 ? "" : "s"} ·{" "}
+                    {slipPlan.selection_count} selection
+                    {slipPlan.selection_count === 1 ? "" : "s"}
+                  </span>
+                  {slipPlan.has_same_game && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-sm bg-primary/10 text-primary border border-primary/40"
+                      data-testid="betslip-sgp-indicator"
+                    >
+                      Same-game parlay
+                    </span>
+                  )}
+                </div>
+
+                {/* Iter 304 — precise server failure reasons from the
+                    last submission.  Only renders when a plan error,
+                    slip-match drift or quote-verification failure is
+                    pinned on the state.  Contains structured per-
+                    fixture detail so the user can see exactly which
+                    leg is missing / extra / unpriced.  */}
+                {planFailure && (
+                  <div
+                    className="mb-3 rounded-lg border border-destructive/60 bg-destructive/5 p-3 text-[11px]"
+                    data-testid="betslip-plan-failure"
+                  >
+                    <div className="flex items-center gap-1.5 font-bold text-destructive mb-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      {planFailure.title || "Submission rejected"}
+                    </div>
+                    <ul className="space-y-0.5 text-muted-foreground list-disc list-inside">
+                      {(planFailure.reasons || []).map((r, i) => (
+                        <li key={i} data-testid={`betslip-plan-failure-reason-${i}`}>
+                          {r}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {slipPlan.components.map((comp) => (
+                  <div
+                    key={comp.match_id}
+                    className={`mb-2 rounded-lg border ${
+                      comp.kind === "same_game"
+                        ? "border-primary/40 bg-primary/5"
+                        : "border-transparent"
+                    }`}
+                    data-testid={`betslip-component-${comp.match_id}`}
+                  >
+                    {comp.kind === "same_game" && (
+                      <div
+                        className="flex items-center justify-between px-2.5 py-1.5 border-b border-primary/20 text-[10px] font-bold uppercase tracking-[0.06em]"
+                        data-testid={`betslip-sgp-header-${comp.match_id}`}
+                      >
+                        <span className="text-primary">
+                          SGP · {comp.home_team} vs {comp.away_team}
+                        </span>
+                        <span className="text-muted-foreground tabular-nums">
+                          {comp.picks.length} legs
+                        </span>
+                      </div>
+                    )}
+                    <div className="p-1.5 space-y-1.5">
+                      {comp.picks.map((p) => {
+                        const avail = pickAvailability[p.id];
+                        const offBetway = avail === false;
+                        return (
                 <div
                   key={p.id}
                   className={`rounded-lg border px-3 py-2.5 text-xs ${
@@ -1020,7 +1182,11 @@ export const BetSlipDrawer = () => {
                   </div>
                 </div>
                 );
-              })
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </>
             )}
           </div>
 

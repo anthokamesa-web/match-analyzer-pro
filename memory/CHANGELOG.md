@@ -1,3 +1,38 @@
+## 2026-02 — Iter 304: Explicit same-game components, strict one-to-one slip verification, correct quote handling + offline integration coverage
+
+**New module (`betway_slip_plan.py`)**
+- `SlipPlan` / `SlipComponent` / `PlannedSelection` / `SelectionIdentity` dataclasses. A slip is a list of components; each component is either `kind="single"` or `kind="same_game"` (≥ 2 legs sharing a `match_id`). `component_count` is distinct from `selection_count`.
+- `build_slip_plan(selections)` groups selections by canonical `match_id`. Rejects up front with `UnsupportedCombinationError`: missing `match_id`, duplicate `(match_id, market_label, period, line, outcome_tag)` identity, mutually-exclusive outcomes on the same (market, period, line) for 1X2 / BTTS / correct-score / etc.
+- `match_slip_against_plan(plan, slip_components)` — strict one-to-one match on identity tuples. Returns `matched / missing / extra / mismatched_components`. Pick-text alone is NEVER sufficient.
+- `extract_slip_components_from_state(slip_state, plan)` — adapter that buckets the flat `_read_slip_state` legs into components by token-matching event text against planned fixtures. Parses `line` from pick text like "Over 2.5" when the slip leg doesn't carry it explicitly.
+- `verify_slip_quotes(plan, slip_odds)` — same-game slips REQUIRE a bookmaker outer accumulator quote AND a valid per-group quote per same_game component; product-of-correlated-prices is forbidden. Plain parlays may fall back to product-of-singles. Suspended / unreadable quotes are rejected.
+
+**Model + routes (`routes/betway_routes.py`)**
+- `BetwaySelection` gained optional `market_period`, `line`, `outcome_tag` identity fields.
+- `POST /api/betway/parlay` now calls `build_slip_plan` synchronously and returns 422 with `skip_reason: unsupported_combination` + the precise `slip_plan_error` details BEFORE enqueueing the worker — defence-in-depth with the worker's own plan build at `_run` entry.
+
+**Backend placer (`betway_automation.py`)**
+- Removed the whole-slip `_same_game_detected` boolean. `_run` now builds the structured `SlipPlan` at entry, logs the component breakdown, and surfaces `slip_plan` on the result dict.
+- `_read_slip_state` JS payload captures a new `sgp_prices` array (event text, decimal, status) so per-component quotes are available to the verifier. Falls back silently on layouts without SGP cards.
+- Pre-stake verifier replaced the fuzzy pick-text + team-token fallback with the plan-driven `match_slip_against_plan` call. Missing / extra / component-kind drift all surface as structured `fail_reasons`. The SGP-only `_bad_leg_ix` / per-leg-price guard was replaced by `verify_slip_quotes` which enforces the outer-bookmaker-quote-required invariant and never substitutes correlated products.
+
+**Frontend (`BetSlipDrawer.js`)**
+- Picks are now rendered GROUPED by `fixture_id` — multi-pick fixtures get an "SGP · home vs away · N legs" header with primary-colour border. Singles render as ordinary rows. A plan summary row above the list shows "N components · M selections · Same-game parlay" indicator.
+- New `planFailure` banner surfaces precise server failure reasons extracted from the 422 payload: unsupported combinations, missing / extra slip legs, component-kind drift, and quote-verification failures. One banner, per-reason bulleted list, cleared on next clean submission.
+
+**Tests (`tests/test_iter304_same_game_components_and_strict_verify.py`)** — 31 new offline tests covering:
+- Planner: mixed Game A (3) + Game B (2) + Game C (1); repeated "Yes" and "Over 2.5" labels across fixtures; missing match_id rejection; duplicate identity rejection; mutually-exclusive 1X2 and BTTS rejection; period-distinguished same_game grouping.
+- Matcher: happy path; wrong fixture → missing + extra (no fuzzy cross-match on pick text); wrong market → identity-level mismatch; component-kind drift surfaced; repeated "Over 2.5" cannot sneak through on identity collision.
+- Adapter: bucketises legs by token match; unknown fixtures routed to `__unknown__` so they surface as extras.
+- Quote verifier: same-game requires outer quote; suspended group quote rejected; product-of-singles explicitly FORBIDDEN as provenance for same-game; plain parlay product fallback allowed; >2 % outer-vs-product drift rejected; no-signal rejected; happy path marks `provenance: outer_bookmaker`.
+- End-to-end with `FakeBetwayPage`: missing selection aborts before Place Bet; wrong market aborts; SGP without outer quote aborts; suspended group quote aborts; unreadable layout aborts; mixed A×3 + B×2 + C×1 slip with full quotes succeeds; unsupported combinations are rejected at build time. **Place Bet is asserted to NEVER be clicked on any failing path.**
+- Source-grep guards on `_run` and the HTTP handler so future refactors can't regress the plan-driven entry sequence.
+
+**Regression**: 126 pass + 2 pre-existing skips across all iter289–304 suites. No real bets placed anywhere.
+
+---
+
+
 ## 2026-02 — Iter 303b: Multi-group aggregation + real-tick autopilot test
 
 **Backend (`betway_availability.py`)**
