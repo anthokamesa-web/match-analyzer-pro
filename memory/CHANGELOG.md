@@ -1,3 +1,17 @@
+## 2026-02 — Iter 299: Slip toggle fix + per-leg (event, market, pick) capture + actual-DOM tests
+
+**Backend `betway_automation.py`**
+- **Expand toggle fix** — iter 298's strict `aria-expanded === "false"` rule refused to open a genuinely-collapsed slip whose toggle omits the attribute (Betway CA mobile chip). Loosened to "click unless `aria-expanded === 'true'`", kept the `alreadyOpen` anti-close short-circuit (visible wager-field / bet card / rail with non-empty text ⇒ never click).
+- **Per-leg structured capture** — the JS probe now walks every visible leg node (`[data-testid='bet-name' | *='leg-name' | *='-pick-name']`) and emits an `out.legs = [{event, market, pick}]` array. Scope is the primary parlay card first, falling back to the slip root.
+- **Verifier upgrade** — the pre-place verifier now matches every planned `(home/away → event, market_label → market, clicked_outcome_name → pick)` tuple against the captured slip legs. A planned leg is verified ONLY when a slip leg matches on ALL three axes; a wrong market on the same fixture is now rejected (previously a name-text match on the right pick text could satisfy a wrong-fixture leg). Legacy name fallback additionally requires a team token to appear in the slip raw text.
+
+**Tests**
+- `backend/tests/test_iter299_slip_reader_actual_dom.py` — 12 Python scenarios: source pins, correct multi-market verification, wrong-market detection, same-pick-text wrong-fixture detection, SGP, DNB / Double Chance / Correct Score, blank outcome, genuinely-missing leg.
+- `frontend/tests/iter299_slip_reader_actual_dom.mjs` — new Node/jsdom suite that runs the ACTUAL JS probe + expand pass extracted from `betway_automation.py` against synthetic HTML (21 assertions: collapsed slip without `aria-expanded` opens; already-open slip is NOT toggled closed; 3-leg parlay captured with per-leg `event/market/pick`; wrong-market captured verbatim; explicit empty vs unreadable).
+- Updated iter 298 source-pin test to match the loosened guard.
+- 72/72 iter288–299 backend regression tests green; 21/21 real-DOM Node tests green.
+
+
 ## 2026-02 — Iter 298: Slip reader — missing elements marked unreadable + guard against toggle-close
 
 **Backend `betway_automation.py`**

@@ -105,17 +105,18 @@ def test_genuine_empty_still_empty():
 # ─── 3) Expand logic guards against closing an already-open slip ──
 
 def test_expand_branch_source_requires_aria_false():
-    """The expand branch must click the toggle ONLY when
-    ``aria-expanded === 'false'`` AND no visible slip surface is
-    already in the DOM.  Older logic clicked whenever the attribute
-    was not literally ``true``, which could toggle the slip closed
-    on layouts where the attribute was missing."""
+    """The expand branch must NOT click the toggle when ``aria-expanded
+    === 'true'`` AND must still skip when any visible slip surface
+    is already in the DOM.  Iter 299 loosened the strict "only click
+    on 'false'" rule so genuinely-collapsed slip chips whose toggle
+    omits ``aria-expanded`` can still be opened; the ``alreadyOpen``
+    short-circuit still prevents closing a visible slip."""
     src = inspect.getsource(ba._read_slip_state)
-    # Strict guard — click only on "false".
-    assert "if (expanded !== 'false') return false;" in src
-    # Already-open short-circuit before even looking at the toggle.
+    # Iter 299: click only when aria-expanded is NOT 'true'.
+    assert "if (expanded === 'true') return false;" in src
+    # Already-open short-circuit still present.
     assert "alreadyOpen" in src
-    assert "wager-field" in src  # already-open probes wager-field
+    assert "wager-field" in src
     assert "if (alreadyOpen) return false;" in src
 
 

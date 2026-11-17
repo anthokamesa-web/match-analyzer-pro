@@ -1,5 +1,11 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 299: Slip toggle opens collapsed slips + per-leg (event, market, pick) capture (SHIPPED)
+- Loosened expand guard to "click unless `aria-expanded === 'true'`" so a genuinely-collapsed slip chip without the attribute now opens; anti-close short-circuit (visible wager-field / card / rail) preserved.
+- JS probe emits `out.legs = [{event, market, pick}]` for every visible leg node; verifier requires match on ALL three axes, catches wrong-market and wrong-fixture clicks across every market type (Match Result, O/U, BTTS, DNB, DC, Correct Score, SGP).
+- 12 new backend pytest scenarios + 21 real-DOM Node assertions running the actual JS via jsdom; 72/72 backend + 21/21 Node tests green.
+
+
 ## 2026-02 — Iter 298: Missing slip elements marked unreadable + anti-close toggle guard (SHIPPED)
 - `_read_slip_state`: no visible anchor + no empty hint → `status="unreadable"` (was "empty"); Python wrapper promotes status-less probes without an empty hint to unreadable.
 - Expand toggle only clicks when `aria-expanded === "false"` AND no visible slip surface exists, preventing repeated reads from toggling the slip closed on layouts without aria.

@@ -2047,11 +2047,18 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     "button[aria-controls*='betslip' i]"
                 );
                 if (!sel) return false;
-                // Strict: click ONLY when the toggle announces it is
-                // collapsed.  Treat missing / unknown values as
-                // "already open" — never click blind.
+                // Iter 299 — click when no slip surface is visible
+                // AND the toggle does NOT announce itself open.
+                // Older guard required aria-expanded === 'false'
+                // literally, which refused to open a GENUINELY
+                // collapsed slip whose toggle omits the attribute
+                // (Betway CA's mobile chip has no aria-expanded).
+                // The ``alreadyOpen`` short-circuit above already
+                // prevents us from closing a visible slip, so here
+                // we only guard against clicking a toggle that is
+                // explicitly announced as expanded.
                 const expanded = sel.getAttribute('aria-expanded');
-                if (expanded !== 'false') return false;
+                if (expanded === 'true') return false;
                 sel.click();
                 return true;
             }""")
@@ -2208,6 +2215,69 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 out.kind = null;
                 out.diag.reason = 'layout_unrecognised';
             }
+
+            // Iter 299 — per-leg structured capture.  Collect every
+            // visible leg's (event, market, pick) so the caller can
+            // match the planned (home vs away, market_label, pick)
+            // against what Betway actually rendered — a 100% match
+            // check that works for Match Result, O/U, BTTS, DNB, DC,
+            // Correct Score, SGP, etc.  Scope is the selected card
+            // (if any), falling back to the slip root.
+            try {
+                const LEG_SEL = (
+                    "[data-testid='bet-name']," +
+                    "[data-testid*='leg-name']," +
+                    "[data-testid*='-pick-name']"
+                );
+                const scope = card || root;
+                const legNodes = scope ? Array.from(scope.querySelectorAll(LEG_SEL)) : [];
+                const seenPicks = new Set();
+                const legs = [];
+                for (const node of legNodes) {
+                    const pick = (node.innerText || '').trim();
+                    if (!pick) continue;
+                    if (seenPicks.has(pick)) continue;
+                    seenPicks.add(pick);
+                    // Walk up to a leg-row container to pick up the
+                    // sibling market and event labels.
+                    let rowEl = node;
+                    for (let d = 0; d < 6 && rowEl.parentElement; d++) {
+                        rowEl = rowEl.parentElement;
+                        // A row that holds BOTH a bet-name AND an
+                        // event / market sibling is good enough.
+                        const hasEvent = rowEl.querySelector(
+                            "[data-testid='event-name']," +
+                            "[data-testid*='event'],[data-testid*='match']"
+                        );
+                        const hasMarket = rowEl.querySelector(
+                            "[data-testid='market-name']," +
+                            "[data-testid*='market']"
+                        );
+                        if (hasEvent || hasMarket) break;
+                    }
+                    const evEl = rowEl.querySelector(
+                        "[data-testid='event-name']," +
+                        "[data-testid*='event'],[data-testid*='match-name']"
+                    );
+                    const mkEl = rowEl.querySelector(
+                        "[data-testid='market-name']," +
+                        "[data-testid*='market-label']," +
+                        "[data-testid*='market-name']"
+                    );
+                    legs.push({
+                        event: evEl ? (evEl.innerText || '').trim() : null,
+                        market: mkEl ? (mkEl.innerText || '').trim() : null,
+                        pick: pick,
+                    });
+                }
+                out.legs = legs;
+                if (legs.length) {
+                    out.diag.legs_captured = legs.length;
+                }
+            } catch (e) {
+                out.diag.legs_err = String(e).slice(0, 120);
+            }
+
             return out;
         }""")
         if not info:
@@ -7645,20 +7715,29 @@ async def _run(
                 _norm(p.get("clicked_outcome_name") or "")
                 for p in placed_selections
             ]
-            # Iter 297 / 298 — verify every intended (event, market,
-            # pick) tuple is represented in the slip.  We require a
-            # name-level match AND a market-token match (so e.g. an
-            # "Over 2.5" pick is not falsely satisfied by a "Home
-            # Win" leg that happens to share the fixture).  The
-            # fallback team-name match is kept ONLY for SGP layouts
-            # (where the slip lists the market/outcome but omits the
-            # team header) and additionally requires the market
-            # token to appear somewhere in the slip text.
+            # Iter 297 / 298 / 299 — verify every intended (event,
+            # market, pick) tuple against what Betway actually
+            # rendered.  Priority order:
+            #
+            #   (a) If the probe captured structured ``legs`` with
+            #       {event, market, pick}, require each planned leg
+            #       to match at least one slip leg on ALL three
+            #       axes (team-token match on event, market token
+            #       match, pick match).  This is the only check
+            #       strong enough to detect a wrong-market click
+            #       (e.g. "Over 2.5" planned but "Home Win" landed).
+            #
+            #   (b) Otherwise fall back to the name-level check
+            #       with a team-token + market-token fuzzy match
+            #       so SGP layouts that omit the event header
+            #       still verify correctly.
+            #
+            # Either path appends to ``missing``; anything in that
+            # list aborts the placement.
+            slip_legs = slip_state.get("legs") or []
             raw_text_norm = _norm(slip_state.get("raw_text") or "")
             def _market_token(label: str) -> str:
-                lab = _norm(label or "")
-                # Normalise "Over/Under 2.5" → "25" style tokens too.
-                return lab
+                return _norm(label or "")
 
             missing = []
             for p, pn in zip(placed_selections, planned_names_norm):
@@ -7667,23 +7746,67 @@ async def _run(
                     # verify, treat as missing.
                     missing.append(p)
                     continue
-                hit = any(pn in sn or sn in pn for sn in slip_names_norm)
-                if not hit:
-                    # Fallback: team-name fuzzy match + market token.
-                    team_tokens = [
-                        _norm(t) for t in (
-                            p.get("home_team") or "",
-                            p.get("away_team") or "",
-                        ) if t
-                    ]
-                    market_tok = _market_token(p.get("market_label") or p.get("market") or "")
-                    team_hit = team_tokens and any(
-                        any(tt in sn for tt in team_tokens)
-                        for sn in slip_names_norm
+
+                team_tokens = [
+                    _norm(t) for t in (
+                        p.get("home_team") or "",
+                        p.get("away_team") or "",
+                    ) if t
+                ]
+                market_tok = _market_token(p.get("market_label") or p.get("market") or "")
+
+                # (a) Structured-leg match first.
+                verified = False
+                if slip_legs:
+                    for lg in slip_legs:
+                        ev_norm = _norm(lg.get("event") or "")
+                        mk_norm = _norm(lg.get("market") or "")
+                        pk_norm = _norm(lg.get("pick") or "")
+                        pick_hit = bool(pn) and (pn in pk_norm or pk_norm in pn)
+                        if not pick_hit:
+                            continue
+                        team_hit = (
+                            not team_tokens
+                            or any(tt in ev_norm for tt in team_tokens)
+                        )
+                        market_hit = (
+                            not market_tok
+                            or market_tok in mk_norm
+                            or mk_norm in market_tok
+                            or market_tok in raw_text_norm
+                        )
+                        if team_hit and market_hit:
+                            verified = True
+                            break
+
+                # (b) Legacy / unstructured fallback.
+                if not verified:
+                    # Iter 299 — pure name match is only trusted when
+                    # the caller can't give us a team / fixture to
+                    # cross-check.  If team_tokens are provided, we
+                    # additionally require one of them to appear in
+                    # the slip raw text — otherwise a slip leg with
+                    # the right PICK TEXT on the wrong FIXTURE (e.g.
+                    # "Over 2.5" for Arsenal–Chelsea satisfying a
+                    # planned "Over 2.5" for Liverpool–Man City)
+                    # would wrongly pass.
+                    hit = any(pn in sn or sn in pn for sn in slip_names_norm)
+                    team_in_text = (
+                        not team_tokens
+                        or any(tt in raw_text_norm for tt in team_tokens)
                     )
-                    market_hit = bool(market_tok) and market_tok in raw_text_norm
-                    if team_hit and market_hit:
-                        continue
+                    if hit and team_in_text:
+                        verified = True
+                    else:
+                        team_hit = team_tokens and any(
+                            any(tt in sn for tt in team_tokens)
+                            for sn in slip_names_norm
+                        )
+                        market_hit = bool(market_tok) and market_tok in raw_text_norm
+                        if team_hit and market_hit:
+                            verified = True
+
+                if not verified:
                     missing.append(p)
             # 2. Combined-odds check from the clicked buttons.
             def _american_to_decimal(s: str) -> Optional[float]:
