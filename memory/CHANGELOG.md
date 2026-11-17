@@ -1,3 +1,47 @@
+## 2026-02 — Iter 300: Fixture diagnostic + intl competition identity + discovery/placement path
+
+**Backend — new `GET /api/autopilot/fixture-diagnostic`** (`routes/autopilot_routes.py`)
+- Auth-gated; read-only. Walks 6 pipeline stages for a `(fixture_id, date_utc)` pair:
+  1. `matches_collection` — fixture exists in `matches`
+  2. `schedule_predictions` — fixture present in that date's schedule response
+  3. `ranking_and_kickoff` — passes autopilot ranking + kickoff gate (confidence / markets / `kickoff_min_minutes_ahead` / `kickoff_max_hours_ahead`)
+  4. `betway_catalog_filter` — `is_league_betway_eligible(raw_league, raw_country)` returns True
+  5. `betway_supported_whitelist` — `betway_supported_leagues.verdict` returns True
+  6. `match_availability` — `betway_availability.is_match_available` returns True
+- Each stage reports `{ok, reason, details}`; the first rejection is echoed on `first_rejection`.
+- Reports preview-vs-live-tick date differences via `date_views` (preview widens to 48 h on the server; when the live date drops the fixture but tomorrow's preview catches it, the response flags `preview_widens_to_48h`).
+- Returns raw league/country names verbatim so operators can see exactly what the provider sent before normalisation. **Never places a bet, never writes to any collection.**
+
+**Backend — international competition identity** (`betway_league_catalog.py`, `betway_leagues_seed.py`)
+- New `BETWAY_KNOWN_LEAGUES` entries: `UEFA Nations League Qualifying`, `Africa Cup of Nations Qualifying`, `CONCACAF Nations League`, `CONCACAF Nations League Qualifying` (each a **distinct** `"World"`-scoped row — qualifiers NOT merged with finals, UEFA NOT merged with CONCACAF).
+- New seed rows in `INTL` with verified aliases:
+  - `Africa Cup of Nations Qualifying` ← `AFCON Qualifying` / `AFCON Qualifiers` / `Africa Cup of Nations - Qualification` / `CAF - Africa Cup of Nations - Qualification`
+  - `UEFA Nations League Qualifying` ← `UEFA Nations League - Qualification` / `Play-offs` / `Promotion / Relegation Play-offs`
+  - `CONCACAF Nations League` + `CONCACAF Nations League Qualifying` separately
+  - `Euro Qualifying` ← `Euro Qualifiers` / `UEFA Euro Championship - Qualification` / `European Championship - Qualification`
+- Finals rows DO NOT carry qualifier aliases (and vice versa) so the two never collapse.
+
+**Backend — idempotent whitelist growth** (`betway_supported_leagues.add_missing_intl_rows`)
+- New helper inserts ONLY missing INTL rows; existing rows (including `manually_disabled=True`) are left untouched; reports inserted / already_present / skipped (with user-disabled markers).
+- Wired into `server.py` startup alongside `seed_on_startup` + `cleanup_whitelist`.
+
+**Discovery → placement path**
+- `betway_calendar_feed._match_whitelist` already looks up by `app_aliases` via `_load_whitelist`'s name+alias index — the new qualifier aliases automatically flow through capture → availability cache → candidate ranking → placement boundary without further changes.
+
+**Tests**
+- `tests/test_iter300_fixture_diagnostic_and_intl_identity.py` — 9 scenarios:
+  - catalog contains distinct intl qualifier rows,
+  - schedule filter accepts all new intl competitions,
+  - schedule filter does NOT cross confederations (`FIFA Nations League` doesn't match),
+  - seed rows include qualifier aliases AND finals rows DO NOT include qualifier aliases,
+  - `add_missing_intl_rows` idempotent + preserves `manually_disabled`,
+  - fixture-diagnostic requires auth,
+  - missing fixture reports first rejection,
+  - fixture-diagnostic is read-only (collection count unchanged),
+  - real-fixture walkthrough (skipped when dev DB has no NS fixture).
+- 39/39 iter297–300 backend tests green + 86/86 league-identity / availability-scope / reconcile tests green; 7 pre-existing `_load_history` failures in `test_betway_intl_and_menu_failures.py` are unchanged by iter 300 (confirmed via git stash).
+
+
 ## 2026-02 — Iter 299: Slip toggle fix + per-leg (event, market, pick) capture + actual-DOM tests
 
 **Backend `betway_automation.py`**

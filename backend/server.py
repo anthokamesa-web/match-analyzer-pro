@@ -7062,9 +7062,21 @@ async def startup_seed_betway_leagues():
     """Ticket 288530 â€” seed the Betway supported-leagues whitelist when the
     collection is empty (fresh production DB), so Single / X5 / Top-20
     don't filter out every game."""
-    from betway_supported_leagues import seed_on_startup, cleanup_whitelist
+    from betway_supported_leagues import (
+        seed_on_startup, cleanup_whitelist, add_missing_intl_rows,
+    )
     async def _seed_and_cleanup():
         await seed_on_startup(db)
+        # Iter 300 — regardless of whether the collection was empty,
+        # idempotently grow it with new INTL rows (AFCON Qualifying,
+        # CONCACAF Nations League, ...) without overwriting existing
+        # or user-disabled rows.
+        try:
+            backfill = await add_missing_intl_rows(db)
+            if backfill.get("inserted"):
+                logger.info(f"[startup] betway intl backfill: {backfill}")
+        except Exception as e:
+            logger.warning(f"[startup] betway intl backfill failed: {e}")
         # 2026-11 (whitelist-cleanup) — idempotent sweep on every boot.
         try:
             stats = await cleanup_whitelist(db)

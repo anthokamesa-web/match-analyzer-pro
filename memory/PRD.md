@@ -1,5 +1,12 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 300: Fixture diagnostic + international competition identity (SHIPPED)
+- New read-only `GET /api/autopilot/fixture-diagnostic?fixture_id=&date_utc=` walks 6 pipeline stages (matches → schedule → ranking → catalog filter → whitelist → availability), reports the first rejection, raw league/country names, and preview-vs-live-tick date differences. Never places a bet, never writes.
+- `betway_league_catalog` + `betway_leagues_seed` now carry DISTINCT rows for AFCON finals vs qualifying, UEFA Nations League vs CONCACAF Nations League (+ their qualifiers), and Euro Championship vs Euro Qualifying with verified provider-side aliases (`Africa Cup of Nations - Qualification`, `UEFA Nations League - Qualification`, etc.). Finals rows never carry qualifier aliases.
+- `add_missing_intl_rows(db)` idempotently grows the whitelist on boot without touching `manually_disabled` or user-edited rows.
+- 9-scenario pytest suite (`test_iter300_fixture_diagnostic_and_intl_identity.py`); 86/86 league-identity + availability regression tests green.
+
+
 ## 2026-02 — Iter 299: Slip toggle opens collapsed slips + per-leg (event, market, pick) capture (SHIPPED)
 - Loosened expand guard to "click unless `aria-expanded === 'true'`" so a genuinely-collapsed slip chip without the attribute now opens; anti-close short-circuit (visible wager-field / card / rail) preserved.
 - JS probe emits `out.legs = [{event, market, pick}]` for every visible leg node; verifier requires match on ALL three axes, catches wrong-market and wrong-fixture clicks across every market type (Match Result, O/U, BTTS, DNB, DC, Correct Score, SGP).

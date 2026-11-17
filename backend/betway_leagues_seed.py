@@ -51,7 +51,28 @@ INTL: List[Dict[str, Any]] = [
     _row("UEFA Champions League Women", None, international=True,
          aliases=["UEFA Women's Champions League"]),
     _row("UEFA Youth League",           None, international=True),
-    _row("UEFA Nations League",         None, international=True),
+    _row("UEFA Nations League",         None, international=True,
+         aliases=["Nations League - UEFA"]),
+    # Iter 300 — UEFA Nations League qualifiers / promotion playoffs
+    # are a DISTINCT competition on both API-Sports and Betway.
+    # Keeping them separate prevents the Finals row's whitelist
+    # from auto-approving (or disabling) play-off fixtures.
+    _row("UEFA Nations League Qualifying", None, international=True,
+         aliases=[
+             "UEFA Nations League - Qualification",
+             "UEFA Nations League Play-offs",
+             "UEFA Nations League Playoffs",
+             "UEFA Nations League Promotion / Relegation Play-offs",
+         ]),
+    # Iter 300 — Euro Qualifiers.  Catalog already has
+    # "Euro Qualifying"; add a seed row + canonical aliases so the
+    # whitelist and the schedule filter agree.
+    _row("Euro Qualifying",             None, international=True,
+         aliases=[
+             "Euro Qualifiers",
+             "UEFA Euro Championship - Qualification",
+             "European Championship - Qualification",
+         ]),
     # Confirmed live on Betway at
     # /g/en/sports/grp/soccer/uefa-club-competitions/uefa-europa-cup-women
     # (2026-11-11) — was missing, causing country_not_verified_on_betway
@@ -61,8 +82,39 @@ INTL: List[Dict[str, Any]] = [
     # AFC
     _row("AFC Champions League",        None, international=True),
     _row("AFC Champions League Two",    None, international=True),
-    # CONCACAF
+    # Iter 300 — CAF (Africa) continental + national-team
+    # competitions.  Africa Cup of Nations FINALS and QUALIFIERS
+    # are DISTINCT entities on both API-Sports and Betway; merging
+    # them would let a finals-only whitelist auto-disable the
+    # qualifier (or vice versa) during odd scrape windows.
+    _row("Africa Cup of Nations",       None, international=True,
+         aliases=["AFCON", "African Cup of Nations"]),
+    _row("Africa Cup of Nations Qualifying", None, international=True,
+         aliases=[
+             "AFCON Qualifying",
+             "AFCON Qualifiers",
+             "Africa Cup of Nations - Qualification",
+             "Africa Cup of Nations Qualifiers",
+             "CAF - Africa Cup of Nations - Qualification",
+         ]),
+    _row("CAF Champions League",        None, international=True,
+         aliases=["CAF - Champions League"]),
+    _row("CAF Confederation Cup",       None, international=True,
+         aliases=["CAF - Confederation Cup"]),
+    # CONCACAF — DO NOT MERGE with UEFA / CAF.  Each confederation
+    # runs its OWN Nations League / qualifying tree; mixing them
+    # would route Honduras-vs-Mexico through the UEFA whitelist.
     _row("CONCACAF Central American Cup", None, international=True),
+    _row("CONCACAF Gold Cup",           None, international=True),
+    _row("CONCACAF Champions Cup",      None, international=True,
+         aliases=["CONCACAF Champions League"]),
+    _row("CONCACAF Nations League",     None, international=True,
+         aliases=["CONCACAF Nations League Finals"]),
+    _row("CONCACAF Nations League Qualifying", None, international=True,
+         aliases=[
+             "CONCACAF Nations League - Qualification",
+             "CONCACAF Nations League Qualifiers",
+         ]),
     # CONMEBOL
     _row("Copa Libertadores",           None, international=True),
     _row("Copa Sudamericana",           None, international=True),

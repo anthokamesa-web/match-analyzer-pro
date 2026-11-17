@@ -1534,6 +1534,251 @@ def build_autopilot_router(db) -> APIRouter:
             "empty_reason": empty_reason,
         }
 
+    # ─────────────────────────────────────────────────────────────
+    # Iter 300 — read-only fixture diagnostic
+    # ─────────────────────────────────────────────────────────────
+    @router.get("/fixture-diagnostic")
+    async def fixture_diagnostic(
+        fixture_id: str = Query(..., description="match_id to probe"),
+        date_utc: Optional[str] = Query(
+            None, description="UTC day YYYY-MM-DD; defaults to today",
+        ),
+        user=Depends(get_current_user),
+    ):
+        """Read-only walk-through of the Daily Autopilot pipeline for
+        one fixture.  Never places a bet; never writes to any
+        collection.
+
+        Each stage returns ``{ok, reason, details}``; the first
+        rejection stops the pipeline and is echoed in the response as
+        ``first_rejection``.  Preview vs live-tick date differences
+        are surfaced on ``date_views``.
+        """
+        from betway_league_filter import is_league_betway_eligible
+        from betway_supported_leagues import get_history as _wl_history, verdict as _wl_verdict
+        from betway_availability import is_match_available
+
+        now = datetime.now(timezone.utc)
+        live_date = now.strftime("%Y-%m-%d")
+        target_date = (date_utc or live_date).strip()
+        preview_date = target_date
+
+        stages: List[Dict[str, Any]] = []
+        first_rejection: Optional[str] = None
+
+        def _add(stage: str, ok: bool, reason: str = "ok", **details):
+            nonlocal first_rejection
+            entry = {"stage": stage, "ok": bool(ok), "reason": reason, **details}
+            stages.append(entry)
+            if not ok and first_rejection is None:
+                first_rejection = f"{stage}:{reason}"
+            return entry
+
+        # ── 1) matches collection ────────────────────────────────
+        match_doc = await db.matches.find_one(
+            {"$or": [{"match_id": fixture_id}, {"fixture_id": fixture_id}]},
+            {
+                "_id": 0, "match_id": 1, "fixture_id": 1,
+                "league": 1, "league_name": 1, "country": 1,
+                "league_country": 1, "kickoff_iso": 1, "kickoff_utc": 1,
+                "home_team": 1, "away_team": 1, "status": 1,
+            },
+        )
+        _add(
+            "matches_collection",
+            match_doc is not None,
+            "found" if match_doc else "fixture_id_not_in_matches",
+            raw={k: match_doc.get(k) for k in match_doc} if match_doc else None,
+        )
+        if match_doc is None:
+            return {
+                "fixture_id": fixture_id,
+                "date_utc": target_date,
+                "first_rejection": first_rejection,
+                "stages": stages,
+                "date_views": {"preview_date": preview_date, "live_date": live_date},
+                "aborted": True,
+            }
+
+        raw_league = (
+            match_doc.get("league")
+            or match_doc.get("league_name")
+            or ""
+        )
+        raw_country = (
+            match_doc.get("country")
+            or match_doc.get("league_country")
+            or ""
+        )
+
+        # ── 2) schedule predictions for the chosen date ──────────
+        schedule = await get_day_schedule(db, target_date, engine="standard")
+        payload = (
+            schedule.model_dump() if hasattr(schedule, "model_dump")
+            else schedule.dict()
+        )
+        sched_leagues = payload.get("leagues") or []
+        fixture_in_schedule: Optional[Dict[str, Any]] = None
+        league_in_schedule: Optional[Dict[str, Any]] = None
+        for lg in sched_leagues:
+            for fx in lg.get("fixtures") or []:
+                if str(fx.get("match_id")) == str(fixture_id) or \
+                   str(fx.get("fixture_id")) == str(fixture_id):
+                    fixture_in_schedule = fx
+                    league_in_schedule = lg
+                    break
+            if fixture_in_schedule:
+                break
+        _add(
+            "schedule_predictions",
+            fixture_in_schedule is not None,
+            "found" if fixture_in_schedule else "fixture_absent_from_schedule",
+            raw_league=raw_league,
+            raw_country=raw_country,
+            schedule_league=(league_in_schedule or {}).get("league_name")
+                            if league_in_schedule else None,
+            schedule_country=(league_in_schedule or {}).get("league_country")
+                             if league_in_schedule else None,
+        )
+        if fixture_in_schedule is None:
+            # Preview widens the window to 48 h; see if TOMORROW's
+            # schedule would carry the fixture — that's the preview
+            # vs live-tick divergence this diagnostic flags.
+            tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                tomorrow_sched = await get_day_schedule(db, tomorrow, engine="standard")
+                tpayload = (
+                    tomorrow_sched.model_dump()
+                    if hasattr(tomorrow_sched, "model_dump")
+                    else tomorrow_sched.dict()
+                )
+                for lg in tpayload.get("leagues") or []:
+                    for fx in lg.get("fixtures") or []:
+                        if str(fx.get("match_id")) == str(fixture_id):
+                            preview_date = tomorrow
+                            break
+            except Exception:
+                pass
+            return {
+                "fixture_id": fixture_id,
+                "date_utc": target_date,
+                "first_rejection": first_rejection,
+                "stages": stages,
+                "date_views": {
+                    "preview_date": preview_date, "live_date": live_date,
+                    "preview_widens_to_48h": preview_date != live_date,
+                },
+                "aborted": True,
+            }
+
+        # ── 3) ranking (confidence / kickoff / markets) ──────────
+        cfg = await _load_config(db, user["id"])
+        ranked = rank_candidates({"leagues": sched_leagues}, cfg, now=now)
+        ranked_hit = next(
+            (c for c in ranked if str(c.match_id) == str(fixture_id)),
+            None,
+        )
+        rank_reason = "not_ranked"
+        if ranked_hit:
+            rank_reason = "ok"
+        else:
+            # Try to explain why: kickoff gate, confidence, market.
+            ko_iso = fixture_in_schedule.get("kickoff_iso") or ""
+            from autopilot_engine import _hours_ahead as _ha
+            h = _ha(ko_iso, now)
+            if h is None:
+                rank_reason = "missing_kickoff"
+            elif h < (cfg.kickoff_min_minutes_ahead / 60.0):
+                rank_reason = "kickoff_too_close"
+            elif h > cfg.kickoff_max_hours_ahead:
+                rank_reason = "kickoff_too_far"
+            else:
+                mks = fixture_in_schedule.get("markets") or []
+                if not mks:
+                    rank_reason = "no_markets"
+                else:
+                    any_conf_ok = any(
+                        float(m.get("confidence") or 0) >= cfg.min_confidence
+                        for m in mks
+                    )
+                    rank_reason = (
+                        "below_min_confidence" if not any_conf_ok
+                        else "allowed_markets_mismatch"
+                    )
+        _add(
+            "ranking_and_kickoff",
+            ranked_hit is not None,
+            rank_reason,
+            kickoff_iso=fixture_in_schedule.get("kickoff_iso"),
+            kickoff_min_minutes_ahead=cfg.kickoff_min_minutes_ahead,
+            kickoff_max_hours_ahead=cfg.kickoff_max_hours_ahead,
+            min_confidence=cfg.min_confidence,
+        )
+
+        # ── 4) Betway catalog filter ─────────────────────────────
+        cat_ok = bool(is_league_betway_eligible(raw_league, raw_country))
+        _add(
+            "betway_catalog_filter",
+            cat_ok,
+            "ok" if cat_ok else "league_not_in_catalog",
+            raw_league=raw_league,
+            raw_country=raw_country,
+        )
+
+        # ── 5) Betway supported-leagues whitelist ────────────────
+        hist = await _wl_history(db)
+        allowed, wl_reason = _wl_verdict(hist, raw_league, raw_country)
+        _add(
+            "betway_supported_whitelist",
+            bool(allowed),
+            wl_reason,
+            raw_league=raw_league,
+            raw_country=raw_country,
+        )
+
+        # ── 6) fresh match availability ──────────────────────────
+        home_name = (match_doc.get("home_team") or {}).get("name") \
+                    if isinstance(match_doc.get("home_team"), dict) \
+                    else match_doc.get("home_team") or ""
+        away_name = (match_doc.get("away_team") or {}).get("name") \
+                    if isinstance(match_doc.get("away_team"), dict) \
+                    else match_doc.get("away_team") or ""
+        avail = is_match_available(home_name, away_name, raw_league, country=raw_country)
+        avail_reason = (
+            "listed_fresh" if avail is True
+            else "not_listed" if avail is False
+            else "availability_unknown_or_stale"
+        )
+        _add(
+            "match_availability",
+            avail is True,
+            avail_reason,
+            home_team=home_name,
+            away_team=away_name,
+            availability=avail,
+        )
+
+        return {
+            "fixture_id": fixture_id,
+            "date_utc": target_date,
+            "first_rejection": first_rejection,
+            "stages": stages,
+            "date_views": {
+                "preview_date": preview_date,
+                "live_date": live_date,
+                "preview_widens_to_48h": False,
+            },
+            "raw": {
+                "league": raw_league,
+                "country": raw_country,
+                "home_team": home_name,
+                "away_team": away_name,
+                "kickoff": match_doc.get("kickoff_iso") or match_doc.get("kickoff_utc"),
+                "status": match_doc.get("status"),
+            },
+            "aborted": first_rejection is not None,
+        }
+
     @router.get("/status")
     async def status(user=Depends(get_current_user)):
         cfg = await _load_config(db, user["id"])

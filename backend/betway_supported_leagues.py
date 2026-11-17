@@ -523,6 +523,57 @@ async def seed_on_startup(db) -> Dict[str, Any]:
     return res
 
 
+async def add_missing_intl_rows(db) -> Dict[str, Any]:
+    """Iter 300 — grow the international whitelist WITHOUT touching
+    anything the user may have edited.
+
+    ``seed_on_startup`` is gated to EMPTY collections so a non-empty
+    production whitelist never gets new rows even when we ship new
+    confederation / qualifying competitions.  This helper
+    independently inserts ONLY the INTL rows whose
+    ``(betway_name, country)`` pair is missing — existing rows
+    (including ``manually_disabled=True`` ones) are left exactly as
+    they are.  New rows inherit the default enabled state.
+
+    Returns ``{"inserted": N, "already_present": M, "skipped": [...]}``.
+    """
+    from betway_leagues_seed import INTL as INTL_ROWS
+    inserted = 0
+    already = 0
+    skipped_names: List[str] = []
+    now = datetime.now(timezone.utc).isoformat()
+    for s in INTL_ROWS:
+        existing = await db[COLLECTION].find_one(
+            {"betway_name": s["betway_name"], "country": s.get("country")},
+            {"_id": 1, "manually_disabled": 1},
+        )
+        if existing is not None:
+            already += 1
+            if existing.get("manually_disabled"):
+                skipped_names.append(s["betway_name"] + " (user-disabled)")
+            continue
+        doc = {
+            **s,
+            "manually_disabled": False,
+            "auto_disabled": False,
+            "auto_disabled_reason": None,
+            "auto_disabled_at": None,
+            "created_at": now,
+            "updated_at": now,
+            "source": "iter300_intl_backfill",
+        }
+        await db[COLLECTION].insert_one(doc)
+        inserted += 1
+    if inserted:
+        _cache.pop("data", None)
+        _cache.pop("at", None)
+    return {
+        "inserted": inserted,
+        "already_present": already,
+        "skipped": skipped_names,
+    }
+
+
 async def cleanup_whitelist(db) -> Dict[str, Any]:
     """2026-11 (whitelist-cleanup) — one-shot migration applied at
     startup after seeding.  Three cleanups:

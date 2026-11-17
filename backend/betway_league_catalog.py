@@ -139,6 +139,9 @@ BETWAY_KNOWN_LEAGUES: List[Dict[str, str]] = [
 
     # ── UEFA National / Continental ─────────────────────────────
     {"name": "UEFA Nations League",         "country": "World"},
+    # Iter 300 — Nations League play-offs / promotion play-offs are
+    # a DISTINCT competition on Betway's menu and on API-Sports.
+    {"name": "UEFA Nations League Qualifying", "country": "World"},
     {"name": "Euro Championship",           "country": "World"},
     {"name": "Euro Qualifying",             "country": "World"},
 
@@ -212,6 +215,11 @@ BETWAY_KNOWN_LEAGUES: List[Dict[str, str]] = [
     {"name": "CAF Champions League",        "country": "World"},
     {"name": "CAF Confederation Cup",       "country": "World"},
     {"name": "Africa Cup of Nations",       "country": "World"},
+    # Iter 300 — AFCON QUALIFIERS are a distinct competition on
+    # both API-Sports and Betway.  Previously the schedule filter
+    # rejected AFCON qualifier fixtures because only the finals
+    # name lived in the catalog.
+    {"name": "Africa Cup of Nations Qualifying", "country": "World"},
 
     # ── Asia ────────────────────────────────────────────────────
     {"name": "Super League",                "country": "China"},
@@ -267,6 +275,13 @@ BETWAY_KNOWN_LEAGUES: List[Dict[str, str]] = [
     {"name": "Copa América",                "country": "World"},
     {"name": "CONCACAF Gold Cup",           "country": "World"},
     {"name": "CONCACAF Champions Cup",      "country": "World"},
+    # Iter 300 — CONCACAF Nations League (and its qualifying tree)
+    # is a DISTINCT competition from the UEFA Nations League and
+    # from the CAF qualifiers.  Betway menus it under
+    # /sports/grp/soccer/international.
+    {"name": "CONCACAF Nations League",     "country": "World"},
+    {"name": "CONCACAF Nations League Qualifying", "country": "World"},
+    {"name": "CONCACAF Central American Cup", "country": "World"},
     {"name": "Olympic Football Tournament", "country": "World"},
 
     # ── Women's competitions (headline) ─────────────────────────
