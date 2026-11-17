@@ -1,15 +1,17 @@
-import { Check, X, CircleDot, Activity, MinusCircle } from "lucide-react";
+import { Check, X, CircleDot, Activity, MinusCircle, HelpCircle } from "lucide-react";
 
 /**
  * HitTrackerBadge — Iter 108
  *
  * Renders a tiny coloured pill on every market chip indicating whether
- * the prediction has hit, missed, voided, is currently live, or is still
- * pending (pre-match).  Backend tags each chip with `tracker` via
- * `prediction_outcomes.annotate_outcomes`.
+ * the prediction has hit, missed, voided, is currently live, is still
+ * pending (pre-match), or is unknown (iter 296 — placed bet's result
+ * can't be loaded even though kickoff is well past).  Backend tags
+ * each chip with `tracker` via `prediction_outcomes.annotate_outcomes`
+ * for live rails and `parlay_tracker.enrich_slip` for history rows.
  *
  * Props
- *   tracker — "hit" | "miss" | "void" | "live" | "pending"
+ *   tracker — "hit" | "miss" | "void" | "live" | "pending" | "unknown"
  */
 const STYLES = {
   hit: {
@@ -37,6 +39,11 @@ const STYLES = {
     Icon: CircleDot,
     label: "Pending",
   },
+  unknown: {
+    cls: "bg-slate-500/10 text-slate-400 border-slate-500/30",
+    Icon: HelpCircle,
+    label: "Unknown",
+  },
 };
 
 export const HitTrackerBadge = ({ tracker }) => {
@@ -55,6 +62,8 @@ export const HitTrackerBadge = ({ tracker }) => {
           ? "Market voided"
           : tracker === "live"
           ? "Match in progress"
+          : tracker === "unknown"
+          ? "Result unavailable"
           : "Awaiting kickoff"
       }
       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold tracking-[0.06em] uppercase ${cls}`}

@@ -1,5 +1,11 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 296: Unified placed-bet history + Settings view (SHIPPED)
+- New authenticated `GET /api/betway/history` merges confirmed bets from `betway_bets` + `auto_bet_tickets` + `x5_rollover_days` + `t20_rollover_days` — failed / rejected / booking-only / dry-run entries filtered out, partial slips reduced to the legs Betway actually accepted, cursor-paginated by `placed_at`, each leg enriched via shared hit tracker with new `unknown` state for unavailable results.
+- `HitTrackerBadge` gains `unknown` variant; new `components/BetwayPlacedHistory.js` rendered under `Settings → Betway` with Refresh + "Load older bets" + per-row source pill / stake / receipt / combined-odds / per-leg scores + hit badges.
+- 3 new backend pytest scenarios (`test_iter296_betway_history.py`) + 1 node shape test. 44/44 iter288–296 bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 295: Unconfirmed placements marked uncertain + readable per-leg prices on same-game slips (SHIPPED)
 - `betway_automation._run`: `no_confirmation` branch now sets `uncertain=True` + `success=False` so the route handler writes `status=uncertain` (prevents the UI from showing `failed` while the bet may still be sitting on Betway's server); added `place_clicked=True` flag + outer-except handler that propagates `uncertain=True` on any post-click crash. Same-game parlay gate additionally rejects slips with any unreadable per-leg price when `require_all_legs=True`.
 - 6 new pytest scenarios in `test_iter295_uncertain_and_same_game_prices.py`; 41/41 iter288–295 bet-slip regression tests green.

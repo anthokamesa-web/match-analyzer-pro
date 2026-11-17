@@ -1233,4 +1233,236 @@ def build_betway_router(db) -> APIRouter:
             "dry_run": payload.dry_run,
         }
 
+    # ─────────────────────────────────────────────────────────────
+    # Iter 296 — Unified placed-bet history
+    # ─────────────────────────────────────────────────────────────
+    # Combines CONFIRMED NDAKUBET bets from four sources into one
+    # chronologically-sorted feed:
+    #
+    #   1. Bet Slip  (``betway_bets``)           action == "place"
+    #                                            status ∈ {placed, uncertain,
+    #                                                       running}
+    #   2. Autopilot (``auto_bet_tickets``)      dry_run != True
+    #                                            state ∈ {placed, settled,
+    #                                                       needs_review}
+    #   3. X5        (``x5_rollover_days``)      state ∈ {placed, needs_review}
+    #   4. T20       (``t20_rollover_days``)     state ∈ {placed, needs_review}
+    #
+    # Failed / rejected / booking-code-only / dry-run jobs are EXCLUDED
+    # — this is a confirmed-money history, not a submission log.
+    #
+    # For Bet-Slip partial slips we show only the legs actually placed
+    # (``placed_selections``) rather than the whole requested selection
+    # set, so the ledger reflects what Betway actually priced.
+    #
+    # Every leg is enriched with the shared ``parlay_tracker`` (one of
+    # hit / miss / void / live / pending).  For rows past kickoff whose
+    # outcome can't be loaded, the tracker is flipped to ``unknown`` so
+    # the UI can render a neutral badge instead of an evergreen
+    # "pending" that would never resolve.
+    #
+    # Pagination: cursor on ``placed_at`` (ISO string).  ``before`` is
+    # the oldest timestamp the client has already seen; the response
+    # returns up to ``limit`` records strictly older than that plus a
+    # ``next_before`` cursor (or ``null`` when the feed is exhausted).
+    @router.get("/history")
+    async def get_betway_history(
+        limit: int = 20,
+        before: Optional[str] = None,
+        user=Depends(get_current_user),
+    ):
+        from parlay_tracker import enrich_slip
+
+        limit = max(1, min(int(limit or 20), 100))
+        uid = user["id"]
+
+        def _ts_before_filter(field: str) -> Dict[str, Any]:
+            return {field: {"$lt": before}} if before else {}
+
+        rows: List[Dict[str, Any]] = []
+
+        # 1) Bet Slip — betway_bets ------------------------------------
+        slip_q: Dict[str, Any] = {
+            "user_id": uid,
+            "status": {"$in": ["placed", "uncertain", "running"]},
+            "action": "place",
+        }
+        if before:
+            # "placed_at" preferred, fall back to "created_at" for older rows.
+            slip_q["$or"] = [
+                {"placed_at": {"$lt": before}},
+                {"placed_at": {"$exists": False}, "created_at": {"$lt": before}},
+            ]
+        slip_cur = db.betway_bets.find(
+            slip_q, {"_id": 0},
+        ).sort([("placed_at", -1), ("created_at", -1)]).limit(limit + 1)
+        async for doc in slip_cur:
+            # Prefer the legs Betway actually accepted; fall back to the
+            # whole requested slip if the worker didn't record a partial
+            # set (e.g. early failure before the slip was read).
+            legs = (doc.get("placed_selections") or []) or (doc.get("selections") or [])
+            # Normalise placed_selections → tracker-friendly shape.
+            norm_legs = []
+            for lg in legs:
+                norm_legs.append({
+                    "match_id": lg.get("match_id"),
+                    "fixture_id": lg.get("fixture_id"),
+                    "home_team": lg.get("home_team"),
+                    "away_team": lg.get("away_team"),
+                    "league": lg.get("league"),
+                    "country": lg.get("country"),
+                    "market_label": lg.get("market_label"),
+                    "pick": lg.get("pick"),
+                    "odds": lg.get("odds") or lg.get("clicked_button_odds"),
+                    "kickoff_utc": lg.get("kickoff_utc"),
+                })
+            rows.append({
+                "source": "slip",
+                "id": doc["id"],
+                "placed_at": doc.get("placed_at") or doc.get("settled_at") or doc.get("created_at"),
+                "stake": float(doc.get("stake") or 0),
+                "receipt": doc.get("bet_id_betway") or doc.get("booking_code"),
+                "status": doc.get("status"),
+                "combined_odds": (
+                    (doc.get("slip_odds") or {}).get("combined_decimal")
+                    if isinstance(doc.get("slip_odds"), dict) else None
+                ),
+                "legs": norm_legs,
+            })
+
+        # 2) Autopilot — auto_bet_tickets ------------------------------
+        ap_q: Dict[str, Any] = {
+            "user_id": uid,
+            "state": {"$in": ["placed", "settled", "needs_review"]},
+            # dry_run: either missing or False — exclude booking-only runs.
+            "$or": [{"dry_run": {"$exists": False}}, {"dry_run": {"$ne": True}}],
+        }
+        if before:
+            ap_q["placed_at"] = {"$lt": before}
+        ap_cur = db.auto_bet_tickets.find(
+            ap_q, {"_id": 0},
+        ).sort("placed_at", -1).limit(limit + 1)
+        async for doc in ap_cur:
+            req = doc.get("request") or {}
+            leg = {
+                "match_id": req.get("match_id"),
+                "fixture_id": req.get("fixture_id"),
+                "home_team": req.get("home_team"),
+                "away_team": req.get("away_team"),
+                "league": req.get("league"),
+                "country": req.get("country"),
+                "market_label": req.get("market_label"),
+                "pick": req.get("pick"),
+                "odds": req.get("odds"),
+                "kickoff_utc": req.get("kickoff_utc"),
+            }
+            slip_odds = doc.get("slip_odds") or {}
+            rows.append({
+                "source": "autopilot",
+                "id": doc.get("id"),
+                "placed_at": doc.get("placed_at") or doc.get("updated_at"),
+                "stake": float(doc.get("stake") or 0),
+                "receipt": doc.get("betway_bet_id") or doc.get("booking_code"),
+                "status": doc.get("state"),
+                "combined_odds": (
+                    slip_odds.get("combined_decimal") if isinstance(slip_odds, dict)
+                    else None
+                ) or (float(leg["odds"]) if leg.get("odds") else None),
+                "legs": [leg],
+            })
+
+        # 3+4) X5 / T20 rollover — same shape on both collections -----
+        for src_key, col in (("x5", "x5_rollover_days"), ("t20", "t20_rollover_days")):
+            rr_q: Dict[str, Any] = {
+                "user_id": uid,
+                "state": {"$in": ["placed", "needs_review"]},
+            }
+            if before:
+                rr_q["placed_at"] = {"$lt": before}
+            rr_cur = db[col].find(rr_q, {"_id": 0}).sort(
+                "placed_at", -1,
+            ).limit(limit + 1)
+            async for doc in rr_cur:
+                legs = doc.get("legs") or []
+                rows.append({
+                    "source": src_key,
+                    "id": doc.get("day_id") or doc.get("_id") or f"{src_key}-{doc.get('date')}",
+                    "placed_at": doc.get("placed_at") or doc.get("created_at"),
+                    "stake": float(doc.get("stake") or 0),
+                    "receipt": doc.get("bet_id") or doc.get("booking_code"),
+                    "status": doc.get("state"),
+                    "combined_odds": doc.get("combined_live_odds"),
+                    "legs": [
+                        {
+                            "match_id": lg.get("match_id"),
+                            "fixture_id": lg.get("fixture_id"),
+                            "home_team": lg.get("home_team"),
+                            "away_team": lg.get("away_team"),
+                            "league": lg.get("league"),
+                            "country": lg.get("country"),
+                            "market_label": lg.get("market_label"),
+                            "pick": lg.get("pick"),
+                            "odds": lg.get("odds"),
+                            "kickoff_utc": lg.get("kickoff_utc"),
+                        }
+                        for lg in legs
+                    ],
+                })
+
+        # Merge-sort by placed_at desc and apply pagination cutoff.
+        rows.sort(
+            key=lambda r: r.get("placed_at") or "",
+            reverse=True,
+        )
+        page = rows[:limit]
+        # Hit-tracker enrichment: run every row through enrich_slip so
+        # each leg carries ``tracker`` + live-score fields, then flip
+        # "pending" → "unknown" for legs where the match row couldn't
+        # be loaded at all (``status is None``) — this is the
+        # "unavailable results shown as unknown" rule.  A regular
+        # pre-kickoff fixture keeps ``pending`` because its match
+        # document IS available (status = "NS").
+        enriched_page = []
+        for r in page:
+            slip_shape = {"legs": r["legs"]}
+            try:
+                await enrich_slip(db, slip_shape)
+            except Exception:
+                slip_shape = {"legs": r["legs"], "slip_tracker": "pending"}
+            legs_out = slip_shape.get("legs") or []
+            for lg in legs_out:
+                if lg.get("tracker") == "pending" and lg.get("status") is None:
+                    lg["tracker"] = "unknown"
+            trackers = [lg.get("tracker") or "pending" for lg in legs_out]
+            # Compute slip_tracker including unknown.
+            if not trackers:
+                st = "pending"
+            elif any(t == "miss" for t in trackers):
+                st = "miss"
+            elif all(t == "hit" for t in trackers):
+                st = "hit"
+            elif any(t == "live" for t in trackers):
+                st = "live"
+            elif any(t == "unknown" for t in trackers):
+                st = "unknown"
+            elif any(t == "pending" for t in trackers):
+                st = "pending"
+            else:
+                st = "void"
+            r["legs"] = legs_out
+            r["slip_tracker"] = st
+            enriched_page.append(r)
+
+        next_before = None
+        if len(rows) > limit:
+            # There is at least one row beyond this page — safe to paginate.
+            last_ts = enriched_page[-1].get("placed_at") if enriched_page else None
+            next_before = last_ts
+
+        return {
+            "items": enriched_page,
+            "next_before": next_before,
+            "limit": limit,
+        }
+
     return router

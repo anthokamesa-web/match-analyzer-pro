@@ -1,3 +1,24 @@
+## 2026-02 — Iter 296: Unified placed-bet history endpoint + Settings "Placed bet history"
+
+**Backend — new `GET /api/betway/history`** (`routes/betway_routes.py`)
+- Authenticated. Combines confirmed money bets from four sources: Bet Slip (`betway_bets`), Autopilot (`auto_bet_tickets`), X5 (`x5_rollover_days`), T20 (`t20_rollover_days`).
+- Excludes: `status in {failed, rejected}` slips, `action == "booking_code"` slips, `dry_run == True` autopilot runs.
+- Partial slips surface ONLY `placed_selections` (legs actually accepted by Betway), falling back to full `selections` when no partial record exists.
+- Response shape: `{items: [{source, id, placed_at, stake, receipt, status, combined_odds, slip_tracker, legs:[{..., tracker, score_home, score_away, status, minute}]}], next_before, limit}`.
+- Cursor pagination by `placed_at` (`?before=<iso>&limit=<n>`; `limit` ∈ [1, 100], default 20).
+- Hit-tracker enrichment: every leg flows through shared `parlay_tracker.enrich_slip`; legs whose underlying match doc isn't available (`status is None`) are flipped from `pending` → `unknown` so stale rows render as "Unknown" instead of evergreen "Pending".
+
+**Frontend**
+- `components/HitTrackerBadge.js`: added `unknown` tracker variant (slate pill, `HelpCircle` icon, "Result unavailable" tooltip).
+- `components/BetwayPlacedHistory.js`: new section with Refresh button (reset cursor) + "Load older bets" (append next page). Each row renders source pill, local-time date, slip tracker, stake, combined odds, receipt, and per-leg rows showing teams / market / pick / odds / live score / hit badge.
+- `pages/AccountPage.js`: `BetwayPlacedHistory` rendered under `Settings → Betway` tab beneath the connection diagnostic.
+
+**Tests**
+- `tests/test_iter296_betway_history.py` — 3 scenarios: auth required; user-isolation + exclusions + multi-source merge + partial-slip + tracker/unknown; cursor pagination (no duplicates, strict desc ordering).
+- `frontend/tests/iter296_history_shape.mjs` — pure-node contract on the response shape + leg + tracker vocabulary.
+- All 44 iter288–296 backend bet-slip regression tests green.
+
+
 ## 2026-02 — Iter 295: Mark unconfirmed placements uncertain + require readable per-leg prices on same-game slips
 
 **Backend `betway_automation.py`**

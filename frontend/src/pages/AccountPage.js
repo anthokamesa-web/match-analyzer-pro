@@ -24,6 +24,7 @@ import TestedRegions from "../components/TestedRegions";
 import SanityFlags from "../components/SanityFlags";
 import StreamManager from "../components/StreamManager";
 import GoalAlertSettings from "../components/GoalAlertSettings";
+import BetwayPlacedHistory from "../components/BetwayPlacedHistory";
 import EmailSubscriptions from "../components/EmailSubscriptions";
 import TVCountryPicker from "../components/TVCountryPicker";
 import TopNav from "../components/TopNav";
@@ -407,6 +408,9 @@ const AccountPage = () => {
                 onRun={runDiagnostic}
               />
             </CollapsibleCard>
+
+            {/* Iter 296 — Placed bet history across Bet Slip, Autopilot, X5, T20 */}
+            <BetwayPlacedHistory />
           </TabsContent>
 
           {/* ── STRATEGY (Module 2) ────────────────────────────────── */}
