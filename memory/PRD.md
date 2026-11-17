@@ -1,5 +1,11 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Iter 294: Same-game parlays + Browserless timeout floor (SHIPPED)
+- Backend `betway_automation.py`: Browserless session timeout floor raised to `PARLAY_WORKER_MAX_S + 30 s` (630_000 ms) with `_with_browserless_timeout` now lifting short configured / existing URL timeouts up to that floor; `_clear_betslip` default `max_rounds` raised 10 → 30; same-game slip detection (2+ legs sharing `match_id`) skips product-of-odds expected-combined check in the `require_all_legs` gate and in all odds-fallback paths — the readable-price + leg-count + selection checks are preserved.
+- Frontend `BetSlipDrawer.js`: per-group same-game detection; combined odds + potential return + profit rows hidden for same-game groups and replaced with an amber "Final odds set by Betway's Same Game Parlay quote" note. Non-same-game groups unchanged. "Incomplete odds" note no longer fires for same-game groups.
+- Tests: 8-scenario pytest suite (`test_iter294_same_game_and_browserless_timeout.py`) + 5-scenario Node drawer-logic suite (`iter294_same_game_ui.mjs`). All 35 iter288–294 backend + iter293/294 frontend tests green.
+
+
 ## 2026-02 — Iter 293: Plus button on every match-dossier selection (SHIPPED)
 - `AddToSlipButton` now rendered on every unsettled market card in MatchDetailsPage, LiveMatchPage and SchedulePage. Shared basket, shared dedup, shared toggle removal via `useBetSlip()`. One critical dedup bug (SchedulePage used UUID instead of fixture_id) caught + fixed during testing-agent round. 6/6 Node parity tests + 34/34 iter288–292 backend regression + full testing-agent verification PASS (`iteration_71.json`).
 

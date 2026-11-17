@@ -1,3 +1,27 @@
+## 2026-02 — Iter 294: Same-game parlays + Browserless timeout floor
+
+**Backend — `betway_automation.py`**
+- Introduced `PARLAY_WORKER_MAX_S = 600` and `BROWSERLESS_MIN_TIMEOUT_MS = 630_000`.
+- Raised `_BROWSERLESS_SESSION_TIMEOUT_MS` from 300_000 (5 min) to 630_000 (10 min 30 s).
+- `_with_browserless_timeout(url, timeout_ms)` now ALWAYS stamps (or lifts) `timeout=` so the Browserless session outlives the longest parlay placement run, including after a mid-run browser relaunch and after a short configured env value. Values already ≥ floor are preserved.
+- `_clear_betslip(max_rounds=30)` — default raised from 10 so stale-slip cleanup can clear a worst-case 30-leg parlay.
+- Same-game parlay detection inside `_run`: any slip whose selections include 2+ legs sharing the same `match_id` is flagged `is_same_game_slip=True` and surfaces as `result["same_game_slip"]` + `result["pre_place_odds"]["same_game_slip"]`.
+- Combined-odds verification gate (`require_all_legs=True`):
+  - Same-game: skips the product-of-odds expected-combined calculation AND the diff-vs-expected check, keeping only the readable-price check on Betway's live slip combined quote, plus the existing leg-count / selection checks.
+  - Non same-game: unchanged.
+- Odds-fallback paths (main + `verify_only`) skip the per-leg product fallback for same-game slips (Betway's SGP price is NOT the product of per-leg prices).
+
+**Frontend — `BetSlipDrawer.js`**
+- Per-group computation detects same-game (fixture_id collision among picks in the group) and sets `decimal = payout = profit = null` for that group.
+- Rendering: same-game groups hide the "Combined odds / Potential return / Profit if it hits" rows and show a single amber note — "Same-game parlay — final odds and return are set by Betway's Same Game Parlay quote, not the product of per-leg prices."
+- Multi-fixture groups keep their existing rows and the "incomplete odds" note still fires only when a non-same-game group is actually missing odds.
+
+**Tests**
+- `tests/test_iter294_same_game_and_browserless_timeout.py` — 8 scenarios (Browserless floor, URL stamping, short/long existing timeouts, non-Browserless URLs untouched, `_clear_betslip` default, same-game helper semantics, 15-leg SGP slip accepted by POST).
+- `frontend/tests/iter294_same_game_ui.mjs` — 5 scenarios on the drawer's per-group metrics (multi-fixture, same-game, 15-leg SGP, empty fixture_ids, incomplete odds).
+- All 35 existing iter288/290/291/292 + iter294 backend tests pass; iter293 frontend parity suite still green.
+
+
 ## 2026-02 — Iter 293: Plus button on every match-dossier selection
 
 **Status**: Shipped. 6/6 Node parity tests + 34/34 iter288–292 backend regression green. Testing-agent (`iteration_71.json`) PASS on all 7 UI flows (Today's Picks ↔ MatchDetails ↔ Schedule ↔ Live dossiers) with one critical bug caught + fixed (SchedulePage used `fixture.match_id` UUID instead of integer `fixture_id`, causing a duplicate in the basket). Second follow-up fix shipped for finished-match Quantum predictions still showing the plus.

@@ -1994,9 +1994,13 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         return empty
 
 
-async def _clear_betslip(page, max_rounds: int = 10) -> int:
+async def _clear_betslip(page, max_rounds: int = 30) -> int:
     """Remove every pick from Betway's (server-side) slip via its delete control.
-    Returns how many removal clicks were made.  Safe when the slip is empty."""
+    Returns how many removal clicks were made.  Safe when the slip is empty.
+
+    Iter 294 — ``max_rounds`` raised from 10 to 30 so stale-slip cleanup
+    can clear a worst-case 30-leg parlay (matches the ``max_length=30``
+    on the ``/betway/parlay`` payload)."""
     clicked = 0
     for _ in range(max_rounds):
         try:
@@ -3378,16 +3382,48 @@ def _ensure_playwright_browsers(timeout_s: int = 240, force: bool = False) -> No
 
 # Ticket 288530 — Browserless keeps a session open for the plan maximum
 # (30 min) unless told otherwise, so any browser we fail to close holds one of
-# the account's concurrency slots for half an hour. Cap sessions at 5 min —
-# well above the longest bet run (~2 min per X5 attempt).
-_BROWSERLESS_SESSION_TIMEOUT_MS = 300000
+# the account's concurrency slots for half an hour.
+#
+# Iter 294 — the parlay worker runs up to ``90 + (leg_count * 30)`` seconds
+# (capped at 600 s for 15-leg slips).  The Browserless session MUST outlive
+# the worker, otherwise a 15-leg parlay times out mid-placement and the slip
+# is marked ``uncertain`` with no useful diagnostic.  Cap at ``worker max +
+# 30 s`` cushion = 630 s, and NEVER honour a shorter configured timeout for
+# parlay jobs.  (Short Browserless timeouts are the single biggest source of
+# false ``uncertain`` placements on 10+ leg slips.)
+PARLAY_WORKER_MAX_S = 600
+BROWSERLESS_MIN_TIMEOUT_MS = (PARLAY_WORKER_MAX_S + 30) * 1000  # 630_000 ms
+_BROWSERLESS_SESSION_TIMEOUT_MS = BROWSERLESS_MIN_TIMEOUT_MS
 
 
 def _with_browserless_timeout(url: Optional[str], timeout_ms: Optional[int] = None) -> Optional[str]:
-    if not url or "browserless" not in url or "timeout=" in url:
+    """Stamp ``?timeout=<ms>`` on Browserless URLs so the remote session
+    outlives the longest parlay placement.
+
+    Iter 294 — any configured ``timeout_ms`` shorter than
+    ``BROWSERLESS_MIN_TIMEOUT_MS`` is raised up so a mis-configured env
+    var or caller can NEVER drop the session below the parlay worker's
+    ceiling + 30 s cushion.  An existing ``timeout=`` in the URL is
+    also inspected and lifted when too low.
+    """
+    if not url or "browserless" not in url:
+        return url
+    target_ms = max(int(timeout_ms or 0), BROWSERLESS_MIN_TIMEOUT_MS)
+    if "timeout=" in url:
+        # Parse existing timeout and raise it if too low.
+        import re as _re
+        m = _re.search(r"[?&]timeout=(\d+)", url)
+        if m:
+            try:
+                existing = int(m.group(1))
+            except ValueError:
+                existing = 0
+            if existing >= target_ms:
+                return url
+            return _re.sub(r"([?&]timeout=)\d+", rf"\g<1>{target_ms}", url, count=1)
         return url
     sep = "&" if "?" in url else "?"
-    return f"{url}{sep}timeout={timeout_ms or _BROWSERLESS_SESSION_TIMEOUT_MS}"
+    return f"{url}{sep}timeout={target_ms}"
 
 
 async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None,
@@ -4165,6 +4201,32 @@ async def _run(
     import time as _time_mod
     _timings: Dict[str, Any] = {"legs": []}
     _run_t0 = _time_mod.monotonic()
+
+    # Iter 294 — Same-game parlay detection.  Betway publishes a
+    # separate "Same Game Parlay" combined quote when 2+ legs on a
+    # slip share the same fixture_id, and that quote is NOT equal to
+    # the product of the individual outcome odds.  When we detect
+    # duplicates we must trust Betway's slip-combined price and skip
+    # the product-of-odds verification (otherwise every SGP would be
+    # falsely rejected).
+    def _same_game_detected(sels: List[Dict[str, Any]]) -> bool:
+        seen: Set[str] = set()
+        for s in sels or []:
+            fid = str(s.get("match_id") or "").strip()
+            if not fid:
+                continue
+            if fid in seen:
+                return True
+            seen.add(fid)
+        return False
+
+    is_same_game_slip = _same_game_detected(selections)
+    result["same_game_slip"] = is_same_game_slip
+    if is_same_game_slip:
+        logger.info(
+            "[parlay-verify] same-game slip detected — skipping "
+            "product-of-odds check; will trust Betway's combined quote."
+        )
 
     # 2026-11 (speed-fix1) — per-run memos shared across legs of the same
     # parlay.  `_run_url_hints` maps (home_norm, away_norm, league_norm) →
@@ -7332,7 +7394,11 @@ async def _run(
                 dec = _american_to_decimal(p.get("clicked_button_odds") or "")
                 per_leg_decimals.append(dec)
             expected_combined = None
-            if per_leg_decimals and all(d and d > 1.0 for d in per_leg_decimals):
+            if (
+                not is_same_game_slip
+                and per_leg_decimals
+                and all(d and d > 1.0 for d in per_leg_decimals)
+            ):
                 acc = 1.0
                 for d in per_leg_decimals:
                     acc *= d
@@ -7358,6 +7424,7 @@ async def _run(
                 "expected_combined_decimal": expected_combined,
                 "slip_combined_decimal": live_combined,
                 "diff_pct": odds_diff_pct,
+                "same_game_slip": is_same_game_slip,
             }
             logger.info(
                 f"[parlay-verify] odds: per_leg={per_leg_decimals} "
@@ -7402,7 +7469,21 @@ async def _run(
                     except (TypeError, ValueError):
                         return False
 
-                if not _valid_price(expected_combined):
+                if is_same_game_slip:
+                    # Iter 294 — Same-game parlays: Betway publishes its
+                    # own combined "Same Game Parlay" quote that does NOT
+                    # equal the product of per-leg prices, so the
+                    # expected-combined check is meaningless.  We keep
+                    # the readable-price check (Betway must have printed
+                    # a sane combined price on the slip) and the leg-
+                    # count / selection checks above.
+                    if not _valid_price(live_combined):
+                        fail_reasons.append(
+                            "cannot verify same-game parlay price: live "
+                            "Betway combined odds unreadable / invalid "
+                            "from the slip (require_all_legs=True)"
+                        )
+                elif not _valid_price(expected_combined):
                     fail_reasons.append(
                         "cannot verify parlay price: expected combined odds "
                         "unreadable / invalid from the per-leg accepted "
@@ -7518,7 +7599,7 @@ async def _run(
                         "odds_decimal": _d,
                     })
                     _prod *= _d
-                if _all_ok and _fallback_legs:
+                if _all_ok and _fallback_legs and not is_same_game_slip:
                     verify_slip_odds["legs"] = _fallback_legs
                     verify_slip_odds["combined_decimal"] = round(_prod, 4)
                     verify_slip_odds["method"] = "per_leg_product_fallback"
@@ -7529,7 +7610,11 @@ async def _run(
                 else:
                     logger.info(
                         "[slip-odds] verify_only fallback skipped — "
-                        "per-leg American odds missing or invalid"
+                        + (
+                            "same-game parlay (combined price is not a product)"
+                            if is_same_game_slip
+                            else "per-leg American odds missing or invalid"
+                        )
                     )
             result["slip_odds"] = verify_slip_odds
             # Iter 247 — resize viewport to desktop so the slip rail is
@@ -7789,13 +7874,22 @@ async def _run(
                     f"{_slip_amer!r} = {_dec}"
                 )
             else:
-                # Last resort: product of per-leg clicked_button_odds
+                # Last resort: product of per-leg clicked_button_odds.
+                # Iter 294 — skip this fallback for same-game parlays
+                # because Betway's SGP combined price is NOT the
+                # product of per-leg prices; a wrong combined here
+                # would wrongly trip the min/max-odds gate below and
+                # abort an otherwise valid same-game slip.
                 legs_decimals = []
                 for p in placed_selections:
                     d = _american_to_decimal_local(p.get("clicked_button_odds") or "")
                     if d and d > 1.0:
                         legs_decimals.append(d)
-                if legs_decimals and len(legs_decimals) == len(placed_selections):
+                if (
+                    not is_same_game_slip
+                    and legs_decimals
+                    and len(legs_decimals) == len(placed_selections)
+                ):
                     _prod = 1.0
                     for d in legs_decimals:
                         _prod *= d

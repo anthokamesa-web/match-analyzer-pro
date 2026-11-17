@@ -753,7 +753,21 @@ export const BetSlipDrawer = () => {
   // Per-group odds + return (only when EVERY leg in that group has
   // a decimal odd; otherwise we hide the number — iter 288 rule
   // "hide incomplete payout estimates").
+  //
+  // Iter 294 — same-game parlays: when 2+ legs in a group share the
+  // same ``fixture_id`` Betway publishes its own SGP combined quote
+  // that is NOT the product of per-leg prices.  We therefore HIDE
+  // both the combined odds AND the potential return for that group
+  // and surface a one-line note instead ("Final odds set by Betway").
   const perGroup = groupsForUi.map((g) => {
+    const seenFids = new Set();
+    let sameGame = false;
+    g.picks.forEach((p) => {
+      const fid = String(p.fixture_id || "").trim();
+      if (!fid) return;
+      if (seenFids.has(fid)) sameGame = true;
+      seenFids.add(fid);
+    });
     let prod = 1;
     let known = 0;
     g.picks.forEach((p) => {
@@ -766,9 +780,10 @@ export const BetSlipDrawer = () => {
     const complete = known === g.picks.length && g.picks.length > 0;
     return {
       ...g,
-      decimal: complete ? prod : null,
-      payout: complete ? stakeNum * prod : null,
-      profit: complete ? stakeNum * prod - stakeNum : null,
+      sameGame,
+      decimal: sameGame ? null : (complete ? prod : null),
+      payout: sameGame ? null : (complete ? stakeNum * prod : null),
+      profit: sameGame ? null : (complete ? stakeNum * prod - stakeNum : null),
     };
   });
 
@@ -1126,25 +1141,39 @@ export const BetSlipDrawer = () => {
                         ${stakeNum.toFixed(2)}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">Combined odds</span>
-                      <span className="font-bold tabular-nums text-foreground">
-                        {g.decimal != null ? g.decimal.toFixed(2) : "—"}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">Potential return</span>
-                      <span
-                        className="font-display font-bold text-sm tabular-nums text-emerald-600 dark:text-emerald-400"
-                        data-testid={`betslip-group-payout-${g.key}`}
+                    {!g.sameGame && (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted-foreground">Combined odds</span>
+                          <span className="font-bold tabular-nums text-foreground">
+                            {g.decimal != null ? g.decimal.toFixed(2) : "—"}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted-foreground">Potential return</span>
+                          <span
+                            className="font-display font-bold text-sm tabular-nums text-emerald-600 dark:text-emerald-400"
+                            data-testid={`betslip-group-payout-${g.key}`}
+                          >
+                            {g.payout != null ? `$${g.payout.toFixed(2)}` : "—"}
+                          </span>
+                        </div>
+                        {g.payout != null && (
+                          <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                            <span>Profit if it hits</span>
+                            <span className="tabular-nums">${g.profit.toFixed(2)}</span>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {g.sameGame && (
+                      <div
+                        className="text-[10px] text-amber-600 dark:text-amber-400 leading-snug"
+                        data-testid={`betslip-group-same-game-note-${g.key}`}
                       >
-                        {g.payout != null ? `$${g.payout.toFixed(2)}` : "—"}
-                      </span>
-                    </div>
-                    {g.payout != null && (
-                      <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                        <span>Profit if it hits</span>
-                        <span className="tabular-nums">${g.profit.toFixed(2)}</span>
+                        Same-game parlay — final odds and return are set by
+                        Betway's Same Game Parlay quote, not the product of
+                        per-leg prices.
                       </div>
                     )}
                   </div>
@@ -1157,7 +1186,7 @@ export const BetSlipDrawer = () => {
                     </span>
                   </div>
                 )}
-                {perGroup.some((g) => g.decimal == null) && (
+                {perGroup.some((g) => !g.sameGame && g.decimal == null) && (
                   <div className="text-[10px] text-amber-600 dark:text-amber-400 leading-snug" data-testid="betslip-incomplete-odds-note">
                     Some legs don't have 1X2 odds cached — their payout is hidden
                     until Betway publishes odds.  Final payout follows Betway's combined odds.
