@@ -101,9 +101,32 @@ def _normalise_slip_market_and_pick(
     m_lc = m_raw.lower()
     p_lc = p_raw.lower()
 
-    # "Total Goals" + "Over1.5" / "Under2.5" / "Over 1.5" / "O 2.5".
-    totals_market = m_lc in {"total goals", "totals", "total"}
     import re as _re_310
+    # Iter 312 — collapse market labels that embed the totals line
+    # ("Over/Under 1.5", "Over/Under 2.5", "Total Goals 1.5") so
+    # the planner and the slip reader produce the same canonical
+    # tuple.  ``m_core`` is the market without any trailing line,
+    # ``m_line_hint`` is the line parsed out of the label.
+    m_core_match = _re_310.match(
+        r"^\s*(over\s*/\s*under|over/under|total\s*goals|totals|total)"
+        r"(?:\s+(-?\d+(?:\.\d+)?))?\s*$",
+        m_raw,
+        _re_310.IGNORECASE,
+    )
+    m_core = m_raw
+    m_line_hint = None
+    if m_core_match:
+        m_core = "Over/Under"
+        if m_core_match.group(2):
+            try:
+                m_line_hint = round(float(m_core_match.group(2)), 2)
+            except (TypeError, ValueError):
+                m_line_hint = None
+
+    totals_market = m_lc in {"total goals", "totals", "total"} or (
+        m_core_match is not None
+    )
+    # "Total Goals" + "Over1.5" / "Under2.5" / "Over 1.5" / "O 2.5".
     pick_ou = _re_310.match(
         r"^\s*(over|under|o|u)\s*(-?\d+(?:\.\d+)?)\s*$",
         p_lc,
@@ -115,7 +138,18 @@ def _normalise_slip_market_and_pick(
             line = round(float(pick_ou.group(2)), 2)
         except (TypeError, ValueError):
             line = None
-        return ("Over/Under", "Over" if side == "over" else "Under", line)
+        if line is None:
+            line = m_line_hint
+        return (m_core, "Over" if side == "over" else "Under", line)
+
+    # Totals market with a pure "Over" / "Under" pick (no digit):
+    # use the line parsed from the market label.
+    pick_bare = _re_310.match(r"^\s*(over|under|o|u)\s*$", p_lc)
+    if totals_market and pick_bare:
+        side = {"o": "over", "u": "under"}.get(
+            pick_bare.group(1), pick_bare.group(1),
+        )
+        return (m_core, "Over" if side == "over" else "Under", m_line_hint)
 
     # Pass-through: if the slip already matches the plan shape just
     # strip the trailing numeric line (if any) and return it.
@@ -129,7 +163,7 @@ def _normalise_slip_market_and_pick(
             line = round(float(pick_num.group(2)), 2)
         except (TypeError, ValueError):
             line = None
-        return (m_raw or "Over/Under",
+        return (m_core if m_core_match else (m_raw or "Over/Under"),
                 "Over" if side == "over" else "Under",
                 line)
     return (m_raw, p_raw, None)
@@ -313,9 +347,35 @@ def _selection_to_identity(sel: Dict[str, Any]) -> SelectionIdentity:
         if explicit_line is not None
         else _parse_line_from_pick(sel.get("pick"))
     )
+    # Iter 312 — collapse the plan-side market label when it
+    # embeds the totals line ("Over/Under 1.5", "Over/Under 2.5",
+    # "Total Goals 1.5").  Betway's slip-side reader emits
+    # market='Over/Under' + line=1.5 (post iter-310 normalisation),
+    # so the plan must do the same or every totals leg shows up
+    # twice (missing + unexpected) on the pre-stake verifier.
+    # The explicit ``line`` field still wins; the market label
+    # only contributes a line hint when ``sel['line']`` is absent.
+    import re as _re_312
+    _raw_market = sel.get("market_label") or sel.get("market") or ""
+    _line_in_market = None
+    _market_core = _raw_market
+    _m312 = _re_312.match(
+        r"^\s*(over\s*/\s*under|over/under|total\s*goals|totals|total)"
+        r"\s+(-?\d+(?:\.\d+)?)\s*$",
+        _raw_market,
+        _re_312.IGNORECASE,
+    )
+    if _m312:
+        try:
+            _line_in_market = round(float(_m312.group(2)), 2)
+        except (TypeError, ValueError):
+            _line_in_market = None
+        _market_core = "Over/Under"
+    if explicit_line is None and _line_in_market is not None:
+        inferred_line = _line_in_market
     return SelectionIdentity(
         match_id=mid,
-        market_label=_canonical_market_label(sel.get("market_label") or sel.get("market")),
+        market_label=_canonical_market_label(_market_core),
         period=_normalise_period(sel.get("market_period")),
         line=inferred_line,
         # ``outcome_tag`` is what BetwayParlayIn callers may supply;
@@ -664,12 +724,27 @@ def extract_slip_components_from_state(
 def _tokenise_team(name: str) -> List[str]:
     """Lower-case alphanumeric tokens of length >= 3 from a team
     name.  Used solely to attribute a slip leg to a planned fixture
-    by matching home / away tokens against the leg's event text."""
+    by matching home / away tokens against the leg's event text.
+
+    Iter 312 — strip diacritics so "Colón" tokenises identically
+    to "Colon".  Betway renders team names without accents on the
+    live slip while the plan carries the accented form; the old
+    lower-case-alphanumeric pass left ``colón`` → ``col`` + ``n``
+    and the match engine then silently dropped the leg.  Unicode
+    NFD decomposition + category('Mn') filter removes combining
+    marks without touching base letters.
+    """
     if not name:
         return []
+    import unicodedata as _ud_312
+    decomposed = _ud_312.normalize("NFD", name)
+    stripped = "".join(
+        ch for ch in decomposed
+        if not _ud_312.combining(ch)
+    )
     cleaned = "".join(
         ch.lower() if (ch.isalnum() or ch == " ") else " "
-        for ch in name
+        for ch in stripped
     )
     return [tok for tok in cleaned.split() if len(tok) >= 3]
 

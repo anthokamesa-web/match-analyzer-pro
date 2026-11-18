@@ -1886,22 +1886,24 @@ _SLIP_OPEN_STATE = _slip_weakref.WeakKeyDictionary()
 
 
 async def _scroll_slip_to_bottom(page) -> None:
-    """Iter 310 — scroll the visible bet-slip surface to the bottom
-    so lazily-rendered legs (bottom of an SGP card, the Place Bet
-    row) are in the DOM when :func:`_read_slip_state` probes.
+    """Iter 310/312 — scroll the visible bet-slip surface to the
+    bottom so lazily-rendered legs (bottom of an SGP card, the
+    Place Bet row, the Parlay panel's wager-field) are in the
+    DOM when :func:`_read_slip_state` or :func:`_fill_stake`
+    probes.
 
-    Betway's quickbet uses a virtualised list for SGP cards with
-    4+ legs: the top legs stay off-screen until the user scrolls.
-    Without this scroll the structured reader captured only the
-    first few legs and the pre-stake verifier aborted with
-    "pick(s) missing from slip" even though the slip was correct.
-
-    Scoped to the same cascade as the artifact-capture probe:
-    quickbet → betslip → bet-slip → aside[aria-label*='bet slip']
-    → document.body (last resort).  Never raises.
+    Iter 312 — Betway Canada's bet-slip overlay mounts the
+    scrollable list inside ``[data-testid='overlay-bet-slip']``
+    as a child ``.overflow-y-auto`` div.  Scrolling the slip
+    root itself does nothing (its ``overflow`` is ``visible``);
+    the previous "nearest scrollable ancestor" walk sometimes
+    scrolled the whole page instead of the slip's inner panel.
+    We now target that container directly, then fall back to
+    the pre-iter-312 cascade so a layout drift still gets a
+    best-effort scroll.
     """
     try:
-        await page.evaluate(
+        scrolled = await page.evaluate(
             r"""() => {
                 const visible = el => {
                     if (!el) return false;
@@ -1911,6 +1913,32 @@ async def _scroll_slip_to_bottom(page) -> None:
                     return s.display !== 'none'
                         && s.visibility !== 'hidden';
                 };
+                const scrollTo = (el) => {
+                    try { el.scrollTop = el.scrollHeight; }
+                    catch (_) { /* noop */ }
+                };
+                // Iter 312 — primary target: the
+                // .overflow-y-auto container inside
+                // [data-testid='overlay-bet-slip'] (Betway CA's
+                // scrollable slip panel).
+                const overlay = document.querySelector(
+                    "[data-testid='overlay-bet-slip']"
+                );
+                let scrolled_sources = [];
+                if (overlay) {
+                    const inner = overlay.querySelector(
+                        ".overflow-y-auto"
+                    );
+                    if (inner && visible(inner)) {
+                        scrollTo(inner);
+                        scrolled_sources.push('overlay_overflow_y_auto');
+                    }
+                    // Also scroll the overlay itself in case the
+                    // scroll host is the overlay root on an
+                    // alternate layout.
+                    scrollTo(overlay);
+                }
+                // Fall-through cascade for quickbet / aside layouts.
                 const SEL = (
                     "[data-testid='quickbet']," +
                     "[data-testid*='betslip']," +
@@ -1922,32 +1950,27 @@ async def _scroll_slip_to_bottom(page) -> None:
                 ).filter(visible)
                  .filter(r => !/bar|toggle|trigger|button|count/i.test(
                      r.getAttribute('data-testid') || ''));
-                const target = roots[0];
-                if (!target) return false;
-                // Scroll both the slip root (if it is itself
-                // scrollable) AND the nearest scrollable ancestor;
-                // Betway's slip renders as a position:sticky panel
-                // whose scroll host is a few levels up in the tree.
-                const scrollTo = (el) => {
-                    try {
-                        el.scrollTop = el.scrollHeight;
-                    } catch (_) { /* noop */ }
-                };
-                scrollTo(target);
-                let parent = target.parentElement;
-                let hops = 0;
-                while (parent && hops < 10) {
-                    const s = getComputedStyle(parent);
-                    const oy = s && (s.overflowY || '');
-                    if (oy === 'auto' || oy === 'scroll') {
-                        scrollTo(parent);
-                        break;
+                for (const target of roots) {
+                    scrollTo(target);
+                    let parent = target.parentElement;
+                    let hops = 0;
+                    while (parent && hops < 10) {
+                        const s = getComputedStyle(parent);
+                        const oy = s && (s.overflowY || '');
+                        if (oy === 'auto' || oy === 'scroll') {
+                            scrollTo(parent);
+                            scrolled_sources.push('ancestor_overflow');
+                            break;
+                        }
+                        parent = parent.parentElement;
+                        hops += 1;
                     }
-                    parent = parent.parentElement;
-                    hops += 1;
                 }
-                return true;
+                return scrolled_sources;
             }"""
+        )
+        logger.info(
+            f"[slip-scroll] bottom scroll sources={scrolled!r}"
         )
         await asyncio.sleep(0.25)
     except Exception as exc:
@@ -2633,18 +2656,57 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                 const outerCandidates = Array.from(root.querySelectorAll(OUTER_SEL));
                 let outerAmer = null;
                 let outerSource = null;
-                for (const el of outerCandidates) {
-                    if (_descendsFromAnyIn(el, excluded)) continue;
-                    const t = (el.innerText || '').replace('−', '-');
-                    // Accept only a well-formed signed integer
-                    // (``+350`` / ``-110``).  Decimal outer prices
-                    // are accepted too but must be ≥ 1.01 and
-                    // formatted as a lone float token.
-                    const mm = t.match(/(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/);
+                // Iter 312 — Betway Canada's regular (non-SGP)
+                // parlay renders a dedicated
+                // ``[data-testid^='double_']`` or
+                // ``[data-testid^='treble_']`` section that
+                // contains an ``[data-testid='accumulator-name']``
+                // badge ("Double" / "Treble" / "4-fold" / "Parlay")
+                // and an ``[data-testid='betslip-odds']`` node with
+                // the combined price.  Take the odds from that
+                // section FIRST — it never collides with per-leg
+                // or SGP prices.  Only if the section is missing
+                // do we fall through to the cascaded OUTER_SEL.
+                const ACC_SECTION_SEL = (
+                    "[data-testid^='double_']," +
+                    "[data-testid^='treble_']"
+                );
+                for (const section of Array.from(
+                    root.querySelectorAll(ACC_SECTION_SEL)
+                )) {
+                    const nameEl = section.querySelector(
+                        "[data-testid='accumulator-name']"
+                    );
+                    if (!nameEl) continue;
+                    const oddsEl = section.querySelector(
+                        "[data-testid='betslip-odds']"
+                    );
+                    if (!oddsEl) continue;
+                    const t = (oddsEl.innerText || '').replace('−', '-');
+                    const mm = t.match(
+                        /(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/
+                    );
                     if (mm) {
                         outerAmer = mm[2];
-                        outerSource = el.getAttribute('data-testid') || 'outer';
+                        outerSource = section.getAttribute('data-testid')
+                            + '/betslip-odds';
                         break;
+                    }
+                }
+                if (!outerAmer) {
+                    for (const el of outerCandidates) {
+                        if (_descendsFromAnyIn(el, excluded)) continue;
+                        const t = (el.innerText || '').replace('−', '-');
+                        // Accept only a well-formed signed integer
+                        // (``+350`` / ``-110``).  Decimal outer prices
+                        // are accepted too but must be ≥ 1.01 and
+                        // formatted as a lone float token.
+                        const mm = t.match(/(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/);
+                        if (mm) {
+                            outerAmer = mm[2];
+                            outerSource = el.getAttribute('data-testid') || 'outer';
+                            break;
+                        }
                     }
                 }
                 if (outerAmer) {
@@ -3361,6 +3423,25 @@ async def _fill_stake(page, stake_value: str, timeout: int = 6000,
                             "[role='textbox'][aria-label*='stake' i]"
                         );
                         if (!wager || !visible(wager)) continue;
+                        // Iter 312 — scroll the Parlay section's
+                        // wager-field INTO VIEW before filling so
+                        // Betway's bet-slip overlay (which
+                        // virtualises the panel when it exceeds
+                        // the visible height) renders the input,
+                        // the Place Bet row and the Total Returns
+                        // badge in the DOM.  Without this the
+                        // post-fill Total Returns read sometimes
+                        // saw a stale 0.00 placeholder.
+                        try {
+                            wager.scrollIntoView({
+                                behavior: 'instant',
+                                block: 'center',
+                            });
+                        } catch (_) {
+                            try {
+                                wager.scrollIntoView(false);
+                            } catch (__) { /* noop */ }
+                        }
                         const tag = (wager.tagName || '').toLowerCase();
                         if (tag === 'input') {
                             const setter = Object.getOwnPropertyDescriptor(
@@ -4208,6 +4289,39 @@ async def _save_slip_failure_artifact(
 _BOOKING_CODE_RE = re.compile(r"\b([A-Z0-9]{6,10})\b")
 
 
+
+
+async def _read_place_bet_total_payout(page) -> Optional[str]:
+    """Iter 312 — read Betway CA's "Total Returns" number from
+    ``[data-testid='total-payout']`` inside the Place Bet button.
+
+    Betway renders the Place Bet button as
+    ``<button data-testid='place-bets-button'>Place Bet
+        <span data-testid='total-payout'>$1.40</span></button>``
+    once the stake is accepted.  Returning ``None`` means the
+    node is missing or still shows a placeholder — the caller
+    uses it only as a diagnostic logged before the irreversible
+    click; the bet still proceeds.
+    """
+    try:
+        raw = await page.evaluate(
+            r"""() => {
+                const btn = document.querySelector(
+                    "button[data-testid='place-bets-button']"
+                );
+                if (!btn) return null;
+                const el = btn.querySelector(
+                    "[data-testid='total-payout']"
+                );
+                if (!el) return null;
+                const t = (el.innerText || el.textContent || '').trim();
+                return t || null;
+            }"""
+        )
+    except Exception as exc:
+        logger.warning(f"[total-payout] read failed: {exc}")
+        return None
+    return raw if isinstance(raw, str) and raw else None
 
 
 async def _dismiss_odds_change_info_popup(page) -> bool:
@@ -9188,6 +9302,20 @@ async def _run(
                     # because we just finished clicking into it).
                     if (slip_state.get("count") or 0) >= planned_leg_count:
                         try:
+                            # Iter 312 — scroll the bet-slip overlay
+                            # to the bottom BEFORE the structured
+                            # read for regular parlays too.  Betway
+                            # virtualises the leg list the same way
+                            # for every slip kind; without the
+                            # scroll the last 1-2 legs can miss the
+                            # DOM when there are 4+ picks.
+                            try:
+                                await _scroll_slip_to_bottom(page)
+                            except Exception as _scroll_err:
+                                logger.warning(
+                                    f"[parlay-verify] regular-parlay "
+                                    f"slip scroll failed: {_scroll_err}"
+                                )
                             slip_state_full = await _read_slip_state(
                                 page, expand=False,
                             )
@@ -10290,6 +10418,24 @@ async def _run(
         page.on("response", _on_response)
 
         _place_t0 = _time_mod.monotonic()
+        # Iter 312 — read Total Returns from
+        # [data-testid='total-payout'] INSIDE the Place Bet button
+        # as a diagnostic BEFORE the irreversible click.  This
+        # confirms Betway's re-pricing has settled on the stake we
+        # entered; the value is recorded on the result for audit
+        # trails (``pre_place_total_payout``).  A missing / empty
+        # value does not abort — the slip-plan verifier already
+        # gated unreadable odds earlier.
+        try:
+            _pre_place_payout = await _read_place_bet_total_payout(page)
+        except Exception:
+            _pre_place_payout = None
+        if _pre_place_payout:
+            logger.info(
+                f"[parlay-verify] pre-place total payout: "
+                f"{_pre_place_payout!r}"
+            )
+            result["pre_place_total_payout"] = _pre_place_payout
         # Iter 309 — re-check the odds-change Information popup
         # right before the irreversible Place Bet click.  Betway
         # will sometimes re-open it when the stake is first
