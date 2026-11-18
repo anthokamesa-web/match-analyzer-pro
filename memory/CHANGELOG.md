@@ -7998,3 +7998,25 @@ Every number is bold. Every heading properly capitalised. Every section separate
 
 No real-money Betway placements performed. Pre-existing data-drift failures in `test_iter56_features.py` / `test_calibration_iter54.py` are unrelated (fixtures expect frozen 2024-era underperforming-market list).
 
+
+---
+
+## Iter 304d-v3 (Feb 2026) — Positive `_run` worker test drives full add-selection loop + specific negative-case reasons
+
+### What changed
+- **`backend/tests/test_iter304d_outer_quote_and_real_run.py`** (test-only; no production code touched)
+  - `MockBetwayPage` now serves **progressive slip states** as the add-selection loop clicks each outcome, and returns per-fixture HTML on `page.content()` so Betway's two-team body-verification passes for each leg's event page.
+  - `_MockLocator` is universally chainable (`first` property, `filter`, `nth`, `locator`, `count=1`, `is_visible=True`) so the `_run` market-expansion + variants-click chains find their targets.
+  - `page.evaluate` now returns correct-shaped data per JS payload family (slip reader → full state, slip odds → odds dict, calendar sweep JS → `[]`, event-finder sideScore JS → `None`, login probes → logged-in dict, scroll helpers → `None`).
+  - `betway_availability.get_match_href` is monkey-patched to return a per-pair URL so every leg takes the cached-href fast path and skips the calendar sweep + country-menu polling.
+  - `_safe_click` / `_click_outcome_reliably` / `_fill_stake` / `_click_place_bet` / `_extract_booking_code` / `_read_account_balance` are mocked to bookmaker-success, with the outcome-click patches bumping the mock's leg-progress counter so `_wait_slip_settle` sees the slip grow by exactly one leg per iteration.
+  - `test_real_run_valid_mixed_slip_runs_past_authentication` now asserts: six placed selections, `slip_match_report.ok=True`, `slip_quote_report.quote_provenance=outer_bookmaker`, stake stage entered (`page.stake_fills` non-empty) and Place Bet clicked.
+  - Three negative worker tests assert specific pre-stake rejection reasons:
+    - **Missing outer quote** → `stage=slip_verify_failed` + "outer accumulator quote" fail reason; no stake/Place Bet.
+    - **Missing selection** → `stage=slip_leg_missing` + `skip_reason=slip_leg_missing_after_add`; no stake/Place Bet.
+    - **Verifier exception** → `stage=slip_verify_failed` + "verifier raised" fail reason; no stake/Place Bet.
+
+### Test results
+- `tests/test_iter304d_outer_quote_and_real_run.py`: **11 passed** (7 fast + 4 `@slow` with `--run-slow`).
+- `tests/test_iter303*.py` + `tests/test_iter304*.py`: **82 passed, 0 failed** (fast suite).
+- No production code (`betway_automation.py`, `betway_slip_plan.py`, etc.) was modified.
