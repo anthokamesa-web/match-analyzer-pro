@@ -3375,675 +3375,466 @@ async def _ensure_betslip_mode(page) -> str:
 
 async def _fill_stake(page, stake_value: str, timeout: int = 6000,
                      leg_count: int = 1) -> bool:
-    """Fill the Betway stake/wager amount.
+    """Enter the stake the way a person does on Betway mobile.
 
-    Tries three shapes (in order):
-      1. Traditional <input> (older Betway slip, ZA, UK)
-      2. Betway Canada's Quickbet <div role="textbox" aria-label="wager">
-         where the stake is set by CLICKING the on-screen numeric keypad
-         (buttons labelled "1".."9", "0", ".") — typing via the keyboard
-         no longer works because the wager DIV isn't editable.
-      3. Fallback — click + keyboard.type on the role=textbox (older
-         Quickbet that accepted keyboard input).
+    Iter 314 — the previous multi-shape implementation (React
+    fiber reach-in, synthetic ``KeyboardEvent`` dispatch, native
+    input setter, ``execCommand('insertText')``) has been
+    replaced by a strictly user-driven sequence that matches
+    what a human tapping the Betway mobile UI actually does:
 
-    BEFORE any of those: if the slip is collapsed (Nov 2025 redesign),
-    click the multi-betslip-bar to expand it first.
+      1. Click the visible ``[data-testid='wager-field']`` inside
+         the slip (the Pick Parlay / Bet Builder / Singles box).
+         When ``leg_count >= 2`` prefer the wager-field inside
+         the "Pick Parlay" / "Bet Builder" container so a sibling
+         "Singles (N)" panel does not steal the focus.
+      2. Wait up to 3 s for Betway's on-screen number keypad.
+      3. Enter the amount by tapping each digit (and the decimal
+         point when the stake is fractional) on that keypad.  No
+         paste, no programmatic value writes.  If no keypad
+         appears within the 3 s window, fall back to
+         ``page.keyboard.type(..., delay=100)``.
+      4. After a short settle, verify (a) the wager-field shows
+         the amount, (b) ``[data-testid='total-payout']`` is above
+         $0.00 and (c) ``button[data-testid='place-bets-button']``
+         is enabled.  On success, call
+         :func:`_dismiss_odds_change_info_popup` and return True
+         so the caller can click Place Bet.  On failure, save a
+         ``slip_failure_artifact`` (screenshot + outerHTML of the
+         slip and keypad) with ``reason='stake_not_registered'``
+         and return False.
 
-    Iter 309 — when ``leg_count >= 2`` the live Betway slip renders
-    BOTH a "Singles (N)" panel and a "Parlay" / "N Pick Parlay"
-    panel at the same time.  Each panel has its own wager-field,
-    and ``_safe_fill`` + the generic-input fallback both land on
-    the FIRST visible match which is almost always the Singles
-    panel's wager.  Scope the lookup to the container holding
-    "Pick Parlay" (or "Parlay" tab's panel) and try its wager-
-    field directly before the generic shapes run.
+    ``timeout`` is retained for backward compatibility but is no
+    longer used — the 3 s keypad-visibility window is fixed per
+    the human-tap spec.
     """
-    # --- Pre-step: expand the slip if it's collapsed ------------------
-    # Iter 310 — skip the expand step entirely when the slip is
-    # already visibly open (SGP finalisation already expanded it,
-    # and non-SGP flows never collapse the slip mid-run).  Probing
-    # whether the slip is already open is a single DOM read; the
-    # expand helper itself clicks the bottom-bar which closes the
-    # slip when fired on an open layout.
-    # Iter 313 — SKIP_SLIP_EXPAND also forbids _expand_collapsed_slip
-    # entirely.  Instead we fill the visible
-    # [data-testid='wager-field'] inside [data-testid='quickbet']
-    # directly below.
-    if not SKIP_SLIP_EXPAND:
+    _KEYPAD_ROOT_SELECTORS = (
+        "[data-testid='bet-keypad']",
+        "[data-testid='keypad']",
+        "[data-testid*='keypad' i]",
+        "[data-testid*='numpad' i]",
+        "[data-testid*='numeric-pad' i]",
+        "[data-testid*='number-pad' i]",
+        "[role='dialog'][aria-label*='keypad' i]",
+    )
+
+    def _digit_selectors(digit: str) -> tuple:
+        return (
+            f"[data-testid='keypad-digit-{digit}']",
+            f"[data-testid='keypad-{digit}']",
+            f"[data-testid='numpad-{digit}']",
+            f"button[aria-label='{digit}']",
+            f"[role='button'][aria-label='{digit}']",
+            f"button[data-value='{digit}']",
+            f"button:has-text(\"{digit}\"):not([disabled])",
+        )
+
+    _DECIMAL_SELECTORS = (
+        "[data-testid='keypad-decimal']",
+        "[data-testid='keypad-dot']",
+        "button[aria-label='.']",
+        "button[aria-label='decimal' i]",
+        "button[aria-label='dot' i]",
+        "button[aria-label='point' i]",
+        "button[data-value='.']",
+        "button:has-text(\".\"):not([disabled])",
+    )
+
+    # ------------------------------------------------------------------
+    # 1) Click the visible wager-field inside the slip.
+    #
+    # For multi-leg stakes we prefer the wager-field under a
+    # "Pick Parlay" / "Bet Builder" container so a sibling
+    # "Singles (N)" panel does not steal the focus.  Falls back to
+    # the first visible wager-field in the document.
+    # ------------------------------------------------------------------
+    wager_handle = None
+    if leg_count >= 2:
         try:
-            _slip_is_open = await page.evaluate(
+            wager_handle = await page.evaluate_handle(
                 r"""() => {
                     const visible = el => {
                         if (!el) return false;
                         const r = el.getBoundingClientRect();
-                        const s = getComputedStyle(el);
-                        return r.width > 0 && r.height > 0
-                            && s.display !== 'none'
-                            && s.visibility !== 'hidden';
-                    };
-                    const ROOT = (
-                        "[data-testid='quickbet']," +
-                        "[data-testid*='betslip']," +
-                        "[data-testid*='bet-slip']," +
-                        "aside[aria-label*='bet slip' i]"
-                    );
-                    const roots = Array.from(
-                        document.querySelectorAll(ROOT)
-                    ).filter(visible)
-                     .filter(r => !/bar|toggle|trigger|button|count/i.test(
-                         r.getAttribute('data-testid') || ''));
-                    return roots.some(r => {
-                        const wf = r.querySelector("[data-testid='wager-field']");
-                        return wf && visible(wf);
-                    });
-                }"""
-            )
-        except Exception:
-            _slip_is_open = False
-        if not _slip_is_open:
-            await _expand_collapsed_slip(page)
-
-    # Iter 313 — SKIP_SLIP_EXPAND: fill the visible wager-field
-    # inside [data-testid='quickbet'] directly, before any of the
-    # generic shapes run.  This is the ONLY DOM write the fill
-    # path performs when the flag is on.  Falls through silently
-    # so that if the quickbet slip is not the active surface the
-    # pre-iter-313 fallback chain still applies — but in practice
-    # every Betway CA parlay staged via this bot lands in
-    # [data-testid='quickbet'] so the first path wins.
-    if SKIP_SLIP_EXPAND:
-        try:
-            collapsed_ok = await page.evaluate(
-                r"""(stake) => {
-                    const visible = el => {
-                        if (!el) return false;
-                        const r = el.getBoundingClientRect();
                         if (r.width <= 0 || r.height <= 0) return false;
                         const s = getComputedStyle(el);
                         return s.display !== 'none' && s.visibility !== 'hidden';
                     };
-                    const quickbet = document.querySelector(
-                        "[data-testid='quickbet']"
-                    );
-                    if (!quickbet || !visible(quickbet)) return null;
-                    const wager = quickbet.querySelector(
-                        "[data-testid='wager-field']"
-                    );
-                    if (!wager || !visible(wager)) return null;
-                    const tag = (wager.tagName || '').toLowerCase();
-                    if (tag === 'input') {
-                        const setter = Object.getOwnPropertyDescriptor(
-                            window.HTMLInputElement.prototype, 'value'
-                        );
-                        if (setter && setter.set) {
-                            setter.set.call(wager, stake);
-                        } else {
-                            wager.value = stake;
-                        }
-                        wager.dispatchEvent(new Event('input', {bubbles: true}));
-                        wager.dispatchEvent(new Event('change', {bubbles: true}));
-                    } else {
-                        wager.focus();
-                        wager.textContent = stake;
-                        wager.dispatchEvent(new Event('input', {bubbles: true}));
-                    }
-                    return {tag, testid: wager.getAttribute('data-testid')};
-                }""",
-                stake_value,
-            )
-            if collapsed_ok:
-                logger.info(
-                    f"[fill-stake] filled quickbet wager "
-                    f"(SKIP_SLIP_EXPAND): {collapsed_ok}"
-                )
-                await asyncio.sleep(0.25)
-                return True
-        except Exception as exc:
-            logger.warning(
-                f"[fill-stake] SKIP_SLIP_EXPAND quickbet fill raised: {exc}"
-            )
-
-    # Iter 309 — scoped Parlay-panel wager-field fill for multi-leg
-    # slips.  This runs BEFORE the generic shapes so it wins the
-    # race against a sibling Singles panel that happens to render
-    # its wager-field higher in DOM order.  Falls through silently
-    # on failure, so the full fallback chain still runs.
-    if leg_count >= 2:
-        try:
-            scoped_ok = await page.evaluate(
-                r"""(stake) => {
-                    const visible = el => {
-                        if (!el) return false;
-                        const r = el.getBoundingClientRect();
-                        if (r.width <= 0 || r.height <= 0) return false;
-                        const s = getComputedStyle(el);
-                        return s.display !== 'none' && s.visibility !== 'hidden';
-                    };
-                    // Find every candidate container whose visible
-                    // text includes "Pick Parlay" (e.g. "2 Pick
-                    // Parlay", "3 Pick Parlay").  Pick the SMALLEST
-                    // such container that also directly owns a
-                    // wager-field (so we don't accidentally pick
-                    // the whole bet slip and fall back to the
-                    // first wager-field = Singles panel).
-                    const bodies = Array.from(document.querySelectorAll('*'))
+                    const containers = Array.from(document.querySelectorAll('*'))
                         .filter(visible)
-                        .filter(el => /\b\d*\s*pick parlay\b/i.test(
-                            (el.innerText || '')));
-                    bodies.sort((a, b) =>
-                        (a.getBoundingClientRect().width *
-                         a.getBoundingClientRect().height) -
-                        (b.getBoundingClientRect().width *
-                         b.getBoundingClientRect().height));
-                    for (const b of bodies) {
-                        const wager = b.querySelector(
-                            "[data-testid='wager-field']," +
-                            "input[aria-label*='wager' i]," +
-                            "[role='textbox'][aria-label*='wager' i]," +
-                            "input[aria-label*='stake' i]," +
-                            "[role='textbox'][aria-label*='stake' i]"
-                        );
-                        if (!wager || !visible(wager)) continue;
-                        // Iter 312 — scroll the Parlay section's
-                        // wager-field INTO VIEW before filling so
-                        // Betway's bet-slip overlay (which
-                        // virtualises the panel when it exceeds
-                        // the visible height) renders the input,
-                        // the Place Bet row and the Total Returns
-                        // badge in the DOM.  Without this the
-                        // post-fill Total Returns read sometimes
-                        // saw a stale 0.00 placeholder.
-                        try {
-                            wager.scrollIntoView({
-                                behavior: 'instant',
-                                block: 'center',
-                            });
-                        } catch (_) {
-                            try {
-                                wager.scrollIntoView(false);
-                            } catch (__) { /* noop */ }
-                        }
-                        const tag = (wager.tagName || '').toLowerCase();
-                        if (tag === 'input') {
-                            const setter = Object.getOwnPropertyDescriptor(
-                                window.HTMLInputElement.prototype, 'value'
-                            );
-                            if (setter && setter.set) {
-                                setter.set.call(wager, stake);
-                            } else {
-                                wager.value = stake;
-                            }
-                            wager.dispatchEvent(new Event('input', {bubbles: true}));
-                            wager.dispatchEvent(new Event('change', {bubbles: true}));
-                        } else {
-                            // role=textbox contenteditable div —
-                            // Betway's quickbet DIV needs a focus
-                            // + the stake text injected as
-                            // textContent, then an input event.
-                            wager.focus();
-                            wager.textContent = stake;
-                            wager.dispatchEvent(new Event('input', {bubbles: true}));
-                        }
-                        return {tag, id: wager.getAttribute('data-testid'),
-                                parent_text: (b.innerText || '').slice(0, 80)};
+                        .filter(el => /\b(\d+\s*)?pick parlay\b|\bbet builder\b/i
+                                          .test(el.innerText || ''));
+                    containers.sort((a, b) => {
+                        const ra = a.getBoundingClientRect();
+                        const rb = b.getBoundingClientRect();
+                        return (ra.width * ra.height) - (rb.width * rb.height);
+                    });
+                    for (const c of containers) {
+                        const wf = c.querySelector("[data-testid='wager-field']");
+                        if (wf && visible(wf)) return wf;
                     }
                     return null;
-                }""",
-                stake_value,
+                }"""
             )
-            if scoped_ok:
-                logger.info(
-                    f"[fill-stake] filled Parlay-scoped wager "
-                    f"({leg_count} legs): {scoped_ok}"
-                )
-                # Give Betway a moment to reprice before the Place
-                # Bet gate; the caller's own 0.4s sleep still runs.
-                await asyncio.sleep(0.2)
-                return True
+            # evaluate_handle returns a JSHandle that stringifies to
+            # "JSHandle@null" when the function returned null.  Convert
+            # to an element handle, or discard it.
+            as_element = wager_handle.as_element() if wager_handle else None
+            if as_element is None:
+                try:
+                    await wager_handle.dispose()
+                except Exception:
+                    pass
+                wager_handle = None
+            else:
+                wager_handle = as_element
         except Exception as exc:
             logger.warning(
-                f"[fill-stake] scoped Parlay-panel fill raised: {exc}"
+                f"[fill-stake] parlay-scoped wager-field lookup failed: {exc}"
             )
+            wager_handle = None
 
-    # --- Shape 1: real <input> ---------------------------------------
-    if await _safe_fill(page, SELECTORS["betslip_stake_input"], stake_value, timeout=timeout):
-        return True
-
-    # --- Shape 1b: any visible numeric input on the page (last-resort
-    # for the Nov 2025 redesign where the slip uses anonymous inputs) -
     try:
-        generic = [
-            "input[type='number']:visible",
-            "input[inputmode='decimal']:visible",
-            "input[inputmode='numeric']:visible",
-        ]
-        for sel in generic:
+        if wager_handle is not None:
             try:
-                el = await page.wait_for_selector(sel, state="visible", timeout=1500)
-                if not el:
-                    continue
-                # Skip search/age/etc. by checking placeholder + aria
-                aria = (await el.get_attribute("aria-label") or "").lower()
-                ph = (await el.get_attribute("placeholder") or "").lower()
-                ctx = aria + " " + ph
-                if any(k in ctx for k in ("search", "age", "dob", "phone", "zip", "post")):
-                    continue
-                await el.fill(stake_value)
-                logger.info(f"stake filled via generic input selector {sel}")
-                return True
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    # --- Shape 2: Quickbet keypad tap ---------------------------------
-    # Click the wager DIV first to reveal the numeric keypad.
-    #
-    # Iter 226 — wait for slip hydration BEFORE iterating wager-textbox
-    # selectors.  Betway's slip rail SPA hydrates async (loading spinner
-    # `#hydrationLoading` visible until ready).  Without this gate the
-    # 15 × 2500ms attempts complete before the slip even renders, and
-    # we report `failed: stake` when the real issue was timing.
-    try:
-        await page.wait_for_function(
-            """() => {
-                const sp = document.getElementById('hydrationLoading');
-                const visible = sp && sp.offsetParent !== null
-                                && getComputedStyle(sp).display !== 'none';
-                return !visible;
-            }""",
-            timeout=15000,
-        )
-    except Exception:
-        pass  # Best-effort; continue regardless
-    # Boost first-selector wait to 8000ms so the primary `wager-field`
-    # selector has time to render after hydration completes.
-    wager_clicked = False
-    for idx, sel in enumerate(SELECTORS["betslip_wager_textbox"]):
-        wait_ms = 8000 if idx == 0 else 2500
-        try:
-            el = await page.wait_for_selector(sel, state="visible", timeout=wait_ms)
-            if not el:
-                continue
-            try:
-                await el.scroll_into_view_if_needed(timeout=1500)
+                await wager_handle.scroll_into_view_if_needed(timeout=1500)
             except Exception:
                 pass
+            await wager_handle.click(timeout=3000, force=True)
+        else:
+            locator = page.locator(
+                "[data-testid='wager-field']:visible"
+            ).first
             try:
-                await el.click(timeout=2000)
+                await locator.scroll_into_view_if_needed(timeout=1500)
             except Exception:
-                try:
-                    await page.locator(sel).first.click(timeout=2000, force=True)
-                except Exception:
-                    continue
-            wager_clicked = True
-            break
-        except Exception as e:
-            logger.warning(f"wager-textbox click failed on {sel}: {e}")
-            continue
-    if not wager_clicked:
-        return False
+                pass
+            await locator.click(timeout=3000, force=True)
+    except Exception as exc:
+        logger.warning(
+            f"[fill-stake] could not click wager-field: {exc}"
+        )
+        # Continue — the field might already be focused from an
+        # earlier interaction; the keypad / keyboard fallback may
+        # still succeed.
 
-    # Wait for the keypad to appear — buttons with aria-label="0".."9"
-    # and "." that sit inside the bet slip container. The Nov 2026
-    # Betway CA build often skips the keypad entirely and listens for
-    # real keyboard events on the wager-field div, so a missing keypad
-    # is NOT fatal — we fall through to keyboard typing + React setter.
+    # ------------------------------------------------------------------
+    # 2) Wait up to 3 s for the on-screen numeric keypad.
+    # ------------------------------------------------------------------
     keypad_present = False
-    try:
-        await page.wait_for_selector(
-            "button[aria-label='0'], button[aria-label='1']",
-            state="visible", timeout=1500,
-        )
-        keypad_present = True
-    except Exception:
-        logger.info("Quickbet numeric keypad not visible — using keyboard typing path")
-
-    # Clear any existing "0.00" by tapping a backspace-like control if
-    # present, OR by simply typing over it — the keypad "Clear" button
-    # usually has aria-label="Clear" or a back-arrow glyph.  Best-effort;
-    # Betway auto-selects the current value so typing a new digit
-    # overwrites it.
-    try:
-        clear_btn = await page.query_selector(
-            "button[aria-label*='clear' i], button[aria-label*='delete' i], "
-            "[data-testid*='clear' i]"
-        )
-        if clear_btn:
-            try:
-                await clear_btn.click(timeout=800)
-                await asyncio.sleep(0.1)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    async def _wager_text() -> str:
-        selectors = [
-            "[data-testid='wager-field']",
-            "[data-testid='wager-input-field']",
-            "[data-testid='wager-amount-textbox']",
-            "div[role='textbox'][aria-label*='wager' i]",
-            "div[contenteditable='true'][aria-label*='wager' i]",
-            "[role='textbox'][aria-label*='wager' i]",
-        ]
-        for sel in selectors:
+    keypad_root_sel = None
+    import time as _time_mod
+    _deadline = _time_mod.monotonic() + 3.0
+    while _time_mod.monotonic() < _deadline:
+        for sel in _KEYPAD_ROOT_SELECTORS:
             try:
                 el = await page.query_selector(sel)
                 if el:
                     try:
-                        v = await el.get_attribute("value")
-                        if v:
-                            return v
+                        is_visible = await el.is_visible()
                     except Exception:
-                        pass
+                        is_visible = True
+                    if is_visible:
+                        keypad_present = True
+                        keypad_root_sel = sel
+                        break
+            except Exception:
+                continue
+        if keypad_present:
+            break
+        await asyncio.sleep(0.15)
+
+    # ------------------------------------------------------------------
+    # 3) Enter the amount.
+    #
+    #    * If the keypad is visible, tap each digit (and the decimal
+    #      point when present in ``stake_value``) on it.
+    #    * Otherwise, fall back to ``page.keyboard.type`` with a
+    #      100 ms per-key delay.
+    #
+    #    Never paste, never set ``value`` directly.
+    # ------------------------------------------------------------------
+    async def _tap_key(ch: str) -> bool:
+        selectors = _DECIMAL_SELECTORS if ch == "." else _digit_selectors(ch)
+        for sel in selectors:
+            try:
+                btn = await page.wait_for_selector(
+                    sel, state="visible", timeout=600,
+                )
+                if not btn:
+                    continue
+                try:
+                    await btn.click(timeout=1500)
+                    return True
+                except Exception:
                     try:
-                        txt = (await el.inner_text()) or ""
-                        if txt:
-                            return txt
+                        await page.locator(sel).first.click(
+                            timeout=1200, force=True,
+                        )
+                        return True
                     except Exception:
                         continue
             except Exception:
                 continue
-        return ""
+        return False
 
-    def _text_contains_stake(txt: str) -> bool:
-        if not txt:
-            return False
-        # Match either the exact stake value or its stripped-zeros form
-        core = stake_value.lstrip("0").rstrip(".") or stake_value
-        return (stake_value in txt) or (core in txt)
-
-    # Primary path: keyboard typing. Works on the Nov-2026 Betway CA
-    # build where the wager-field div accepts real keyboard events.
-    # We do this BEFORE the keypad path because the keypad buttons
-    # changed labels in the latest UI and now report `aria-label="num 1"`
-    # etc. — not a stable surface.
-    #
-    # CRITICAL: Betway's Quick Bet renders a backdrop-blur overlay that
-    # intercepts clicks on the wager-field.  We strip overlays again
-    # here, then click wager-field via Playwright (NOT programmatic
-    # .focus()) so React's onClick handler fires and sets `focused:true`.
-    # Only then does the onKeyDown handler accept digits.
-    try:
-        await _scrub_overlays(page)
-        # Re-click wager-field via locator so React's onClick fires
-        # (updates `focused:true` state). page.evaluate(outer.focus())
-        # does NOT trigger React — pure DOM focus is insufficient.
-        try:
-            await page.locator("[data-testid='wager-field']").first.click(
-                timeout=3000, force=True,
-            )
-        except Exception:
-            # Non-fatal — focus might already be on the field from the
-            # earlier wager-textbox click.
-            pass
-        await asyncio.sleep(0.3)
-        # The field auto-selects/clears when focused on this build, so
-        # no explicit backspace is needed.  Press each digit as a REAL
-        # browser keyboard event (isTrusted=true) which Betway listens
-        # for via a global document-level keydown handler.
+    if keypad_present:
+        logger.info(
+            f"[fill-stake] keypad visible via {keypad_root_sel!r} — "
+            f"tapping digits for stake={stake_value!r}"
+        )
         for ch in stake_value:
             if ch not in "0123456789.":
                 continue
-            await page.keyboard.press(ch)
+            ok = await _tap_key(ch)
+            if not ok:
+                logger.warning(
+                    f"[fill-stake] could not tap keypad key '{ch}' "
+                    f"— remaining digits abandoned"
+                )
+                break
             await asyncio.sleep(0.1)
-        await asyncio.sleep(0.4)
-        wtxt = await _wager_text()
-        logger.info(f"[stake-debug] after keyboard press, wager text: {wtxt!r}")
-        if _text_contains_stake(wtxt):
-            logger.info(f"Stake filled via keyboard typing: {stake_value}")
-            return True
-    except Exception as e:
-        logger.warning(f"keyboard typing (primary) failed: {e}")
-
-    # Primary-2 path: dispatch synthetic KeyboardEvents directly to the
-    # wager-field DIV. React (17+) uses non-passive delegation on the
-    # root so bubbling KeyboardEvents dispatched via dispatchEvent reach
-    # React's event system even when isTrusted=false.
-    try:
-        ok = await page.evaluate(
-            """(val) => {
-                const outer = document.querySelector('[data-testid="wager-field"]');
-                if (!outer) return false;
-                outer.focus();
-                // Clear any existing stake first (press Backspace ×8).
-                for (let i = 0; i < 8; i++) {
-                    const kd = new KeyboardEvent('keydown', {
-                        key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8,
-                        bubbles: true, cancelable: true,
-                    });
-                    outer.dispatchEvent(kd);
-                    const ku = new KeyboardEvent('keyup', {
-                        key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8,
-                        bubbles: true, cancelable: true,
-                    });
-                    outer.dispatchEvent(ku);
-                }
-                // Type each character
-                for (const ch of val) {
-                    const code = ch === '.' ? 'Period' : `Digit${ch}`;
-                    const keyCode = ch === '.' ? 190 : (ch.charCodeAt(0));
-                    const kd = new KeyboardEvent('keydown', {
-                        key: ch, code, keyCode, which: keyCode,
-                        bubbles: true, cancelable: true,
-                    });
-                    outer.dispatchEvent(kd);
-                    const kp = new KeyboardEvent('keypress', {
-                        key: ch, code, keyCode: ch.charCodeAt(0),
-                        which: ch.charCodeAt(0), charCode: ch.charCodeAt(0),
-                        bubbles: true, cancelable: true,
-                    });
-                    outer.dispatchEvent(kp);
-                    const ku = new KeyboardEvent('keyup', {
-                        key: ch, code, keyCode, which: keyCode,
-                        bubbles: true, cancelable: true,
-                    });
-                    outer.dispatchEvent(ku);
-                }
-                return true;
-            }""",
-            stake_value,
-        )
-        if ok:
-            await asyncio.sleep(0.5)
-            wtxt = await _wager_text()
-            logger.info(f"[stake-debug] after synthetic KeyboardEvent, wager text: {wtxt!r}")
-            if _text_contains_stake(wtxt):
-                logger.info(f"Stake filled via synthetic KeyboardEvent: {stake_value}")
-                return True
-    except Exception as e:
-        logger.warning(f"synthetic KeyboardEvent dispatch failed: {e}")
-
-    # Primary-3 path: find React fiber and invoke its onKeyDown handler
-    # directly with each key.  This bypasses event delegation entirely.
-    try:
-        ok = await page.evaluate(
-            """(val) => {
-                const outer = document.querySelector('[data-testid="wager-field"]');
-                if (!outer) return false;
-                // Locate the React fiber key (React 16+ uses __reactFiber$<hash>)
-                const fiberKey = Object.keys(outer).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-                const propsKey = Object.keys(outer).find(k => k.startsWith('__reactProps$'));
-                if (!propsKey) return false;
-                const props = outer[propsKey] || {};
-                const callKey = (key, keyCode) => {
-                    const ev = {
-                        key, keyCode, which: keyCode, code: key,
-                        preventDefault() {}, stopPropagation() {},
-                        nativeEvent: { key, keyCode },
-                        target: outer, currentTarget: outer,
-                    };
-                    if (typeof props.onKeyDown === 'function') props.onKeyDown(ev);
-                    if (typeof props.onKeyPress === 'function') props.onKeyPress(ev);
-                };
-                for (let i = 0; i < 6; i++) {
-                    callKey('Backspace', 8);
-                }
-                for (const ch of val) {
-                    const keyCode = ch === '.' ? 190 : ch.charCodeAt(0);
-                    callKey(ch, keyCode);
-                }
-                return true;
-            }""",
-            stake_value,
-        )
-        if ok:
-            await asyncio.sleep(0.5)
-            wtxt = await _wager_text()
-            logger.info(f"[stake-debug] after React fiber onKeyDown invoke, wager text: {wtxt!r}")
-            if _text_contains_stake(wtxt):
-                logger.info(f"Stake filled via React fiber onKeyDown: {stake_value}")
-                return True
-    except Exception as e:
-        logger.warning(f"React fiber onKeyDown invoke failed: {e}")
-
-    # Secondary path: React-safe synthetic input event dispatch on the
-    # wager-field. Betway's wager-field is a contenteditable div backed
-    # by a React state hook — a plain .textContent write is ignored
-    # by the reducer. Dispatching a native `beforeinput`+`input` pair
-    # with the right InputEvent.data makes React's useRef pick it up.
-    try:
-        ok = await page.evaluate(
-            """(val) => {
-                const selectors = [
-                    "[data-testid='wager-field']",
-                    "[data-testid='wager-input-field']",
-                    "[data-testid='wager-amount-textbox']",
-                    "div[role='textbox'][aria-label*='wager' i]",
-                    "div[contenteditable='true'][aria-label*='wager' i]",
-                    "[role='textbox'][aria-label*='wager' i]",
-                ];
-                let el = null;
-                for (const sel of selectors) {
-                    el = document.querySelector(sel);
-                    if (el) break;
-                }
-                if (!el) return false;
-                // If the field is an actual <input>, use the native
-                // setter which React tracks on inputs.
-                if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-                    const proto = el.tagName === 'INPUT'
-                        ? window.HTMLInputElement.prototype
-                        : window.HTMLTextAreaElement.prototype;
-                    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                    setter.call(el, val);
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
-                }
-                // Betway Quick Bet: it's a wrapper div with a nested input
-                // underneath. Prefer typing into any nested native input.
-                const nestedInput = el.querySelector('input, textarea');
-                if (nestedInput) {
-                    const proto = nestedInput.tagName === 'INPUT'
-                        ? window.HTMLInputElement.prototype
-                        : window.HTMLTextAreaElement.prototype;
-                    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                    setter.call(nestedInput, val);
-                    nestedInput.dispatchEvent(new Event('input', { bubbles: true }));
-                    nestedInput.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
-                }
-                // ContentEditable path.
-                el.focus();
-                const sel = window.getSelection();
-                const range = document.createRange();
-                range.selectNodeContents(el);
-                sel.removeAllRanges();
-                sel.addRange(range);
-                try { document.execCommand('delete', false, null); } catch (e) {}
-                try { document.execCommand('insertText', false, val); return true; } catch (e) {}
-                // Fallback: dispatch a native InputEvent
-                el.textContent = val;
-                el.dispatchEvent(new InputEvent('beforeinput', {
-                    bubbles: true, cancelable: true,
-                    inputType: 'insertText', data: val,
-                }));
-                el.dispatchEvent(new InputEvent('input', {
-                    bubbles: true, cancelable: true,
-                    inputType: 'insertText', data: val,
-                }));
-                return true;
-            }""",
-            stake_value,
-        )
-        if ok:
-            await asyncio.sleep(0.4)
-            if _text_contains_stake(await _wager_text()):
-                logger.info(f"Stake filled via React-safe synthetic input: {stake_value}")
-                return True
-    except Exception as e:
-        logger.warning(f"React-safe input dispatch failed: {e}")
-
-    if not keypad_present:
-        # Keypad was never visible and both keyboard paths failed —
-        # nothing more to try.
-        logger.warning("Stake fill failed: no keypad + keyboard paths both failed")
-        return False
-
-    # Tap each digit/decimal on the keypad.
-    async def _tap_keypad(ch: str) -> bool:
-        # aria-label is the most reliable cross-version selector
-        selectors = [
-            f"button[aria-label='{ch}']",
-            f"[role='button'][aria-label='{ch}']",
-            # Fallback by exact text match
-            f"button:has-text(\"{ch}\"):not([disabled])",
-        ]
-        for s in selectors:
-            try:
-                btn = await page.wait_for_selector(s, state="visible", timeout=800)
-                if btn:
-                    try:
-                        await btn.click(timeout=1500)
-                        return True
-                    except Exception:
-                        try:
-                            await page.locator(s).first.click(timeout=1200, force=True)
-                            return True
-                        except Exception:
-                            continue
-            except Exception:
-                continue
-        return False
-
-    for ch in stake_value:
-        if ch not in "0123456789.":
-            continue
-        ok = await _tap_keypad(ch)
-        if not ok:
-            logger.warning(f"could not tap keypad key '{ch}'")
-            # Fall through to Shape 3 keyboard fallback
-            break
-        await asyncio.sleep(0.15)
     else:
-        # Validate the value showed up in the wager-field text.
+        logger.info(
+            "[fill-stake] no on-screen keypad within 3s — "
+            "falling back to page.keyboard.type (delay=100ms)"
+        )
         try:
-            txt = await _wager_text()
-            if txt and (stake_value.lstrip("0").rstrip(".") in txt or stake_value in txt):
-                return True
+            await page.keyboard.type(stake_value, delay=100)
+        except Exception as exc:
+            logger.warning(
+                f"[fill-stake] page.keyboard.type fallback failed: {exc}"
+            )
+
+    # ------------------------------------------------------------------
+    # 4) Verify the stake registered.
+    # ------------------------------------------------------------------
+    await asyncio.sleep(0.5)
+    verify = await _verify_stake_registered(page, stake_value)
+    logger.info(f"[fill-stake] verify result: {verify}")
+    if verify.get("ok"):
+        # All three gates passed — dismiss any 'Accept all future
+        # odds' info popup that may have appeared while the user
+        # was tapping digits so the caller's Place Bet click lands
+        # on the right control.
+        try:
+            await _dismiss_odds_change_info_popup(page)
         except Exception:
             pass
-        # Even without explicit validation, if we reached here every
-        # key tap succeeded — trust it.
         return True
 
-    # --- Shape 3: legacy keyboard typing fallback ---------------------
+    # Not registered — save an artifact (screenshot + outerHTML of
+    # the slip + keypad) with reason 'stake_not_registered' and
+    # stop.  Never raises.
     try:
-        await page.keyboard.press("Control+A")
-        await asyncio.sleep(0.1)
-        await page.keyboard.press("Backspace")
-        for _ in range(6):
-            await page.keyboard.press("Backspace")
-        await page.keyboard.type(stake_value, delay=80)
-        await asyncio.sleep(0.5)
-        txt = await _wager_text()
-        if txt and (stake_value.lstrip("0").rstrip(".") in txt or stake_value in txt):
-            return True
-    except Exception as e:
-        logger.warning(f"keyboard-type fallback failed: {e}")
+        slip_and_keypad_html = await _capture_slip_and_keypad_html(page)
+    except Exception as exc:
+        logger.warning(
+            f"[fill-stake] slip+keypad HTML capture failed: {exc}"
+        )
+        slip_and_keypad_html = None
+    try:
+        screenshot_b64 = await _screenshot_b64(page)
+    except Exception:
+        screenshot_b64 = ""
+
+    diag = {
+        "wager_text": verify.get("wager_text"),
+        "total_payout_raw": verify.get("total_payout_raw"),
+        "total_payout_amount": verify.get("total_payout_amount"),
+        "place_bet_enabled": verify.get("place_bet_enabled"),
+        "keypad_present": keypad_present,
+        "keypad_root_selector": keypad_root_sel,
+        "stake_value": stake_value,
+        "leg_count": leg_count,
+    }
+    try:
+        artifact_id = await _save_slip_failure_artifact(
+            page=page,
+            status="aborted",
+            reason="stake_not_registered",
+            leg_index=-1,
+            expected_legs=leg_count,
+            diag=diag,
+            quickbet_html=slip_and_keypad_html,
+            screenshot_b64=screenshot_b64,
+            raw_text=verify.get("wager_text") or "",
+        )
+    except Exception as exc:
+        logger.warning(
+            f"[fill-stake] slip_failure_artifact save raised: {exc}"
+        )
+        artifact_id = None
+    logger.warning(
+        f"[fill-stake] stake_not_registered — artifact_id={artifact_id} "
+        f"diag={diag}"
+    )
     return False
+
+
+async def _verify_stake_registered(page, stake_value: str) -> Dict[str, Any]:
+    """Iter 314 — three-gate verification that the stake has
+    actually been accepted by Betway's slip.
+
+    Returns a dict with:
+      * ``ok`` — all three gates passed.
+      * ``wager_text`` — current text of the wager-field.
+      * ``wager_matches`` — stake value appears in the wager-field.
+      * ``total_payout_raw`` — raw text of the ``total-payout``
+        span (may be ``None`` when the span is absent).
+      * ``total_payout_amount`` — parsed numeric payout or ``None``.
+      * ``place_bet_enabled`` — the Place Bet button exists and is
+        not in a disabled state.
+    """
+    out: Dict[str, Any] = {
+        "ok": False,
+        "wager_text": None,
+        "wager_matches": False,
+        "total_payout_raw": None,
+        "total_payout_amount": None,
+        "place_bet_enabled": False,
+    }
+    try:
+        state = await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const wfs = Array.from(document.querySelectorAll(
+                    "[data-testid='wager-field']"
+                )).filter(visible);
+                let wager_text = null;
+                for (const wf of wfs) {
+                    const v = wf.getAttribute('value');
+                    const t = (wf.innerText || wf.textContent || '').trim();
+                    const got = (v && v.trim()) || t;
+                    if (got) { wager_text = got; break; }
+                }
+                const btn = document.querySelector(
+                    "button[data-testid='place-bets-button']"
+                );
+                let place_bet_enabled = false;
+                if (btn) {
+                    const disabledAttr = btn.hasAttribute('disabled');
+                    const ariaDisabled = (btn.getAttribute('aria-disabled') || '')
+                        .toLowerCase() === 'true';
+                    place_bet_enabled = visible(btn) && !disabledAttr
+                                            && !ariaDisabled && !btn.disabled;
+                }
+                let total_payout_raw = null;
+                const tp = btn ? btn.querySelector(
+                    "[data-testid='total-payout']"
+                ) : document.querySelector("[data-testid='total-payout']");
+                if (tp) {
+                    total_payout_raw = (tp.innerText || tp.textContent || '').trim();
+                }
+                return {wager_text, place_bet_enabled, total_payout_raw};
+            }"""
+        )
+    except Exception as exc:
+        logger.warning(f"[verify-stake] DOM read failed: {exc}")
+        return out
+
+    if not isinstance(state, dict):
+        return out
+    wager_text = state.get("wager_text")
+    out["wager_text"] = wager_text
+    out["place_bet_enabled"] = bool(state.get("place_bet_enabled"))
+    out["total_payout_raw"] = state.get("total_payout_raw")
+
+    core = (stake_value or "").lstrip("0").rstrip(".") or stake_value
+    out["wager_matches"] = bool(
+        wager_text and (stake_value in wager_text or core in wager_text)
+    )
+
+    payout_amount: Optional[float] = None
+    raw_payout = state.get("total_payout_raw") or ""
+    m = re.search(r"([\d]+(?:[\.,][\d]+)?)", str(raw_payout))
+    if m:
+        try:
+            payout_amount = float(m.group(1).replace(",", "."))
+        except Exception:
+            payout_amount = None
+    out["total_payout_amount"] = payout_amount
+
+    out["ok"] = (
+        out["wager_matches"]
+        and payout_amount is not None
+        and payout_amount > 0.0
+        and out["place_bet_enabled"]
+    )
+    return out
+
+
+async def _capture_slip_and_keypad_html(page) -> Optional[str]:
+    """Iter 314 — grab ``outerHTML`` of the visible bet-slip root
+    AND the on-screen keypad (when present) concatenated into a
+    single payload for the stake_not_registered artifact.
+
+    Returns ``None`` when neither surface is on the page.  The
+    HTML is truncated to 20 000 chars per surface so a runaway
+    DOM does not blow the artifact size budget.
+    """
+    try:
+        payload = await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const slipSelectors = [
+                    "[data-testid='quickbet']",
+                    "[data-testid*='betslip' i]",
+                    "[data-testid*='bet-slip' i]",
+                    "aside[aria-label*='bet slip' i]",
+                ];
+                let slip_html = null;
+                for (const sel of slipSelectors) {
+                    const el = Array.from(document.querySelectorAll(sel))
+                        .find(visible);
+                    if (el && el.outerHTML) {
+                        slip_html = el.outerHTML.slice(0, 20000);
+                        break;
+                    }
+                }
+                const keypadSelectors = [
+                    "[data-testid='bet-keypad']",
+                    "[data-testid='keypad']",
+                    "[data-testid*='keypad' i]",
+                    "[data-testid*='numpad' i]",
+                    "[data-testid*='numeric-pad' i]",
+                    "[data-testid*='number-pad' i]",
+                    "[role='dialog'][aria-label*='keypad' i]",
+                ];
+                let keypad_html = null;
+                for (const sel of keypadSelectors) {
+                    const el = Array.from(document.querySelectorAll(sel))
+                        .find(visible);
+                    if (el && el.outerHTML) {
+                        keypad_html = el.outerHTML.slice(0, 20000);
+                        break;
+                    }
+                }
+                if (!slip_html && !keypad_html) return null;
+                const parts = [];
+                if (slip_html) parts.push("<!-- slip -->\n" + slip_html);
+                if (keypad_html) parts.push("<!-- keypad -->\n" + keypad_html);
+                return parts.join("\n\n");
+            }"""
+        )
+    except Exception as exc:
+        logger.warning(f"[fill-stake] slip+keypad capture failed: {exc}")
+        return None
+    if isinstance(payload, str) and payload:
+        return payload
+    return None
 
 
 async def _read_account_balance(page) -> Optional[Dict[str, Any]]:

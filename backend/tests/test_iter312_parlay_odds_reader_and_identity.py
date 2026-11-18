@@ -162,31 +162,23 @@ def test_scroll_called_for_regular_parlays_too():
     )
 
 
-# ─── 5.  _fill_stake scrolls Parlay wager-field into view ────────
+# ─── 5.  _fill_stake uses scroll_into_view_if_needed before tap ──
 
-def test_fill_stake_scrolls_parlay_wager_into_view_before_filling():
+def test_fill_stake_scrolls_wager_field_before_tap():
+    """Iter 314 — the human-tap rewrite uses Playwright's
+    ``scroll_into_view_if_needed`` on the wager-field before
+    clicking it, so a mobile layout that keeps the Parlay panel
+    below the fold still exposes the field to a real tap.  The
+    scroll call must appear BEFORE the click that opens the
+    keypad."""
     src = inspect.getsource(ba._fill_stake)
-    # Iter 313 — the SKIP_SLIP_EXPAND quickbet fill runs FIRST and
-    # fills the already-visible wager-field without a scroll (the
-    # slip is explicitly kept collapsed).  The legacy Pick-Parlay
-    # scoped block retains its scrollIntoView-then-fill ordering
-    # for the fall-through path (BETWAY_SKIP_SLIP_EXPAND=0).  Pin
-    # each path on its own anchor so a refactor can't drop either.
-    # SKIP_SLIP_EXPAND fast-path anchor — the dedicated block
-    # starts with the sentinel "SKIP_SLIP_EXPAND: fill the visible".
-    skip_block = src.split(
-        "SKIP_SLIP_EXPAND: fill the visible"
-    )[1][:3000]
-    assert "quickbet.querySelector(" in skip_block
-    assert "[data-testid='wager-field']" in skip_block
-    # Legacy Pick-Parlay scoped fill still has scrollIntoView
-    # BEFORE its setter call.
-    legacy = src.split("Iter 309 — scoped Parlay-panel wager-field")[1]
-    idx_wager = legacy.find("wager.scrollIntoView")
-    idx_fill = legacy.find("setter.set.call(wager, stake)")
-    assert idx_wager >= 0 and idx_fill >= 0
-    assert idx_wager < idx_fill
-    assert "block: 'center'" in legacy
+    idx_scroll = src.find("scroll_into_view_if_needed")
+    idx_click = src.find(".click(")
+    assert idx_scroll >= 0, "wager-field must be scrolled into view"
+    assert idx_click >= 0, "wager-field must be clicked"
+    assert idx_scroll < idx_click, (
+        "scroll_into_view_if_needed must run BEFORE .click()"
+    )
 
 
 # ─── 6.  Total Returns read + Place Bet click wiring ─────────────

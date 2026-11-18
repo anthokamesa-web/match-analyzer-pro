@@ -61,36 +61,35 @@ def test_read_slip_state_skips_view_all_click_when_flag_on():
     assert "_view_all_wait_rendered = False" in sc_block
 
 
-# ─── 3.  _fill_stake never calls _expand_collapsed_slip when flag on
+# ─── 3.  _fill_stake never calls _expand_collapsed_slip (iter 314)
 
 def test_fill_stake_skips_expand_collapsed_slip_when_flag_on():
+    """Iter 314 — the human-tap rewrite never calls
+    ``_expand_collapsed_slip``.  SKIP_SLIP_EXPAND is now implicit
+    in the implementation; the helper is simply never invoked."""
     src = inspect.getsource(ba._fill_stake)
-    # The _expand_collapsed_slip call must sit inside
-    # "if not SKIP_SLIP_EXPAND:".
-    assert "if not SKIP_SLIP_EXPAND:" in src
-    guard_idx = src.find("if not SKIP_SLIP_EXPAND:")
-    expand_idx = src.find("await _expand_collapsed_slip(page)")
-    assert 0 < guard_idx < expand_idx
+    assert "_expand_collapsed_slip" not in src
 
 
 def test_fill_stake_fills_visible_quickbet_wager_field_directly():
-    """When SKIP_SLIP_EXPAND is on, _fill_stake must target the
-    visible ``[data-testid='wager-field']`` INSIDE
-    ``[data-testid='quickbet']`` directly — no expand, no scoped
-    Parlay search, no click on the bottom bar."""
+    """Iter 314 — the new _fill_stake clicks the visible
+    ``[data-testid='wager-field']`` and then taps the on-screen
+    keypad (fallback: ``page.keyboard.type`` with a 100 ms delay).
+    It MUST NOT set the field's value programmatically."""
     src = inspect.getsource(ba._fill_stake)
-    skip_block = src.split(
-        "SKIP_SLIP_EXPAND: fill the visible"
-    )[1][:3500]
-    # Scoping to quickbet.
-    assert "document.querySelector" in skip_block
-    assert "[data-testid='quickbet']" in skip_block
-    # Wager-field selector.
-    assert "[data-testid='wager-field']" in skip_block
-    # Input React setter path OR role=textbox contenteditable path.
-    assert "setter.set.call(wager, stake)" in skip_block
-    # Visibility guard on the wager-field.
-    assert "!visible(wager)" in skip_block
+    # Targets the wager-field.
+    assert "[data-testid='wager-field']" in src
+    # Clicks the field (either via element handle or locator).
+    assert ".click(" in src
+    # Keypad-tap wait window of 3 s.
+    assert "3.0" in src or "3000" in src
+    # Keyboard fallback with 100 ms per-key delay.
+    assert "page.keyboard.type" in src
+    assert "delay=100" in src
+    # NO programmatic value writes.
+    assert "setter.set.call" not in src
+    assert "wager.textContent" not in src
+    assert "setter.set(" not in src
 
 
 # ─── 4.  Collapsed-read fallbacks include "N Legs" + "@ ±NNN" ────

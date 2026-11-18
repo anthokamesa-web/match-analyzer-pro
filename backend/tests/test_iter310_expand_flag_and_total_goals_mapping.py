@@ -343,26 +343,19 @@ def test_scroll_slip_to_bottom_helper_exists():
     assert "bet-slip" in src or "betslip" in src
 
 
-# ─── 6. _fill_stake — skip expand when slip already open ─────────
+# ─── 6. _fill_stake — never calls _expand_collapsed_slip (iter 314) ─
 
-def test_fill_stake_probes_before_expanding():
+def test_fill_stake_never_expands_slip():
+    """Iter 314 replaced the old multi-shape implementation with a
+    pure human-tap flow.  The new _fill_stake MUST NOT call
+    ``_expand_collapsed_slip`` at all — it operates on whatever
+    wager-field is already visible in the slip.  SKIP_SLIP_EXPAND
+    is now the only mode."""
     src = inspect.getsource(ba._fill_stake)
-    # Must probe the slip's open state before calling the expand
-    # helper (so an open slip is not re-collapsed by a bar-click).
-    idx_expand = src.find("_expand_collapsed_slip(page)")
-    idx_probe = src.find("_slip_is_open")
-    assert idx_probe >= 0, (
-        "_fill_stake must probe whether the slip is already open"
+    assert "_expand_collapsed_slip" not in src, (
+        "_fill_stake must not call _expand_collapsed_slip in the "
+        "iter-314 human-tap rewrite"
     )
-    assert idx_probe < idx_expand, (
-        "the open-state probe must run BEFORE _expand_collapsed_slip"
-    )
-    # Guard: expand only fires when the probe says the slip is
-    # NOT open.
-    guard = src[
-        max(0, idx_expand - 200) : idx_expand
-    ]
-    assert "if not _slip_is_open" in guard
 
 
 # ─── 7. parlay-verify FAIL: empty-odds diag + artifact save ──────
