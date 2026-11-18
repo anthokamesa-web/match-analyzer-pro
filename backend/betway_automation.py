@@ -1881,43 +1881,207 @@ async def _safe_fill(page, options: List[str], value: str, timeout: int = 5000) 
         return False
 
 
-async def _expand_collapsed_slip(page) -> bool:
-    """Iter 47 — Betway's Nov 2025 redesign collapses the bet slip into
-    a tiny header bar at the bottom (`data-testid='multi-betslip-bar'`)
-    when 1+ selections are added.  The stake input is HIDDEN inside this
-    collapsed shell.  Tap the bar to expand it before we hunt for the
-    stake field.
+async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
+                            poll_timeout_s: float = 1.5) -> bool:
+    """Iter 306 — ONE idempotent helper that guarantees the Betway
+    bet slip is open (its expanded content is visible) before any
+    probe runs.  Replaces the previously duplicated open/already-
+    open logic that lived inside ``_read_slip_state`` AND
+    ``_expand_collapsed_slip``.
 
-    Returns True if the slip was expanded (or was already expanded).
+    Why this exists
+    ---------------
+    After the SECOND selection of a Same-Game Parlay is added,
+    Betway re-groups the slip and MINIMIZES it to a bottom bar
+    whose root ``data-testid`` is ``multi-betslip-bar``.  The
+    previous reader's broad ``[data-testid*='betslip']`` already-
+    open heuristic matched THAT minimized bar itself, so it
+    concluded the slip was open and skipped the toggle click.  The
+    reader then could not find the wager-field or any per-leg row
+    and returned ``status='unreadable'``, aborting an otherwise
+    valid parlay before Place Bet.
+
+    Correct semantics
+    -----------------
+    * **"Open" means VISIBLE EXPANDED CONTENT** — the wager-field
+      input OR a per-leg card row (``single_`` / ``double_`` /
+      ``triple_`` / ``multi_`` / ``same-game`` / ``sgp`` /
+      ``_1_0_``).  A rail / bar / toggle alone is NEVER enough.
+    * **"Collapsed" bars** (``multi-betslip-bar`` / ``betslip-bar``
+      / ``bet-slip-count``) and **openers** (``betslip-toggle`` /
+      ``open-betslip`` / ``mobile-betslip-toggle``) are click
+      targets, not open-signals.
+    * **Never toggle an already-open slip closed** — the caller
+      only clicks when no expanded content is visible AND the
+      control's ``aria-expanded`` is not explicitly ``'true'``.
+
+    Returns
+    -------
+    True  — expanded content is now visible (either it was
+            already visible, or a click + bounded poll succeeded).
+    False — no click target was visible OR the click did not
+            reveal any expanded content inside the poll window.
+
+    ``diag`` (when supplied) accumulates the per-attempt audit
+    trail so the pre-clear log can show which control was clicked
+    and whether the poll observed expansion.
     """
-    expand_targets = [
+    audit = diag if diag is not None else {}
+    audit.setdefault("ensure_open_attempts", [])
+    audit.setdefault("ensure_open_result", None)
+
+    is_open_js = r"""() => {
+        const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) return false;
+            const s = window.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+        };
+        // ONLY visible expanded content counts as "open".  Rails,
+        // bars and toggles are deliberately excluded here — see
+        // _ensure_slip_open's docstring for why.
+        if (isVisible(document.querySelector("[data-testid='wager-field']"))) {
+            return true;
+        }
+        const CARD_SEL = (
+            "[data-testid^='single_'],[data-testid^='double_']," +
+            "[data-testid^='triple_'],[data-testid^='multi_']," +
+            "[data-testid*='same-game'],[data-testid*='sgp']," +
+            "[data-testid*='_1_0_']"
+        );
+        const cards = Array.from(document.querySelectorAll(CARD_SEL));
+        for (const c of cards) {
+            // Exclude the minimized bar itself even though its
+            // testid can contain 'multi-betslip-bar' / substring
+            // matches like 'betslip-bar'.
+            const tid = (c.getAttribute('data-testid') || '').toLowerCase();
+            if (tid.includes('betslip-bar') || tid.includes('bet-slip-bar')
+                || tid.includes('bet-slip-count')) continue;
+            if (isVisible(c)) return true;
+        }
+        return false;
+    }"""
+
+    # Ordered list of click targets.  The collapsed bottom bar
+    # (``multi-betslip-bar``) is FIRST because it is the control
+    # Betway reveals after the second SGP selection minimizes the
+    # slip; the generic ``bet-slip-toggle`` openers come after.
+    open_targets = [
         "[data-testid='multi-betslip-bar']",
         "[data-testid='betslip-bar']",
         "[data-testid='bet-slip-count']",
+        "[data-testid='betslip-toggle']",
+        "[data-testid='open-betslip']",
+        "[data-testid='mobile-betslip-toggle']",
+        "button[aria-label*='bet slip' i]",
+        "button[aria-label*='betslip' i]",
+        "button[aria-controls*='betslip' i]",
         "header[data-testid*='slip' i]",
-        "[data-testid*='betslip-bar' i]",
     ]
-    for sel in expand_targets:
+
+    # First check: is the slip already showing expanded content?
+    try:
+        already = await page.evaluate(is_open_js)
+    except Exception:
+        already = False
+    if already:
+        audit["ensure_open_result"] = "already_open"
+        return True
+
+    # Not open — try each click target in order.  Stop as soon as
+    # the poll observes expanded content (the click worked).
+    for sel in open_targets:
+        attempt: Dict[str, Any] = {"selector": sel}
         try:
             el = await page.query_selector(sel)
             if not el:
+                attempt["reason"] = "not_present"
+                audit["ensure_open_attempts"].append(attempt)
                 continue
-            # Already-expanded slips usually move this bar off-screen;
-            # only click when it's visible at the bottom.
             try:
                 visible = await el.is_visible()
             except Exception:
                 visible = True
+            attempt["visible"] = bool(visible)
             if not visible:
+                attempt["reason"] = "not_visible"
+                audit["ensure_open_attempts"].append(attempt)
                 continue
-            await el.click(timeout=2000)
-            logger.info(f"expanded collapsed bet slip via {sel}")
-            await page.wait_for_timeout(700)
-            return True
+            # Never close an already-open slip: if the control
+            # announces itself as expanded, skip it.
+            try:
+                aria = await el.get_attribute("aria-expanded")
+            except Exception:
+                aria = None
+            attempt["aria_expanded"] = aria
+            if aria == "true":
+                attempt["reason"] = "aria_expanded_true"
+                audit["ensure_open_attempts"].append(attempt)
+                continue
+            try:
+                await el.click(timeout=2500)
+                attempt["clicked"] = True
+            except Exception as e:
+                attempt["clicked"] = False
+                attempt["reason"] = f"click_failed: {type(e).__name__}"
+                audit["ensure_open_attempts"].append(attempt)
+                continue
+            # Poll (bounded) for expanded content to appear.
+            import time as _tm
+            deadline = _tm.monotonic() + max(0.4, poll_timeout_s)
+            opened = False
+            while _tm.monotonic() < deadline:
+                await page.wait_for_timeout(120)
+                try:
+                    if await page.evaluate(is_open_js):
+                        opened = True
+                        break
+                except Exception:
+                    pass
+            attempt["opened"] = opened
+            audit["ensure_open_attempts"].append(attempt)
+            if opened:
+                audit["ensure_open_result"] = "opened"
+                try:
+                    logger.info(
+                        f"[ensure-slip-open] expanded via {sel}"
+                    )
+                except Exception:
+                    pass
+                return True
         except Exception as e:
-            logger.debug(f"slip-expand attempt {sel} failed: {e}")
+            attempt["reason"] = f"outer_exception: {type(e).__name__}"
+            audit["ensure_open_attempts"].append(attempt)
             continue
+
+    audit["ensure_open_result"] = "failed"
+    try:
+        logger.warning(
+            f"[ensure-slip-open] no click target could open the slip; "
+            f"attempts={audit['ensure_open_attempts']}"
+        )
+    except Exception:
+        pass
     return False
+
+
+async def _expand_collapsed_slip(page) -> bool:
+    """Iter 47 (now iter 306) — Betway's Nov 2025 redesign
+    collapses the bet slip into a tiny header bar at the bottom
+    (``data-testid='multi-betslip-bar'``) when 1+ selections are
+    added.  The stake input is HIDDEN inside this collapsed shell.
+
+    This function is kept for backwards compatibility.  The real
+    work is delegated to the shared, idempotent
+    :func:`_ensure_slip_open` helper so the "already open" check
+    is EXACTLY the same one the reader uses — preventing the
+    reader-vs-expander drift that mis-identified the minimized
+    bar as an open slip.
+
+    Returns True if the slip is open after this call.
+    """
+    return await _ensure_slip_open(page)
 
 
 def _american_to_decimal_str(s: Any) -> Optional[float]:
@@ -2042,52 +2206,18 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         #     ``false``.  A missing / unknown value is treated as "do
         #     not click" to prevent this probe from toggling the
         #     slip closed on layouts where the attribute is absent.
+        # Iter 306 — delegate "is the slip open?" to the shared,
+        # idempotent helper so the reader never again confuses the
+        # MINIMIZED bottom bar (``multi-betslip-bar``) with an
+        # OPEN slip.  The helper opens the slip when collapsed (a
+        # common state after the second SGP selection re-groups
+        # and re-minimizes the slip) and records per-attempt audit
+        # into ``_ensure_open_diag`` so the pre-clear log can show
+        # which control was clicked and whether expanded content
+        # was observed.
+        _ensure_open_diag: Dict[str, Any] = {}
         try:
-            await page.evaluate(r"""() => {
-                const isVisible = (el) => {
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 && r.height === 0) return false;
-                    const s = window.getComputedStyle(el);
-                    return s.display !== 'none' && s.visibility !== 'hidden';
-                };
-                // Already-open signals — DO NOT click the toggle.
-                const alreadyOpen = (
-                    isVisible(document.querySelector("[data-testid='wager-field']")) ||
-                    Array.from(document.querySelectorAll(
-                        "[data-testid^='single_'],[data-testid^='double_']," +
-                        "[data-testid^='triple_'],[data-testid^='multi_']," +
-                        "[data-testid*='same-game'],[data-testid*='sgp'],[data-testid*='_1_0_']"
-                    )).some(isVisible) ||
-                    Array.from(document.querySelectorAll(
-                        "[data-testid*='bet-slip'],[data-testid*='betslip']," +
-                        "aside[aria-label*='bet slip' i]"
-                    )).some((el) => isVisible(el) && (el.innerText || '').trim().length > 0)
-                );
-                if (alreadyOpen) return false;
-                const sel = document.querySelector(
-                    "[data-testid='betslip-toggle'], " +
-                    "[data-testid='open-betslip'], " +
-                    "[data-testid='mobile-betslip-toggle'], " +
-                    "button[aria-label*='betslip' i], " +
-                    "button[aria-controls*='betslip' i]"
-                );
-                if (!sel) return false;
-                // Iter 299 — click when no slip surface is visible
-                // AND the toggle does NOT announce itself open.
-                // Older guard required aria-expanded === 'false'
-                // literally, which refused to open a GENUINELY
-                // collapsed slip whose toggle omits the attribute
-                // (Betway CA's mobile chip has no aria-expanded).
-                // The ``alreadyOpen`` short-circuit above already
-                // prevents us from closing a visible slip, so here
-                // we only guard against clicking a toggle that is
-                // explicitly announced as expanded.
-                const expanded = sel.getAttribute('aria-expanded');
-                if (expanded === 'true') return false;
-                sel.click();
-                return true;
-            }""")
+            await _ensure_slip_open(page, diag=_ensure_open_diag)
         except Exception:
             pass
 
@@ -2663,6 +2793,16 @@ async def _read_slip_state(page) -> Dict[str, Any]:
             else:
                 info["status"] = "unreadable"
                 info["count"] = None
+        # Iter 306 — merge the ensure-open audit into diag so the
+        # pre-clear log shows every expansion attempt.  Keep the
+        # existing JS-side diag intact; the audit lives alongside
+        # it under namespaced keys.
+        if _ensure_open_diag:
+            _d = info.setdefault("diag", {})
+            if _ensure_open_diag.get("ensure_open_result") is not None:
+                _d["ensure_open_result"] = _ensure_open_diag["ensure_open_result"]
+            if _ensure_open_diag.get("ensure_open_attempts"):
+                _d["ensure_open_attempts"] = _ensure_open_diag["ensure_open_attempts"]
         return info
     except Exception as e:
         out = dict(unreadable)
@@ -7951,6 +8091,17 @@ async def _run(
                 # Place Bet: clear the slip, return, place nothing.
                 _settle_t0 = _time_mod.monotonic()
                 try:
+                    # Iter 306 — SGP re-grouping MINIMIZES the slip
+                    # to ``multi-betslip-bar`` after the second same-
+                    # game selection.  Re-open it before probing so
+                    # ``_wait_slip_settle`` reads expanded content
+                    # (and not the minimized bar, which used to
+                    # false-positive as "already open").  Idempotent
+                    # when the slip is already open.
+                    try:
+                        await _ensure_slip_open(page)
+                    except Exception:
+                        pass
                     _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
                     _tmark_leg(i, "slip_settle_ms", _settle_t0)
                     # Iter 304c — prefer ``selection_count`` (total
