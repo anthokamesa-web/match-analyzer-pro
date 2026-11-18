@@ -172,7 +172,11 @@ def test_reader_marks_populated_summary_as_unreadable():
     emit status='unreadable' + selection_count=null +
     diag.reason='details_not_rendered'.  Never a false zero."""
     src = inspect.getsource(ba._read_slip_state)
-    assert "_hasSummary && legs.length === 0" in src, (
+    # Iter 309 — the summary-without-details guard still fires,
+    # but now runs on the DEDUPED leg list (so a double-rendered
+    # single pick doesn't confuse "no legs rendered" with "every
+    # leg was a duplicate").
+    assert "_hasSummary && _dedupedLegs.length === 0" in src, (
         "reader lost the summary-without-details guard"
     )
     assert "out.status = 'unreadable'" in src

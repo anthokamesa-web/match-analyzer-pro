@@ -258,10 +258,11 @@ def test_abort_captures_screenshot_before_clear_via_source():
     # _pre_clear_shot (the sanitised screenshot) must be captured
     # BEFORE _clear_betslip is invoked in the ABORT path.
     # Iter 308 — the abort block also saves a Mongo artifact
-    # (quickbet outerHTML + screenshot) BETWEEN the screenshot
-    # capture and the slip-clear, which expanded the block by
-    # ~60 lines.  Widen the slice to match.
-    abort_block = src.split("[slip-state] ABORT")[1][:5000]
+    # (slip outerHTML + screenshot) BETWEEN the screenshot
+    # capture and the slip-clear.  Iter 309 widened it further
+    # (artifact now runs on EVERY abort + the outerHTML probe
+    # grew its visibility helper).  Allow 6500 chars.
+    abort_block = src.split("[slip-state] ABORT")[1][:6500]
     # Screenshot captured before _clear_betslip call.
     i_shot = abort_block.find("_pre_clear_shot = await _screenshot_b64")
     i_clear = abort_block.find("_clear_betslip(page)")

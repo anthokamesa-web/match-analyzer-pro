@@ -70,7 +70,9 @@ def test_probe_captures_per_leg_event_market_pick():
     assert "event: evEl" in src
     assert "market: mkEl" in src
     assert "pick: pick" in src
-    assert "out.legs = legs" in src
+    # Iter 309 — legs are now deduped by (event, market, pick)
+    # before assignment, so the final storage name changed.
+    assert "out.legs = _dedupedLegs" in src
 
 
 def test_probe_scopes_leg_capture_to_card_first():

@@ -2524,9 +2524,17 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 // ancestor that matches COMP_SEL (an SGP card,
                 // single_… bucket, leg_… row).  If no ancestor
                 // matches, fall back to ``legScope`` itself.
+                //
+                // Iter 309 — keep ONLY visible leg nodes.  The live
+                // Betway slip renders TWO tab panels (``Singles``
+                // and ``Parlay``) into the DOM at once; the non-
+                // active tab panel is still queryable but hidden.
+                // Without the visibility filter the reader captured
+                // each pick twice (once per tab) and the post-add
+                // gate aborted with "holding 4 of 2 expected legs".
                 const legNodeList = Array.from(
                     legScope.querySelectorAll(LEG_SEL)
-                );
+                ).filter(isVisible);
                 // Component → {legs: [legNode...], eventEl?, kind?}
                 const compMap = new Map();
 
@@ -2638,13 +2646,53 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                         });
                     }
                 }
-                out.legs = legs;
-                out.components = components;
-                out.selection_count = legs.length;
-                out.component_count = components.length;
-                if (legs.length) {
-                    out.diag.legs_captured = legs.length;
-                    out.diag.components_captured = components.length;
+                // Iter 309 — Dedupe by (event, market, pick).  Even
+                // after the visibility filter Betway can render the
+                // same pick inside two sibling containers (e.g. a
+                // SGP wrapper + a mirrored "View all" list on the
+                // same tab).  The post-add gate compares the
+                // captured selection count against ``len(placed
+                // _selections)`` so any double-counted leg aborts a
+                // slip that really does hold the picks.  Keep the
+                // FIRST occurrence of each (event, market, pick)
+                // tuple, drop later duplicates, and rebuild the
+                // component list so each surviving component still
+                // owns at least one leg.
+                const _seenKeys = new Set();
+                const _dedupedLegs = [];
+                const _dedupeKey = (lg) => (
+                    ((lg.event || '') + '||' +
+                     (lg.market || '') + '||' +
+                     (lg.pick || '')).toLowerCase().replace(/\s+/g, ' ').trim()
+                );
+                for (const lg of legs) {
+                    const key = _dedupeKey(lg);
+                    if (_seenKeys.has(key)) continue;
+                    _seenKeys.add(key);
+                    _dedupedLegs.push(lg);
+                }
+                const _dedupedComponents = [];
+                for (const comp of components) {
+                    const kept = (comp.legs || []).filter(
+                        lg => _dedupedLegs.indexOf(lg) >= 0
+                    );
+                    if (kept.length) {
+                        _dedupedComponents.push({
+                            event: comp.event,
+                            kind: kept.length >= 2 ? 'same_game' : 'single',
+                            legs: kept,
+                        });
+                    }
+                }
+                out.diag.legs_before_dedupe = legs.length;
+                out.diag.components_before_dedupe = components.length;
+                out.legs = _dedupedLegs;
+                out.components = _dedupedComponents;
+                out.selection_count = _dedupedLegs.length;
+                out.component_count = _dedupedComponents.length;
+                if (_dedupedLegs.length) {
+                    out.diag.legs_captured = _dedupedLegs.length;
+                    out.diag.components_captured = _dedupedComponents.length;
                 }
                 // Iter 305 — Distinguish "details not rendered yet"
                 // from "confirmed empty".  A populated summary
@@ -2664,7 +2712,7 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     || (out.selection_names && out.selection_names.length)
                     || !!out.combined_american
                 );
-                if (_hasSummary && legs.length === 0) {
+                if (_hasSummary && _dedupedLegs.length === 0) {
                     out.status = 'unreadable';
                     out.selection_count = null;
                     out.component_count = null;
@@ -2957,7 +3005,8 @@ async def _ensure_betslip_mode(page) -> str:
     return state.get("mode", "unknown")
 
 
-async def _fill_stake(page, stake_value: str, timeout: int = 6000) -> bool:
+async def _fill_stake(page, stake_value: str, timeout: int = 6000,
+                     leg_count: int = 1) -> bool:
     """Fill the Betway stake/wager amount.
 
     Tries three shapes (in order):
@@ -2971,9 +3020,101 @@ async def _fill_stake(page, stake_value: str, timeout: int = 6000) -> bool:
 
     BEFORE any of those: if the slip is collapsed (Nov 2025 redesign),
     click the multi-betslip-bar to expand it first.
+
+    Iter 309 — when ``leg_count >= 2`` the live Betway slip renders
+    BOTH a "Singles (N)" panel and a "Parlay" / "N Pick Parlay"
+    panel at the same time.  Each panel has its own wager-field,
+    and ``_safe_fill`` + the generic-input fallback both land on
+    the FIRST visible match which is almost always the Singles
+    panel's wager.  Scope the lookup to the container holding
+    "Pick Parlay" (or "Parlay" tab's panel) and try its wager-
+    field directly before the generic shapes run.
     """
     # --- Pre-step: expand the slip if it's collapsed ------------------
     await _expand_collapsed_slip(page)
+
+    # Iter 309 — scoped Parlay-panel wager-field fill for multi-leg
+    # slips.  This runs BEFORE the generic shapes so it wins the
+    # race against a sibling Singles panel that happens to render
+    # its wager-field higher in DOM order.  Falls through silently
+    # on failure, so the full fallback chain still runs.
+    if leg_count >= 2:
+        try:
+            scoped_ok = await page.evaluate(
+                r"""(stake) => {
+                    const visible = el => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const s = getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden';
+                    };
+                    // Find every candidate container whose visible
+                    // text includes "Pick Parlay" (e.g. "2 Pick
+                    // Parlay", "3 Pick Parlay").  Pick the SMALLEST
+                    // such container that also directly owns a
+                    // wager-field (so we don't accidentally pick
+                    // the whole bet slip and fall back to the
+                    // first wager-field = Singles panel).
+                    const bodies = Array.from(document.querySelectorAll('*'))
+                        .filter(visible)
+                        .filter(el => /\b\d*\s*pick parlay\b/i.test(
+                            (el.innerText || '')));
+                    bodies.sort((a, b) =>
+                        (a.getBoundingClientRect().width *
+                         a.getBoundingClientRect().height) -
+                        (b.getBoundingClientRect().width *
+                         b.getBoundingClientRect().height));
+                    for (const b of bodies) {
+                        const wager = b.querySelector(
+                            "[data-testid='wager-field']," +
+                            "input[aria-label*='wager' i]," +
+                            "[role='textbox'][aria-label*='wager' i]," +
+                            "input[aria-label*='stake' i]," +
+                            "[role='textbox'][aria-label*='stake' i]"
+                        );
+                        if (!wager || !visible(wager)) continue;
+                        const tag = (wager.tagName || '').toLowerCase();
+                        if (tag === 'input') {
+                            const setter = Object.getOwnPropertyDescriptor(
+                                window.HTMLInputElement.prototype, 'value'
+                            );
+                            if (setter && setter.set) {
+                                setter.set.call(wager, stake);
+                            } else {
+                                wager.value = stake;
+                            }
+                            wager.dispatchEvent(new Event('input', {bubbles: true}));
+                            wager.dispatchEvent(new Event('change', {bubbles: true}));
+                        } else {
+                            // role=textbox contenteditable div —
+                            // Betway's quickbet DIV needs a focus
+                            // + the stake text injected as
+                            // textContent, then an input event.
+                            wager.focus();
+                            wager.textContent = stake;
+                            wager.dispatchEvent(new Event('input', {bubbles: true}));
+                        }
+                        return {tag, id: wager.getAttribute('data-testid'),
+                                parent_text: (b.innerText || '').slice(0, 80)};
+                    }
+                    return null;
+                }""",
+                stake_value,
+            )
+            if scoped_ok:
+                logger.info(
+                    f"[fill-stake] filled Parlay-scoped wager "
+                    f"({leg_count} legs): {scoped_ok}"
+                )
+                # Give Betway a moment to reprice before the Place
+                # Bet gate; the caller's own 0.4s sleep still runs.
+                await asyncio.sleep(0.2)
+                return True
+        except Exception as exc:
+            logger.warning(
+                f"[fill-stake] scoped Parlay-panel fill raised: {exc}"
+            )
 
     # --- Shape 1: real <input> ---------------------------------------
     if await _safe_fill(page, SELECTORS["betslip_stake_input"], stake_value, timeout=timeout):
@@ -3705,16 +3846,20 @@ async def _save_slip_failure_artifact(
     screenshot_b64: Optional[str],
     raw_text: Optional[str],
 ) -> Optional[str]:
-    """Iter 308 — persist the REAL page state at an unreadable slip
-    abort so the next fix is built against Betway's live markup
-    (not reconstructed from log lines).
+    """Iter 308/309 — persist the REAL page state at a slip abort
+    so the next fix is built against Betway's live markup (not
+    reconstructed from log lines).
 
     Stores a single document per abort into Mongo's
     ``slip_failure_artifacts`` collection with:
 
-    * ``outer_html`` — ``outerHTML`` of ``[data-testid='quickbet']``
-      so the next regression test can mount the exact DOM Betway
-      rendered at the failure.
+    * ``outer_html`` — ``outerHTML`` of the visible slip root
+      (``[data-testid='quickbet']`` when present, otherwise the
+      first visible ``betslip`` / ``bet-slip`` / ``aside[aria-
+      label*='bet slip']`` surface).  In iter 308 this was named
+      after quickbet; iter 309 widened it because the live
+      incident root was a generic DIV.  The caller is responsible
+      for picking the right source — this helper just stores it.
     * ``screenshot_b64`` — JPEG screenshot (full viewport, q=60) of
       the slip at abort time.
     * ``diag`` — the sanitised reader diagnostics (no user-visible
@@ -3773,8 +3918,91 @@ async def _save_slip_failure_artifact(
         logger.warning(f"[slip-failure] artifact persist failed: {exc}")
         return None
 
-
 _BOOKING_CODE_RE = re.compile(r"\b([A-Z0-9]{6,10})\b")
+
+
+
+
+async def _dismiss_odds_change_info_popup(page) -> bool:
+    """Iter 309 — dismiss the "Information" dialog Betway raises
+    about the "Accept all future odds & line changes?" prompt.
+
+    When the odds-change strip is active Betway sometimes intercepts
+    the first click meant for the stake / Place Bet button and
+    instead opens an ``Information`` dialog that explains what the
+    affirmation does.  Clicking "OK" (or "Got it" / "Continue")
+    closes it so the next click lands on the right control.
+
+    This helper is intentionally narrow: it only acts when a visible
+    role=dialog / role=alertdialog on the page currently contains
+    either the word "Information" (dialog title) OR the phrase
+    "Accept all future odds" (dialog body).  Returns True when at
+    least one OK-shaped button was clicked, False otherwise.  The
+    bet slip itself is never touched — the filter in
+    :func:`_dismiss_promo_dialogs` already excludes slip-like
+    containers and this helper enforces the same guard.
+    """
+    try:
+        clicked_count = await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                // Iter 309 — reuse the bet-slip guard from
+                // ``_dismiss_promo_dialogs``: any container whose
+                // text holds "Place Bet", "Accept all future odds"
+                // *and* a wager-field is the bet slip itself.
+                // Here the match target is specifically the small
+                // Information dialog, so we require the dialog to
+                // NOT be the slip.  A slip never renders both an
+                // "Information" title AND a wager-field, so the
+                // check is unambiguous.
+                const dialogs = Array.from(document.querySelectorAll(
+                    "[role='dialog'],[role='alertdialog']"
+                )).filter(visible);
+                const OK_TEXT = /^(ok|okay|got it|continue|understood|i understand)$/i;
+                const CLOSE_LABEL = /close|dismiss/;
+                let clicks = 0;
+                for (const d of dialogs) {
+                    const txt = (d.innerText || '').toLowerCase();
+                    const isBetSlip = !!d.querySelector("[data-testid='wager-field']");
+                    if (isBetSlip) continue;
+                    const isOddsInfo = txt.includes('accept all future odds')
+                        || (txt.includes('information')
+                            && txt.includes('odds'));
+                    if (!isOddsInfo) continue;
+                    const btns = Array.from(d.querySelectorAll('button,[role="button"]'));
+                    for (const b of btns) {
+                        if (!visible(b)) continue;
+                        const label = (b.getAttribute('aria-label') || '').toLowerCase();
+                        const text = (b.textContent || '').trim();
+                        const isOK = OK_TEXT.test(text) || CLOSE_LABEL.test(label);
+                        if (!isOK) continue;
+                        try {
+                            b.click();
+                            clicks += 1;
+                        } catch (_) { /* noop */ }
+                        break;  // one OK per dialog
+                    }
+                }
+                return clicks;
+            }"""
+        )
+        if clicked_count:
+            await asyncio.sleep(0.25)
+            logger.info(
+                f"[odds-info-popup] dismissed {clicked_count} "
+                f"'Accept all future odds' Information dialog(s)"
+            )
+            return True
+        return False
+    except Exception as exc:
+        logger.warning(f"[odds-info-popup] dismiss failed: {exc}")
+        return False
 
 
 async def _extract_booking_code(page) -> Optional[str]:
@@ -4766,6 +4994,15 @@ async def _dismiss_promo_dialogs(page) -> None:
     # an SVG / "×" / "x" character.  Clicking the first few visible
     # candidates is safe because they are always IN a dialog, banner,
     # modal or toast container (not inline on the event page).
+    #
+    # Iter 309 — NEVER click an icon-only close button that lives
+    # inside the bet slip itself.  The bet slip renders ``<button
+    # aria-label="Remove">`` X-icons on every leg row; clicking
+    # them here would silently delete a selection the caller just
+    # staked.  Detect "slip-ness" structurally: a container is the
+    # bet slip if it (or any descendant) holds
+    # ``[data-testid='wager-field']`` OR renders the "Place Bet"
+    # button OR the "Accept all future odds" affirmation strip.
     try:
         icon_close_count = await page.evaluate(
             r"""() => {
@@ -4783,7 +5020,19 @@ async def _dismiss_promo_dialogs(page) -> None:
                     "[class*='Promo'],[class*='Banner'],[class*='Modal']," +
                     "[class*='Spinfinity' i],[aria-label*='spinfinity' i]"
                 );
-                const containers = Array.from(document.querySelectorAll(CONTAINER_SEL)).filter(visible);
+                // Iter 309 — a container is "the bet slip" if any
+                // of these three signatures appear inside it.
+                const isBetSlip = (c) => {
+                    if (!c) return false;
+                    if (c.querySelector && c.querySelector("[data-testid='wager-field']")) return true;
+                    const txt = (c.innerText || '').toLowerCase();
+                    if (txt.includes('place bet')) return true;
+                    if (txt.includes('accept all future odds')) return true;
+                    return false;
+                };
+                const containers = Array.from(document.querySelectorAll(CONTAINER_SEL))
+                    .filter(visible)
+                    .filter(c => !isBetSlip(c));
                 const CLICKED = new Set();
                 let clicks = 0;
                 for (const c of containers.slice(0, 6)) {
@@ -8360,39 +8609,72 @@ async def _run(
                         # SGP group, etc.).
                         _diag_snapshot = _sanitize_slip_diag(_slip)
                         _pre_clear_shot = await _screenshot_b64(page)
-                        # Iter 308 — capture the quickbet outerHTML +
+                        # Iter 308/309 — capture the slip outerHTML +
                         # screenshot to Mongo (``slip_failure_artifacts``)
-                        # on every unreadable abort so the next fix is
-                        # based on Betway's REAL page, not made-up
-                        # markup.  Best-effort: a Mongo outage must
-                        # never mask the abort itself.
+                        # on EVERY abort — unreadable, not-logged-in,
+                        # OR count-mismatch ("holding N of M") —
+                        # because every path means Betway rendered
+                        # something the reader cannot stake safely,
+                        # and the next fix has to be built from the
+                        # REAL page.  We capture the entire slip
+                        # root (NOT just [data-testid='quickbet'])
+                        # because the live incident root was a
+                        # generic DIV with no testid.  Best-effort:
+                        # a Mongo outage must never mask the abort.
                         _artifact_id = None
-                        if _is_unreadable:
-                            try:
-                                _quickbet_html = await page.evaluate(
-                                    r"""() => {
-                                        const q = document.querySelector("[data-testid='quickbet']");
-                                        return q ? q.outerHTML : null;
-                                    }"""
-                                )
-                            except Exception:
-                                _quickbet_html = None
-                            try:
-                                _artifact_id = await _save_slip_failure_artifact(
-                                    page=page,
-                                    status=_slip.get("status") or "unreadable",
-                                    reason=(_slip.get("diag") or {}).get("reason"),
-                                    leg_index=i,
-                                    expected_legs=len(placed_selections),
-                                    diag=_diag_snapshot,
-                                    quickbet_html=_quickbet_html,
-                                    screenshot_b64=_pre_clear_shot,
-                                    raw_text=_slip.get("raw_text"),
-                                )
-                            except Exception as _art_err:
-                                logger.warning(
-                                    f"[slip-failure] artifact save failed: {_art_err}"
-                                )
+                        try:
+                            _slip_outer_html = await page.evaluate(
+                                r"""() => {
+                                    const visible = el => {
+                                        if (!el) return false;
+                                        const r = el.getBoundingClientRect();
+                                        const s = getComputedStyle(el);
+                                        return r.width > 0 && r.height > 0
+                                            && s.display !== 'none'
+                                            && s.visibility !== 'hidden';
+                                    };
+                                    // Prefer the structured slip
+                                    // surfaces; fall back to the
+                                    // first visible aside, then to
+                                    // document.body as a last
+                                    // resort.  outerHTML is capped
+                                    // on the Python side via the
+                                    // helper's truncation.
+                                    const SEL = (
+                                        "[data-testid='quickbet']," +
+                                        "[data-testid*='betslip']," +
+                                        "[data-testid*='bet-slip']," +
+                                        "aside[aria-label*='bet slip' i]"
+                                    );
+                                    const cands = Array.from(
+                                        document.querySelectorAll(SEL)
+                                    ).filter(visible);
+                                    const target = cands[0]
+                                        || document.body;
+                                    return target
+                                        ? target.outerHTML
+                                        : null;
+                                }"""
+                            )
+                        except Exception:
+                            _slip_outer_html = None
+                        try:
+                            _artifact_id = await _save_slip_failure_artifact(
+                                page=page,
+                                status=_slip.get("status") or "count_mismatch",
+                                reason=(_slip.get("diag") or {}).get("reason")
+                                       or ("count_mismatch" if not _is_unreadable else None),
+                                leg_index=i,
+                                expected_legs=len(placed_selections),
+                                diag=_diag_snapshot,
+                                quickbet_html=_slip_outer_html,
+                                screenshot_b64=_pre_clear_shot,
+                                raw_text=_slip.get("raw_text"),
+                            )
+                        except Exception as _art_err:
+                            logger.warning(
+                                f"[slip-failure] artifact save failed: {_art_err}"
+                            )
                         try:
                             await _clear_betslip(page)
                         except Exception:
@@ -9205,8 +9487,23 @@ async def _run(
         result["stage"] = "stake"
         await _emit_stage(f"entering stake ${stake}")
         await _scrub_overlays(page)
+        # Iter 309 — dismiss the "Information" popup about "Accept
+        # all future odds & line changes" before touching the
+        # wager-field.  When the odds-change strip is active Betway
+        # sometimes opens that dialog on the FIRST click targeting
+        # the slip; dismissing it preemptively keeps our stake
+        # click from landing on the dialog's backdrop.
+        try:
+            await _dismiss_odds_change_info_popup(page)
+        except Exception:
+            pass
         _stake_t0 = _time_mod.monotonic()
-        if not await _fill_stake(page, f"{stake:.2f}", timeout=6000):
+        if not await _fill_stake(
+            page,
+            f"{stake:.2f}",
+            timeout=6000,
+            leg_count=len(placed_selections),
+        ):
             # Capture a raw HTML snapshot of the slip rail so the next
             # selector-fix iteration has ground truth instead of guesses.
             try:
@@ -9520,6 +9817,14 @@ async def _run(
         page.on("response", _on_response)
 
         _place_t0 = _time_mod.monotonic()
+        # Iter 309 — re-check the odds-change Information popup
+        # right before the irreversible Place Bet click.  Betway
+        # will sometimes re-open it when the stake is first
+        # entered (after the pre-stake dismissal above).
+        try:
+            await _dismiss_odds_change_info_popup(page)
+        except Exception:
+            pass
         clicked_place = await _click_place_bet(page)
         _tmark("place_ms", _place_t0)
         if not clicked_place:
