@@ -57,6 +57,18 @@ const window = dom.window;
 const document = window.document;
 global.window = window;
 global.document = document;
+// Iter 308 — the patched reader uses bareword browser globals
+// (``getComputedStyle``, ``innerHeight``, ``innerWidth``).  Expose
+// them on ``globalThis`` so the ``new Function('…')`` wrapper that
+// runs the extracted JS payload resolves them to the jsdom
+// window's implementations.
+global.getComputedStyle = (el) => window.getComputedStyle(el);
+Object.defineProperty(global, 'innerHeight', {{
+    get() {{ return window.innerHeight || 844; }}
+}});
+Object.defineProperty(global, 'innerWidth', {{
+    get() {{ return window.innerWidth || 390; }}
+}});
 window.HTMLElement.prototype.getBoundingClientRect = function() {{
     return {{width: 100, height: 100, top: 0, left: 0, bottom: 100, right: 100}};
 }};

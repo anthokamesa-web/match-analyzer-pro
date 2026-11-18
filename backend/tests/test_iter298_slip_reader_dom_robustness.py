@@ -30,32 +30,48 @@ import betway_automation as ba
 
 
 class RecordingPage:
-    """FakePage that:
-      * returns ``evaluate`` values from a pre-programmed list, and
-      * records each call so we can assert on ``aria-expanded``
-        branch behaviour.
+    """FakePage that classifies ``evaluate`` calls by JS fingerprint.
 
-    Iter 306/307 — ``_ensure_slip_open`` consumes 1-2 ``evaluate``
-    calls (is_open_js + optional accessible-text probe) before the
-    main reader probe, so the ``sequence`` supplied to this fake
-    must be prefixed with ``False`` (slip is not already open) +
-    ``None`` (accessible-text probe finds nothing) when the test
-    exercises the non-open path.  ``query_selector`` returns
-    ``None`` so the direct selector loop skips cleanly.
+    Iter 306/308 — ``_ensure_slip_open`` emits its own is-open
+    probe before the reader's main probe runs.  We short-circuit
+    the is-open probe to ``False`` (not already open) so the
+    helper falls through its path and the next ``evaluate`` (the
+    main reader probe) consumes the pre-programmed ``sequence``
+    passed by the caller.
     """
 
     def __init__(self, sequence):
         self._seq = list(sequence)
         self.calls = 0
 
-    async def evaluate(self, _js):
+    async def evaluate(self, js):
         self.calls += 1
+        js_lc = js or ""
+        is_open_probe = (
+            "roots.some" in js_lc
+            or "const content" in js_lc
+            or "visible = el =>" in js_lc
+        )
+        if is_open_probe:
+            if self._seq and isinstance(self._seq[0], (bool, type(None))):
+                v = self._seq.pop(0)
+                return bool(v) if v is not None else False
+            return False
         if not self._seq:
             return None
         return self._seq.pop(0)
 
+    async def query_selector_all(self, _sel):
+        return []
+
     async def query_selector(self, _sel):
         return None
+
+    def locator(self, _sel):
+        class _Empty:
+            def filter(self, **_kw): return self
+            async def element_handles(self): return []
+        return _Empty()
 
     async def wait_for_timeout(self, _ms):
         return None
@@ -78,7 +94,7 @@ def test_missing_slip_elements_marked_unreadable():
                  "rail_candidates": 0, "rail_empty_hint": False,
                  "reason": "no_visible_slip_surface"},
     }
-    p = RecordingPage([False, None, reading])
+    p = RecordingPage([reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "unreadable"
     assert out["count"] is None
@@ -95,7 +111,7 @@ def test_python_normaliser_promotes_missing_status_to_unreadable():
         "diag": {"wager_field": False, "card_candidates": 0,
                  "rail_candidates": 0, "rail_empty_hint": False},
     }
-    p = RecordingPage([False, None, reading_no_status])
+    p = RecordingPage([reading_no_status])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "unreadable"
     assert out["count"] is None
@@ -111,7 +127,7 @@ def test_genuine_empty_still_empty():
         "diag": {"wager_field": False, "card_candidates": 0,
                  "rail_candidates": 1, "rail_empty_hint": True},
     }
-    p = RecordingPage([False, None, reading])
+    p = RecordingPage([reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "empty"
     assert out["count"] == 0
@@ -132,15 +148,14 @@ def test_expand_branch_source_requires_aria_false():
     # Reader delegates to the shared helper.
     assert "await _ensure_slip_open(page" in reader_src
     helper_src = inspect.getsource(ba._ensure_slip_open)
-    # Never close an already-open slip: the aria-expanded guard
-    # still forbids clicking a control that announces itself as
-    # expanded.
-    assert "aria == \"true\"" in helper_src
+    # Never close an already-open slip: a control whose
+    # ``aria-expanded`` is 'true' is never clicked.
+    assert 'aria == "true"' in helper_src
     # Already-open short-circuit keyed on visible expanded
     # content — wager-field OR a per-leg card.  Rails and bars
     # are deliberately excluded.
     assert "wager-field" in helper_src
-    assert "if already:" in helper_src
+    assert "if await opened():" in helper_src
 
 
 def test_expand_branch_never_clicks_when_slip_visible():

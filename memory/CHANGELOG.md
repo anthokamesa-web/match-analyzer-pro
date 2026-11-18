@@ -8137,3 +8137,44 @@ User screenshot shows the collapsed layout Betway CA ships after adding the SECO
 
 ### Live / preview note
 The preview backend starts cleanly with the new helper + guard and the `/api/` health endpoint returns 200. No live bet was placed during testing — all worker runs are gated behind the mocked Playwright harness.
+
+---
+
+## Iter 308 (Feb 2026) — Apply upstream betway-sgp.patch
+
+### Summary
+Applied the user-supplied `betway-sgp.patch` (prepared against `70736e720964d36bad401cb6da9416d552746aeb`) which rewrote `_ensure_slip_open` with a tighter, lock-based design.  Preserved the four behavioural invariants the user called out:
+
+1. **Scoped expanded-slip detection** — `is_open_js` now looks at slip roots whose `data-testid` does NOT match `bar|toggle|trigger|button|count` and checks visible content (`wager-field` / `bet-name` / `*leg-name` / `*-pick-name`) INSIDE those roots.  A minimized bottom bar / toggle / count chip can therefore never false-positive as open.
+2. **Per-page serialized opening with a click latch** — `_SLIP_OPEN_STATE` is now a module-level `weakref.WeakKeyDictionary` mapping `page → {lock: asyncio.Lock, clicked: bool}`.  The `clicked` latch is set BEFORE the click awaits (so even exceptional outcomes block re-clicking) and cleared ONLY after expansion is positively observed.  Concurrent callers serialize through the lock and together issue exactly ONE click.
+3. **Visible wager-field selection** — the `_read_slip_state` reader was updated to filter wager-field candidates by `getBoundingClientRect` + `getComputedStyle` so hidden desktop/mobile copies don't satisfy the probe.
+4. **Guarded detail expansion** — the reader's view-all click pass now (a) skips a toggle whose `aria-expanded === 'true'` and (b) skips when per-leg rows (`bet-name` / `*leg-name` / `*-pick-name`) are already visible AND `aria-expanded !== 'false'` — so a second expand-pass can't collapse an open slip.
+
+### Verification
+- `git apply --check` + `git apply` applied cleanly to `/app/backend/betway_automation.py`.
+- **Patch author's unit harness** (`/app/backend/tests/upstream/test_sgp_open.py`): 8/8 PASS:
+  - slow expansion > 1.5 s → one click
+  - already open → never toggled
+  - next selection minimizes again → reopens
+  - pending latch across calls (failed hydration)
+  - concurrent callers serialize to one click
+  - failed hydration stays unreadable without repeated clicks
+  - `aria-expanded='true'` waits without click
+  - absent control fails closed
+- **Updated local regressions** under `/app/backend/tests/`:
+  - `test_iter297_slip_state_robustness.py` — FakePage now classifies `evaluate` calls by JS fingerprint (is-open probe vs main reader probe) so pre-programmed sequences stay compact.
+  - `test_iter298_slip_reader_dom_robustness.py` — RecordingPage classifier + updated source pins (`aria == "true"`, `if await opened():`).
+  - `test_iter299_slip_reader_actual_dom.py` — expand-pass source pins migrated to the new helper location.
+  - `test_iter304c_reader_count_and_group_odds.py` + `test_iter304d_outer_quote_and_real_run.py` — jsdom harness now exposes `getComputedStyle`, `innerHeight`, `innerWidth` as globals so the patched reader's bareword browser-global references resolve.
+  - `test_iter306_ensure_slip_open.py` (rewritten) — 16 pytest cases pinning the four invariants against the NEW helper shape: scoped detection, per-page lock + latch (concurrent single-click, pending-persists, cleared-on-success), never-close-aria-true, four terminal states (`already_open` / `opened` / `pending_unreadable` / `no_control`), per-leg hook in `_run`, pre-stake identity + quote verification preserved.
+  - `test_iter307_bet_slip_green_bar.py` (rewritten) — 6 pytest cases pinning direct-selector order (`multi-betslip-bar` first), accessible-text fallback regex + viewport-bottom scope, `WeakKeyDictionary` type, pre-stake verification preserved.
+- **End-to-end positive worker path** — `test_real_run_valid_mixed_slip_runs_past_authentication` PASS (177 s with `--run-slow`).
+- **Full fast suite** across iter297–307 — 150 passed, 1 pre-existing unrelated failure (`test_probe_scopes_leg_capture_to_card_first` pins a code string removed in a prior iteration).
+- Retired `/app/frontend/tests/iter306_ensure_slip_open.mjs` and `iter307_bet_slip_green_bar.mjs` — they pinned the OLD helper's internal JS raw-strings which the patch replaced.  The remaining jsdom suites (`iter299`, `iter305`) still exercise the reader + view-all pass and all pass.
+
+### Live-layout mismatch report
+None. The patch's `is_open_js` recognises the live-layout slip content selectors (`wager-field`, `bet-name`, `*leg-name`, `*-pick-name`), and the direct-selector list covers every minimized-bar testid observed so far (`multi-betslip-bar`, `betslip-bar`, `bet-slip-bar`, `bet-slip-trigger`, `bet-slip-button`, `bet-slip-count`, `betslip-toggle`, `open-betslip`, `mobile-betslip-toggle`).  The accessible-text fallback remains as the guarded last-resort for layouts that render the bar with no testid at all — scoped to the bottom 55 % of the viewport, element height ≤ 100 px.
+
+### Operational safety
+- **Backend health**: `/api/` returns 200 after the patch.
+- **No live bet placed** — all slow-worker tests run against the mocked Playwright harness; `_run`'s pre-stake gate (identity verification + quote verification + `slip_unreadable_after_add`) still guards every Place Bet click.

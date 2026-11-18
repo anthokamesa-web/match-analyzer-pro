@@ -67,6 +67,12 @@ const window = dom.window;
 const document = window.document;
 global.window = window;
 global.document = document;
+// Iter 308 — expose browser globals used as barewords by the
+// patched reader (``getComputedStyle``, ``innerHeight``,
+// ``innerWidth``).
+global.getComputedStyle = (el) => window.getComputedStyle(el);
+Object.defineProperty(global, 'innerHeight', {{get() {{ return window.innerHeight || 844; }}}});
+Object.defineProperty(global, 'innerWidth', {{get() {{ return window.innerWidth || 390; }}}});
 // jsdom returns 0x0 bounding rects by default — the JS payload's
 // ``isVisible`` relies on > 0 so stub every element to be visible.
 window.HTMLElement.prototype.getBoundingClientRect = function() {{

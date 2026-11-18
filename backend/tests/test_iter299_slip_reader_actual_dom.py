@@ -50,9 +50,9 @@ def test_expand_pass_opens_collapsed_slip_without_aria():
     helper_src = inspect.getsource(ba._ensure_slip_open)
     # Accept-open guard — only abort click when the control
     # announces itself as already expanded.
-    assert "if aria == \"true\":" in helper_src
+    assert 'aria == "true"' in helper_src
     # Already-open short-circuit via the shared visibility probe.
-    assert "if already:" in helper_src
+    assert "if await opened():" in helper_src
     # The reader delegates to this helper.
     reader_src = inspect.getsource(ba._read_slip_state)
     assert "await _ensure_slip_open(page" in reader_src

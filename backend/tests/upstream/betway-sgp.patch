@@ -1,0 +1,474 @@
+--- a/backend/betway_automation.py
++++ b/backend/betway_automation.py
+@@ -1881,374 +1881,85 @@
+         return False
+ 
+ 
+-async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
+-                            poll_timeout_s: float = 1.5) -> bool:
+-    """Iter 306 — ONE idempotent helper that guarantees the Betway
+-    bet slip is open (its expanded content is visible) before any
+-    probe runs.  Replaces the previously duplicated open/already-
+-    open logic that lived inside ``_read_slip_state`` AND
+-    ``_expand_collapsed_slip``.
+-
+-    Why this exists
+-    ---------------
+-    After the SECOND selection of a Same-Game Parlay is added,
+-    Betway re-groups the slip and MINIMIZES it to a bottom bar
+-    whose root ``data-testid`` is ``multi-betslip-bar``.  The
+-    previous reader's broad ``[data-testid*='betslip']`` already-
+-    open heuristic matched THAT minimized bar itself, so it
+-    concluded the slip was open and skipped the toggle click.  The
+-    reader then could not find the wager-field or any per-leg row
+-    and returned ``status='unreadable'``, aborting an otherwise
+-    valid parlay before Place Bet.
+-
+-    Correct semantics
+-    -----------------
+-    * **"Open" means VISIBLE EXPANDED CONTENT** — the wager-field
+-      input OR a per-leg card row (``single_`` / ``double_`` /
+-      ``triple_`` / ``multi_`` / ``same-game`` / ``sgp`` /
+-      ``_1_0_``).  A rail / bar / toggle alone is NEVER enough.
+-    * **"Collapsed" bars** (``multi-betslip-bar`` / ``betslip-bar``
+-      / ``bet-slip-count``) and **openers** (``betslip-toggle`` /
+-      ``open-betslip`` / ``mobile-betslip-toggle``) are click
+-      targets, not open-signals.
+-    * **Never toggle an already-open slip closed** — the caller
+-      only clicks when no expanded content is visible AND the
+-      control's ``aria-expanded`` is not explicitly ``'true'``.
+-
+-    Returns
+-    -------
+-    True  — expanded content is now visible (either it was
+-            already visible, or a click + bounded poll succeeded).
+-    False — no click target was visible OR the click did not
+-            reveal any expanded content inside the poll window.
+-
+-    ``diag`` (when supplied) accumulates the per-attempt audit
+-    trail so the pre-clear log can show which control was clicked
+-    and whether the poll observed expansion.
+-    """
++import weakref as _slip_weakref
++_SLIP_OPEN_STATE = _slip_weakref.WeakKeyDictionary()
++
++async def _ensure_slip_open(page, *, diag=None, poll_timeout_s=8.0):
++    import time
+     audit = diag if diag is not None else {}
+-    audit.setdefault("ensure_open_attempts", [])
+-    audit.setdefault("ensure_open_result", None)
+-
+-    is_open_js = r"""() => {
+-        const isVisible = (el) => {
+-            if (!el) return false;
+-            const r = el.getBoundingClientRect();
+-            if (r.width === 0 && r.height === 0) return false;
+-            const s = window.getComputedStyle(el);
+-            return s.display !== 'none' && s.visibility !== 'hidden';
+-        };
+-        // ONLY visible expanded content counts as "open".  Rails,
+-        // bars and toggles are deliberately excluded here — see
+-        // _ensure_slip_open's docstring for why.
+-        if (isVisible(document.querySelector("[data-testid='wager-field']"))) {
+-            return true;
+-        }
+-        const CARD_SEL = (
+-            "[data-testid^='single_'],[data-testid^='double_']," +
+-            "[data-testid^='triple_'],[data-testid^='multi_']," +
+-            "[data-testid*='same-game'],[data-testid*='sgp']," +
+-            "[data-testid*='_1_0_']"
+-        );
+-        const cards = Array.from(document.querySelectorAll(CARD_SEL));
+-        for (const c of cards) {
+-            // Exclude the minimized bar itself even though its
+-            // testid can contain 'multi-betslip-bar' / substring
+-            // matches like 'betslip-bar'.
+-            const tid = (c.getAttribute('data-testid') || '').toLowerCase();
+-            if (tid.includes('betslip-bar') || tid.includes('bet-slip-bar')
+-                || tid.includes('bet-slip-count')) continue;
+-            if (isVisible(c)) return true;
+-        }
+-        return false;
+-    }"""
+-
+-    # Ordered list of click targets.  The collapsed bottom bar
+-    # (``multi-betslip-bar``) is FIRST because it is the control
+-    # Betway reveals after the second SGP selection minimizes the
+-    # slip; the generic ``bet-slip-toggle`` openers come after.
+-    #
+-    # Iter 307 — target the green "N Bet Slip" bottom bar shown in
+-    # the Nov 2025 Betway CA mobile layout.  Betway's DOM wires it
+-    # up with one of the testids / aria-labels below; add every
+-    # variant we have observed so narrow-viewport layouts get a
+-    # direct selector before the accessible-text fallback kicks
+-    # in.
+-    open_targets = [
+-        "[data-testid='multi-betslip-bar']",
+-        "[data-testid='betslip-bar']",
+-        "[data-testid='bet-slip-bar']",
+-        "[data-testid='bet-slip-trigger']",
+-        "[data-testid='bet-slip-button']",
+-        "[data-testid='bet-slip-count']",
+-        "[data-testid='betslip-toggle']",
+-        "[data-testid='open-betslip']",
+-        "[data-testid='mobile-betslip-toggle']",
+-        "button[aria-label*='bet slip' i]",
+-        "button[aria-label*='betslip' i]",
+-        "button[aria-controls*='betslip' i]",
+-        "[role='button'][aria-label*='bet slip' i]",
+-        "header[data-testid*='slip' i]",
+-    ]
+-
+-    # Iter 307 — accessible-text fallback.  Some Betway CA builds
+-    # render the bottom bar as a plain ``<div>`` or ``<button>``
+-    # whose only identifying content is the visible text "2 Bet
+-    # Slip" (badge count + label).  We locate that element by
+-    # text, SCOPED to the bottom third of the viewport (so we do
+-    # not match an unrelated "Bet Slip" link in the page header or
+-    # footer menu) and whose text also does NOT contain "My Bets"
+-    # (the adjacent navigation entry).  Returns the matched
+-    # element's ``data-testid`` + a stable in-DOM selector the
+-    # Python side can hand to Playwright's ``locator()`` for the
+-    # click + aria check.
+-    accessible_text_probe_js = r"""() => {
+-        const vw = window.innerWidth || 0;
+-        const vh = window.innerHeight || 0;
+-        const isVisible = (el) => {
+-            if (!el) return false;
+-            const r = el.getBoundingClientRect();
+-            if (r.width === 0 && r.height === 0) return false;
+-            const s = window.getComputedStyle(el);
+-            return s.display !== 'none' && s.visibility !== 'hidden';
+-        };
+-        // Match the visible "Bet Slip" control.  The badge count
+-        // (e.g. "2") precedes the label so we accept an optional
+-        // leading digit run.  Reject navigation entries like
+-        // "My Bets" that share part of the string.
+-        const LABEL = /^\s*\(?\s*\d*\s*\)?\s*Bet\s*Slip\s*$/i;
+-        const NAV_EXCLUDE = /My\s*Bets|Promotions|Casino|Live/i;
+-        const candidates = Array.from(document.querySelectorAll(
+-            "button, [role='button'], a[href*='betslip'], div"
+-        ));
+-        let best = null;
+-        for (const el of candidates) {
+-            if (!isVisible(el)) continue;
+-            const text = (el.innerText || '').trim();
+-            if (!text) continue;
+-            if (!LABEL.test(text)) continue;
+-            if (NAV_EXCLUDE.test(text)) continue;
+-            // Prefer elements in the bottom 40% of the viewport
+-            // (the collapsed bar sits just above the mobile nav).
+-            const r = el.getBoundingClientRect();
+-            const near_bottom = vh === 0 ? true : (r.top >= vh * 0.55);
+-            const score = (near_bottom ? 100 : 0)
+-                        + (el.tagName === 'BUTTON' ? 10 : 0)
+-                        + (el.hasAttribute('role') ? 5 : 0)
+-                        + (Math.max(0, 50 - (r.height - 32)));  // prefer bar-like heights
+-            if (!best || score > best.score) {
+-                best = {el, score};
+-            }
+-        }
+-        if (!best) return null;
+-        const el = best.el;
+-        const tid = el.getAttribute('data-testid') || null;
+-        const aria = el.getAttribute('aria-expanded');
+-        // Tag the element so Python can re-locate it precisely.
+-        el.setAttribute('data-betway-bar-tag', '1');
+-        return {
+-            testid: tid,
+-            aria_expanded: aria,
+-            tag_selector: "[data-betway-bar-tag='1']",
+-            score: best.score,
+-        };
+-    }"""
+-
+-    # Iter 307 — in-flight expansion guard.  If a prior
+-    # ``_ensure_slip_open`` call has already clicked a control and
+-    # is still polling for its expansion, do NOT click the same
+-    # target again — that could re-toggle an about-to-open slip
+-    # closed.  The per-page guard lives as a module-level dict
+-    # keyed by ``id(page)`` with the monotonic-time deadline.
+-    import time as _tm_outer
+-    now = _tm_outer.monotonic()
+-    pending = _PENDING_OPEN_CLICKS.get(id(page))
+-    if pending and pending.get("deadline", 0) > now:
+-        # Short-poll inside the existing pending window — maybe
+-        # expansion already completed between the first call and
+-        # now.  Never issue another click until the window closes.
+-        audit["pending_from_prior_call_until_s"] = round(pending["deadline"] - now, 3)
+-        try:
+-            while _tm_outer.monotonic() < pending["deadline"]:
+-                await page.wait_for_timeout(120)
++    audit["ensure_open_attempts"] = []
++    state = _SLIP_OPEN_STATE.setdefault(page, {"lock": asyncio.Lock(), "clicked": False})
++    async with state["lock"]:
++        is_open_js = r"""() => {
++            const visible = el => {
++                if (!el) return false;
++                const r = el.getBoundingClientRect();
++                const s = getComputedStyle(el);
++                return r.width > 0 && r.height > 0 && r.bottom > 0 &&
++                    r.top < innerHeight && s.display !== 'none' && s.visibility !== 'hidden';
++            };
++            const roots = Array.from(document.querySelectorAll(
++                "[data-testid*='betslip'],[data-testid*='bet-slip'],aside[aria-label*='bet slip' i]"
++            )).filter(r => visible(r) && !/bar|toggle|trigger|button|count/i.test(r.getAttribute('data-testid') || ''));
++            const content = "[data-testid='wager-field'],[data-testid='bet-name'],[data-testid*='leg-name'],[data-testid*='-pick-name']";
++            return roots.some(r => Array.from(r.querySelectorAll(content)).some(visible));
++        }"""
++        async def opened():
++            return bool(await page.evaluate(is_open_js))
++        if await opened():
++            state["clicked"] = False
++            audit["ensure_open_result"] = "already_open"
++            return True
++        if not state["clicked"]:
++            targets = ["[data-testid='multi-betslip-bar']", "[data-testid='betslip-bar']",
++                       "[data-testid='bet-slip-bar']", "[data-testid='bet-slip-trigger']",
++                       "[data-testid='bet-slip-button']", "[data-testid='bet-slip-count']",
++                       "[data-testid='betslip-toggle']", "[data-testid='open-betslip']",
++                       "[data-testid='mobile-betslip-toggle']", "button[aria-label*='bet slip' i]",
++                       "button[aria-label*='betslip' i]", "button[aria-controls*='betslip' i]", "[role='button'][aria-label*='bet slip' i]"]
++            target = None
++            chosen = None
++            for selector in targets:
++                for el in await page.query_selector_all(selector):
++                    if await el.is_visible():
++                        target, chosen = el, selector
++                        break
++                if target: break
++            if target is None:
++                # Text fallback: bottom control only; no permanent DOM tag.
++                controls = page.locator("button,[role='button'],div").filter(
++                    has_text=__import__('re').compile(r"^\s*\(?\s*\d*\s*\)?\s*Bet\s*Slip\s*$", __import__('re').I))
++                for el in await controls.element_handles():
++                    if not await el.is_visible(): continue
++                    if await el.evaluate("el => {const r=el.getBoundingClientRect();return r.top>=innerHeight*.55 && r.bottom<=innerHeight && r.height<=100;}"):
++                        target, chosen = el, "bottom Bet Slip text"
++                        break
++            if target is None:
++                audit["ensure_open_result"] = "no_control"
++                return False
++            # Set BEFORE awaiting click: exceptions may have an uncertain outcome.
++            state["clicked"] = True
++            audit["ensure_open_attempts"].append({"selector":chosen,"clicked":True})
++            aria = await target.get_attribute("aria-expanded")
++            if aria == "true":
++                audit["ensure_open_attempts"][-1]["clicked"] = False
++                audit["ensure_open_attempts"][-1]["reason"] = "announced_expanded_wait_only"
++            else:
+                 try:
+-                    if await page.evaluate(is_open_js):
+-                        audit["ensure_open_result"] = "opened_pending"
+-                        _PENDING_OPEN_CLICKS.pop(id(page), None)
+-                        return True
+-                except Exception:
+-                    pass
+-            # Pending window expired — fall through and try again.
+-        finally:
+-            _PENDING_OPEN_CLICKS.pop(id(page), None)
+-
+-    # First check: is the slip already showing expanded content?
+-    try:
+-        already = await page.evaluate(is_open_js)
+-    except Exception:
+-        already = False
+-    if already:
+-        audit["ensure_open_result"] = "already_open"
+-        return True
+-
+-    # Not open — try each click target in order.  Stop as soon as
+-    # the poll observes expanded content (the click worked).
+-    for sel in open_targets:
+-        attempt: Dict[str, Any] = {"selector": sel}
+-        try:
+-            el = await page.query_selector(sel)
+-            if not el:
+-                attempt["reason"] = "not_present"
+-                audit["ensure_open_attempts"].append(attempt)
+-                continue
+-            try:
+-                visible = await el.is_visible()
+-            except Exception:
+-                visible = True
+-            attempt["visible"] = bool(visible)
+-            if not visible:
+-                attempt["reason"] = "not_visible"
+-                audit["ensure_open_attempts"].append(attempt)
+-                continue
+-            # Never close an already-open slip: if the control
+-            # announces itself as expanded, skip it.
+-            try:
+-                aria = await el.get_attribute("aria-expanded")
+-            except Exception:
+-                aria = None
+-            attempt["aria_expanded"] = aria
+-            if aria == "true":
+-                attempt["reason"] = "aria_expanded_true"
+-                audit["ensure_open_attempts"].append(attempt)
+-                continue
+-            try:
+-                await el.click(timeout=2500)
+-                attempt["clicked"] = True
+-            except Exception as e:
+-                attempt["clicked"] = False
+-                attempt["reason"] = f"click_failed: {type(e).__name__}"
+-                audit["ensure_open_attempts"].append(attempt)
+-                continue
+-            # Poll (bounded) for expanded content to appear.
+-            import time as _tm
+-            deadline = _tm.monotonic() + max(0.4, poll_timeout_s)
+-            # Iter 307 — register an in-flight expansion so a
+-            # concurrent ``_ensure_slip_open`` call waits for this
+-            # click instead of issuing its own.  The entry is
+-            # cleared regardless of outcome below.
+-            _PENDING_OPEN_CLICKS[id(page)] = {
+-                "selector": sel, "deadline": deadline,
+-            }
+-            opened = False
+-            try:
+-                while _tm.monotonic() < deadline:
+-                    await page.wait_for_timeout(120)
+-                    try:
+-                        if await page.evaluate(is_open_js):
+-                            opened = True
+-                            break
+-                    except Exception:
+-                        pass
+-            finally:
+-                _PENDING_OPEN_CLICKS.pop(id(page), None)
+-            attempt["opened"] = opened
+-            audit["ensure_open_attempts"].append(attempt)
+-            if opened:
++                    await target.click(timeout=2500)
++                except Exception as exc:
++                    audit["click_error"] = type(exc).__name__
++        deadline = time.monotonic() + max(.4, poll_timeout_s)
++        while time.monotonic() < deadline:
++            if await opened():
++                state["clicked"] = False
+                 audit["ensure_open_result"] = "opened"
+-                try:
+-                    logger.info(
+-                        f"[ensure-slip-open] expanded via {sel}"
+-                    )
+-                except Exception:
+-                    pass
+                 return True
+-        except Exception as e:
+-            attempt["reason"] = f"outer_exception: {type(e).__name__}"
+-            audit["ensure_open_attempts"].append(attempt)
+-            continue
+-
+-    # Iter 307 — accessible-text fallback.  None of the direct
+-    # selectors matched; probe the DOM for a VISIBLE "N Bet Slip"
+-    # control near the bottom of the viewport (the screenshotted
+-    # collapsed bar).  If found, click the tagged element exactly
+-    # once and reuse the same bounded poll + pending guard above.
+-    try:
+-        probe = await page.evaluate(accessible_text_probe_js)
+-    except Exception:
+-        probe = None
+-    if probe and isinstance(probe, dict) and probe.get("tag_selector"):
+-        tag_sel = probe["tag_selector"]
+-        attempt = {
+-            "selector": tag_sel,
+-            "fallback": "accessible_text",
+-            "resolved_testid": probe.get("testid"),
+-            "score": probe.get("score"),
+-            "aria_expanded": probe.get("aria_expanded"),
+-        }
+-        try:
+-            if probe.get("aria_expanded") == "true":
+-                attempt["reason"] = "aria_expanded_true"
+-                audit["ensure_open_attempts"].append(attempt)
+-            else:
+-                import time as _tm
+-                el = await page.query_selector(tag_sel)
+-                if not el:
+-                    attempt["reason"] = "tagged_element_lost"
+-                    audit["ensure_open_attempts"].append(attempt)
+-                else:
+-                    try:
+-                        await el.click(timeout=2500)
+-                        attempt["clicked"] = True
+-                    except Exception as e:
+-                        attempt["clicked"] = False
+-                        attempt["reason"] = (
+-                            f"click_failed: {type(e).__name__}"
+-                        )
+-                        audit["ensure_open_attempts"].append(attempt)
+-                    else:
+-                        deadline = _tm.monotonic() + max(0.4, poll_timeout_s)
+-                        _PENDING_OPEN_CLICKS[id(page)] = {
+-                            "selector": tag_sel, "deadline": deadline,
+-                        }
+-                        opened = False
+-                        try:
+-                            while _tm.monotonic() < deadline:
+-                                await page.wait_for_timeout(120)
+-                                try:
+-                                    if await page.evaluate(is_open_js):
+-                                        opened = True
+-                                        break
+-                                except Exception:
+-                                    pass
+-                        finally:
+-                            _PENDING_OPEN_CLICKS.pop(id(page), None)
+-                        attempt["opened"] = opened
+-                        audit["ensure_open_attempts"].append(attempt)
+-                        if opened:
+-                            audit["ensure_open_result"] = "opened"
+-                            try:
+-                                logger.info(
+-                                    f"[ensure-slip-open] expanded via "
+-                                    f"accessible-text fallback "
+-                                    f"(resolved_testid="
+-                                    f"{probe.get('testid')!r})"
+-                                )
+-                            except Exception:
+-                                pass
+-                            return True
+-        except Exception as e:
+-            attempt["reason"] = f"outer_exception: {type(e).__name__}"
+-            audit["ensure_open_attempts"].append(attempt)
+-
+-    audit["ensure_open_result"] = "failed"
+-    try:
+-        logger.warning(
+-            f"[ensure-slip-open] no click target could open the slip; "
+-            f"attempts={audit['ensure_open_attempts']}"
+-        )
+-    except Exception:
+-        pass
+-    return False
++            await page.wait_for_timeout(120)
++        # Keep latch across calls until expansion is positively observed.
++        audit["ensure_open_result"] = "pending_unreadable"
++        return False
++
+ 
+ 
+ async def _expand_collapsed_slip(page) -> bool:
+@@ -2420,7 +2131,10 @@
+             };
+ 
+             // 1) Primary anchor — wager field + its ancestor card.
+-            const wf = document.querySelector("[data-testid='wager-field']");
++            const wf = Array.from(document.querySelectorAll("[data-testid='wager-field']")).find(el => {
++                const r=el.getBoundingClientRect(), s=getComputedStyle(el);
++                return r.width>0 && r.height>0 && s.display!=='none' && s.visibility!=='hidden';
++            }) || null;
+             out.diag.wager_field = !!wf;
+ 
+             // 2) Fallback anchor — look for a visible bet-card
+@@ -2527,6 +2241,9 @@
+                         && ((el.matches && el.matches(TOGGLE_SEL))
+                             || TOGGLE_TXT.test(((el.innerText || '').trim()))));
+                 for (const t of toggles.slice(0, 4)) {
++                    if (t.getAttribute('aria-expanded') === 'true') continue;
++                    const hasLegs = Array.from(root.querySelectorAll("[data-testid='bet-name'],[data-testid*='leg-name'],[data-testid*='-pick-name']")).some(isVisible);
++                    if (t.getAttribute('aria-expanded') !== 'false' && hasLegs) continue;
+                     try { t.click(); } catch (_) { /* noop */ }
+                 }
+                 out.diag.view_all_clicked = toggles.length;

@@ -40,47 +40,63 @@ import betway_automation as ba
 
 class FakePage:
     """Minimum surface ``_read_slip_state`` / ``_wait_slip_settle``
-    need: ``evaluate(js)`` returning a pre-programmed sequence of
-    dicts.  We ignore the JS payload entirely — the real contract
-    under test is "how does _read_slip_state interpret its
-    results / how does _wait_slip_settle poll".
+    need.
 
-    Iter 306/307 — ``_read_slip_state`` now delegates the open
-    check to ``_ensure_slip_open`` which issues an is-open probe
-    (``evaluate`` #1) and, when the slip is NOT already open, an
-    accessible-text fallback probe (``evaluate`` #2, treated as
-    ``None`` here).  The main reader probe is then ``evaluate``
-    #3.  Older tests prefixed the sequence with a single
-    ``False`` (expand no-op); we transparently insert an extra
-    ``None`` for the accessible-text probe whenever the first
-    element is falsy so the existing test sequences keep working
-    without rewriting every caller."""
+    Iter 308 — the patched ``_ensure_slip_open`` emits a first
+    ``evaluate`` for its is-open probe and (when the control is
+    present) one more ``evaluate`` per poll-tick until expansion
+    or the poll-timeout.  The test sequences describe what the
+    MAIN reader probe returns; we classify each ``evaluate`` call
+    by JS fingerprint so sequences stay compact:
+
+      * is-open probe → the first line contains ``roots`` /
+        ``visible(r) &&`` — we always return ``False`` so the
+        helper tries to open.  (If sequences want to pretend the
+        slip was already open they can pass ``True`` as the first
+        element.)
+      * main reader probe → returns the next queued reading.
+    """
 
     def __init__(self, sequence):
-        seq = list(sequence)
-        # Inject a ``None`` after every falsy "is_open" sentinel
-        # so the accessible-text probe inside ``_ensure_slip_open``
-        # sees "no candidate" and falls through to the normal
-        # reader probe.
-        self._seq: list = []
-        for v in seq:
-            self._seq.append(v)
-            if v is False:
-                self._seq.append(None)
+        self._seq = list(sequence)
 
-    async def evaluate(self, _js):
+    async def evaluate(self, js):
+        js_lc = js or ""
+        # is-open probe fingerprint (from the patched helper).
+        is_open_probe = (
+            "roots.some" in js_lc
+            or "const content" in js_lc
+            or "visible = el =>" in js_lc
+        )
+        if is_open_probe:
+            # When a sequence starts with ``True`` / ``False`` /
+            # ``None``, consume it as the is-open answer;
+            # otherwise default to ``False`` so the helper opens.
+            if self._seq and isinstance(self._seq[0], (bool, type(None))):
+                v = self._seq.pop(0)
+                return bool(v) if v is not None else False
+            return False
+        # Main reader probe or any other evaluate — return the
+        # next queued dict.
         if not self._seq:
-            # Default: nothing left — behave like an empty slip.
             return {
                 "count": 0, "selection_names": [],
                 "mode": "none", "kind": None, "status": "empty",
                 "combined_american": None, "raw_text": "", "diag": {},
             }
-        v = self._seq.pop(0)
-        return v
+        return self._seq.pop(0)
+
+    async def query_selector_all(self, _sel):
+        return []
 
     async def query_selector(self, _sel):
         return None
+
+    def locator(self, _sel):
+        class _Empty:
+            def filter(self, **_kw): return self
+            async def element_handles(self): return []
+        return _Empty()
 
     async def wait_for_timeout(self, _ms):
         return None
