@@ -1944,21 +1944,41 @@ def _sanitize_slip_diag(slip: Dict[str, Any]) -> Dict[str, Any]:
     kind, count, mode, selectors, raw-text length) and DROPS the
     actual pick / market text that could leak user-visible wager
     information into shared logs.
+
+    Iter 305 — the diag now also surfaces the ``details_not_rendered``
+    evidence (header count vs structured selection count vs captured
+    legs vs component count, active-root identity, empty/unreadable
+    hints) so an operator reviewing a pre-clear screenshot can tell
+    whether the abort was a real missing-leg or a transient reader
+    defect.
     """
     diag = slip.get("diag") or {}
     safe_diag = {
         k: v for k, v in diag.items()
         if k in {
             "wager_field", "card_candidates", "rail_candidates",
-            "rail_empty_hint", "root", "card_testid",
-            "reason", "sgp_selector",
+            "rail_empty_hint", "root", "root_visible",
+            "card_testid", "reason", "sgp_selector",
+            "view_all_clicked",
+            "header_count", "summary_names_count",
+            "outer_quote_present", "legs_captured",
+            "components_captured",
         }
     }
     return {
         "status": slip.get("status"),
         "kind": slip.get("kind"),
         "mode": slip.get("mode"),
+        # Header-level "N Pick Parlay" count (populated whenever
+        # Betway's summary row was parsed — even when per-leg rows
+        # were not yet rendered).
         "count": slip.get("count"),
+        # Structured per-leg count.  ``None`` means "could not be
+        # read" (never silently treated as zero).  ``0`` means
+        # "confirmed empty slip".
+        "selection_count": slip.get("selection_count"),
+        "component_count": slip.get("component_count"),
+        "legs_captured": len(slip.get("legs") or []),
         "combined_american": slip.get("combined_american"),
         "selection_names_count": len(slip.get("selection_names") or []),
         "diag": safe_diag,
@@ -2114,7 +2134,14 @@ async def _read_slip_state(page) -> Dict[str, Any]:
             const emptyHint = rails.some(r => /bet\s*slip\s*is\s*empty|no\s+bets/i.test(r.innerText || ''));
             out.diag.rail_empty_hint = emptyHint;
 
-            // Anchor root.
+            // Iter 305 — Anchor to the ACTIVE, VISIBLE bet slip.
+            // Multiple slip surfaces can co-exist (mobile rail +
+            // desktop sidebar); prefer the one whose root contains
+            // either a visible wager-field or a header count match
+            // ("N Pick Parlay").  Falling through to the first
+            // match-all candidate mis-scoped the probe onto a
+            // hidden/stale rail whose legs were empty while the
+            // active rail actually held picks.
             let root = null;
             if (wf) {
                 root = wf;
@@ -2129,7 +2156,11 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     if (/Place\s+Bet|Add\s+to\s+bet\s*slip|Accept all future odds/i.test(root.innerText || '')) break;
                 }
             } else if (rails.length) {
-                root = rails[0];
+                // Prefer the first rail whose text contains the
+                // "N Pick Parlay" header; otherwise fall back to
+                // the first visible rail.
+                root = rails.find(r => /\d+\s+Pick\s+(?:Same\s+Game\s+)?Parlay/i.test(r.innerText || ''))
+                    || rails[0];
             } else {
                 // Iter 298 — treat "no visible anchor" as UNREADABLE
                 // by default.  The slip rail SHOULD be in the DOM
@@ -2151,9 +2182,43 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 return out;
             }
 
+            // Iter 305 — Expand "View all" / "Show all" / "Show N
+            // selections" toggles INSIDE the active slip root so the
+            // per-leg rows actually land in the DOM before we try to
+            // extract them.  Betway CA collapses multi-pick parlays
+            // to a summary (header count + outer quote + "View all")
+            // and only renders the structured leg list once the
+            // toggle is clicked.  Reading at that collapsed state
+            // used to return ``selection_count=0`` even though the
+            // slip was populated — tripping the post-add count gate
+            // with a bogus "holds 0 of 2" abort.  Click once per
+            // probe; the reader retries hydration after a short
+            // settle window if the first click did not reveal legs.
+            try {
+                const TOGGLE_SEL = (
+                    "button[data-testid*='view-all']," +
+                    "button[data-testid*='show-all']," +
+                    "button[data-testid*='expand']," +
+                    "button[data-testid*='toggle-details']," +
+                    "[role='button'][data-testid*='view-all']"
+                );
+                const TOGGLE_TXT = /^(view all|show all|show selections|show\s+\d+\s+selections|expand|see details)$/i;
+                const toggles = Array.from(root.querySelectorAll("button,[role='button']"))
+                    .filter(el => isVisible(el)
+                        && ((el.matches && el.matches(TOGGLE_SEL))
+                            || TOGGLE_TXT.test(((el.innerText || '').trim()))));
+                for (const t of toggles.slice(0, 4)) {
+                    try { t.click(); } catch (_) { /* noop */ }
+                }
+                out.diag.view_all_clicked = toggles.length;
+            } catch (_e) {
+                // Best-effort — never let a bad toggle crash the probe.
+            }
+
             const txt = (root.innerText || '');
             out.raw_text = txt.slice(0, 600);
             out.diag.root = root.tagName + '[' + (root.getAttribute('data-testid') || '') + ']';
+            out.diag.root_visible = isVisible(root);
 
             // Re-pick the primary card inside the chosen root.
             const card = root.querySelector(CARD_SEL) || cards[0] || null;
@@ -2454,6 +2519,33 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 if (legs.length) {
                     out.diag.legs_captured = legs.length;
                     out.diag.components_captured = components.length;
+                }
+                // Iter 305 — Distinguish "details not rendered yet"
+                // from "confirmed empty".  A populated summary
+                // (header count ≥ 1 + outer quote + selection names)
+                // whose per-leg rows have NOT been rendered must NOT
+                // report selection_count=0 — that silently overrides
+                // the header count and tricks the post-add gate into
+                // aborting a slip that really does hold the picks.
+                // Instead, mark the probe UNREADABLE and leave the
+                // structured selection_count at null; the caller
+                // retries bounded times, after which a persistent
+                // unreadable aborts with slip_unreadable (never
+                // with slip_leg_missing).
+                const _hdrCount = out.count || 0;
+                const _hasSummary = (
+                    _hdrCount >= 1
+                    || (out.selection_names && out.selection_names.length)
+                    || !!out.combined_american
+                );
+                if (_hasSummary && legs.length === 0) {
+                    out.status = 'unreadable';
+                    out.selection_count = null;
+                    out.component_count = null;
+                    out.diag.reason = 'details_not_rendered';
+                    out.diag.header_count = _hdrCount;
+                    out.diag.summary_names_count = (out.selection_names || []).length;
+                    out.diag.outer_quote_present = !!out.combined_american;
                 }
             } catch (e) {
                 out.diag.legs_err = String(e).slice(0, 120);
@@ -7896,9 +7988,32 @@ async def _run(
                                 f"holding {_slip_count_now} of "
                                 f"{len(placed_selections)} expected leg(s)"
                             )
+                        # Iter 305 — pre-clear evidence log so an
+                        # operator can tell apart a real missing-leg
+                        # from the "summary-rendered / details-not-
+                        # rendered" reader defect that this iter
+                        # also fixes upstream.  Keep the raw-text
+                        # dump (first 200 chars) since it captures
+                        # the user-visible summary ("2 Pick Parlay",
+                        # "View all", outer quote) and is strongly
+                        # diagnostic.  Add the structured counts and
+                        # active-root identity for root-cause.
+                        _slip_diag_inline = _slip.get("diag") or {}
                         logger.warning(
                             f"[slip-state] ABORT - after leg #{i+1} the slip is "
                             f"{_state_desc}. "
+                            f"header_count={_slip.get('count')} "
+                            f"structured_selection_count={_slip.get('selection_count')!r} "
+                            f"component_count={_slip.get('component_count')!r} "
+                            f"legs_captured={len(_slip.get('legs') or [])} "
+                            f"status={_slip.get('status')!r} "
+                            f"root={_slip_diag_inline.get('root')!r} "
+                            f"root_visible={_slip_diag_inline.get('root_visible')!r} "
+                            f"reason={_slip_diag_inline.get('reason')!r} "
+                            f"rail_empty_hint={_slip_diag_inline.get('rail_empty_hint')!r} "
+                            f"view_all_clicked={_slip_diag_inline.get('view_all_clicked')!r} "
+                            f"outer_quote_present={bool(_slip.get('combined_american'))} "
+                            f"summary_names_count={len(_slip.get('selection_names') or [])} "
                             f"raw={(_slip.get('raw_text') or '')[:200]!r}"
                         )
                         # Iter 297 — capture sanitised diagnostics + a

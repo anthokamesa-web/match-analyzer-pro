@@ -8039,3 +8039,35 @@ No real-money Betway placements performed. Pre-existing data-drift failures in `
 - `tests/test_iter304d_outer_quote_and_real_run.py`: **11 passed** (7 fast + 4 `@slow` with `--run-slow`).
 - `tests/test_iter303*.py` + `tests/test_iter304*.py` fast suite: **89 passed, 0 failed**.
 - Positive test reaches stake entry with `slip_match_report.ok=True` and `slip_quote_report.quote_provenance=outer_bookmaker`. Negative tests report their specific pre-stake rejection reasons (outer-quote missing / slip_leg_missing_after_add / verifier raised) with no stake fill or Place Bet click.
+
+---
+
+## Iter 305 (Feb 2026) — Fix false "slip holds 0 of 2 expected leg(s)" abort
+
+### Live incident
+Autopilot aborted a 2-pick parlay with the message *"after adding leg #2 Betway's slip holds 0 of 2 expected leg(s)"* while the on-screen slip clearly showed **2 Pick Parlay**, both selection names, the outer accumulator quote **+350**, and a **View all** toggle — the per-leg rows had simply not been rendered yet.
+
+### Root cause
+`_read_slip_state`'s JS reader parsed the "N Pick Parlay" header into `count` and the outer quote into `combined_american`, then walked `LEG_SEL` and found zero nodes.  It unconditionally wrote `out.selection_count = legs.length = 0`.  `_wait_slip_settle` and the post-add count gate preferred the structured `selection_count` over the header `count`, so the gate saw `_slip_sc_now = 0` vs `expected = 2` and aborted with `skip_reason = slip_leg_missing_after_add` — mis-attributing a reader defect as a genuine selection loss.
+
+### Diagnostic match-up
+The sanitised pre-clear snapshot carried the uniquely diagnostic fingerprint: `status='parlay'`, `count=2`, `combined_american='+350'`, `selection_names_count=2`, zero captured legs.  That combination is produced only by the reader defect — a genuine missing-leg would have `legs.length > 0 but < expected`, and a genuine empty slip would have `rail_empty_hint=True` + no summary header.  The live incident fingerprint matches the defect **not** a selection loss.
+
+### Production fix — `backend/betway_automation.py`
+- **Active-root selection**: when the wager-field is absent, prefer the visible rail whose text contains a `N Pick Parlay` header before falling through to the first rail — avoids scoping the probe onto a hidden/stale slip surface.
+- **"View all" hydration**: the reader expands `button[data-testid*='view-all|show-all|expand']` and buttons whose text matches `/^(view all|show all|show selections|show \d+ selections|expand|see details)$/i` **inside** the chosen active root before extracting legs.  Does NOT replay selection clicks (which could toggle accepted picks off).
+- **Distinguish unreadable from empty**: when `_hasSummary && legs.length === 0` (header count ≥ 1, or summary names present, or outer quote present) the probe now returns `status='unreadable'`, `selection_count=null`, `component_count=null`, and `diag.reason='details_not_rendered'`.  `diag` also carries `header_count`, `summary_names_count`, `outer_quote_present` so the sanitised snapshot pins the defect.
+- **Pre-clear evidence log**: the post-add gate now logs `header_count`, `structured_selection_count`, `component_count`, `legs_captured`, `status`, `root`, `root_visible`, `reason`, `rail_empty_hint`, `view_all_clicked`, `outer_quote_present`, `summary_names_count`, and the raw text snippet before clearing the slip — so an operator can tell a reader defect apart from a genuine selection loss by reading the next incident log alone.
+- **`_sanitize_slip_diag`**: surfaces `selection_count`, `component_count`, `legs_captured`, and the new diag keys (`root_visible`, `reason`, `view_all_clicked`, `header_count`, `summary_names_count`, `outer_quote_present`).
+- **`require_all_legs=True`, exact selection identity verification, quote validation, idempotency and pre-stake rejection on verification failure are preserved** — the reader fix changes only how an UNREADABLE state is reported, not whether a verified mismatch can reach Place Bet.
+
+### Regression coverage
+- **`/app/frontend/tests/iter305_slip_reader_summary_without_details.mjs`** (Node + jsdom, 32 assertions):
+  - A1 — collapsed 2-pick summary with a working View-all toggle → status=parlay + selection_count=2 + outer_quote preserved + diag.view_all_clicked ≥ 1.
+  - A2 — collapsed 2-pick summary whose View-all is dead → status=unreadable + selection_count=null + diag.reason='details_not_rendered' + outer_quote and summary names preserved.
+  - B — genuinely empty slip → status=empty + count=0 + selection_count 0-or-unset.
+  - C — partial render (header 2, legs 1) → status=parlay + selection_count=1 (real missing-leg, NOT the defect).
+  - D — permanently unreadable (summary without any leg nodes) → status=unreadable + selection_count=null.
+  - E — full expand-pass + probe-pass pipeline on the working-View-all shape still reaches a 2-leg readable parlay.
+- **`backend/tests/test_iter305_slip_reader_summary_without_details.py`** (pytest, 9 assertions): `_sanitize_slip_diag` evidence shapes for unreadable / empty / partial render; source pins for the reader's `details_not_rendered` guard, the active-root rail preference, the view-all expansion, the richer pre-clear log, the gate's unreadable-vs-missing routing, and `_wait_slip_settle`'s refusal to accept unreadable as terminal.
+- `test_iter304d_outer_quote_and_real_run.py` end-to-end positive worker path (11 tests incl. 4 slow) still green; iter297–304 fast suite 155/155 green (1 unrelated pre-existing failure pinned on a string removed in earlier iterations).
