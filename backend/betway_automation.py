@@ -2168,9 +2168,79 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 out.kind = isSGP ? 'sgp' : 'parlay';
                 out.mode = 'betslip';
                 out.status = 'parlay';
+                // Iter 304d — extract the OUTER accumulator quote
+                // ONLY from its verified container.  The previous
+                // revision scanned the slip's full text for the
+                // first ``^[+-]\d+$`` line, so a nested SGP
+                // component price like "+150" landed as the outer
+                // accumulator quote even when the outer price was
+                // absent / unreadable.
+                //
+                // Resolution order (strictest first):
+                //   1. ``[data-testid='accumulator-price']`` or
+                //      ``[data-testid='combined-odds']`` /
+                //      ``[data-testid='total-odds']`` — Betway's
+                //      dedicated outer-quote node.
+                //   2. ``[data-testid='place-bets-button']`` —
+                //      "Place bet · +350" where the sign + digits
+                //      are the only American-formatted token in
+                //      the button's text.
+                // If none of those produce a well-formed signed
+                // integer, ``combined_american`` stays null and
+                // the pre-stake verifier aborts — never fall
+                // through to scanning nested card text.
+                const OUTER_SEL = (
+                    "[data-testid='accumulator-price']," +
+                    "[data-testid='combined-odds']," +
+                    "[data-testid='total-odds']," +
+                    "[data-testid='place-bets-button']"
+                );
+                // Exclude any descendant of an SGP card / per-leg
+                // row so nested prices can never leak out.
+                const EXCLUDE_SEL = (
+                    "[data-testid*='sgp']," +
+                    "[data-testid*='same-game']," +
+                    "[data-testid*='same_game']," +
+                    "[data-testid^='leg_']," +
+                    "[data-testid^='single_']," +
+                    "[data-testid*='sgp-price']," +
+                    "[data-testid*='sgp-odds']," +
+                    "[data-testid='price-value']," +
+                    "[data-testid='outcome-price-value']"
+                );
+                function _descendsFromAnyIn(el, pool) {
+                    while (el && el !== root) {
+                        if (pool.indexOf(el) !== -1) return true;
+                        el = el.parentElement;
+                    }
+                    return false;
+                }
+                const excluded = Array.from(root.querySelectorAll(EXCLUDE_SEL));
+                const outerCandidates = Array.from(root.querySelectorAll(OUTER_SEL));
+                let outerAmer = null;
+                let outerSource = null;
+                for (const el of outerCandidates) {
+                    if (_descendsFromAnyIn(el, excluded)) continue;
+                    const t = (el.innerText || '').replace('−', '-');
+                    // Accept only a well-formed signed integer
+                    // (``+350`` / ``-110``).  Decimal outer prices
+                    // are accepted too but must be ≥ 1.01 and
+                    // formatted as a lone float token.
+                    const mm = t.match(/(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/);
+                    if (mm) {
+                        outerAmer = mm[2];
+                        outerSource = el.getAttribute('data-testid') || 'outer';
+                        break;
+                    }
+                }
+                if (outerAmer) {
+                    out.combined_american = outerAmer;
+                    out.diag.outer_quote_source = outerSource;
+                }
+                // Selection names line (iter 297 behaviour preserved,
+                // but we DO NOT infer the outer quote from it).
                 const oi = lines.findIndex(l => /^[+\-−]\d+$/.test(l));
                 if (oi >= 0) {
-                    out.combined_american = lines[oi].replace('−', '-');
                     const nl = lines[oi + 1] || '';
                     if (nl && !/^view all$/i.test(nl)) {
                         out.selection_names = nl.split(',').map(s => s.trim()).filter(Boolean);

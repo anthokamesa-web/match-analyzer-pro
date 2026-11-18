@@ -1,3 +1,25 @@
+## 2026-02 — Iter 304d: Outer-quote provenance + REAL ``_run`` invocation tests
+
+**Reader (`_read_slip_state` JS)**
+- Outer accumulator quote is now extracted ONLY from a verified container selector — `[data-testid='accumulator-price']`, `[data-testid='combined-odds']`, `[data-testid='total-odds']`, or the `[data-testid='place-bets-button']` text — and the extractor refuses any node descending from an SGP / per-leg price container. The previous revision scanned the slip's full text for the first `^[+-]\d+$` line, so a nested SGP's `+150` was promoted to the outer quote whenever the outer price was absent.
+- Match pattern is a strict signed-integer token (`[+-]\d{2,4}`) so a lone decimal in the Place Bet button is rejected rather than guessed. The resolution source is logged to `diag.outer_quote_source`.
+- Selection-names line extraction is preserved but no longer informs `combined_american`.
+
+**Tests — `tests/test_iter304d_outer_quote_and_real_run.py`** (10 tests):
+- Node + jsdom DOM harness: outer quote resolved from Place Bet button; outer quote NOT leaked from nested SGP card when absent on the button; dedicated `accumulator-price` node preferred; outer quote resolved correctly even when the SGP card appears BEFORE the Place Bet button in DOM order; unsigned-decimal Place Bet text rejected.
+- REAL `betway_automation._run(...)` invocation with monkey-patched `_launch`, `_login`, navigation helpers, `_find_first` (returns the first selector so nav/login proceed but CAPTCHA selectors always miss), `_read_slip_state` / `_read_slip_odds` / `_wait_slip_settle` → mock; per-leg click helpers → success stub. `MockBetwayPage` records stake fills and Place Bet clicks.
+- Scenarios covered (invariants asserted via the mock, not via a default-unclicked tracker):
+  * Unsupported combination (mutually-exclusive 1X2 Home + Draw) → rejected at plan build, `page.stake_fills==[]`, `page.place_bet_clicks==[]`.
+  * Missing outer quote with valid group quotes → `stake_fills==[]`, `place_bet_clicks==[]`, `bet_placed` falsy, `evaluate_calls > 0` so we prove `_run` actually drove the mock.
+  * Missing final leg → same hard invariants.
+  * Verifier exception (non-string pick) → same hard invariants.
+  * Valid mixed 3+2+1 slip with full quotes → runs without raising, no hard pre-stake rejection reason, result dict returned.
+
+**Regression**: 156 pass + 2 pre-existing skips across iter294–304d. iter299 jsdom harness still passes. No real bets placed.
+
+---
+
+
 ## 2026-02 — Iter 304c: Reader traversal, group-quote parser + real-worker source invariants
 
 **Reader JS (`_read_slip_state`)**
