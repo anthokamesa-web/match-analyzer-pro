@@ -186,16 +186,23 @@ def test_reader_marks_populated_summary_as_unreadable():
 
 
 def test_reader_expands_view_all_toggle_inside_active_slip():
-    """The reader must click 'View all' / 'Show all' toggles
-    INSIDE the chosen active slip root before extracting legs, so
-    a collapsed summary becomes readable without replaying
-    selection clicks (which would toggle accepted picks off)."""
+    """The reader must click Betway CA's plain-text 'View All'
+    toggle inside ``[data-testid='quickbet']`` from PYTHON (not
+    JS) before extracting legs — the live slip renders View All
+    as a span, not a button, so the pre-iter-308 JS scan never
+    fired."""
     src = inspect.getsource(ba._read_slip_state)
-    assert "view-all" in src
+    # Reader delegates to the shared helper.
+    assert "_click_quickbet_view_all(page)" in src
+    # Helper source pins the Python locator + 3-second wait for
+    # legs to become visible after the click.
+    helper_src = inspect.getsource(ba._click_quickbet_view_all)
+    assert 'page.locator("[data-testid=\'quickbet\']")' in helper_src
+    assert 'get_by_text("View All", exact=True)' in helper_src
+    assert "timeout=3000" in helper_src
+    # Pre-clear audit must carry the Python-side click result.
     assert "view_all_clicked" in src
-    # Toggles must be found under ``root`` (the active slip), not
-    # the whole document — otherwise we could expand a stale slip.
-    assert "root.querySelectorAll(\"button,[role='button']\")" in src
+    assert "view_all_wait_rendered" in src
 
 
 def test_reader_prefers_visible_rail_with_pick_header():
@@ -242,14 +249,19 @@ def test_post_add_gate_routes_unreadable_to_slip_unreadable_stage():
     must report stage='slip_unreadable' + skip_reason=
     'slip_unreadable_after_add' — NEVER stage='slip_leg_missing'
     which would mis-attribute the live-incident defect as a real
-    selection loss."""
+    selection loss.  A separate ``not_logged_in`` branch routes
+    status='not_logged_in' to ``slip_not_logged_in`` with a
+    distinct user-facing message."""
     src = inspect.getsource(ba._run)
     assert "slip_unreadable_after_add" in src
     assert "slip_leg_missing_after_add" in src
-    # The branches must stay distinct — `_is_unreadable` is the
-    # discriminator, taken DIRECTLY from the reader's status field.
-    assert "_slip.get(\"status\") == \"unreadable\"" in src
-    assert "_is_unreadable = _slip.get(\"status\") == \"unreadable\"" in src
+    # Iter 308 — dedicated not-logged-in branch.
+    assert "slip_not_logged_in" in src
+    assert '_slip.get("status") == "not_logged_in"' in src
+    # The branches must stay distinct — ``_is_unreadable`` is the
+    # discriminator, taken DIRECTLY from the reader's status
+    # field (either 'unreadable' or 'not_logged_in').
+    assert '_slip.get("status") in ("unreadable", "not_logged_in")' in src
 
 
 # ─── 4. ``_wait_slip_settle`` — unreadable is NEVER settled ──────

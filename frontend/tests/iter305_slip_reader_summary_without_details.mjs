@@ -120,11 +120,20 @@ function runProbe(html) {
 
 function runExpandThenProbe(html) {
   const dom = mountDom(html);
-  // Iter 306 — slip-level expand is tested in
-  // iter306_ensure_slip_open.mjs; this entry point now simply
-  // runs the probe once, which internally clicks any "View all"
-  // toggle inside the active slip root and then reads the
-  // resulting leg list.
+  // Iter 308 — the reader no longer expands from JS; the Python-
+  // side helper ``_click_quickbet_view_all`` clicks the plain-
+  // text "View All" node and waits up to 3 s for leg rows to
+  // appear.  Simulate that before running the probe so the
+  // pipeline test (E) still exercises the readable 2-leg shape.
+  const doc = dom.window.document;
+  const buttons = Array.from(doc.querySelectorAll("button,[role='button'],a,span,div"));
+  for (const b of buttons) {
+    const txt = (b.textContent || "").trim();
+    if (/^view all$/i.test(txt)) {
+      try { b.click(); } catch (_) { /* noop */ }
+      break;
+    }
+  }
   const out = dom.window.eval(`(function(){ ${PROBE_BODY} })()`);
   dom.window.close();
   return out;
@@ -171,7 +180,19 @@ function assert(cond, label) {
       Accept all future odds
     </aside>
   </body></html>`;
-  const out = runProbe(html);
+  // Iter 308 — the reader no longer clicks View All from JS; the
+  // click now runs in Python (``_click_quickbet_view_all``) via
+  // Playwright's accessible-text locator.  jsdom can't drive
+  // Playwright, so we simulate the Python click by dispatching
+  // the toggle's native click BEFORE running the probe.  After
+  // this the legs are injected into the DOM exactly as they are
+  // post-Python-click on the live slip, so the probe sees a
+  // readable 2-leg parlay.
+  const dom = mountDom(html);
+  const toggle = dom.window.document.querySelector("[data-testid='view-all-selections']");
+  toggle.click();
+  const out = dom.window.eval(`(function(){ ${PROBE_BODY} })()`);
+  dom.window.close();
   assert(out.status === "parlay", "A1: expanded 2-pick summary → status=parlay");
   assert(out.count === 2, "A1: header count 2");
   assert(Array.isArray(out.legs) && out.legs.length === 2,
@@ -179,8 +200,15 @@ function assert(cond, label) {
   assert(out.selection_count === 2, "A1: selection_count=2 (not a false zero)");
   assert(out.component_count >= 1, "A1: component_count populated");
   assert(out.combined_american === "+350", "A1: outer quote preserved");
-  assert((out.diag || {}).view_all_clicked >= 1,
-         "A1: diag reports the view-all toggle was clicked");
+  // Iter 308 — the JS pass only COUNTS visible plain-text 'View All'
+  // nodes now (for diag).  Clicking happens in Python; the JS-side
+  // ``view_all_clicked`` is set by Python after this evaluate
+  // returns, so the JS diag exposes ``view_all_candidates_js``
+  // instead.  The toggle in this test has text "View all" (lower
+  // case); the JS filter is case-insensitive so the counter still
+  // sees it.
+  assert(typeof (out.diag || {}).view_all_candidates_js === "number",
+         "A1: diag reports the JS view-all candidate count");
 }
 
 // ────────────────────────────────────────────────────────────────

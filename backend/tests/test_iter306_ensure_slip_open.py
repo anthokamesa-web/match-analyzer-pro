@@ -210,10 +210,24 @@ def test_aria_expanded_true_waits_without_click():
 # ─── 5. Guarded detail expansion inside the reader ──────────────
 
 def test_reader_view_all_expansion_skips_when_legs_already_visible():
-    src = inspect.getsource(ba._read_slip_state)
-    assert "t.getAttribute('aria-expanded') === 'true'" in src
-    assert "hasLegs" in src
-    assert "aria-expanded') !== 'false' && hasLegs" in src
+    """Iter 308 — the View All click is now issued from Python
+    through :func:`_click_quickbet_view_all`.  The helper must
+    (a) find ``[data-testid='quickbet']``, (b) match 'View All'
+    via Playwright's accessible-text locator, (c) click only
+    when the locator is visible, and (d) wait up to 3 s for a
+    leg row to become visible before reporting success.  Legs
+    already rendered → the wait returns immediately so the
+    reader never re-clicks a toggle that has nothing to expand.
+    """
+    helper_src = inspect.getsource(ba._click_quickbet_view_all)
+    assert "[data-testid='quickbet']" in helper_src
+    assert 'get_by_text("View All", exact=True)' in helper_src
+    assert "is_visible" in helper_src
+    assert "timeout=3000" in helper_src
+    # Leg row wait selectors — all three leg-name test-id shapes
+    # Betway uses on the live slip must be covered.
+    for sel in ("bet-name", "leg-name", "-pick-name"):
+        assert sel in helper_src, sel
 
 
 # ─── 6. Diagnostic audit ─────────────────────────────────────────

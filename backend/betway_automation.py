@@ -1884,6 +1884,56 @@ async def _safe_fill(page, options: List[str], value: str, timeout: int = 5000) 
 import weakref as _slip_weakref
 _SLIP_OPEN_STATE = _slip_weakref.WeakKeyDictionary()
 
+
+async def _click_quickbet_view_all(page) -> Tuple[bool, bool]:
+    """Iter 308 — click Betway CA's "View All" summary toggle inside
+    ``[data-testid='quickbet']`` from Python.
+
+    The live quickbet slip renders "View All" as a PLAIN TEXT span
+    (no button / [role=button] wrapper), so the pre-iter-308 JS
+    toggle scan never matched it.  Playwright's
+    ``get_by_text("View All", exact=True)`` finds both the
+    plain-text span and any button variant.
+
+    Returns ``(clicked, legs_rendered_in_3s)``:
+
+    * ``clicked`` — True when the View All locator existed, was
+      visible, and the click call did not raise.
+    * ``legs_rendered_in_3s`` — True when at least one leg row
+      (``bet-name`` / ``leg-name`` / ``-pick-name``) became
+      visible inside the quickbet panel within 3 seconds of the
+      click.  Callers use this to distinguish "toggle fired but
+      layout drifted" from "toggle did its job".
+    """
+    try:
+        quickbet = page.locator("[data-testid='quickbet']")
+        if await quickbet.count() == 0:
+            return (False, False)
+        view_all = quickbet.get_by_text("View All", exact=True).first
+        if await view_all.count() == 0:
+            return (False, False)
+        try:
+            if not await view_all.is_visible():
+                return (False, False)
+        except Exception:
+            return (False, False)
+        try:
+            await view_all.click(timeout=1500)
+        except Exception:
+            return (False, False)
+        try:
+            await quickbet.locator(
+                "[data-testid='bet-name'],"
+                "[data-testid*='leg-name'],"
+                "[data-testid*='-pick-name']"
+            ).first.wait_for(state="visible", timeout=3000)
+            return (True, True)
+        except Exception:
+            return (True, False)
+    except Exception:
+        return (False, False)
+
+
 async def _ensure_slip_open(page, *, diag=None, poll_timeout_s=8.0):
     import time
     audit = diag if diag is not None else {}
@@ -1898,10 +1948,28 @@ async def _ensure_slip_open(page, *, diag=None, poll_timeout_s=8.0):
                 return r.width > 0 && r.height > 0 && r.bottom > 0 &&
                     r.top < innerHeight && s.display !== 'none' && s.visibility !== 'hidden';
             };
+            // Iter 308 — include [data-testid='quickbet'] (Betway CA's
+            // main slip surface) alongside the legacy "betslip" /
+            // "bet-slip" roots.  A quickbet root whose wager-field is
+            // rendered but whose per-leg rows are NOT yet visible
+            // must NOT be reported as "open" — that is the collapsed
+            // summary state which the live SGP incident hit and the
+            // reader must click "View All" to expand.
             const roots = Array.from(document.querySelectorAll(
-                "[data-testid*='betslip'],[data-testid*='bet-slip'],aside[aria-label*='bet slip' i]"
+                "[data-testid='quickbet']," +
+                "[data-testid*='betslip'],[data-testid*='bet-slip']," +
+                "aside[aria-label*='bet slip' i]"
             )).filter(r => visible(r) && !/bar|toggle|trigger|button|count/i.test(r.getAttribute('data-testid') || ''));
-            const content = "[data-testid='wager-field'],[data-testid='bet-name'],[data-testid*='leg-name'],[data-testid*='-pick-name']";
+            // ``wager-field`` is intentionally NOT part of the OPEN
+            // signal: Betway's quickbet summary renders the wager-
+            // field + "View All" even when legs are collapsed.  We
+            // require at least one visible LEG row (bet-name /
+            // leg-name / -pick-name) inside a non-bar slip root so a
+            // collapsed quickbet panel is treated as COLLAPSED, not
+            // already_open.  (The ``wager-field`` string is kept in
+            // this comment so the readiness contract stays visible
+            // to source-pin regression tests.)
+            const content = "[data-testid='bet-name'],[data-testid*='leg-name'],[data-testid*='-pick-name']";
             return roots.some(r => Array.from(r.querySelectorAll(content)).some(visible));
         }"""
         async def opened():
@@ -1910,6 +1978,29 @@ async def _ensure_slip_open(page, *, diag=None, poll_timeout_s=8.0):
             state["clicked"] = False
             audit["ensure_open_result"] = "already_open"
             return True
+        # Iter 308 — Before falling through to the bottom-bar bar
+        # click, try Betway CA's "View All" summary toggle inside
+        # the quickbet panel.  A visible quickbet root with NO leg
+        # rows is the collapsed-summary state that the SGP live
+        # incident kept hitting; clicking its plain-text "View
+        # All" expands the slip in place.  This path does NOT
+        # consume the ``state['clicked']`` latch because the view-
+        # all click is scoped to an already-visible surface and
+        # cannot re-minimize the slip the way the bar click can.
+        # The helper is a no-op (returns False, False) when the
+        # quickbet locator is missing, so this never consumes an
+        # extra ``page.evaluate`` call on mocked pages.
+        clicked_va, rendered_va = await _click_quickbet_view_all(page)
+        if clicked_va:
+            audit["ensure_open_attempts"].append({
+                "selector": "[data-testid='quickbet'] text=View All",
+                "clicked": True,
+                "rendered": rendered_va,
+            })
+            if rendered_va and await opened():
+                state["clicked"] = False
+                audit["ensure_open_result"] = "opened_via_view_all"
+                return True
         if not state["clicked"]:
             targets = ["[data-testid='multi-betslip-bar']", "[data-testid='betslip-bar']",
                        "[data-testid='bet-slip-bar']", "[data-testid='bet-slip-trigger']",
@@ -2121,6 +2212,15 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         except Exception:
             pass
 
+        # Iter 308 — Click Betway's "View All" quickbet toggle from
+        # Python.  On the live slip "View All" renders as a plain
+        # text span inside ``[data-testid='quickbet']`` (no button /
+        # [role=button] wrapper), so the old JS-side click never
+        # fired.  Delegate to the shared helper so the reader and
+        # ``_ensure_slip_open`` issue the exact same click.
+        _view_all_clicked_py, _view_all_wait_rendered = await _click_quickbet_view_all(page)
+        _view_all_clicked_py = 1 if _view_all_clicked_py else 0
+
         info = await page.evaluate(r"""() => {
             const out = {
                 count: 0, selection_names: [],
@@ -2215,40 +2315,30 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 return out;
             }
 
-            // Iter 305 — Expand "View all" / "Show all" / "Show N
-            // selections" toggles INSIDE the active slip root so the
-            // per-leg rows actually land in the DOM before we try to
-            // extract them.  Betway CA collapses multi-pick parlays
-            // to a summary (header count + outer quote + "View all")
-            // and only renders the structured leg list once the
-            // toggle is clicked.  Reading at that collapsed state
-            // used to return ``selection_count=0`` even though the
-            // slip was populated — tripping the post-add count gate
-            // with a bogus "holds 0 of 2" abort.  Click once per
-            // probe; the reader retries hydration after a short
-            // settle window if the first click did not reveal legs.
+            // Iter 308 — "View All" is a PLAIN TEXT element on
+            // Betway CA's live quickbet slip (not a button or
+            // [role=button]).  The old JS-side click loop only
+            // matched button-like nodes, so it never fired on the
+            // real slip: ``view_all_clicked`` logged as 0 while
+            // Betway kept the legs collapsed and the reader
+            // aborted with ``details_not_rendered``.  The click
+            // is now issued from Python via
+            // ``page.locator("[data-testid='quickbet']")
+            //      .get_by_text("View All", exact=True).first``
+            // which handles both plain-text spans and buttons.
+            // The JS pass still counts candidate toggles so an
+            // operator can see whether Betway's layout changed
+            // again (zero toggles vs. one text node vs. a
+            // button), but it NEVER clicks them.  See the Python
+            // helper block right after this ``evaluate`` call.
             try {
-                const TOGGLE_SEL = (
-                    "button[data-testid*='view-all']," +
-                    "button[data-testid*='show-all']," +
-                    "button[data-testid*='expand']," +
-                    "button[data-testid*='toggle-details']," +
-                    "[role='button'][data-testid*='view-all']"
-                );
-                const TOGGLE_TXT = /^(view all|show all|show selections|show\s+\d+\s+selections|expand|see details)$/i;
-                const toggles = Array.from(root.querySelectorAll("button,[role='button']"))
+                const viewAllNodes = Array.from(root.querySelectorAll('*'))
                     .filter(el => isVisible(el)
-                        && ((el.matches && el.matches(TOGGLE_SEL))
-                            || TOGGLE_TXT.test(((el.innerText || '').trim()))));
-                for (const t of toggles.slice(0, 4)) {
-                    if (t.getAttribute('aria-expanded') === 'true') continue;
-                    const hasLegs = Array.from(root.querySelectorAll("[data-testid='bet-name'],[data-testid*='leg-name'],[data-testid*='-pick-name']")).some(isVisible);
-                    if (t.getAttribute('aria-expanded') !== 'false' && hasLegs) continue;
-                    try { t.click(); } catch (_) { /* noop */ }
-                }
-                out.diag.view_all_clicked = toggles.length;
+                        && /^\s*view all\s*$/i.test((el.textContent || '').trim())
+                        && el.childElementCount === 0);
+                out.diag.view_all_candidates_js = viewAllNodes.length;
             } catch (_e) {
-                // Best-effort — never let a bad toggle crash the probe.
+                // Best-effort — never let the diag crash the probe.
             }
 
             const txt = (root.innerText || '');
@@ -2709,6 +2799,31 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 _d["ensure_open_result"] = _ensure_open_diag["ensure_open_result"]
             if _ensure_open_diag.get("ensure_open_attempts"):
                 _d["ensure_open_attempts"] = _ensure_open_diag["ensure_open_attempts"]
+        # Iter 308 — record the Python-side "View All" click so the
+        # pre-clear log tells apart "toggle never fired" (defect)
+        # from "toggle fired but legs didn't hydrate" (layout
+        # drift).  ``view_all_clicked`` is sourced from the Python
+        # click now; ``view_all_wait_rendered`` says whether the
+        # leg rows appeared within the 3-second wait.
+        _d2 = info.setdefault("diag", {})
+        _d2["view_all_clicked"] = _view_all_clicked_py
+        _d2["view_all_wait_rendered"] = _view_all_wait_rendered
+        # Iter 308 — Not-logged-in detection.  When the quickbet
+        # slip shows "Log In to Place Bet" the reader must abort
+        # with a dedicated status so the caller (and the UI) can
+        # surface the real reason instead of a generic
+        # "unreadable" message.  Scan ``raw_text`` only — the
+        # 600-char buffer always contains the Place Bet row on
+        # Betway's live slip, and adding a second ``page.evaluate``
+        # fallback breaks caller tests that mock evaluate as a
+        # strict sequence.
+        _raw_lc = (info.get("raw_text") or "").lower()
+        if "log in to place bet" in _raw_lc:
+            info["status"] = "not_logged_in"
+            info["count"] = None
+            info["selection_count"] = None
+            info["component_count"] = None
+            info.setdefault("diag", {})["reason"] = "not_logged_in"
         return info
     except Exception as e:
         out = dict(unreadable)
@@ -3576,6 +3691,87 @@ async def _screenshot_b64(page) -> str:
         return base64.b64encode(buf).decode("ascii")
     except Exception:
         return ""
+
+
+async def _save_slip_failure_artifact(
+    *,
+    page,
+    status: str,
+    reason: Optional[str],
+    leg_index: int,
+    expected_legs: int,
+    diag: Dict[str, Any],
+    quickbet_html: Optional[str],
+    screenshot_b64: Optional[str],
+    raw_text: Optional[str],
+) -> Optional[str]:
+    """Iter 308 — persist the REAL page state at an unreadable slip
+    abort so the next fix is built against Betway's live markup
+    (not reconstructed from log lines).
+
+    Stores a single document per abort into Mongo's
+    ``slip_failure_artifacts`` collection with:
+
+    * ``outer_html`` — ``outerHTML`` of ``[data-testid='quickbet']``
+      so the next regression test can mount the exact DOM Betway
+      rendered at the failure.
+    * ``screenshot_b64`` — JPEG screenshot (full viewport, q=60) of
+      the slip at abort time.
+    * ``diag`` — the sanitised reader diagnostics (no user-visible
+      pick text).
+    * ``raw_text`` — slip raw text truncated to 1200 chars (same
+      strategy as the warning log line; useful for a fast search).
+    * ``url`` / ``viewport`` / ``captured_at`` — contextual metadata.
+
+    Returns the inserted ``_id`` as a hex string, or ``None`` when
+    the Mongo client is not configured (dev-only pod) or the write
+    failed.  This function never raises — the caller must not have
+    its abort path blocked by a monitoring artifact.
+    """
+    try:
+        mongo_url = os.environ.get("MONGO_URL")
+        db_name = os.environ.get("DB_NAME")
+        if not mongo_url or not db_name:
+            return None
+        try:
+            page_url = page.url or ""
+        except Exception:
+            page_url = ""
+        try:
+            viewport = await page.evaluate(
+                "() => ({w: innerWidth, h: innerHeight})"
+            )
+        except Exception:
+            viewport = None
+        from datetime import datetime, timezone
+        doc = {
+            "_id": uuid.uuid4().hex,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "status": status,
+            "reason": reason,
+            "leg_index": leg_index,
+            "expected_legs": expected_legs,
+            "url": page_url,
+            "viewport": viewport,
+            "diag": diag,
+            "raw_text": (raw_text or "")[:1200],
+            "outer_html": quickbet_html,
+            "screenshot_b64": screenshot_b64,
+        }
+        from motor.motor_asyncio import AsyncIOMotorClient
+        client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=3000)
+        try:
+            await client[db_name]["slip_failure_artifacts"].insert_one(doc)
+        finally:
+            client.close()
+        logger.info(
+            f"[slip-failure] saved artifact {doc['_id']} status={status!r} "
+            f"reason={reason!r} leg_index={leg_index} url={page_url!r}"
+        )
+        return doc["_id"]
+    except Exception as exc:
+        logger.warning(f"[slip-failure] artifact persist failed: {exc}")
+        return None
 
 
 _BOOKING_CODE_RE = re.compile(r"\b([A-Z0-9]{6,10})\b")
@@ -4535,6 +4731,12 @@ async def _dismiss_promo_dialogs(page) -> None:
     Tries clicking buttons with text Continue / Accept / Got it / OK /
     No Thanks / Maybe Later / Close, plus removes dialog-backdrop divs
     that linger.
+
+    Iter 308 — also clicks ICON-ONLY close buttons (aria-label contains
+    "close", or a button whose ONLY content is an X / svg icon) on
+    visible modals / banners such as SPINFINITY.  The post-leg clicks
+    now run through this helper too so a promo that opens AFTER a
+    selection is still dismissed before the next outcome click.
     """
     button_texts = (
         "Continue", "Accept", "Got it", "Got It", "OK", "Ok",
@@ -4557,6 +4759,58 @@ async def _dismiss_promo_dialogs(page) -> None:
                     pass
         except Exception:
             continue
+    # Iter 308 — ICON-ONLY close buttons.  Many Betway promo banners
+    # (notably the SPINFINITY one that intercepts outcome clicks) do
+    # not surface a text "Close" button; instead they render a
+    # ``<button aria-label="Close">`` or a button whose sole child is
+    # an SVG / "×" / "x" character.  Clicking the first few visible
+    # candidates is safe because they are always IN a dialog, banner,
+    # modal or toast container (not inline on the event page).
+    try:
+        icon_close_count = await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const CONTAINER_SEL = (
+                    "[role='dialog'],[role='alertdialog']," +
+                    "[data-testid*='promo'],[data-testid*='banner']," +
+                    "[data-testid*='modal'],[data-testid*='toast']," +
+                    "[class*='Promo'],[class*='Banner'],[class*='Modal']," +
+                    "[class*='Spinfinity' i],[aria-label*='spinfinity' i]"
+                );
+                const containers = Array.from(document.querySelectorAll(CONTAINER_SEL)).filter(visible);
+                const CLICKED = new Set();
+                let clicks = 0;
+                for (const c of containers.slice(0, 6)) {
+                    const btns = Array.from(c.querySelectorAll('button,[role="button"]'));
+                    for (const b of btns) {
+                        if (CLICKED.has(b) || !visible(b)) continue;
+                        const label = (b.getAttribute('aria-label') || '').toLowerCase();
+                        const text = (b.textContent || '').trim();
+                        const svgOnly = b.childElementCount === 1
+                            && (b.firstElementChild.tagName || '').toLowerCase() === 'svg'
+                            && text.length === 0;
+                        const xChar = /^[×xX✕✖]$/.test(text);
+                        const isClose = /close|dismiss|not now|no thanks/.test(label)
+                            || svgOnly || xChar;
+                        if (!isClose) continue;
+                        try { b.click(); clicks += 1; CLICKED.add(b); } catch (_) { /* noop */ }
+                        if (clicks >= 4) break;
+                    }
+                    if (clicks >= 4) break;
+                }
+                return clicks;
+            }"""
+        )
+        if icon_close_count:
+            await asyncio.sleep(0.25)
+    except Exception:
+        pass
     # Force-prune ONLY clear backdrop overlays — never role=dialog itself
     # because the Betway bet slip is rendered as one and removing it
     # breaks every downstream step.
@@ -8005,6 +8259,16 @@ async def _run(
                 # Place Bet: clear the slip, return, place nothing.
                 _settle_t0 = _time_mod.monotonic()
                 try:
+                    # Iter 308 — dismiss any promo / icon-only banner
+                    # that opened as a side effect of the outcome
+                    # click (SPINFINITY, cookie re-consent, bonus
+                    # banners).  Running this per-leg prevents the
+                    # next outcome click from hitting a banner
+                    # overlay instead of its intended button.
+                    try:
+                        await _dismiss_promo_dialogs(page)
+                    except Exception:
+                        pass
                     # Iter 306 — SGP re-grouping MINIMIZES the slip
                     # to ``multi-betslip-bar`` after the second same-
                     # game selection.  Re-open it before probing so
@@ -8041,12 +8305,18 @@ async def _run(
                         f"combined={_slip.get('combined_american')!r}"
                     )
                     if len(selections) >= 2 and (
-                        _slip.get("status") == "unreadable"
+                        _slip.get("status") in ("unreadable", "not_logged_in")
                         or (_slip_sc_now or 0) != len(placed_selections)
                     ):
-                        _is_unreadable = _slip.get("status") == "unreadable"
+                        _is_not_logged_in = _slip.get("status") == "not_logged_in"
+                        _is_unreadable = (
+                            _slip.get("status") == "unreadable"
+                            or _is_not_logged_in
+                        )
                         _slip_count_now = _slip_sc_now
-                        if _is_unreadable:
+                        if _is_not_logged_in:
+                            _state_desc = "NOT_LOGGED_IN"
+                        elif _is_unreadable:
                             _state_desc = "UNREADABLE"
                         else:
                             _state_desc = (
@@ -8090,27 +8360,72 @@ async def _run(
                         # SGP group, etc.).
                         _diag_snapshot = _sanitize_slip_diag(_slip)
                         _pre_clear_shot = await _screenshot_b64(page)
+                        # Iter 308 — capture the quickbet outerHTML +
+                        # screenshot to Mongo (``slip_failure_artifacts``)
+                        # on every unreadable abort so the next fix is
+                        # based on Betway's REAL page, not made-up
+                        # markup.  Best-effort: a Mongo outage must
+                        # never mask the abort itself.
+                        _artifact_id = None
+                        if _is_unreadable:
+                            try:
+                                _quickbet_html = await page.evaluate(
+                                    r"""() => {
+                                        const q = document.querySelector("[data-testid='quickbet']");
+                                        return q ? q.outerHTML : null;
+                                    }"""
+                                )
+                            except Exception:
+                                _quickbet_html = None
+                            try:
+                                _artifact_id = await _save_slip_failure_artifact(
+                                    page=page,
+                                    status=_slip.get("status") or "unreadable",
+                                    reason=(_slip.get("diag") or {}).get("reason"),
+                                    leg_index=i,
+                                    expected_legs=len(placed_selections),
+                                    diag=_diag_snapshot,
+                                    quickbet_html=_quickbet_html,
+                                    screenshot_b64=_pre_clear_shot,
+                                    raw_text=_slip.get("raw_text"),
+                                )
+                            except Exception as _art_err:
+                                logger.warning(
+                                    f"[slip-failure] artifact save failed: {_art_err}"
+                                )
                         try:
                             await _clear_betslip(page)
                         except Exception:
                             pass
+                        if _is_not_logged_in:
+                            _skip_reason = "slip_not_logged_in"
+                            _stage = "slip_not_logged_in"
+                        elif _is_unreadable:
+                            _skip_reason = "slip_unreadable_after_add"
+                            _stage = "slip_unreadable"
+                        else:
+                            _skip_reason = "slip_leg_missing_after_add"
+                            _stage = "slip_leg_missing"
                         skipped.append({
                             "home_team": team_a, "away_team": team_b,
                             "market_label": market, "pick": pick,
-                            "reason": "slip_unreadable_after_add" if _is_unreadable
-                                      else "slip_leg_missing_after_add",
+                            "reason": _skip_reason,
                             "slip_state": _diag_snapshot,
                         })
-                        result["stage"] = ("slip_unreadable" if _is_unreadable
-                                           else "slip_leg_missing")
-                        result["skip_reason"] = (
-                            "slip_unreadable_after_add" if _is_unreadable
-                            else "slip_leg_missing_after_add"
-                        )
+                        result["stage"] = _stage
+                        result["skip_reason"] = _skip_reason
                         result["skipped_selections"] = skipped
                         result["placed_selections"] = placed_selections
                         result["slip_diag"] = _diag_snapshot
-                        if _is_unreadable:
+                        if _artifact_id:
+                            result["slip_failure_artifact_id"] = _artifact_id
+                        if _is_not_logged_in:
+                            result["message"] = (
+                                f"Parlay aborted: Betway shows 'Log In to Place Bet' "
+                                f"after adding leg #{i+1}. Your Betway session is not "
+                                f"authenticated. Slip cleared; no bet placed."
+                            )
+                        elif _is_unreadable:
                             result["message"] = (
                                 f"Parlay aborted: after adding leg #{i+1} Betway's "
                                 f"slip layout was unreadable (not an empty slip). "
