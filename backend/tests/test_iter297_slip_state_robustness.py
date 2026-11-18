@@ -43,10 +43,30 @@ class FakePage:
     need: ``evaluate(js)`` returning a pre-programmed sequence of
     dicts.  We ignore the JS payload entirely — the real contract
     under test is "how does _read_slip_state interpret its
-    results / how does _wait_slip_settle poll"."""
+    results / how does _wait_slip_settle poll".
+
+    Iter 306/307 — ``_read_slip_state`` now delegates the open
+    check to ``_ensure_slip_open`` which issues an is-open probe
+    (``evaluate`` #1) and, when the slip is NOT already open, an
+    accessible-text fallback probe (``evaluate`` #2, treated as
+    ``None`` here).  The main reader probe is then ``evaluate``
+    #3.  Older tests prefixed the sequence with a single
+    ``False`` (expand no-op); we transparently insert an extra
+    ``None`` for the accessible-text probe whenever the first
+    element is falsy so the existing test sequences keep working
+    without rewriting every caller."""
 
     def __init__(self, sequence):
-        self._seq = list(sequence)
+        seq = list(sequence)
+        # Inject a ``None`` after every falsy "is_open" sentinel
+        # so the accessible-text probe inside ``_ensure_slip_open``
+        # sees "no candidate" and falls through to the normal
+        # reader probe.
+        self._seq: list = []
+        for v in seq:
+            self._seq.append(v)
+            if v is False:
+                self._seq.append(None)
 
     async def evaluate(self, _js):
         if not self._seq:
@@ -57,8 +77,13 @@ class FakePage:
                 "combined_american": None, "raw_text": "", "diag": {},
             }
         v = self._seq.pop(0)
-        # Returning ``False`` simulates the "expand" no-op branch.
         return v
+
+    async def query_selector(self, _sel):
+        return None
+
+    async def wait_for_timeout(self, _ms):
+        return None
 
 
 # ─── 1 + 4) empty vs unreadable distinction ──────────────────────

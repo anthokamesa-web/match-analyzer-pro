@@ -8111,3 +8111,29 @@ Two duplicated open/already-open code paths drifted apart:
 - **`backend/tests/test_iter306_ensure_slip_open.py`** (11 pytest cases): shared-helper existence, click-target list order, open-detector exclusion rules, never-close-on-aria-true guard, idempotency, `multi-betslip-bar` click path, failed re-open, per-leg hook position in `_run`, `_sanitize_slip_diag` passthrough, pre-clear log evidence.
 - `tests/test_iter304d_outer_quote_and_real_run.py` end-to-end positive worker path still **passes** (177s with `--run-slow`).
 - Iter 297–305 fast suite: **166 passed, 1 pre-existing failure** (unrelated — pins a removed JS fragment from an earlier iteration).
+
+---
+
+## Iter 307 (Feb 2026) — Target the actual "green 2 Bet Slip" bottom bar
+
+### Live incident / target DOM
+User screenshot shows the collapsed layout Betway CA ships after adding the SECOND same-game selection:
+- A **green bottom bar** rendering "(2) Bet Slip", with the badge count on the left and the "Bet Slip" label on the right.
+- Positioned immediately above the Home / Find / Live / My Bets bottom navigation.
+- No ``multi-betslip-bar`` testid on this build — it is typically a styled ``<button>`` with no diagnostic selector.
+
+### Production enhancement — `backend/betway_automation.py` ::`_ensure_slip_open`
+- **Expanded direct selector list** with every observed open-bar / opener testid: `multi-betslip-bar`, `betslip-bar`, `bet-slip-bar`, `bet-slip-trigger`, `bet-slip-button`, `bet-slip-count`, `betslip-toggle`, `open-betslip`, `mobile-betslip-toggle`, plus aria-label / aria-controls button and role variants.
+- **New accessible-text fallback** (`accessible_text_probe_js`): scans visible `<button>` / `[role='button']` / anchors / `<div>` elements for the regex `/^\s*\(?\s*\d*\s*\)?\s*Bet\s*Slip\s*$/i`, excludes nav-adjacent strings (`/My\s*Bets|Promotions|Casino|Live/i`), scores candidates by viewport position (bottom 55 % preferred), tags the winner with `data-betway-bar-tag='1'`, and returns the stable Python-side selector ``[data-betway-bar-tag='1']``.
+- **Idempotent pending-click guard** (`_PENDING_OPEN_CLICKS` keyed by `id(page)`): once a click fires, subsequent `_ensure_slip_open` callers on the SAME page observe the in-flight deadline and poll for expansion without clicking again — preventing a second caller from re-collapsing an about-to-open slip. Bounded recovery kicks in once the window expires.
+- **Open-detector unchanged** — still only visible wager-field OR a non-bar per-leg card. The badge count alone never authorizes staking.
+- **Audit extension**: per-attempt records now include `fallback='accessible_text'` + `resolved_testid` + `score`, and the diag surface carries `pending_from_prior_call_until_s` when the pending-click branch fired. `_sanitize_slip_diag` already passed these through via the whitelisted `ensure_open_attempts` key.
+- **Pre-stake verification preserved** — after a successful re-open, the identity verifier (`extract_slip_components_from_state` + `match_slip_against_plan`) and the quote checks run exactly as before; `require_all_legs=True` and the `slip_unreadable_after_add` abort path from iter 306 are untouched.
+
+### Regression coverage
+- **`/app/frontend/tests/iter307_bet_slip_green_bar.mjs`** (Node + jsdom, **24 assertions**): narrow 390 × 844 viewport; collapsed "(2) Bet Slip" bar is detected and tagged while every nav entry (Home/Find/Live/My Bets/Casino/Promotions) and the decoy "Bet Slip Rules" link in the header are correctly rejected; one-shot bar click reveals the expanded panel after a 200 ms setTimeout and the 1.5 s bounded poll captures both SGP selections; badge-only DOM remains `isOpen=false`; module-level pending-click guard dict is declared and consulted inside the helper.
+- **`backend/tests/test_iter307_bet_slip_green_bar.py`** (**8 pytest cases**): accessible-text probe source pins (label regex + nav exclusion + tag selector); open-detector exclusions; pending-click guard dict + its three lifecycle calls; concurrent-call blocking (second caller returns `opened_pending` without clicking when the pending caller succeeds mid-window); expired-guard allows re-click (bounded recovery); badge count alone does not satisfy the stake gate (`_run` still requires `extract_slip_components_from_state` + `match_slip_against_plan` before staking).
+- Fast suite remains green: **174 passed** across iter297–307 (1 unrelated pre-existing failure); end-to-end positive worker path still **passes** (`test_real_run_valid_mixed_slip_runs_past_authentication` – 187 s with `--run-slow`).
+
+### Live / preview note
+The preview backend starts cleanly with the new helper + guard and the `/api/` health endpoint returns 200. No live bet was placed during testing — all worker runs are gated behind the mocked Playwright harness.

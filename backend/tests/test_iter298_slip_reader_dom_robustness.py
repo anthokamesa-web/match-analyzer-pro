@@ -33,7 +33,16 @@ class RecordingPage:
     """FakePage that:
       * returns ``evaluate`` values from a pre-programmed list, and
       * records each call so we can assert on ``aria-expanded``
-        branch behaviour."""
+        branch behaviour.
+
+    Iter 306/307 — ``_ensure_slip_open`` consumes 1-2 ``evaluate``
+    calls (is_open_js + optional accessible-text probe) before the
+    main reader probe, so the ``sequence`` supplied to this fake
+    must be prefixed with ``False`` (slip is not already open) +
+    ``None`` (accessible-text probe finds nothing) when the test
+    exercises the non-open path.  ``query_selector`` returns
+    ``None`` so the direct selector loop skips cleanly.
+    """
 
     def __init__(self, sequence):
         self._seq = list(sequence)
@@ -44,6 +53,12 @@ class RecordingPage:
         if not self._seq:
             return None
         return self._seq.pop(0)
+
+    async def query_selector(self, _sel):
+        return None
+
+    async def wait_for_timeout(self, _ms):
+        return None
 
 
 # ─── 1) Missing anchor → unreadable (NOT empty) ───────────────────
@@ -63,7 +78,7 @@ def test_missing_slip_elements_marked_unreadable():
                  "rail_candidates": 0, "rail_empty_hint": False,
                  "reason": "no_visible_slip_surface"},
     }
-    p = RecordingPage([False, reading])
+    p = RecordingPage([False, None, reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "unreadable"
     assert out["count"] is None
@@ -80,7 +95,7 @@ def test_python_normaliser_promotes_missing_status_to_unreadable():
         "diag": {"wager_field": False, "card_candidates": 0,
                  "rail_candidates": 0, "rail_empty_hint": False},
     }
-    p = RecordingPage([False, reading_no_status])
+    p = RecordingPage([False, None, reading_no_status])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "unreadable"
     assert out["count"] is None
@@ -96,7 +111,7 @@ def test_genuine_empty_still_empty():
         "diag": {"wager_field": False, "card_candidates": 0,
                  "rail_candidates": 1, "rail_empty_hint": True},
     }
-    p = RecordingPage([False, reading])
+    p = RecordingPage([False, None, reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["status"] == "empty"
     assert out["count"] == 0
@@ -129,20 +144,25 @@ def test_expand_branch_source_requires_aria_false():
 
 
 def test_expand_branch_never_clicks_when_slip_visible():
-    """End-to-end on the stub: if the JS expand pass returns
-    ``false`` (no click), the probe reading we return is used
-    verbatim.  Here we confirm that only TWO evaluate() calls
-    happen (expand + probe), i.e. no second click or re-probe."""
+    """End-to-end on the stub: iter 306 moved the expand logic
+    into the shared ``_ensure_slip_open`` helper which issues the
+    is-open probe (``evaluate`` call #1) and, when the slip is not
+    yet open, the accessible-text fallback probe (``evaluate``
+    call #2).  The reader then runs its main probe (``evaluate``
+    call #3).  Here we confirm that exactly these three evaluate
+    calls happen — no fourth click or re-probe."""
     reading = {
         "count": 2, "selection_names": ["A", "B"],
         "mode": "betslip", "kind": "parlay", "status": "parlay",
         "combined_american": "+300", "raw_text": "2 Pick Parlay\n+300\nA, B",
         "diag": {"wager_field": True, "card_candidates": 1},
     }
-    p = RecordingPage([False, reading])
+    # The RecordingPage returns ``True`` for the is-open probe so
+    # the ensure helper short-circuits — no accessible-text probe.
+    p = RecordingPage([True, reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["count"] == 2
-    assert p.calls == 2  # expand + probe, nothing extra
+    assert p.calls == 2  # is-open probe (already_open) + probe
 
 
 # ─── 4 + 5) Pre-place verifier: every event/market/pick verified ──

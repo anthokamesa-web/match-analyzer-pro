@@ -1967,9 +1967,19 @@ async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
     # (``multi-betslip-bar``) is FIRST because it is the control
     # Betway reveals after the second SGP selection minimizes the
     # slip; the generic ``bet-slip-toggle`` openers come after.
+    #
+    # Iter 307 — target the green "N Bet Slip" bottom bar shown in
+    # the Nov 2025 Betway CA mobile layout.  Betway's DOM wires it
+    # up with one of the testids / aria-labels below; add every
+    # variant we have observed so narrow-viewport layouts get a
+    # direct selector before the accessible-text fallback kicks
+    # in.
     open_targets = [
         "[data-testid='multi-betslip-bar']",
         "[data-testid='betslip-bar']",
+        "[data-testid='bet-slip-bar']",
+        "[data-testid='bet-slip-trigger']",
+        "[data-testid='bet-slip-button']",
         "[data-testid='bet-slip-count']",
         "[data-testid='betslip-toggle']",
         "[data-testid='open-betslip']",
@@ -1977,8 +1987,100 @@ async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
         "button[aria-label*='bet slip' i]",
         "button[aria-label*='betslip' i]",
         "button[aria-controls*='betslip' i]",
+        "[role='button'][aria-label*='bet slip' i]",
         "header[data-testid*='slip' i]",
     ]
+
+    # Iter 307 — accessible-text fallback.  Some Betway CA builds
+    # render the bottom bar as a plain ``<div>`` or ``<button>``
+    # whose only identifying content is the visible text "2 Bet
+    # Slip" (badge count + label).  We locate that element by
+    # text, SCOPED to the bottom third of the viewport (so we do
+    # not match an unrelated "Bet Slip" link in the page header or
+    # footer menu) and whose text also does NOT contain "My Bets"
+    # (the adjacent navigation entry).  Returns the matched
+    # element's ``data-testid`` + a stable in-DOM selector the
+    # Python side can hand to Playwright's ``locator()`` for the
+    # click + aria check.
+    accessible_text_probe_js = r"""() => {
+        const vw = window.innerWidth || 0;
+        const vh = window.innerHeight || 0;
+        const isVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) return false;
+            const s = window.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+        };
+        // Match the visible "Bet Slip" control.  The badge count
+        // (e.g. "2") precedes the label so we accept an optional
+        // leading digit run.  Reject navigation entries like
+        // "My Bets" that share part of the string.
+        const LABEL = /^\s*\(?\s*\d*\s*\)?\s*Bet\s*Slip\s*$/i;
+        const NAV_EXCLUDE = /My\s*Bets|Promotions|Casino|Live/i;
+        const candidates = Array.from(document.querySelectorAll(
+            "button, [role='button'], a[href*='betslip'], div"
+        ));
+        let best = null;
+        for (const el of candidates) {
+            if (!isVisible(el)) continue;
+            const text = (el.innerText || '').trim();
+            if (!text) continue;
+            if (!LABEL.test(text)) continue;
+            if (NAV_EXCLUDE.test(text)) continue;
+            // Prefer elements in the bottom 40% of the viewport
+            // (the collapsed bar sits just above the mobile nav).
+            const r = el.getBoundingClientRect();
+            const near_bottom = vh === 0 ? true : (r.top >= vh * 0.55);
+            const score = (near_bottom ? 100 : 0)
+                        + (el.tagName === 'BUTTON' ? 10 : 0)
+                        + (el.hasAttribute('role') ? 5 : 0)
+                        + (Math.max(0, 50 - (r.height - 32)));  // prefer bar-like heights
+            if (!best || score > best.score) {
+                best = {el, score};
+            }
+        }
+        if (!best) return null;
+        const el = best.el;
+        const tid = el.getAttribute('data-testid') || null;
+        const aria = el.getAttribute('aria-expanded');
+        // Tag the element so Python can re-locate it precisely.
+        el.setAttribute('data-betway-bar-tag', '1');
+        return {
+            testid: tid,
+            aria_expanded: aria,
+            tag_selector: "[data-betway-bar-tag='1']",
+            score: best.score,
+        };
+    }"""
+
+    # Iter 307 — in-flight expansion guard.  If a prior
+    # ``_ensure_slip_open`` call has already clicked a control and
+    # is still polling for its expansion, do NOT click the same
+    # target again — that could re-toggle an about-to-open slip
+    # closed.  The per-page guard lives as a module-level dict
+    # keyed by ``id(page)`` with the monotonic-time deadline.
+    import time as _tm_outer
+    now = _tm_outer.monotonic()
+    pending = _PENDING_OPEN_CLICKS.get(id(page))
+    if pending and pending.get("deadline", 0) > now:
+        # Short-poll inside the existing pending window — maybe
+        # expansion already completed between the first call and
+        # now.  Never issue another click until the window closes.
+        audit["pending_from_prior_call_until_s"] = round(pending["deadline"] - now, 3)
+        try:
+            while _tm_outer.monotonic() < pending["deadline"]:
+                await page.wait_for_timeout(120)
+                try:
+                    if await page.evaluate(is_open_js):
+                        audit["ensure_open_result"] = "opened_pending"
+                        _PENDING_OPEN_CLICKS.pop(id(page), None)
+                        return True
+                except Exception:
+                    pass
+            # Pending window expired — fall through and try again.
+        finally:
+            _PENDING_OPEN_CLICKS.pop(id(page), None)
 
     # First check: is the slip already showing expanded content?
     try:
@@ -2030,15 +2132,25 @@ async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
             # Poll (bounded) for expanded content to appear.
             import time as _tm
             deadline = _tm.monotonic() + max(0.4, poll_timeout_s)
+            # Iter 307 — register an in-flight expansion so a
+            # concurrent ``_ensure_slip_open`` call waits for this
+            # click instead of issuing its own.  The entry is
+            # cleared regardless of outcome below.
+            _PENDING_OPEN_CLICKS[id(page)] = {
+                "selector": sel, "deadline": deadline,
+            }
             opened = False
-            while _tm.monotonic() < deadline:
-                await page.wait_for_timeout(120)
-                try:
-                    if await page.evaluate(is_open_js):
-                        opened = True
-                        break
-                except Exception:
-                    pass
+            try:
+                while _tm.monotonic() < deadline:
+                    await page.wait_for_timeout(120)
+                    try:
+                        if await page.evaluate(is_open_js):
+                            opened = True
+                            break
+                    except Exception:
+                        pass
+            finally:
+                _PENDING_OPEN_CLICKS.pop(id(page), None)
             attempt["opened"] = opened
             audit["ensure_open_attempts"].append(attempt)
             if opened:
@@ -2054,6 +2166,79 @@ async def _ensure_slip_open(page, *, diag: Optional[Dict[str, Any]] = None,
             attempt["reason"] = f"outer_exception: {type(e).__name__}"
             audit["ensure_open_attempts"].append(attempt)
             continue
+
+    # Iter 307 — accessible-text fallback.  None of the direct
+    # selectors matched; probe the DOM for a VISIBLE "N Bet Slip"
+    # control near the bottom of the viewport (the screenshotted
+    # collapsed bar).  If found, click the tagged element exactly
+    # once and reuse the same bounded poll + pending guard above.
+    try:
+        probe = await page.evaluate(accessible_text_probe_js)
+    except Exception:
+        probe = None
+    if probe and isinstance(probe, dict) and probe.get("tag_selector"):
+        tag_sel = probe["tag_selector"]
+        attempt = {
+            "selector": tag_sel,
+            "fallback": "accessible_text",
+            "resolved_testid": probe.get("testid"),
+            "score": probe.get("score"),
+            "aria_expanded": probe.get("aria_expanded"),
+        }
+        try:
+            if probe.get("aria_expanded") == "true":
+                attempt["reason"] = "aria_expanded_true"
+                audit["ensure_open_attempts"].append(attempt)
+            else:
+                import time as _tm
+                el = await page.query_selector(tag_sel)
+                if not el:
+                    attempt["reason"] = "tagged_element_lost"
+                    audit["ensure_open_attempts"].append(attempt)
+                else:
+                    try:
+                        await el.click(timeout=2500)
+                        attempt["clicked"] = True
+                    except Exception as e:
+                        attempt["clicked"] = False
+                        attempt["reason"] = (
+                            f"click_failed: {type(e).__name__}"
+                        )
+                        audit["ensure_open_attempts"].append(attempt)
+                    else:
+                        deadline = _tm.monotonic() + max(0.4, poll_timeout_s)
+                        _PENDING_OPEN_CLICKS[id(page)] = {
+                            "selector": tag_sel, "deadline": deadline,
+                        }
+                        opened = False
+                        try:
+                            while _tm.monotonic() < deadline:
+                                await page.wait_for_timeout(120)
+                                try:
+                                    if await page.evaluate(is_open_js):
+                                        opened = True
+                                        break
+                                except Exception:
+                                    pass
+                        finally:
+                            _PENDING_OPEN_CLICKS.pop(id(page), None)
+                        attempt["opened"] = opened
+                        audit["ensure_open_attempts"].append(attempt)
+                        if opened:
+                            audit["ensure_open_result"] = "opened"
+                            try:
+                                logger.info(
+                                    f"[ensure-slip-open] expanded via "
+                                    f"accessible-text fallback "
+                                    f"(resolved_testid="
+                                    f"{probe.get('testid')!r})"
+                                )
+                            except Exception:
+                                pass
+                            return True
+        except Exception as e:
+            attempt["reason"] = f"outer_exception: {type(e).__name__}"
+            audit["ensure_open_attempts"].append(attempt)
 
     audit["ensure_open_result"] = "failed"
     try:
@@ -2845,6 +3030,14 @@ async def _clear_betslip(page, max_rounds: int = 30) -> int:
 # (Over/Under, BTTS, ...) clicks through this helper, so remember the button text
 # here and let the per-leg report derive ``clicked_button_odds`` from it.
 _LAST_OUTCOME_CLICK: Dict[str, Optional[str]] = {"text": None}
+
+# Iter 307 — in-flight expansion guard keyed by ``id(page)``.
+# Prevents a second ``_ensure_slip_open`` call from re-clicking
+# the bottom bar while the first call's click is still pending
+# expansion (otherwise the second click would re-collapse an
+# about-to-open slip).  Entries auto-expire when the pending
+# deadline passes.
+_PENDING_OPEN_CLICKS: Dict[int, Dict[str, Any]] = {}
 
 
 async def _click_outcome_reliably(loc) -> str:
