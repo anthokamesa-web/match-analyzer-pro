@@ -1,3 +1,31 @@
+## 2026-02 — Iter 304c: Reader traversal, group-quote parser + real-worker source invariants
+
+**Reader JS (`_read_slip_state`)**
+- Switched to leg-first attribution via a `compMap`: every leg node walks up at most 10 levels to its nearest `COMP_SEL` ancestor, so two SGP cards + a marked single produce exactly three buckets even when nested `[data-testid^='leg_']` descendants would previously double-count. The leg scope is now `root` instead of the first card, so sibling SGP cards never shadow one another.
+- When a slip has no explicit component markers (a parlay-card holding multiple unmarked legs directly), the `compMap.size == 1` branch splits per-leg using each leg's PARENT as its anchor, preserving event/market metadata for every row.
+- `root`-is-card layouts (no outer `bet-slip` wrapper, `parlay-card` sits at body) now resolve identically to the standard `bet-slip → parlay-card` layout.
+
+**SGP group quote parser**
+- Replaced `parseFloat(raw.replace(/[^0-9.\-]/g, ''))` with an explicit `_priceFromRaw` helper: `^([+-])(\d{2,4})` is American (`-110` → 1.9091, `+150` → 2.50), `^\d+(?:\.\d+)?$` is decimal (preserved verbatim when ≥ 1.01). Nonfinite, decimal < 1.01, `-0`, malformed tokens like `--` all return `{odds_decimal: null, status: 'unreadable'}`. Suspended cards keep their `status: 'suspended'` + `odds_decimal: null`.
+
+**Worker count gates**
+- Post-add gate (around the old line 7678) now compares `_slip_sc_now` (selection_count fallback to count) against `len(placed_selections)`; abort-message surfaces the real underlying-leg count. The `slip_component_count_after_click` is logged alongside.
+- `_run`'s first-pick-lost back-nav guard also prefers `selection_count`.
+
+**Tests — `tests/test_iter304c_reader_count_and_group_odds.py`** — 13 new tests:
+- A real Node + jsdom harness that extracts the actual reader JS from `betway_automation._read_slip_state` and runs it against synthetic slip DOMs. Fixes: innerText shim, getBoundingClientRect stub, computed-style defaults.
+- Five selections split as 3-leg SGP + 2-leg SGP + 1 single — both in a standard `bet-slip` root AND a `root-is-card` layout. Assertions: `selection_count == 5`, `component_count == 3`, repeated "Over 2.5" / "Yes" labels both land, SGP prices parse (`+150` → 2.50, `-110` → ~1.9091, `2.80` decimal preserved verbatim, `+200` → 3.00).
+- Suspended SGP quote card → `status: 'suspended'`, decimal null.
+- Malformed American (`--`), zero American (`-0`), decimal below 1 (`0.95`) all → `status: 'unreadable'`, decimal null.
+- Real-worker source invariants on the post-add gate + first-pick-lost branch — the iter 304c branch names are locked.
+- Six-leg mixed plan exercised through real adapter / matcher / quote verifier with `count` (header) intentionally lagging `selection_count` (6) — plan builds + matches cleanly, Place Bet tracker stays silent.
+- Missing fixture C single aborts; verifier exception on a non-string pick propagates (no fallback).
+
+**Regression**: 182 pass + 2 pre-existing skips across iter289–304c + alias-API regression. iter299 jsdom harness still passes.
+
+---
+
+
 ## 2026-02 — Iter 304b: Reader integration, identity parity, strict quote provenance, real-worker tests
 
 **Reader (`_read_slip_state` JS payload)**

@@ -1122,11 +1122,17 @@ async def _click_back_arrow_and_find(page, team_a: str, team_b: str) -> Dict[str
         f"[back-arrow] post-back slip: mode={slip.get('mode')!r} "
         f"count={slip.get('count')} names={slip.get('selection_names')}"
     )
-    if not slip.get("count"):
+    _sc = (
+        slip.get("selection_count")
+        if slip.get("selection_count") is not None
+        else slip.get("count")
+    )
+    if not _sc:
         return {
             "status": "first_pick_lost",
             "slip_mode": slip.get("mode"),
             "slip_count": slip.get("count"),
+            "slip_selection_count": slip.get("selection_count"),
             "slip_names": slip.get("selection_names"),
             "slip_raw": slip.get("raw_text"),
         }
@@ -2216,18 +2222,20 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                 out.diag.reason = 'layout_unrecognised';
             }
 
-            // Iter 304b — per-leg structured capture.  Walk EVERY
-            // outer-accumulator row (singles + SGP cards), collect
-            // every underlying leg with its (event, market, pick,
-            // period) tuple, and NEVER deduplicate by pick text —
-            // "Over 2.5" can legitimately appear on two different
-            // fixtures.  Emits both counts the caller needs:
-            //   * out.selection_count — total underlying legs
-            //   * out.component_count — outer-accumulator rows
+            // Iter 304c — leg-first attribution.  The previous
+            // revision collected candidate component containers
+            // and then counted legs *per container*; nested nodes
+            // (an SGP card containing its own ``[data-testid^='leg_']``
+            // children) were counted twice, and unmarked singles
+            // that had NO component wrapper were silently dropped.
             //
-            // Each leg is attributed to its OWN outer row so SGPs
-            // report nested legs together and ordinary singles each
-            // report one leg.
+            // The new strategy is leg-first: find every leg node,
+            // walk up to its nearest component ancestor (or the
+            // card / root when the slip has no explicit wrappers),
+            // and bucket legs under those distinct ancestors.  Each
+            // ancestor → one component row; nested children never
+            // produce a second bucket because the leg's nearest
+            // ancestor is unique.
             try {
                 const COMP_SEL = (
                     "[data-testid*='sgp']," +
@@ -2243,30 +2251,69 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     "[data-testid*='leg-name']," +
                     "[data-testid*='-pick-name']"
                 );
+                // Use ``root`` (the slip container, not the first
+                // card) so we pick up legs across ALL sibling SGP
+                // cards + singles.  Each leg is then attributed by
+                // the ancestor walk below to its nearest COMP_SEL
+                // container, so sibling cards each become one
+                // component.
+                const legScope = root;
 
-                // Find the outer-accumulator rows.  If no explicit
-                // row markers exist (typical plain-parlay shape),
-                // fall back to treating the whole card as a single
-                // row holding every leg.
-                let compNodes = card
-                    ? Array.from(card.querySelectorAll(COMP_SEL))
-                    : [];
-                if (!compNodes.length && card) {
-                    compNodes = [card];
+                // Collect every leg node; walk up to the nearest
+                // ancestor that matches COMP_SEL (an SGP card,
+                // single_… bucket, leg_… row).  If no ancestor
+                // matches, fall back to ``legScope`` itself.
+                const legNodeList = Array.from(
+                    legScope.querySelectorAll(LEG_SEL)
+                );
+                // Component → {legs: [legNode...], eventEl?, kind?}
+                const compMap = new Map();
+
+                for (const legNode of legNodeList) {
+                    // Walk up at most 10 levels for a COMP_SEL hit.
+                    let anc = legNode.parentElement;
+                    let compNode = null;
+                    for (let d = 0; d < 10 && anc && anc !== legScope.parentElement; d++) {
+                        if (anc.matches && anc.matches(COMP_SEL)) {
+                            compNode = anc;
+                            break;
+                        }
+                        if (anc === legScope) break;
+                        anc = anc.parentElement;
+                    }
+                    if (!compNode) compNode = legScope;
+                    if (!compMap.has(compNode)) {
+                        compMap.set(compNode, []);
+                    }
+                    compMap.get(compNode).push(legNode);
                 }
-                if (!compNodes.length) {
-                    compNodes = [root];
+
+                // When the SOLE bucket is ``legScope`` and it
+                // contains multiple legs that are themselves
+                // distinct rows (each leg has its own event / market
+                // metadata), split them into per-leg components so
+                // the component_count reflects reality.  Each
+                // per-leg component's anchor is the leg's PARENT
+                // (not the leg node itself) so the subsequent
+                // ancestor walk still has room to collect event /
+                // market siblings.
+                if (compMap.size === 1 && compMap.has(legScope)
+                        && compMap.get(legScope).length > 1) {
+                    const flat = compMap.get(legScope);
+                    compMap.clear();
+                    for (const ln of flat) {
+                        const anchor = ln.parentElement || legScope;
+                        if (!compMap.has(anchor)) compMap.set(anchor, []);
+                        compMap.get(anchor).push(ln);
+                    }
                 }
 
                 const legs = [];
                 const components = [];
-                for (const comp of compNodes) {
-                    const legNodes = Array.from(comp.querySelectorAll(LEG_SEL));
+                for (const [compNode, legNodes] of compMap) {
                     if (!legNodes.length) continue;
                     const compLegs = [];
-                    // Component-level event name (SGP cards usually
-                    // show the event once at the top).
-                    const compEvEl = comp.querySelector(
+                    const compEvEl = compNode.querySelector && compNode.querySelector(
                         "[data-testid='event-name']," +
                         "[data-testid*='event'],[data-testid*='match-name']"
                     );
@@ -2283,7 +2330,7 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                         // component to avoid crossing into the
                         // previous row's labels.
                         let rowEl = node;
-                        for (let d = 0; d < 6 && rowEl.parentElement && rowEl !== comp; d++) {
+                        for (let d = 0; d < 6 && rowEl.parentElement && rowEl !== compNode; d++) {
                             const hasEvent = rowEl.querySelector(
                                 "[data-testid='event-name']," +
                                 "[data-testid*='event'],[data-testid*='match']"
@@ -2364,9 +2411,48 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     "[data-testid='price-value']"
                 );
                 const sgpCards = Array.from(
-                    (card || root).querySelectorAll(SGP_CARD_SEL)
+                    root.querySelectorAll(SGP_CARD_SEL)
                 );
                 const sgpPrices = [];
+                // Iter 304c — American→decimal + decimal detection.
+                // The previous revision called parseFloat() on the
+                // stripped price text and labelled the result the
+                // decimal price — "-110" came back as -110, not
+                // 1.9091; "+150" came back as 150, not 2.50.  The
+                // new helper matches ±NNN as American and NN.NN as
+                // decimal, rejects nonfinite and ≤ 1.0 values, and
+                // surfaces suspended / unreadable statuses.
+                function _priceFromRaw(raw) {
+                    const trimmed = (raw || '').trim();
+                    if (!trimmed) return { odds_decimal: null, status: 'unreadable' };
+                    if (/susp/i.test(trimmed)) {
+                        return { odds_decimal: null, status: 'suspended' };
+                    }
+                    // Strict American pattern: a sign then digits.
+                    const am = trimmed.match(/^([+-])(\d{2,4})\s*$/);
+                    if (am) {
+                        const sign = am[1];
+                        const n = parseInt(am[2], 10);
+                        if (!isFinite(n) || n <= 0) {
+                            return { odds_decimal: null, status: 'unreadable' };
+                        }
+                        const dec = sign === '+' ? 1 + n / 100 : 1 + 100 / n;
+                        if (!isFinite(dec) || dec <= 1.0) {
+                            return { odds_decimal: null, status: 'unreadable' };
+                        }
+                        return { odds_decimal: Math.round(dec * 10000) / 10000, status: 'ok' };
+                    }
+                    // Decimal pattern: a non-signed float ≥ 1.01.
+                    const dm = trimmed.match(/^(\d+(?:\.\d+)?)\s*$/);
+                    if (dm) {
+                        const dec = parseFloat(dm[1]);
+                        if (!isFinite(dec) || dec <= 1.0) {
+                            return { odds_decimal: null, status: 'unreadable' };
+                        }
+                        return { odds_decimal: Math.round(dec * 10000) / 10000, status: 'ok' };
+                    }
+                    return { odds_decimal: null, status: 'unreadable' };
+                }
                 for (const sc of sgpCards) {
                     const priceEl = sc.querySelector(PRICE_SEL);
                     const evEl = sc.querySelector(
@@ -2375,15 +2461,20 @@ async def _read_slip_state(page) -> Dict[str, Any]:
                     );
                     if (!priceEl) continue;
                     const raw = (priceEl.innerText || '').trim();
-                    const dec = parseFloat(raw.replace(/[^0-9.\-]/g, ''));
-                    const status = /susp/i.test(sc.innerText || '')
-                        ? 'suspended'
-                        : (dec && dec > 1.0 ? 'ok' : 'unreadable');
+                    // Suspended / unreadable takes precedence from
+                    // the card body itself (iter304 behaviour), so
+                    // check the card text first.
+                    let status = 'ok';
+                    if (/susp/i.test(sc.innerText || '')) {
+                        status = 'suspended';
+                    }
+                    const parsed = _priceFromRaw(raw);
+                    const final_status = status === 'suspended' ? 'suspended' : parsed.status;
                     sgpPrices.push({
                         event: evEl ? (evEl.innerText || '').trim() : null,
                         odds_raw: raw,
-                        odds_decimal: isNaN(dec) ? null : dec,
-                        status: status,
+                        odds_decimal: final_status === 'ok' ? parsed.odds_decimal : null,
+                        status: final_status,
                     });
                 }
                 if (sgpPrices.length) {
@@ -7663,22 +7754,34 @@ async def _run(
                 try:
                     _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
                     _tmark_leg(i, "slip_settle_ms", _settle_t0)
-                    placed_selections[-1]["slip_count_after_click"] = _slip.get("count")
+                    # Iter 304c — prefer ``selection_count`` (total
+                    # underlying legs across all outer rows) over
+                    # the legacy header ``count`` which conflated
+                    # legs and rows on different layouts.
+                    _slip_sc_now = (
+                        _slip.get("selection_count")
+                        if _slip.get("selection_count") is not None
+                        else _slip.get("count")
+                    )
+                    placed_selections[-1]["slip_count_after_click"] = _slip_sc_now
+                    placed_selections[-1]["slip_component_count_after_click"] = _slip.get("component_count")
                     placed_selections[-1]["slip_names_after_click"] = list(_slip.get("selection_names") or [])
                     placed_selections[-1]["slip_kind_after_click"] = _slip.get("kind")
                     placed_selections[-1]["slip_combined_american"] = _slip.get("combined_american")
                     logger.info(
                         f"[slip-state] after leg #{i+1} click: kind={_slip.get('kind')!r} "
-                        f"count={_slip.get('count')} (expected {len(placed_selections)}) "
+                        f"selection_count={_slip_sc_now} "
+                        f"component_count={_slip.get('component_count')} "
+                        f"(expected legs {len(placed_selections)}) "
                         f"names={_slip.get('selection_names')} "
                         f"combined={_slip.get('combined_american')!r}"
                     )
                     if len(selections) >= 2 and (
                         _slip.get("status") == "unreadable"
-                        or (_slip.get("count") or 0) != len(placed_selections)
+                        or (_slip_sc_now or 0) != len(placed_selections)
                     ):
                         _is_unreadable = _slip.get("status") == "unreadable"
-                        _slip_count_now = _slip.get("count")
+                        _slip_count_now = _slip_sc_now
                         if _is_unreadable:
                             _state_desc = "UNREADABLE"
                         else:
@@ -7727,7 +7830,7 @@ async def _run(
                         else:
                             result["message"] = (
                                 f"Parlay aborted: after adding leg #{i+1} Betway's slip holds "
-                                f"{_slip.get('count')} of {len(placed_selections)} expected leg(s). "
+                                f"{_slip_sc_now} of {len(placed_selections)} expected leg(s). "
                                 f"Slip cleared; no bet placed."
                             )
                         result["screenshot_b64"] = _pre_clear_shot

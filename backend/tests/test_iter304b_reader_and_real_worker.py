@@ -55,7 +55,13 @@ def test_reader_js_walks_every_sgp_card():
         "slip reader must not deduplicate legs by pick text"
     )
     # Walks EVERY outer-accumulator row, not just the first card.
-    assert "for (const comp of compNodes)" in src
+    # Iter 304c switched to leg-first attribution via compMap, so
+    # the loop expression is now ``for (const [compNode, legNodes]
+    # of compMap)`` — it still walks every component container.
+    assert (
+        "for (const comp of compNodes)" in src
+        or "for (const [compNode, legNodes] of compMap)" in src
+    )
     # Emits both counts separately.
     assert "out.selection_count" in src
     assert "out.component_count" in src
