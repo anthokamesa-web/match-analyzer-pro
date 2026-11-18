@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from typing import Any, Dict, Optional
 
 import betway_automation as ba
@@ -263,13 +264,43 @@ def test_sanitize_slip_diag_passes_through_ensure_open_audit():
 # ─── 7. Per-leg hook inside the worker ──────────────────────────
 
 def test_run_calls_ensure_slip_open_before_each_settle():
+    """Iter 310 reversed the iter 306 invariant.  The per-leg
+    settle loop MUST NOT call ``_ensure_slip_open`` anymore: it
+    was the direct cause of the "holding 4 of 2 expected leg(s)"
+    incident (clicking the bottom bar mid-run re-collapsed the
+    rail and the dup-render duplicated every leg).
+
+    ``_ensure_slip_open`` still fires, but exactly ONCE — in the
+    SGP finalisation block right before the structured read.
+    This test pins both halves of that contract.
+    """
     src = inspect.getsource(ba._run)
+    # Must still be called somewhere (SGP finalisation).
     assert "await _ensure_slip_open(page)" in src
-    idx_ensure = src.find("await _ensure_slip_open(page)")
-    idx_settle = src.find("_wait_slip_settle(page, len(placed_selections)")
-    assert 0 < idx_ensure < idx_settle, (
-        "_ensure_slip_open must be called before the per-leg "
-        "_wait_slip_settle so SGP re-minimization is caught"
+    # Grab the per-leg settle section so we look only at the per-leg
+    # settle path, not the SGP finaliser.
+    per_leg = src.split("_settle_t0 = _time_mod.monotonic()")[1]
+    # Locate the per-leg _wait_slip_settle call allowing arbitrary
+    # whitespace between the function name and its first argument.
+    m_wait = re.search(
+        r"_wait_slip_settle\s*\(\s*\n?\s*page\s*,\s*\n?\s*len\(placed_selections\)",
+        per_leg,
+    )
+    assert m_wait is not None, (
+        "Iter 310 — per-leg _wait_slip_settle call not found in _run"
+    )
+    first_wait = m_wait.start()
+    pre_wait = per_leg[:first_wait]
+    assert "_ensure_slip_open(page)" not in pre_wait, (
+        "Iter 310 — _ensure_slip_open must NOT run per-leg; "
+        "it is the slip-minimisation root cause.  Call it once "
+        "in the SGP finalisation block only."
+    )
+    # And the per-leg wait must use expand=False.
+    first_call_block = per_leg[first_wait : first_wait + 400]
+    assert "expand=False" in first_call_block, (
+        "Per-leg _wait_slip_settle must use expand=False so the "
+        "reader does not toggle the slip open/closed between legs."
     )
 
 

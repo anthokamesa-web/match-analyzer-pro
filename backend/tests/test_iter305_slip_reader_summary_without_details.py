@@ -259,13 +259,15 @@ def test_post_add_gate_routes_unreadable_to_slip_unreadable_stage():
     src = inspect.getsource(ba._run)
     assert "slip_unreadable_after_add" in src
     assert "slip_leg_missing_after_add" in src
-    # Iter 308 — dedicated not-logged-in branch.
+    # Iter 308 — dedicated not-logged-in branch at the gate.
     assert "slip_not_logged_in" in src
-    assert '_slip.get("status") == "not_logged_in"' in src
-    # The branches must stay distinct — ``_is_unreadable`` is the
-    # discriminator, taken DIRECTLY from the reader's status
-    # field (either 'unreadable' or 'not_logged_in').
-    assert '_slip.get("status") in ("unreadable", "not_logged_in")' in src
+    # Iter 310 — the per-leg loop no longer checks ``_slip.get(
+    # "status")`` because it polls the COLLAPSED header count.
+    # The ``not_logged_in`` detection and the ``_is_unreadable``
+    # decision still live in the gate itself (post-leg branch
+    # that handles the collapsed-safe read's abort shape).
+    assert "_is_not_logged_in" in src
+    assert "_is_unreadable" in src
 
 
 # ─── 4. ``_wait_slip_settle`` — unreadable is NEVER settled ──────

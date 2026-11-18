@@ -51,8 +51,12 @@ function extractEvaluate(n) {
   throw new Error(`evaluate #${n} inside _read_slip_state not found`);
 }
 
+// Iter 310 — _read_slip_state now has TWO page.evaluate blocks:
+//   (1) the collapsed-safe header-count probe (``expand=False``);
+//   (2) the full structured probe (``expand=True``, default).
+// All iter 299 tests exercise the full probe so we pick #2.
 const EXPAND_BODY = null;   // Iter 306 — inline expand removed; see iter306_ensure_slip_open.mjs
-const PROBE_BODY = extractEvaluate(1);
+const PROBE_BODY = extractEvaluate(2);
 
 function runInDom(html, bodyJs) {
   const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });

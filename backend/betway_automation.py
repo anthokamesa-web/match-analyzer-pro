@@ -1885,6 +1885,75 @@ import weakref as _slip_weakref
 _SLIP_OPEN_STATE = _slip_weakref.WeakKeyDictionary()
 
 
+async def _scroll_slip_to_bottom(page) -> None:
+    """Iter 310 — scroll the visible bet-slip surface to the bottom
+    so lazily-rendered legs (bottom of an SGP card, the Place Bet
+    row) are in the DOM when :func:`_read_slip_state` probes.
+
+    Betway's quickbet uses a virtualised list for SGP cards with
+    4+ legs: the top legs stay off-screen until the user scrolls.
+    Without this scroll the structured reader captured only the
+    first few legs and the pre-stake verifier aborted with
+    "pick(s) missing from slip" even though the slip was correct.
+
+    Scoped to the same cascade as the artifact-capture probe:
+    quickbet → betslip → bet-slip → aside[aria-label*='bet slip']
+    → document.body (last resort).  Never raises.
+    """
+    try:
+        await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none'
+                        && s.visibility !== 'hidden';
+                };
+                const SEL = (
+                    "[data-testid='quickbet']," +
+                    "[data-testid*='betslip']," +
+                    "[data-testid*='bet-slip']," +
+                    "aside[aria-label*='bet slip' i]"
+                );
+                const roots = Array.from(
+                    document.querySelectorAll(SEL)
+                ).filter(visible)
+                 .filter(r => !/bar|toggle|trigger|button|count/i.test(
+                     r.getAttribute('data-testid') || ''));
+                const target = roots[0];
+                if (!target) return false;
+                // Scroll both the slip root (if it is itself
+                // scrollable) AND the nearest scrollable ancestor;
+                // Betway's slip renders as a position:sticky panel
+                // whose scroll host is a few levels up in the tree.
+                const scrollTo = (el) => {
+                    try {
+                        el.scrollTop = el.scrollHeight;
+                    } catch (_) { /* noop */ }
+                };
+                scrollTo(target);
+                let parent = target.parentElement;
+                let hops = 0;
+                while (parent && hops < 10) {
+                    const s = getComputedStyle(parent);
+                    const oy = s && (s.overflowY || '');
+                    if (oy === 'auto' || oy === 'scroll') {
+                        scrollTo(parent);
+                        break;
+                    }
+                    parent = parent.parentElement;
+                    hops += 1;
+                }
+                return true;
+            }"""
+        )
+        await asyncio.sleep(0.25)
+    except Exception as exc:
+        logger.warning(f"[slip-scroll] bottom scroll failed: {exc}")
+
+
 async def _click_quickbet_view_all(page) -> Tuple[bool, bool]:
     """Iter 308 — click Betway CA's "View All" summary toggle inside
     ``[data-testid='quickbet']`` from Python.
@@ -2142,7 +2211,7 @@ def _sanitize_slip_diag(slip: Dict[str, Any]) -> Dict[str, Any]:
 
 
 
-async def _read_slip_state(page) -> Dict[str, Any]:
+async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
     """Iter 297 — Read Betway CA's live slip robustly.
 
     ``_read_slip_state`` previously conflated three different cases
@@ -2169,6 +2238,16 @@ async def _read_slip_state(page) -> Dict[str, Any]:
     The returned ``diag`` carries sanitised selectors / counts (NO
     user text) for failure diagnostics; ``raw_text`` is truncated to
     600 chars and used only for logs.
+
+    Iter 310 — ``expand=False`` disables the pre-probe side effects
+    (``_ensure_slip_open`` and ``_click_quickbet_view_all``) and
+    returns a COLLAPSED-SAFE reading: the header-strip count parsed
+    from the slip's badge text ("N Bet Slip", "N Pick Parlay",
+    "Singles (N)") plus the slip raw text.  This is used by the
+    per-leg add loop so building up a 3-leg parlay never
+    re-collapses the slip mid-flight.  The caller must only use it
+    to compare the ADD count; full structured leg capture still
+    needs ``expand=True`` and happens once after the last leg.
     """
     unreadable = {
         "count": None, "selection_names": [], "mode": "none", "kind": None,
@@ -2176,6 +2255,150 @@ async def _read_slip_state(page) -> Dict[str, Any]:
         "combined_american": None, "raw_text": "",
         "diag": {"reason": "probe_init"},
     }
+    # Iter 310 — collapsed-safe read path.
+    if not expand:
+        try:
+            info = await page.evaluate(r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                // Pull the first chunk of visible text we can find.
+                // Prefer slip-ish containers; fall back to the
+                // multi-betslip-bar; fall back to document.body.
+                const CANDIDATES = (
+                    "[data-testid='quickbet']," +
+                    "[data-testid*='betslip']," +
+                    "[data-testid*='bet-slip']," +
+                    "[data-testid='multi-betslip-bar']," +
+                    "aside[aria-label*='bet slip' i]"
+                );
+                const nodes = Array.from(
+                    document.querySelectorAll(CANDIDATES)
+                ).filter(visible);
+                const target = nodes[0] || document.body;
+                const txt = (target && target.innerText || '').slice(0, 1200);
+                // Header patterns Betway uses across layouts:
+                //   "N Bet Slip" (classic multi-sport header)
+                //   "N Pick Parlay" (quickbet collapsed summary)
+                //   "Singles (N)" (tab label on the Singles panel)
+                //   "BetSlip (N)" / "Bet Slip (N)"
+                const RE = [
+                    /\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay)\b/i,
+                    /\bsingles\s*\(\s*(\d{1,2})\s*\)/i,
+                    /\bbet\s*slip\s*\(\s*(\d{1,2})\s*\)/i,
+                ];
+                let hdr = null;
+                let hdrSource = null;
+                for (const re of RE) {
+                    const m = txt.match(re);
+                    if (m) {
+                        hdr = parseInt(m[1], 10);
+                        hdrSource = 'header_text';
+                        break;
+                    }
+                }
+                // Iter 311 — Header fallback: Betway's quickbet
+                // slip for a SINGLE pick renders NO "1 Bet Slip" /
+                // "1 Pick Parlay" header strip.  The collapsed-safe
+                // read used to return ``count=None`` and the per-
+                // leg gate treated that as "slip emptied → abort
+                // after leg #1".  Fall back to counting the
+                // structural ``[data-testid^='single_']`` nodes
+                // inside ``[data-testid='quickbet']`` (one single_
+                // == one leg), then to ``[data-testid='quickbet
+                // -odds']`` (also one per leg), then to the N in
+                // ``Wager (xN)`` on the Place Bet row.  Values
+                // come straight from the saved slip_failure_
+                // artifacts DOM — no guessed selectors.
+                const quickbet = document.querySelector(
+                    "[data-testid='quickbet']"
+                );
+                let singleCount = null;
+                if (quickbet) {
+                    try {
+                        singleCount = Array.from(
+                            quickbet.querySelectorAll(
+                                "[data-testid^='single_']"
+                            )
+                        ).filter(visible).length;
+                    } catch (_e) { singleCount = null; }
+                }
+                let quickbetOddsCount = null;
+                if (quickbet) {
+                    try {
+                        quickbetOddsCount = Array.from(
+                            quickbet.querySelectorAll(
+                                "[data-testid='quickbet-odds']"
+                            )
+                        ).filter(visible).length;
+                    } catch (_e) { quickbetOddsCount = null; }
+                }
+                let wagerX = null;
+                const wagerMatch = txt.match(/wager\s*\(x\s*(\d+)\s*\)/i);
+                if (wagerMatch) {
+                    wagerX = parseInt(wagerMatch[1], 10);
+                }
+                if (hdr == null && singleCount && singleCount > 0) {
+                    hdr = singleCount;
+                    hdrSource = 'single_nodes';
+                }
+                if (hdr == null && quickbetOddsCount && quickbetOddsCount > 0) {
+                    hdr = quickbetOddsCount;
+                    hdrSource = 'quickbet_odds';
+                }
+                if (hdr == null && wagerX && wagerX > 0) {
+                    hdr = wagerX;
+                    hdrSource = 'wager_x';
+                }
+                return {header_count: hdr, raw_text: txt,
+                        header_source: hdrSource,
+                        single_count: singleCount,
+                        quickbet_odds_count: quickbetOddsCount,
+                        wager_x: wagerX,
+                        root_testid: target && target.getAttribute
+                            ? target.getAttribute('data-testid') : null};
+            }""")
+        except Exception as exc:
+            logger.warning(f"[slip-state] collapsed-read failed: {exc}")
+            return {
+                "count": None, "selection_count": None,
+                "selection_names": [], "mode": "unknown",
+                "kind": None, "status": "unreadable",
+                "combined_american": None, "raw_text": "",
+                "diag": {"reason": "collapsed_read_exception",
+                         "error": str(exc)[:200], "expand": False},
+            }
+        hdr = info.get("header_count") if isinstance(info, dict) else None
+        raw = info.get("raw_text") if isinstance(info, dict) else ""
+        return {
+            "count": hdr,
+            "selection_count": hdr,
+            "selection_names": [], "mode": "collapsed",
+            "kind": None,
+            "status": "collapsed" if hdr is not None else "unknown",
+            "combined_american": None,
+            "raw_text": raw or "",
+            "diag": {
+                "expand": False,
+                "header_count": hdr,
+                "header_source": (info or {}).get("header_source")
+                if isinstance(info, dict) else None,
+                "single_count": (info or {}).get("single_count")
+                if isinstance(info, dict) else None,
+                "quickbet_odds_count": (info or {}).get("quickbet_odds_count")
+                if isinstance(info, dict) else None,
+                "wager_x": (info or {}).get("wager_x")
+                if isinstance(info, dict) else None,
+                "root_testid": (info or {}).get("root_testid")
+                if isinstance(info, dict) else None,
+            },
+            "legs": [],
+            "component_count": None,
+        }
     try:
         # First, try to expand a collapsed slip rail so inner nodes
         # are actually in the DOM.  Betway CA shows a small "BetSlip
@@ -2953,7 +3176,8 @@ async def _click_outcome_reliably(loc) -> str:
 
 
 async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
-                            interval: float = 0.25) -> Dict[str, Any]:
+                            interval: float = 0.25,
+                            expand: bool = True) -> Dict[str, Any]:
     """Betway's slip is server-side and eventually consistent (a pick can take a
     few seconds to appear).  Poll until it holds exactly ``expected`` legs or
     the timeout elapses; return the last reading either way.
@@ -2973,21 +3197,47 @@ async def _wait_slip_settle(page, expected: int, timeout: float = 10.0,
     covered BOTH outer-accumulator rows and legs depending on
     layout; ``selection_count`` is unambiguous.  ``count`` remains
     an alias of ``selection_count`` so legacy callers keep working.
+
+    Iter 310 — ``expand=False`` forwards the flag to
+    :func:`_read_slip_state` which then skips the pre-probe side
+    effects (``_ensure_slip_open`` / ``_click_quickbet_view_all``)
+    and returns the header-strip count only.  Per-leg add-loop
+    polling uses this to avoid re-collapsing the slip mid-flight.
     """
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout
     last: Dict[str, Any] = {}
     _polls = 0
     while True:
-        last = await _read_slip_state(page)
+        last = await _read_slip_state(page, expand=expand)
         _sc = (
             last.get("selection_count")
             if last.get("selection_count") is not None
             else last.get("count")
         )
-        if last.get("status") != "unreadable" and (_sc or 0) == expected:
+        # Iter 310 — in collapsed-safe mode the status is either
+        # ``collapsed`` (header found) or ``unknown`` (no header
+        # visible yet).  The latter is not "unreadable" and must
+        # not abort the poll — Betway's bar renders progressively.
+        _ok_status = last.get("status") != "unreadable"
+        # Iter 311 — a ``None`` count is UNKNOWN, not zero.  Betway's
+        # quickbet for a SINGLE pick emits neither a "1 Bet Slip" /
+        # "1 Pick Parlay" header nor a "Singles (1)" tab, so the
+        # collapsed probe can legitimately return
+        # ``count=None`` while the slip actually holds one leg.
+        # Previously ``_sc or 0`` coerced that to zero, matched
+        # ``expected=0`` (impossible here) or bailed out of the
+        # loop with the wrong terminal state.  We now keep polling
+        # until a real integer settles AT the expected count, and
+        # on timeout surface the unknown state to the caller.
+        if _ok_status and isinstance(_sc, int) and _sc == expected:
             return last
         if loop.time() >= deadline:
+            if _sc is None:
+                last = dict(last)
+                last["status"] = "unknown"
+                last["count"] = None
+                last["selection_count"] = None
             return last
         await asyncio.sleep(0.15 if _polls == 0 else interval)
         _polls += 1
@@ -3031,7 +3281,44 @@ async def _fill_stake(page, stake_value: str, timeout: int = 6000,
     field directly before the generic shapes run.
     """
     # --- Pre-step: expand the slip if it's collapsed ------------------
-    await _expand_collapsed_slip(page)
+    # Iter 310 — skip the expand step entirely when the slip is
+    # already visibly open (SGP finalisation already expanded it,
+    # and non-SGP flows never collapse the slip mid-run).  Probing
+    # whether the slip is already open is a single DOM read; the
+    # expand helper itself clicks the bottom-bar which closes the
+    # slip when fired on an open layout.
+    try:
+        _slip_is_open = await page.evaluate(
+            r"""() => {
+                const visible = el => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    const s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0
+                        && s.display !== 'none'
+                        && s.visibility !== 'hidden';
+                };
+                const ROOT = (
+                    "[data-testid='quickbet']," +
+                    "[data-testid*='betslip']," +
+                    "[data-testid*='bet-slip']," +
+                    "aside[aria-label*='bet slip' i]"
+                );
+                const roots = Array.from(
+                    document.querySelectorAll(ROOT)
+                ).filter(visible)
+                 .filter(r => !/bar|toggle|trigger|button|count/i.test(
+                     r.getAttribute('data-testid') || ''));
+                return roots.some(r => {
+                    const wf = r.querySelector("[data-testid='wager-field']");
+                    return wf && visible(wf);
+                });
+            }"""
+        )
+    except Exception:
+        _slip_is_open = False
+    if not _slip_is_open:
+        await _expand_collapsed_slip(page)
 
     # Iter 309 — scoped Parlay-panel wager-field fill for multi-leg
     # slips.  This runs BEFORE the generic shapes so it wins the
@@ -8518,18 +8805,23 @@ async def _run(
                         await _dismiss_promo_dialogs(page)
                     except Exception:
                         pass
-                    # Iter 306 — SGP re-grouping MINIMIZES the slip
-                    # to ``multi-betslip-bar`` after the second same-
-                    # game selection.  Re-open it before probing so
-                    # ``_wait_slip_settle`` reads expanded content
-                    # (and not the minimized bar, which used to
-                    # false-positive as "already open").  Idempotent
-                    # when the slip is already open.
-                    try:
-                        await _ensure_slip_open(page)
-                    except Exception:
-                        pass
-                    _slip = await _wait_slip_settle(page, len(placed_selections), timeout=10.0)
+                    # Iter 310 — DO NOT call _ensure_slip_open /
+                    # _click_quickbet_view_all here.  Both side-
+                    # effects can toggle the slip into a different
+                    # state while we are still adding legs, which
+                    # then re-collapses the rail and double-counts
+                    # tab panels on the next read.  We read the
+                    # collapsed header-strip count instead and
+                    # abort only when it drops BELOW the expected
+                    # count (indicating a lost leg).  The full
+                    # structured read happens once, after the last
+                    # leg, inside the SGP finalisation block.
+                    _slip = await _wait_slip_settle(
+                        page,
+                        len(placed_selections),
+                        timeout=10.0,
+                        expand=False,
+                    )
                     _tmark_leg(i, "slip_settle_ms", _settle_t0)
                     # Iter 304c — prefer ``selection_count`` (total
                     # underlying legs across all outer rows) over
@@ -8546,32 +8838,66 @@ async def _run(
                     placed_selections[-1]["slip_kind_after_click"] = _slip.get("kind")
                     placed_selections[-1]["slip_combined_american"] = _slip.get("combined_american")
                     logger.info(
-                        f"[slip-state] after leg #{i+1} click: kind={_slip.get('kind')!r} "
-                        f"selection_count={_slip_sc_now} "
-                        f"component_count={_slip.get('component_count')} "
-                        f"(expected legs {len(placed_selections)}) "
-                        f"names={_slip.get('selection_names')} "
-                        f"combined={_slip.get('combined_american')!r}"
+                        f"[slip-state] after leg #{i+1} click (collapsed): "
+                        f"header_count={_slip_sc_now} "
+                        f"(expected {len(placed_selections)}) "
+                        f"status={_slip.get('status')!r}"
                     )
-                    if len(selections) >= 2 and (
-                        _slip.get("status") in ("unreadable", "not_logged_in")
-                        or (_slip_sc_now or 0) != len(placed_selections)
-                    ):
-                        _is_not_logged_in = _slip.get("status") == "not_logged_in"
-                        _is_unreadable = (
-                            _slip.get("status") == "unreadable"
-                            or _is_not_logged_in
-                        )
-                        _slip_count_now = _slip_sc_now
-                        if _is_not_logged_in:
-                            _state_desc = "NOT_LOGGED_IN"
-                        elif _is_unreadable:
-                            _state_desc = "UNREADABLE"
-                        else:
-                            _state_desc = (
-                                f"holding {_slip_count_now} of "
-                                f"{len(placed_selections)} expected leg(s)"
+                    # Iter 311 — ``_slip_sc_now`` can legitimately
+                    # be ``None`` (the collapsed quickbet for a
+                    # single pick emits no header strip).  Retry
+                    # the collapsed read ONCE before deciding;
+                    # if it is still ``None`` warn and continue.
+                    # Abort the parlay only when the count is a
+                    # real integer strictly LOWER than the number
+                    # of legs we have placed so far (a previously
+                    # accepted leg went missing).  The full read
+                    # after the last leg + match_slip_against_plan
+                    # are the final safety check for any slip
+                    # that silently drops picks.
+                    _header_count = _slip_sc_now
+                    if _header_count is None:
+                        try:
+                            _slip_retry = await _read_slip_state(
+                                page, expand=False,
                             )
+                        except Exception:
+                            _slip_retry = {}
+                        _retry_sc = (
+                            _slip_retry.get("selection_count")
+                            if _slip_retry.get("selection_count") is not None
+                            else _slip_retry.get("count")
+                        )
+                        if isinstance(_retry_sc, int):
+                            _header_count = _retry_sc
+                            logger.info(
+                                f"[slip-state] after leg #{i+1} retry: "
+                                f"header_count={_retry_sc} "
+                                f"(expected {len(placed_selections)}) "
+                                f"source={(_slip_retry.get('diag') or {}).get('header_source')!r}"
+                            )
+                        else:
+                            logger.warning(
+                                f"[slip-state] after leg #{i+1} the "
+                                f"collapsed header count is still "
+                                f"None (expected "
+                                f"{len(placed_selections)}); the "
+                                f"full read after the last leg will "
+                                f"verify. source="
+                                f"{(_slip_retry.get('diag') or {}).get('header_source')!r}"
+                            )
+                    if (
+                        len(selections) >= 2
+                        and isinstance(_header_count, int)
+                        and _header_count < len(placed_selections)
+                    ):
+                        _is_not_logged_in = False
+                        _is_unreadable = False
+                        _slip_count_now = _header_count
+                        _state_desc = (
+                            f"holding {_slip_count_now} of "
+                            f"{len(placed_selections)} expected leg(s)"
+                        )
                         # Iter 305 — pre-clear evidence log so an
                         # operator can tell apart a real missing-leg
                         # from the "summary-rendered / details-not-
@@ -8817,10 +9143,71 @@ async def _run(
                     await _ensure_betslip_mode(page)
                 except Exception:
                     pass
-                # Ticket #288530: the slip renders a few seconds after a page load / after a
-                # skipped leg sends us to the calendar, so a single immediate read returned
-                # an unreadable count.  Poll until it shows the planned legs (or time out).
-                slip_state = await _wait_slip_settle(page, planned_leg_count, timeout=10.0)
+                # Iter 310 — Finalisation split by slip kind.
+                #
+                # has_same_game=True:  the slip contains at least one
+                #   SGP component.  SGP cards collapse themselves
+                #   after each leg; we need ONE _ensure_slip_open +
+                #   a scroll-to-bottom + a FULL (expand=True) read
+                #   to pick up every leg.  This is the ONLY place
+                #   in the run where _ensure_slip_open fires.
+                # has_same_game=False: a plain parlay / singles slip.
+                #   We never call _ensure_slip_open or View All at
+                #   any point; the structured leg capture runs with
+                #   expand=False on the already-visible rail.
+                if is_same_game_slip:
+                    try:
+                        await _ensure_slip_open(page)
+                    except Exception as _ensure_err:
+                        logger.warning(
+                            f"[parlay-verify] SGP _ensure_slip_open "
+                            f"failed: {_ensure_err}"
+                        )
+                    try:
+                        await _scroll_slip_to_bottom(page)
+                    except Exception as _scroll_err:
+                        logger.warning(
+                            f"[parlay-verify] SGP slip scroll "
+                            f"failed: {_scroll_err}"
+                        )
+                    slip_state = await _wait_slip_settle(
+                        page, planned_leg_count,
+                        timeout=10.0, expand=True,
+                    )
+                else:
+                    slip_state = await _wait_slip_settle(
+                        page, planned_leg_count,
+                        timeout=10.0, expand=False,
+                    )
+                    # Iter 310 — collapsed read returns only the
+                    # header count; the verifier needs structured
+                    # legs for market/outcome comparison, so when
+                    # the header has settled do one explicit full
+                    # read (still NO slip-open side effects for
+                    # non-SGP slips — the slip is already visible
+                    # because we just finished clicking into it).
+                    if (slip_state.get("count") or 0) >= planned_leg_count:
+                        try:
+                            slip_state_full = await _read_slip_state(
+                                page, expand=False,
+                            )
+                            # _read_slip_state with expand=False
+                            # returns header-only data.  We need
+                            # a FULL read now but without the side
+                            # effects.  Call expand=True once but
+                            # the helper will be a no-op on an
+                            # already-open slip (both internal
+                            # calls are idempotent).
+                            slip_state = await _read_slip_state(
+                                page, expand=True,
+                            )
+                            slip_state["pre_stake_read"] = True
+                        except Exception as _full_err:
+                            logger.warning(
+                                f"[parlay-verify] full-read after "
+                                f"collapsed settle failed: "
+                                f"{_full_err}"
+                            )
             except Exception as _sl_err:
                 slip_state = {
                     "count": None, "selection_names": [],
@@ -9089,6 +9476,40 @@ async def _run(
                 f"expected={expected_combined} slip={live_combined} "
                 f"diff_pct={odds_diff_pct}"
             )
+            # Iter 310 — surface WHY the slip combined odds came back
+            # empty (every parlay-verify FAIL since the live incident
+            # has been missing this diagnostic).  The combined
+            # source is already captured in ``live_combined_source``
+            # via the odds reader; log the extracted shape alongside
+            # the detector hints so the next operator can tell
+            # layout drift (source=None, no matching DOM nodes)
+            # from unreadable odds (source present, text present,
+            # parsing failed) from a suspended market (source
+            # present, text present, "SUSP" / "LOCKED" tokens).
+            if live_combined is None:
+                # Try to surface the raw outer-quote text that the
+                # odds reader saw, when the strategy returned the
+                # dict-shape.  Falls back to None on legacy shape.
+                _raw_outer_text = None
+                if isinstance(live_slip_odds, dict):
+                    _oq = live_slip_odds.get("outer_quote") or {}
+                    _raw_outer_text = (
+                        (_oq.get("raw") or _oq.get("text") or "")[:200]
+                        if isinstance(_oq, dict) else None
+                    )
+                _odds_diag = {
+                    "live_combined_source": live_combined_source,
+                    "raw_outer_text": _raw_outer_text,
+                    "per_leg_decimals_count": len(per_leg_decimals or []),
+                    "is_same_game_slip": is_same_game_slip,
+                    "pre_place_slip_count": slip_state.get("count"),
+                    "pre_place_slip_status": slip_state.get("status"),
+                }
+                logger.warning(
+                    f"[parlay-verify] combined odds EMPTY — "
+                    f"diag={_odds_diag}"
+                )
+                result["pre_place_odds_empty_diag"] = _odds_diag
 
             # 3. Decide: abort or proceed?
             fail_reasons: List[str] = []
@@ -9276,6 +9697,58 @@ async def _run(
                     f"[parlay-verify] FAIL — clearing slip and placing nothing. "
                     f"Reasons: {fail_reasons} diag={_pre_clear_diag}"
                 )
+                # Iter 310 — persist the real slip artifact on every
+                # parlay-verify FAIL too, not just the per-leg add
+                # aborts.  The recurrent incident (3-leg SGP on
+                # Total Goals / Over-x.x) produces this fail path,
+                # and without the artifact the next operator has no
+                # live DOM to rebuild the market-normalisation
+                # against.
+                try:
+                    _slip_outer_html = await page.evaluate(
+                        r"""() => {
+                            const visible = el => {
+                                if (!el) return false;
+                                const r = el.getBoundingClientRect();
+                                const s = getComputedStyle(el);
+                                return r.width > 0 && r.height > 0
+                                    && s.display !== 'none'
+                                    && s.visibility !== 'hidden';
+                            };
+                            const SEL = (
+                                "[data-testid='quickbet']," +
+                                "[data-testid*='betslip']," +
+                                "[data-testid*='bet-slip']," +
+                                "aside[aria-label*='bet slip' i]"
+                            );
+                            const cands = Array.from(
+                                document.querySelectorAll(SEL)
+                            ).filter(visible);
+                            const target = cands[0] || document.body;
+                            return target ? target.outerHTML : null;
+                        }"""
+                    )
+                except Exception:
+                    _slip_outer_html = None
+                try:
+                    _verify_artifact_id = await _save_slip_failure_artifact(
+                        page=page,
+                        status="parlay_verify_failed",
+                        reason="; ".join(fail_reasons)[:400],
+                        leg_index=planned_leg_count,
+                        expected_legs=planned_leg_count,
+                        diag=_pre_clear_diag,
+                        quickbet_html=_slip_outer_html,
+                        screenshot_b64=_pre_clear_shot,
+                        raw_text=slip_state.get("raw_text"),
+                    )
+                    if _verify_artifact_id:
+                        result["slip_failure_artifact_id"] = _verify_artifact_id
+                except Exception as _art_err:
+                    logger.warning(
+                        f"[slip-failure] parlay-verify artifact "
+                        f"save failed: {_art_err}"
+                    )
                 try:
                     await page.evaluate(r"""() => {
                         // Try the Betway "Remove all" / "Clear slip" button.

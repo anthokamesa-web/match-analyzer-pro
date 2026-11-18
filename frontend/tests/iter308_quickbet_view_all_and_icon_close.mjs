@@ -87,7 +87,7 @@ function assert(cond, label) {
 // can see Betway's drift) but MUST NOT click them from JS — the
 // click is Python-only.
 {
-  const PROBE_BODY = extractEvaluateFrom("_read_slip_state", 1);
+  const PROBE_BODY = extractEvaluateFrom("_read_slip_state", 2);
   const html = `<!doctype html><html><body>
     <main data-testid="quickbet">
       <input data-testid="wager-field" value="" />

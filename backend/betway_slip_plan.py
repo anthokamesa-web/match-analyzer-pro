@@ -64,6 +64,77 @@ def _canonical_market_label(market: Optional[str]) -> str:
     ).strip()
 
 
+def _normalise_slip_market_and_pick(
+    market: Optional[str],
+    pick: Optional[str],
+) -> Tuple[str, str, Optional[float]]:
+    """Iter 310 — map Betway's slip-side display labels back to the
+    canonical plan shape so identity matching stays stable.
+
+    On the live quickbet slip Betway renders the Over/Under totals
+    market as:
+
+        market = "Total Goals"
+        pick   = "Over1.5"   (or "Under2.5", etc.  No space.)
+
+    The plan stores the SAME selection as::
+
+        market_label = "Over/Under"
+        line         = 1.5
+        outcome_tag  = "Over"   (normalised to "over")
+
+    Without a normaliser the slip-vs-plan key tuple compares
+    ``("total goals", None, "over")`` against ``("overunder",
+    1.5, "over")`` and the verifier reports every leg as missing
+    + unexpected (see [parlay-verify] FAIL on 2026-02-??).
+
+    Returns ``(market_norm, pick_norm, line_hint)`` where
+    ``market_norm`` is the plan-style label, ``pick_norm`` strips
+    the trailing numeric line, and ``line_hint`` is the parsed
+    line (``float`` when the pick carried one, ``None`` otherwise).
+    Every output is safe to drop into
+    :func:`_canonical_market_label` /
+    :func:`_normalise_outcome_label` without re-tripping.
+    """
+    m_raw = (market or "").strip()
+    p_raw = (pick or "").strip()
+    m_lc = m_raw.lower()
+    p_lc = p_raw.lower()
+
+    # "Total Goals" + "Over1.5" / "Under2.5" / "Over 1.5" / "O 2.5".
+    totals_market = m_lc in {"total goals", "totals", "total"}
+    import re as _re_310
+    pick_ou = _re_310.match(
+        r"^\s*(over|under|o|u)\s*(-?\d+(?:\.\d+)?)\s*$",
+        p_lc,
+    )
+    if totals_market and pick_ou:
+        side = {"o": "over", "u": "under"}.get(pick_ou.group(1), pick_ou.group(1))
+        line = None
+        try:
+            line = round(float(pick_ou.group(2)), 2)
+        except (TypeError, ValueError):
+            line = None
+        return ("Over/Under", "Over" if side == "over" else "Under", line)
+
+    # Pass-through: if the slip already matches the plan shape just
+    # strip the trailing numeric line (if any) and return it.
+    pick_num = _re_310.match(
+        r"^\s*(.+?)\s*(-?\d+(?:\.\d+)?)\s*$", p_lc
+    )
+    if pick_num and pick_num.group(1).strip() in {"over", "under", "o", "u"}:
+        side = pick_num.group(1).strip()
+        side = {"o": "over", "u": "under"}.get(side, side)
+        try:
+            line = round(float(pick_num.group(2)), 2)
+        except (TypeError, ValueError):
+            line = None
+        return (m_raw or "Over/Under",
+                "Over" if side == "over" else "Under",
+                line)
+    return (m_raw, p_raw, None)
+
+
 def _normalise_period(period: Optional[str]) -> str:
     """"", "fulltime", "FT", "full" → "fulltime"; "1H", "1st half",
     "first half", "halftime" → "firsthalf"; "2H" → "secondhalf"."""
@@ -426,12 +497,29 @@ def match_slip_against_plan(
     slip_pool: Dict[Tuple, List[Tuple[int, Dict[str, Any]]]] = {}
     for ci, comp in enumerate(slip_components or []):
         for li, leg in enumerate(comp.get("legs") or []):
+            # Iter 310 — normalise Betway's slip-side market/pick
+            # labels back to the plan's canonical shape.  The live
+            # slip emits market='Total Goals' pick='Over1.5'; the
+            # plan stores market='Over/Under' line=1.5 pick='Over'.
+            # Without this normalisation the verifier reports both
+            # a "missing pick" and an "unexpected leg" for the same
+            # selection.  The leg's explicit ``line`` field wins
+            # when present; otherwise the hint from the pick text
+            # is used.
+            _slip_market_raw = leg.get("market_label")
+            _slip_pick_raw = leg.get("outcome_tag") or leg.get("pick") or ""
+            _m_norm, _p_norm, _line_hint = _normalise_slip_market_and_pick(
+                _slip_market_raw, _slip_pick_raw,
+            )
+            _leg_line = leg.get("line")
+            if _leg_line is None:
+                _leg_line = _line_hint
             key = (
                 str(leg.get("match_id") or comp.get("match_id") or ""),
-                _canonical_market_label(leg.get("market_label")),
+                _canonical_market_label(_m_norm),
                 _normalise_period(leg.get("period")),
-                _coerce_line(leg.get("line")),
-                _normalise_outcome_label(leg.get("outcome_tag") or leg.get("pick") or ""),
+                _coerce_line(_leg_line),
+                _normalise_outcome_label(_p_norm),
             )
             slip_pool.setdefault(key, []).append((ci * 1000 + li, leg))
 
@@ -538,16 +626,27 @@ def extract_slip_components_from_state(
         bucket = buckets.setdefault(mid_hit, {
             "match_id": mid_hit, "kind": None, "legs": [],
         })
+        # Iter 310 — normalise the slip-side display labels to the
+        # plan's canonical shape so the downstream matcher never
+        # sees "Total Goals" + "Over1.5" vs. "Over/Under" + 1.5 +
+        # "Over" as different legs.  Prefer the leg's explicit
+        # ``line`` field; fall back to the hint extracted by the
+        # normaliser; fall back to the pick-text parser last.
+        _m_norm, _p_norm, _line_hint = _normalise_slip_market_and_pick(
+            leg.get("market"), leg.get("pick"),
+        )
+        _leg_line = (
+            _coerce_line(leg.get("line"))
+            if leg.get("line") is not None
+            else (_line_hint if _line_hint is not None
+                  else _parse_line_from_pick(leg.get("pick")))
+        )
         bucket["legs"].append({
             "match_id": mid_hit,
-            "market_label": leg.get("market") or "",
+            "market_label": _m_norm or leg.get("market") or "",
             "period": leg.get("period"),
-            "line": (
-                _coerce_line(leg.get("line"))
-                if leg.get("line") is not None
-                else _parse_line_from_pick(leg.get("pick"))
-            ),
-            "outcome_tag": leg.get("outcome_tag") or leg.get("pick") or "",
+            "line": _leg_line,
+            "outcome_tag": leg.get("outcome_tag") or _p_norm or leg.get("pick") or "",
             "pick": leg.get("pick"),
             "display": leg.get("pick"),
         })

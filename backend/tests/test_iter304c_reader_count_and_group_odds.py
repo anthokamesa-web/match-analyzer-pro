@@ -542,16 +542,22 @@ def test_real_run_verifier_exception_aborts_without_fallback(mocked_run):
 
 
 def test_real_run_source_post_add_uses_selection_count():
-    """Lock the iter 304c source invariant: the post-add gate (near
-    the old line 7678) compares against ``selection_count``, not
-    the legacy header ``count``."""
+    """Lock the iter 304c source invariant (updated iter 310): the
+    post-add gate now compares the collapsed header count against
+    the placed-selections length, and aborts only when the slip's
+    header count is strictly LOWER than expected (a higher count
+    is tolerated because Betway's Singles tab may stage one extra
+    selection concurrently).  ``_slip_sc_now`` is still populated
+    from the structured ``selection_count`` field for logging."""
     src = inspect.getsource(ba._run)
-    # The exact comparison we moved to selection_count must exist
-    # and the inline variable alias ``_slip_sc_now`` must be used
-    # in the abort branch.
-    assert "(_slip_sc_now or 0) != len(placed_selections)" in src
-    # And the old header-only comparison in the same block is gone.
-    assert "(_slip.get(\"count\") or 0) != len(placed_selections)" not in src
+    # New guard shape introduced by iter 310.
+    assert "_header_count < len(placed_selections)" in src
+    # And the old equality-abort comparison is gone.
+    assert "(_slip_sc_now or 0) != len(placed_selections)" not in src
+    # ``_slip_sc_now`` is still assigned from selection_count for
+    # audit trails even though the gate no longer uses it directly.
+    assert "_slip_sc_now =" in src
+    assert "_slip.get(\"selection_count\")" in src
 
 
 def test_real_run_source_first_pick_lost_prefers_selection_count():

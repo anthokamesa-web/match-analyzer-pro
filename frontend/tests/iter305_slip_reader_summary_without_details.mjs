@@ -65,7 +65,11 @@ function extractEvaluate(n) {
 }
 
 const EXPAND_BODY = null;  // Iter 306 — inline expand removed; the probe below expands "View all" internally.
-const PROBE_BODY = extractEvaluate(1);
+// Iter 310 — _read_slip_state now has TWO page.evaluate blocks;
+// the summary-without-details tests exercise the full structured
+// probe, which is now #2 (the new #1 is the collapsed header-
+// count read gated by ``expand=False``).
+const PROBE_BODY = extractEvaluate(2);
 
 function mountDom(html) {
   const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });
