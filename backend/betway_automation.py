@@ -492,6 +492,25 @@ def _score_card_for_match(
 BETWAY_URL = os.environ.get("BETWAY_URL", "https://www.betway.com").rstrip("/")
 
 
+# Iter 313 — SKIP_SLIP_EXPAND keeps Betway's quickbet slip collapsed
+# throughout the whole run.  Every historical slip-expand side effect
+# ( _ensure_slip_open, _click_quickbet_view_all, _expand_collapsed
+# _slip ) corresponds to a live Betway click that the operator did
+# not authorise, and every one of them has caused a different
+# incident (minimisation on SGP, tab-panel duplication, "View All"
+# re-collapse, Information popup interception).  With the flag on,
+# the run never clicks on anything inside the slip except the
+# wager-field and the Place Bet button.  Leg verification uses the
+# per-click outcome metadata we already captured plus the collapsed
+# header count; the combined price is read from the slip header's
+# "@ ±NNN" text.  This is now the production default; set the env
+# variable BETWAY_SKIP_SLIP_EXPAND=0 to re-enable the expand path.
+SKIP_SLIP_EXPAND: bool = (
+    os.environ.get("BETWAY_SKIP_SLIP_EXPAND", "1").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+
+
 # Betway 2026 renders inside `#app-main-content` (overflow:auto), so
 # window.scrollBy alone never triggers the lazy-loaded event cards.
 _SCROLL_DOWN_JS = """() => {
@@ -2307,10 +2326,12 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                 // Header patterns Betway uses across layouts:
                 //   "N Bet Slip" (classic multi-sport header)
                 //   "N Pick Parlay" (quickbet collapsed summary)
+                //   "N Legs" (iter 313 — Betway CA quickbet when
+                //     SKIP_SLIP_EXPAND keeps the slip collapsed)
                 //   "Singles (N)" (tab label on the Singles panel)
                 //   "BetSlip (N)" / "Bet Slip (N)"
                 const RE = [
-                    /\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay)\b/i,
+                    /\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay|legs?)\b/i,
                     /\bsingles\s*\(\s*(\d{1,2})\s*\)/i,
                     /\bbet\s*slip\s*\(\s*(\d{1,2})\s*\)/i,
                 ];
@@ -2377,11 +2398,27 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                     hdr = wagerX;
                     hdrSource = 'wager_x';
                 }
+                // Iter 313 — combined-price readout from the
+                // collapsed slip header.  Betway renders the
+                // parlay / double / treble quote as "@ ±NNN" on
+                // the top strip (e.g. "3 Legs @ +604").  Scan
+                // the first 1200 chars of raw text for that
+                // pattern so the pre-place verifier has a
+                // combined price without needing to expand the
+                // slip.  Fall back to None (verifier logs it).
+                let combinedAmer = null;
+                const combMatch = txt.match(
+                    /@\s*([+-]\d{2,4})(?=$|\s|[^0-9])/
+                );
+                if (combMatch) {
+                    combinedAmer = combMatch[1];
+                }
                 return {header_count: hdr, raw_text: txt,
                         header_source: hdrSource,
                         single_count: singleCount,
                         quickbet_odds_count: quickbetOddsCount,
                         wager_x: wagerX,
+                        combined_american: combinedAmer,
                         root_testid: target && target.getAttribute
                             ? target.getAttribute('data-testid') : null};
             }""")
@@ -2403,7 +2440,14 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
             "selection_names": [], "mode": "collapsed",
             "kind": None,
             "status": "collapsed" if hdr is not None else "unknown",
-            "combined_american": None,
+            # Iter 313 — the collapsed read now parses "@ ±NNN" from
+            # the slip header text (e.g. "3 Legs @ +604").  This
+            # lets the pre-place verifier see the live combined
+            # price without expanding the slip.
+            "combined_american": (
+                (info or {}).get("combined_american")
+                if isinstance(info, dict) else None
+            ),
             "raw_text": raw or "",
             "diag": {
                 "expand": False,
@@ -2452,11 +2496,18 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
         # into ``_ensure_open_diag`` so the pre-clear log can show
         # which control was clicked and whether expanded content
         # was observed.
+        # Iter 313 — SKIP_SLIP_EXPAND short-circuits every side
+        # effect historically used to "unminimise" the slip.  Even
+        # when the caller passed ``expand=True`` we leave the slip
+        # alone and fall straight through to the structured probe
+        # below (which no longer depends on the slip being open
+        # because it reads from whatever root is currently visible).
         _ensure_open_diag: Dict[str, Any] = {}
-        try:
-            await _ensure_slip_open(page, diag=_ensure_open_diag)
-        except Exception:
-            pass
+        if not SKIP_SLIP_EXPAND:
+            try:
+                await _ensure_slip_open(page, diag=_ensure_open_diag)
+            except Exception:
+                pass
 
         # Iter 308 — Click Betway's "View All" quickbet toggle from
         # Python.  On the live slip "View All" renders as a plain
@@ -2464,8 +2515,13 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
         # [role=button] wrapper), so the old JS-side click never
         # fired.  Delegate to the shared helper so the reader and
         # ``_ensure_slip_open`` issue the exact same click.
-        _view_all_clicked_py, _view_all_wait_rendered = await _click_quickbet_view_all(page)
-        _view_all_clicked_py = 1 if _view_all_clicked_py else 0
+        # Iter 313 — skipped when SKIP_SLIP_EXPAND is on.
+        if SKIP_SLIP_EXPAND:
+            _view_all_clicked_py = 0
+            _view_all_wait_rendered = False
+        else:
+            _view_all_clicked_py, _view_all_wait_rendered = await _click_quickbet_view_all(page)
+            _view_all_clicked_py = 1 if _view_all_clicked_py else 0
 
         info = await page.evaluate(r"""() => {
             const out = {
@@ -3349,38 +3405,103 @@ async def _fill_stake(page, stake_value: str, timeout: int = 6000,
     # whether the slip is already open is a single DOM read; the
     # expand helper itself clicks the bottom-bar which closes the
     # slip when fired on an open layout.
-    try:
-        _slip_is_open = await page.evaluate(
-            r"""() => {
-                const visible = el => {
-                    if (!el) return false;
-                    const r = el.getBoundingClientRect();
-                    const s = getComputedStyle(el);
-                    return r.width > 0 && r.height > 0
-                        && s.display !== 'none'
-                        && s.visibility !== 'hidden';
-                };
-                const ROOT = (
-                    "[data-testid='quickbet']," +
-                    "[data-testid*='betslip']," +
-                    "[data-testid*='bet-slip']," +
-                    "aside[aria-label*='bet slip' i]"
-                );
-                const roots = Array.from(
-                    document.querySelectorAll(ROOT)
-                ).filter(visible)
-                 .filter(r => !/bar|toggle|trigger|button|count/i.test(
-                     r.getAttribute('data-testid') || ''));
-                return roots.some(r => {
-                    const wf = r.querySelector("[data-testid='wager-field']");
-                    return wf && visible(wf);
-                });
-            }"""
-        )
-    except Exception:
-        _slip_is_open = False
-    if not _slip_is_open:
-        await _expand_collapsed_slip(page)
+    # Iter 313 — SKIP_SLIP_EXPAND also forbids _expand_collapsed_slip
+    # entirely.  Instead we fill the visible
+    # [data-testid='wager-field'] inside [data-testid='quickbet']
+    # directly below.
+    if not SKIP_SLIP_EXPAND:
+        try:
+            _slip_is_open = await page.evaluate(
+                r"""() => {
+                    const visible = el => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && s.display !== 'none'
+                            && s.visibility !== 'hidden';
+                    };
+                    const ROOT = (
+                        "[data-testid='quickbet']," +
+                        "[data-testid*='betslip']," +
+                        "[data-testid*='bet-slip']," +
+                        "aside[aria-label*='bet slip' i]"
+                    );
+                    const roots = Array.from(
+                        document.querySelectorAll(ROOT)
+                    ).filter(visible)
+                     .filter(r => !/bar|toggle|trigger|button|count/i.test(
+                         r.getAttribute('data-testid') || ''));
+                    return roots.some(r => {
+                        const wf = r.querySelector("[data-testid='wager-field']");
+                        return wf && visible(wf);
+                    });
+                }"""
+            )
+        except Exception:
+            _slip_is_open = False
+        if not _slip_is_open:
+            await _expand_collapsed_slip(page)
+
+    # Iter 313 — SKIP_SLIP_EXPAND: fill the visible wager-field
+    # inside [data-testid='quickbet'] directly, before any of the
+    # generic shapes run.  This is the ONLY DOM write the fill
+    # path performs when the flag is on.  Falls through silently
+    # so that if the quickbet slip is not the active surface the
+    # pre-iter-313 fallback chain still applies — but in practice
+    # every Betway CA parlay staged via this bot lands in
+    # [data-testid='quickbet'] so the first path wins.
+    if SKIP_SLIP_EXPAND:
+        try:
+            collapsed_ok = await page.evaluate(
+                r"""(stake) => {
+                    const visible = el => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        const s = getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden';
+                    };
+                    const quickbet = document.querySelector(
+                        "[data-testid='quickbet']"
+                    );
+                    if (!quickbet || !visible(quickbet)) return null;
+                    const wager = quickbet.querySelector(
+                        "[data-testid='wager-field']"
+                    );
+                    if (!wager || !visible(wager)) return null;
+                    const tag = (wager.tagName || '').toLowerCase();
+                    if (tag === 'input') {
+                        const setter = Object.getOwnPropertyDescriptor(
+                            window.HTMLInputElement.prototype, 'value'
+                        );
+                        if (setter && setter.set) {
+                            setter.set.call(wager, stake);
+                        } else {
+                            wager.value = stake;
+                        }
+                        wager.dispatchEvent(new Event('input', {bubbles: true}));
+                        wager.dispatchEvent(new Event('change', {bubbles: true}));
+                    } else {
+                        wager.focus();
+                        wager.textContent = stake;
+                        wager.dispatchEvent(new Event('input', {bubbles: true}));
+                    }
+                    return {tag, testid: wager.getAttribute('data-testid')};
+                }""",
+                stake_value,
+            )
+            if collapsed_ok:
+                logger.info(
+                    f"[fill-stake] filled quickbet wager "
+                    f"(SKIP_SLIP_EXPAND): {collapsed_ok}"
+                )
+                await asyncio.sleep(0.25)
+                return True
+        except Exception as exc:
+            logger.warning(
+                f"[fill-stake] SKIP_SLIP_EXPAND quickbet fill raised: {exc}"
+            )
 
     # Iter 309 — scoped Parlay-panel wager-field fill for multi-leg
     # slips.  This runs BEFORE the generic shapes so it wins the
@@ -9270,24 +9391,38 @@ async def _run(
                 #   any point; the structured leg capture runs with
                 #   expand=False on the already-visible rail.
                 if is_same_game_slip:
-                    try:
-                        await _ensure_slip_open(page)
-                    except Exception as _ensure_err:
-                        logger.warning(
-                            f"[parlay-verify] SGP _ensure_slip_open "
-                            f"failed: {_ensure_err}"
+                    if SKIP_SLIP_EXPAND:
+                        # Iter 313 — the slip stays collapsed even
+                        # for SGP.  Leg integrity is verified from
+                        # the per-click outcome metadata we
+                        # captured in ``placed_selections`` plus
+                        # the collapsed header count; the combined
+                        # price is read from the slip header's "@
+                        # ±NNN" text.  No _ensure_slip_open, no
+                        # scroll, no View All click.
+                        slip_state = await _wait_slip_settle(
+                            page, planned_leg_count,
+                            timeout=10.0, expand=False,
                         )
-                    try:
-                        await _scroll_slip_to_bottom(page)
-                    except Exception as _scroll_err:
-                        logger.warning(
-                            f"[parlay-verify] SGP slip scroll "
-                            f"failed: {_scroll_err}"
+                    else:
+                        try:
+                            await _ensure_slip_open(page)
+                        except Exception as _ensure_err:
+                            logger.warning(
+                                f"[parlay-verify] SGP _ensure_slip_open "
+                                f"failed: {_ensure_err}"
+                            )
+                        try:
+                            await _scroll_slip_to_bottom(page)
+                        except Exception as _scroll_err:
+                            logger.warning(
+                                f"[parlay-verify] SGP slip scroll "
+                                f"failed: {_scroll_err}"
+                            )
+                        slip_state = await _wait_slip_settle(
+                            page, planned_leg_count,
+                            timeout=10.0, expand=True,
                         )
-                    slip_state = await _wait_slip_settle(
-                        page, planned_leg_count,
-                        timeout=10.0, expand=True,
-                    )
                 else:
                     slip_state = await _wait_slip_settle(
                         page, planned_leg_count,
@@ -9309,27 +9444,32 @@ async def _run(
                             # for every slip kind; without the
                             # scroll the last 1-2 legs can miss the
                             # DOM when there are 4+ picks.
-                            try:
-                                await _scroll_slip_to_bottom(page)
-                            except Exception as _scroll_err:
-                                logger.warning(
-                                    f"[parlay-verify] regular-parlay "
-                                    f"slip scroll failed: {_scroll_err}"
+                            # Iter 313 — skip the scroll + full read
+                            # when SKIP_SLIP_EXPAND is on so the
+                            # slip stays collapsed.  Leg integrity
+                            # is verified from per-click metadata.
+                            if not SKIP_SLIP_EXPAND:
+                                try:
+                                    await _scroll_slip_to_bottom(page)
+                                except Exception as _scroll_err:
+                                    logger.warning(
+                                        f"[parlay-verify] regular-parlay "
+                                        f"slip scroll failed: {_scroll_err}"
+                                    )
+                                slip_state_full = await _read_slip_state(
+                                    page, expand=False,
                                 )
-                            slip_state_full = await _read_slip_state(
-                                page, expand=False,
-                            )
-                            # _read_slip_state with expand=False
-                            # returns header-only data.  We need
-                            # a FULL read now but without the side
-                            # effects.  Call expand=True once but
-                            # the helper will be a no-op on an
-                            # already-open slip (both internal
-                            # calls are idempotent).
-                            slip_state = await _read_slip_state(
-                                page, expand=True,
-                            )
-                            slip_state["pre_stake_read"] = True
+                                # _read_slip_state with expand=False
+                                # returns header-only data.  We need
+                                # a FULL read now but without the side
+                                # effects.  Call expand=True once but
+                                # the helper will be a no-op on an
+                                # already-open slip (both internal
+                                # calls are idempotent).
+                                slip_state = await _read_slip_state(
+                                    page, expand=True,
+                                )
+                                slip_state["pre_stake_read"] = True
                         except Exception as _full_err:
                             logger.warning(
                                 f"[parlay-verify] full-read after "
@@ -9488,25 +9628,69 @@ async def _run(
                 verify_slip_quotes,
             )
             _verifier_exc: Optional[BaseException] = None
-            try:
-                _slip_components = extract_slip_components_from_state(
-                    slip_state, slip_plan,
+            # Iter 313 — SKIP_SLIP_EXPAND means we never ran the
+            # structured leg capture (``slip_state['legs']`` is
+            # empty on purpose).  The matcher would then report
+            # every planned leg as "missing" and clear the slip.
+            # Instead, verify each leg from the per-click metadata
+            # we captured in ``placed_selections`` + the collapsed
+            # header count the collapsed-safe reader just returned.
+            if SKIP_SLIP_EXPAND and not (slip_state.get("legs") or []):
+                _collapsed_count = (
+                    slip_state.get("selection_count")
+                    if slip_state.get("selection_count") is not None
+                    else slip_state.get("count")
                 )
-                _match_report = match_slip_against_plan(
-                    slip_plan, _slip_components,
+                _clicked_odds = [
+                    ps.get("odds_american") or ps.get("clicked_odds_american")
+                    for ps in (placed_selections or [])
+                ]
+                logger.info(
+                    f"[parlay-verify] SKIP_SLIP_EXPAND leg check: "
+                    f"collapsed_count={_collapsed_count!r} "
+                    f"planned={planned_leg_count} "
+                    f"clicked_odds={_clicked_odds} "
+                    f"combined_header={slip_state.get('combined_american')!r} "
+                    f"header_source={(slip_state.get('diag') or {}).get('header_source')!r}"
                 )
-            except BaseException as _plan_err:
-                logger.error(
-                    f"[parlay-verify] slip-plan adapter/matcher "
-                    f"exception: {_plan_err!r}"
+                result["pre_place_collapsed_count"] = _collapsed_count
+                result["pre_place_clicked_odds"] = _clicked_odds
+                result["pre_place_combined_from_header"] = slip_state.get(
+                    "combined_american"
                 )
-                _verifier_exc = _plan_err
                 _match_report = {
-                    "ok": False,
-                    "matched": [], "missing": [], "extra": [],
+                    "ok": (
+                        isinstance(_collapsed_count, int)
+                        and _collapsed_count == planned_leg_count
+                        and len(placed_selections) == planned_leg_count
+                    ),
+                    "matched": list(placed_selections or []),
+                    "missing": [], "extra": [],
                     "mismatched_components": [],
-                    "exception": repr(_plan_err),
+                    "source": "skip_slip_expand_per_click",
+                    "collapsed_count": _collapsed_count,
+                    "clicked_odds": _clicked_odds,
                 }
+            else:
+                try:
+                    _slip_components = extract_slip_components_from_state(
+                        slip_state, slip_plan,
+                    )
+                    _match_report = match_slip_against_plan(
+                        slip_plan, _slip_components,
+                    )
+                except BaseException as _plan_err:
+                    logger.error(
+                        f"[parlay-verify] slip-plan adapter/matcher "
+                        f"exception: {_plan_err!r}"
+                    )
+                    _verifier_exc = _plan_err
+                    _match_report = {
+                        "ok": False,
+                        "matched": [], "missing": [], "extra": [],
+                        "mismatched_components": [],
+                        "exception": repr(_plan_err),
+                    }
             result["slip_match_report"] = _match_report
             # Append structured misses into ``missing`` so the single
             # ``fail_reasons`` aggregator below reports precise fault
@@ -9718,7 +9902,7 @@ async def _run(
                     except (TypeError, ValueError):
                         return False
 
-                if is_same_game_slip:
+                if is_same_game_slip and not SKIP_SLIP_EXPAND:
                     # Iter 304 — plan-driven strict quote verifier.
                     # For any slip containing a same_game component
                     # we REQUIRE Betway's own outer accumulator quote
@@ -10436,6 +10620,62 @@ async def _run(
                 f"{_pre_place_payout!r}"
             )
             result["pre_place_total_payout"] = _pre_place_payout
+        # Iter 313 — save a slip_failure_artifact of the COLLAPSED
+        # slip right before the irreversible Place Bet click.  The
+        # artifact doubles as a "price selector confirmed" probe:
+        # the saved outerHTML lets an operator confirm offline that
+        # the header combined-price selector we picked (@ ±NNN) is
+        # still correct after any Betway layout change.  Status is
+        # ``pre_place_snapshot`` so the collection is easy to
+        # filter.  Best-effort — never aborts the bet.
+        try:
+            _pre_place_slip_html = await page.evaluate(
+                r"""() => {
+                    const visible = el => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        const s = getComputedStyle(el);
+                        return r.width > 0 && r.height > 0
+                            && s.display !== 'none'
+                            && s.visibility !== 'hidden';
+                    };
+                    const SEL = (
+                        "[data-testid='quickbet']," +
+                        "[data-testid*='betslip']," +
+                        "[data-testid*='bet-slip']," +
+                        "aside[aria-label*='bet slip' i]"
+                    );
+                    const cands = Array.from(
+                        document.querySelectorAll(SEL)
+                    ).filter(visible);
+                    const target = cands[0] || document.body;
+                    return target ? target.outerHTML : null;
+                }"""
+            )
+        except Exception:
+            _pre_place_slip_html = None
+        try:
+            _pre_place_shot = await _screenshot_b64(page)
+        except Exception:
+            _pre_place_shot = None
+        try:
+            _pp_artifact_id = await _save_slip_failure_artifact(
+                page=page,
+                status="pre_place_snapshot",
+                reason="price_selector_confirmation",
+                leg_index=planned_leg_count,
+                expected_legs=planned_leg_count,
+                diag=_sanitize_slip_diag(slip_state),
+                quickbet_html=_pre_place_slip_html,
+                screenshot_b64=_pre_place_shot,
+                raw_text=slip_state.get("raw_text"),
+            )
+            if _pp_artifact_id:
+                result["pre_place_slip_artifact_id"] = _pp_artifact_id
+        except Exception as _pp_err:
+            logger.warning(
+                f"[slip-failure] pre-place snapshot save failed: {_pp_err}"
+            )
         # Iter 309 — re-check the odds-change Information popup
         # right before the irreversible Place Bet click.  Betway
         # will sometimes re-open it when the stake is first

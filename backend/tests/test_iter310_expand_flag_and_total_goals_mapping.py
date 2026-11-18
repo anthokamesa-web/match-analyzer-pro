@@ -235,13 +235,13 @@ def test_read_slip_state_skips_side_effects_when_expand_false():
 def test_collapsed_read_parses_header_count_regex():
     """The collapsed-safe branch must look for every header shape
     Betway uses across layouts: 'N Bet Slip', 'N Pick Parlay',
-    'Singles (N)', 'Bet Slip (N)'."""
+    'N Legs' (iter 313), 'Singles (N)', 'Bet Slip (N)'."""
     src = inspect.getsource(ba._read_slip_state)
     branch = src.split("if not expand:")[1][:3500]
     # Source is a Python raw-string containing a JS regex literal
     # so each backslash in the pattern is a single ``\`` in-source.
     for needle in (
-        r"\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay)\b",
+        r"\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay|legs?)\b",
         r"\bsingles\s*\(\s*(\d{1,2})\s*\)",
         r"\bbet\s*slip\s*\(\s*(\d{1,2})\s*\)",
     ):
@@ -290,24 +290,45 @@ def test_per_leg_settle_uses_expand_false_and_no_slip_open():
 def test_sgp_finalisation_calls_ensure_slip_open_and_scroll_then_full_read():
     """When ``is_same_game_slip`` is True the pre-stake block must
     call _ensure_slip_open once, scroll to the bottom, then read
-    with expand=True.  Non-SGP slips must use expand=False."""
+    with expand=True.  Non-SGP slips must use expand=False.
+
+    Iter 313 — this behaviour is now gated by ``SKIP_SLIP_EXPAND``:
+    when the flag is on BOTH branches use ``expand=False`` and
+    ``_ensure_slip_open`` / ``_scroll_slip_to_bottom`` do not fire.
+    The historical expand path still exists in the ``else:`` arm
+    of that guard, so we assert on it there.
+    """
     src = inspect.getsource(ba._run)
     # Anchor on the pre-stake branch, not the earlier logger.info().
     # The unique sentinel is the "Finalisation split by slip kind"
     # comment just above the SGP branch.
     anchor = "Iter 310 — Finalisation split by slip kind"
     assert anchor in src, "Iter 310 finaliser comment missing"
-    final_block = src.split(anchor)[1][:3000]
-    # SGP path
+    final_block = src.split(anchor)[1][:4500]
     sgp_start = final_block.find("if is_same_game_slip:")
     assert sgp_start >= 0
-    non_sgp_start = final_block.find("else:", sgp_start)
+    # Grab everything up to the matching ``else:`` for the non-SGP
+    # branch.  The non-SGP ``else:`` is at the same indent as
+    # ``if is_same_game_slip:``; find it by unique sentinel.
+    non_sgp_start = final_block.find("\n                else:", sgp_start)
     assert non_sgp_start >= 0
     sgp_block = final_block[sgp_start:non_sgp_start]
     non_sgp_block = final_block[non_sgp_start : non_sgp_start + 1500]
-    assert "await _ensure_slip_open(page)" in sgp_block
-    assert "_scroll_slip_to_bottom(page)" in sgp_block
-    assert "expand=True" in sgp_block
+    # Iter 313 — the legacy expand path lives inside the
+    # ``else:`` arm of ``if SKIP_SLIP_EXPAND:`` within the SGP block.
+    legacy_expand_start = sgp_block.find("else:")
+    assert legacy_expand_start >= 0, (
+        "Iter 313 — SKIP_SLIP_EXPAND guard inside SGP block is missing"
+    )
+    legacy_expand = sgp_block[legacy_expand_start:]
+    assert "await _ensure_slip_open(page)" in legacy_expand
+    assert "_scroll_slip_to_bottom(page)" in legacy_expand
+    assert "expand=True" in legacy_expand
+    # SKIP_SLIP_EXPAND SGP path uses expand=False.
+    skip_block = sgp_block[:legacy_expand_start]
+    assert "SKIP_SLIP_EXPAND" in skip_block
+    assert "expand=False" in skip_block
+    # Non-SGP path always uses expand=False.
     assert "expand=False" in non_sgp_block
 
 

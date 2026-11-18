@@ -166,19 +166,27 @@ def test_scroll_called_for_regular_parlays_too():
 
 def test_fill_stake_scrolls_parlay_wager_into_view_before_filling():
     src = inspect.getsource(ba._fill_stake)
-    # Scoped block locates the Parlay wager-field, then scrolls
-    # it into view, THEN fills.
-    idx_wager = src.find("wager.scrollIntoView")
-    idx_fill = src.find("setter.set.call(wager, stake)")
-    assert idx_wager >= 0, (
-        "_fill_stake must call wager.scrollIntoView before filling"
-    )
-    assert idx_wager < idx_fill, (
-        "scrollIntoView must happen BEFORE the setter call"
-    )
-    # The block=center or block=center-ish option is used so the
-    # Place Bet row + Total Returns badge come along for free.
-    assert "block: 'center'" in src
+    # Iter 313 — the SKIP_SLIP_EXPAND quickbet fill runs FIRST and
+    # fills the already-visible wager-field without a scroll (the
+    # slip is explicitly kept collapsed).  The legacy Pick-Parlay
+    # scoped block retains its scrollIntoView-then-fill ordering
+    # for the fall-through path (BETWAY_SKIP_SLIP_EXPAND=0).  Pin
+    # each path on its own anchor so a refactor can't drop either.
+    # SKIP_SLIP_EXPAND fast-path anchor — the dedicated block
+    # starts with the sentinel "SKIP_SLIP_EXPAND: fill the visible".
+    skip_block = src.split(
+        "SKIP_SLIP_EXPAND: fill the visible"
+    )[1][:3000]
+    assert "quickbet.querySelector(" in skip_block
+    assert "[data-testid='wager-field']" in skip_block
+    # Legacy Pick-Parlay scoped fill still has scrollIntoView
+    # BEFORE its setter call.
+    legacy = src.split("Iter 309 — scoped Parlay-panel wager-field")[1]
+    idx_wager = legacy.find("wager.scrollIntoView")
+    idx_fill = legacy.find("setter.set.call(wager, stake)")
+    assert idx_wager >= 0 and idx_fill >= 0
+    assert idx_wager < idx_fill
+    assert "block: 'center'" in legacy
 
 
 # ─── 6.  Total Returns read + Place Bet click wiring ─────────────

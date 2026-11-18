@@ -49,14 +49,19 @@ class RecordingPage:
         js_lc = js or ""
         is_open_probe = (
             "roots.some" in js_lc
-            or "const content" in js_lc
-            or "visible = el =>" in js_lc
+            and "const content" in js_lc
         )
         if is_open_probe:
             if self._seq and isinstance(self._seq[0], (bool, type(None))):
                 v = self._seq.pop(0)
                 return bool(v) if v is not None else False
             return False
+        # Iter 313 — SKIP_SLIP_EXPAND means _ensure_slip_open never
+        # fires; drop a leading bool from the sequence silently so
+        # existing [True, reading] shapes still serve the reading
+        # to the main probe.
+        if self._seq and isinstance(self._seq[0], (bool, type(None))):
+            self._seq.pop(0)
         if not self._seq:
             return None
         return self._seq.pop(0)
@@ -174,10 +179,14 @@ def test_expand_branch_never_clicks_when_slip_visible():
     }
     # The RecordingPage returns ``True`` for the is-open probe so
     # the ensure helper short-circuits — no accessible-text probe.
+    # Iter 313 — under SKIP_SLIP_EXPAND, _ensure_slip_open does not
+    # fire at all; the leading True is dropped silently and the
+    # main probe returns the reading on evaluate call #1.
     p = RecordingPage([True, reading])
     out = asyncio.get_event_loop().run_until_complete(ba._read_slip_state(p))
     assert out["count"] == 2
-    assert p.calls == 2  # is-open probe (already_open) + probe
+    # Iter 313 — only the main probe runs (is-open skipped).
+    assert p.calls == 1
 
 
 # ─── 4 + 5) Pre-place verifier: every event/market/pick verified ──

@@ -63,10 +63,15 @@ class FakePage:
     async def evaluate(self, js):
         js_lc = js or ""
         # is-open probe fingerprint (from the patched helper).
+        # Iter 313 — the main reader probe also contains
+        # ``visible = el =>`` so we additionally require tokens
+        # that ONLY appear in the _ensure_slip_open probe to
+        # avoid mis-classifying the main probe when SKIP_SLIP_
+        # EXPAND is on (in which case _ensure_slip_open never
+        # fires and the first evaluate IS the main probe).
         is_open_probe = (
             "roots.some" in js_lc
-            or "const content" in js_lc
-            or "visible = el =>" in js_lc
+            and "const content" in js_lc
         )
         if is_open_probe:
             # When a sequence starts with ``True`` / ``False`` /
@@ -76,6 +81,13 @@ class FakePage:
                 v = self._seq.pop(0)
                 return bool(v) if v is not None else False
             return False
+        # Iter 313 — when SKIP_SLIP_EXPAND is on, _ensure_slip_open
+        # never fires.  A leading ``True`` / ``False`` / ``None``
+        # was there as the is-open answer; consume it silently so
+        # the next element (the real reading) is served to the
+        # main probe.
+        if self._seq and isinstance(self._seq[0], (bool, type(None))):
+            self._seq.pop(0)
         # Main reader probe or any other evaluate — return the
         # next queued dict.
         if not self._seq:
