@@ -2127,6 +2127,10 @@ def _sanitize_slip_diag(slip: Dict[str, Any]) -> Dict[str, Any]:
             "header_count", "summary_names_count",
             "outer_quote_present", "legs_captured",
             "components_captured",
+            # Iter 306 — expansion attempts + verdict so an
+            # operator reviewing the pre-clear log can tell apart
+            # a reader defect from a failed-reopen abort.
+            "ensure_open_result", "ensure_open_attempts",
         }
     }
     return {
@@ -8163,6 +8167,8 @@ async def _run(
                             f"reason={_slip_diag_inline.get('reason')!r} "
                             f"rail_empty_hint={_slip_diag_inline.get('rail_empty_hint')!r} "
                             f"view_all_clicked={_slip_diag_inline.get('view_all_clicked')!r} "
+                            f"ensure_open_result={_slip_diag_inline.get('ensure_open_result')!r} "
+                            f"ensure_open_attempts={_slip_diag_inline.get('ensure_open_attempts')!r} "
                             f"outer_quote_present={bool(_slip.get('combined_american'))} "
                             f"summary_names_count={len(_slip.get('selection_names') or [])} "
                             f"raw={(_slip.get('raw_text') or '')[:200]!r}"

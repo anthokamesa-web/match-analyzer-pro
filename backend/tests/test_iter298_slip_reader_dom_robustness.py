@@ -105,19 +105,27 @@ def test_genuine_empty_still_empty():
 # ─── 3) Expand logic guards against closing an already-open slip ──
 
 def test_expand_branch_source_requires_aria_false():
-    """The expand branch must NOT click the toggle when ``aria-expanded
-    === 'true'`` AND must still skip when any visible slip surface
-    is already in the DOM.  Iter 299 loosened the strict "only click
-    on 'false'" rule so genuinely-collapsed slip chips whose toggle
-    omits ``aria-expanded`` can still be opened; the ``alreadyOpen``
-    short-circuit still prevents closing a visible slip."""
-    src = inspect.getsource(ba._read_slip_state)
-    # Iter 299: click only when aria-expanded is NOT 'true'.
-    assert "if (expanded === 'true') return false;" in src
-    # Already-open short-circuit still present.
-    assert "alreadyOpen" in src
-    assert "wager-field" in src
-    assert "if (alreadyOpen) return false;" in src
+    """Iter 306 — the expand logic now lives in the shared
+    :func:`_ensure_slip_open` helper (not inline in
+    ``_read_slip_state``).  It still (a) refuses to click a
+    toggle whose ``aria-expanded === 'true'`` so it can never
+    close an already-open slip, and (b) short-circuits as
+    "already open" whenever the wager-field or a visible
+    expanded bet-card is in the DOM.  The reader calls this
+    helper via ``await _ensure_slip_open(page, diag=...)``."""
+    reader_src = inspect.getsource(ba._read_slip_state)
+    # Reader delegates to the shared helper.
+    assert "await _ensure_slip_open(page" in reader_src
+    helper_src = inspect.getsource(ba._ensure_slip_open)
+    # Never close an already-open slip: the aria-expanded guard
+    # still forbids clicking a control that announces itself as
+    # expanded.
+    assert "aria == \"true\"" in helper_src
+    # Already-open short-circuit keyed on visible expanded
+    # content — wager-field OR a per-leg card.  Rails and bars
+    # are deliberately excluded.
+    assert "wager-field" in helper_src
+    assert "if already:" in helper_src
 
 
 def test_expand_branch_never_clicks_when_slip_visible():

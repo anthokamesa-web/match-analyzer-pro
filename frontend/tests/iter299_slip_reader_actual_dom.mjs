@@ -51,8 +51,8 @@ function extractEvaluate(n) {
   throw new Error(`evaluate #${n} inside _read_slip_state not found`);
 }
 
-const EXPAND_BODY = extractEvaluate(1);
-const PROBE_BODY = extractEvaluate(2);
+const EXPAND_BODY = null;   // Iter 306 — inline expand removed; see iter306_ensure_slip_open.mjs
+const PROBE_BODY = extractEvaluate(1);
 
 function runInDom(html, bodyJs) {
   const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });
@@ -115,62 +115,11 @@ function assert(cond, label) {
 }
 
 // ────────────────────────────────────────────────────────────────
-// 1) Expand pass clicks a collapsed slip whose toggle has NO aria.
+// Iter 299 sub-tests 1 & 2 (inline expand-pass click / no-click)
+// have moved to iter306_ensure_slip_open.mjs — the expand logic
+// now lives in the shared ``_ensure_slip_open`` helper.  The probe
+// sub-tests below still exercise the real JS payload.
 // ────────────────────────────────────────────────────────────────
-{
-  const html = `<!doctype html><html><body>
-    <button data-testid="betslip-toggle" data-click-count="0"
-            onclick="this.dataset.clickCount = (parseInt(this.dataset.clickCount||'0',10)+1);">
-      BetSlip
-    </button>
-  </body></html>`;
-  const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });
-  dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
-    width: 100, height: 20, top: 0, left: 0, bottom: 20, right: 100,
-  });
-  const origGCS = dom.window.getComputedStyle.bind(dom.window);
-  dom.window.getComputedStyle = function (el) {
-    const s = origGCS(el);
-    return { ...s, display: s.display || "block", visibility: s.visibility || "visible" };
-  };
-  const did = dom.window.eval(`(function(){ ${EXPAND_BODY} })()`);
-  const btn = dom.window.document.querySelector("[data-testid='betslip-toggle']");
-  assert(did === true, "collapsed slip without aria-expanded: expand pass clicks");
-  assert(btn.dataset.clickCount === "1", "toggle received exactly one click");
-  dom.window.close();
-}
-
-// ────────────────────────────────────────────────────────────────
-// 2) Expand pass does NOT click an already-open slip.
-// ────────────────────────────────────────────────────────────────
-{
-  const html = `<!doctype html><html><body>
-    <aside aria-label="bet slip">
-      <input data-testid="wager-field" value="" />
-      <div data-testid="double_arsenal_chelsea">
-        <span data-testid="bet-name">Arsenal Win</span>
-      </div>
-    </aside>
-    <button data-testid="betslip-toggle" aria-expanded="false" data-click-count="0"
-            onclick="this.dataset.clickCount = (parseInt(this.dataset.clickCount||'0',10)+1);">
-      BetSlip
-    </button>
-  </body></html>`;
-  const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });
-  dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
-    width: 100, height: 20, top: 0, left: 0, bottom: 20, right: 100,
-  });
-  const origGCS = dom.window.getComputedStyle.bind(dom.window);
-  dom.window.getComputedStyle = function (el) {
-    const s = origGCS(el);
-    return { ...s, display: s.display || "block", visibility: s.visibility || "visible" };
-  };
-  const did = dom.window.eval(`(function(){ ${EXPAND_BODY} })()`);
-  const btn = dom.window.document.querySelector("[data-testid='betslip-toggle']");
-  assert(did === false, "already-open slip: expand pass returns false");
-  assert(btn.dataset.clickCount === "0", "toggle was NOT clicked (anti-close)");
-  dom.window.close();
-}
 
 // ────────────────────────────────────────────────────────────────
 // 3) Probe captures per-leg (event, market, pick) on a 3-leg parlay.

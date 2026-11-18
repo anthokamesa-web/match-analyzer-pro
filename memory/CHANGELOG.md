@@ -8071,3 +8071,43 @@ The sanitised pre-clear snapshot carried the uniquely diagnostic fingerprint: `s
   - E — full expand-pass + probe-pass pipeline on the working-View-all shape still reaches a 2-leg readable parlay.
 - **`backend/tests/test_iter305_slip_reader_summary_without_details.py`** (pytest, 9 assertions): `_sanitize_slip_diag` evidence shapes for unreadable / empty / partial render; source pins for the reader's `details_not_rendered` guard, the active-root rail preference, the view-all expansion, the richer pre-clear log, the gate's unreadable-vs-missing routing, and `_wait_slip_settle`'s refusal to accept unreadable as terminal.
 - `test_iter304d_outer_quote_and_real_run.py` end-to-end positive worker path (11 tests incl. 4 slow) still green; iter297–304 fast suite 155/155 green (1 unrelated pre-existing failure pinned on a string removed in earlier iterations).
+
+---
+
+## Iter 306 (Feb 2026) — Fix minimized-slip handling after 2nd same-game selection
+
+### Live incident
+After the SECOND selection of a Same-Game Parlay is added, Betway re-groups the parlay and MINIMIZES the slip to a bottom bar (`data-testid='multi-betslip-bar'`).  Autopilot did not re-open the slip and aborted the whole parlay with `slip_unreadable`.
+
+### Root cause
+Two duplicated open/already-open code paths drifted apart:
+- `_read_slip_state` had an **inline** alreadyOpen JS heuristic whose third branch matched `[data-testid*='betslip']` — a substring match that TRUE-matched the minimized `multi-betslip-bar` itself.  The reader concluded the slip was open, skipped the toggle click, failed to find the wager-field or any per-leg row, and returned `status='unreadable'`.
+- `_expand_collapsed_slip` recognised the bottom bar but had NO already-open content check — so even when it DID run, it could close an already-open slip.
+
+### Production fix — `backend/betway_automation.py`
+- **New shared helper `_ensure_slip_open(page, diag=None, poll_timeout_s=1.5)`** — the single source of truth for "is the slip open? open it if not":
+  - "Open" means **visible expanded content ONLY** — wager-field OR a per-leg card (`single_`/`double_`/`triple_`/`multi_`/`same-game`/`sgp`/`_1_0_`).  Rails, bars and toggles are **never** counted as open.
+  - Minimized-bar testid substrings (`betslip-bar`, `bet-slip-bar`, `bet-slip-count`) are **explicitly excluded** when scanning per-leg cards for the open signal — so a minimized bar can never false-positive as open.
+  - Click-target list starts with `multi-betslip-bar` and includes every prior opener (`betslip-bar`, `bet-slip-count`, `betslip-toggle`, `open-betslip`, `mobile-betslip-toggle`, aria-labeled buttons, slip headers).
+  - Never clicks a control whose `aria-expanded === 'true'`.
+  - Bounded poll (~1.5s / 120ms steps) for expanded content to appear after a click — handles delayed rendering.
+  - Records a per-attempt audit into `diag` (`ensure_open_result` ∈ {`already_open`, `opened`, `failed`} + per-selector `visible`/`aria_expanded`/`clicked`/`opened`/`reason`).
+- **`_read_slip_state`** now calls `await _ensure_slip_open(page, diag=...)` once at probe entry (replacing the inline alreadyOpen JS); the audit flows through to `info['diag']`.
+- **`_expand_collapsed_slip`** is now a thin `return await _ensure_slip_open(page)` wrapper so stake-entry and reader share identical semantics.
+- **Per-leg hook in `_run`**: `_ensure_slip_open(page)` runs BEFORE every `_wait_slip_settle` so SGP re-minimization is caught; idempotent on an already-open slip (one JS eval, zero clicks).
+- **`_sanitize_slip_diag`** surfaces `ensure_open_result` and `ensure_open_attempts` so the pre-clear log explains WHY a failed re-open led to `slip_unreadable_after_add`.
+- **Pre-clear log** now prints `ensure_open_result` + `ensure_open_attempts`.
+- **Preserved**: `require_all_legs=True`, exact child-selection identity verification, SGP component/selection counts, quote checks, idempotency and pre-stake rejection on verification failure.  Pre-clear screenshots and failed-open logs are retained.
+
+### Regression coverage
+- **`/app/frontend/tests/iter306_ensure_slip_open.mjs`** (Node + jsdom, 19 assertions):
+  - A) already-open slip → `already_open`, zero clicks.
+  - B) minimized `multi-betslip-bar` alone is **not** reported as open.
+  - C) `multi-betslip-bar` click reveals expanded content → `opened`.
+  - D) `aria-expanded='true'` control is never clicked.
+  - E) missing-`aria-expanded` toggle is still clicked when the slip is genuinely collapsed.
+  - F) delayed rendering (200 ms setTimeout) is caught by the bounded poll.
+  - G) failed re-open returns `ok=false` + `result='failed'` so the caller retains `slip_unreadable`.
+- **`backend/tests/test_iter306_ensure_slip_open.py`** (11 pytest cases): shared-helper existence, click-target list order, open-detector exclusion rules, never-close-on-aria-true guard, idempotency, `multi-betslip-bar` click path, failed re-open, per-leg hook position in `_run`, `_sanitize_slip_diag` passthrough, pre-clear log evidence.
+- `tests/test_iter304d_outer_quote_and_real_run.py` end-to-end positive worker path still **passes** (177s with `--run-slow`).
+- Iter 297–305 fast suite: **166 passed, 1 pre-existing failure** (unrelated — pins a removed JS fragment from an earlier iteration).

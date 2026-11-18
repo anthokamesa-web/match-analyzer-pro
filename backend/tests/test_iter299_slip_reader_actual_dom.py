@@ -39,21 +39,23 @@ import betway_automation as ba
 # ─── Source-level pins (the JS is in Python strings) ─────────────
 
 def test_expand_pass_opens_collapsed_slip_without_aria():
-    """When a slip is genuinely collapsed:
-      * no visible slip surface,
-      * toggle exists,
-      * toggle has NO ``aria-expanded`` (or any non-"true" value),
-    the expand pass MUST click the toggle.
-
-    Older iter 298 required ``aria-expanded === 'false'`` literally,
-    which refused to open mobile slip chips that omit the attribute.
-    """
-    src = inspect.getsource(ba._read_slip_state)
-    # Accept-open guard — only abort click when expanded is 'true'.
-    assert "if (expanded === 'true') return false;" in src
-    # Already-open short-circuit still present (prevents closing a
-    # visible slip).
-    assert "if (alreadyOpen) return false;" in src
+    """Iter 306 — the expand pass now lives in
+    :func:`_ensure_slip_open`.  When the slip is genuinely
+    collapsed (no visible expanded content, a click target is
+    visible, and its ``aria-expanded`` is not ``'true'``) the
+    helper clicks the control and polls for expanded content
+    to appear.  A toggle whose ``aria-expanded`` is simply
+    absent still qualifies for clicking — only the explicit
+    ``'true'`` value aborts the click."""
+    helper_src = inspect.getsource(ba._ensure_slip_open)
+    # Accept-open guard — only abort click when the control
+    # announces itself as already expanded.
+    assert "if aria == \"true\":" in helper_src
+    # Already-open short-circuit via the shared visibility probe.
+    assert "if already:" in helper_src
+    # The reader delegates to this helper.
+    reader_src = inspect.getsource(ba._read_slip_state)
+    assert "await _ensure_slip_open(page" in reader_src
 
 
 def test_probe_captures_per_leg_event_market_pick():

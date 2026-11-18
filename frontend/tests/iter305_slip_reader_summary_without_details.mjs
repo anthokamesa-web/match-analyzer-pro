@@ -64,8 +64,8 @@ function extractEvaluate(n) {
   throw new Error(`evaluate #${n} inside _read_slip_state not found`);
 }
 
-const EXPAND_BODY = extractEvaluate(1);
-const PROBE_BODY = extractEvaluate(2);
+const EXPAND_BODY = null;  // Iter 306 — inline expand removed; the probe below expands "View all" internally.
+const PROBE_BODY = extractEvaluate(1);
 
 function mountDom(html) {
   const dom = new JSDOM(html, { pretendToBeVisual: true, runScripts: "dangerously" });
@@ -120,8 +120,11 @@ function runProbe(html) {
 
 function runExpandThenProbe(html) {
   const dom = mountDom(html);
-  // Order matches production: expand pass first, then probe.
-  dom.window.eval(`(function(){ ${EXPAND_BODY} })()`);
+  // Iter 306 — slip-level expand is tested in
+  // iter306_ensure_slip_open.mjs; this entry point now simply
+  // runs the probe once, which internally clicks any "View all"
+  // toggle inside the active slip root and then reads the
+  // resulting leg list.
   const out = dom.window.eval(`(function(){ ${PROBE_BODY} })()`);
   dom.window.close();
   return out;
