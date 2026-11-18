@@ -335,7 +335,8 @@ class MockBetwayPage:
     def __init__(self, slip_state: Dict[str, Any] | None = None,
                  slip_odds: Dict[str, Any] | None = None,
                  slip_state_after_leg: List[Dict[str, Any]] | None = None,
-                 fixture_html: Dict[str, str] | None = None):
+                 fixture_html: Dict[str, str] | None = None,
+                 planned_selections: List[Dict[str, Any]] | None = None):
         # ``slip_state`` is the FINAL state observed once all legs
         # have been added.  For the negative tests it is pre-built
         # by the caller and never grows (leg_progress is forced to
@@ -353,6 +354,13 @@ class MockBetwayPage:
         # self.slip_state" (negative-test shape — no progression).
         self.slip_state_after_leg = slip_state_after_leg
         self.leg_progress = 0  # bumped by the _safe_click patch
+        # The planned selections list drives the per-leg button-text
+        # that the mock pretends Betway rendered for the outcome
+        # being clicked.  Production reads this text via
+        # ``_LAST_OUTCOME_CLICK["text"]``; we populate it faithfully
+        # so the production ``clicked_outcome_name`` capture block
+        # (iter 304d-v4) sees a realistic "<pick> -110" label.
+        self.planned_selections = planned_selections or []
         # HTML the mock serves on ``page.content()`` keyed by the
         # event-URL fragment — the body-verification step inside
         # ``_run`` requires BOTH planned teams to appear in the
@@ -687,45 +695,29 @@ def _patch_worker_helpers(monkeypatch, page: MockBetwayPage,
     monkeypatch.setattr(ba_avail, "get_match_href", _fake_get_match_href)
 
     # Outcome click helper — returns a truthy "clicked" marker so
-    # the add-loop advances past per-leg verification.  Bumps the
-    # mock's progressive slip counter so the subsequent
-    # ``_wait_slip_settle`` reads the slip grown by one selection.
-    #
-    # Production quirk: `result["clicked_outcome_name"]` is only
-    # set by the DNB / Double-Chance branch today — for 1X2 /
-    # Over-Under / BTTS it stays ``None``, which makes the
-    # pre-stake name-level verifier mark every leg as missing.
-    # A real Playwright click populates the button's visible text
-    # on the DOM-side; we simulate that side-effect by walking
-    # the ``_run`` frame up and writing the planned pick into
-    # ``result["clicked_outcome_name"]`` so the verifier can tie
-    # each placed leg to the slip's structured ``legs`` list.
+    # the add-loop advances past per-leg verification.  Mimics
+    # Betway's DOM side-effect: writes the current leg's button
+    # text ("<pick> -110") into ``_LAST_OUTCOME_CLICK`` so the
+    # production capture block in ``_run`` (iter 304d-v4) can
+    # derive ``clicked_outcome_name`` from it.  Then bumps the
+    # mock's progressive slip counter.
     if hasattr(ba, "_click_outcome_reliably"):
-        import sys as _sys
         async def _fake_click_outcome(loc, *a, **kw):
-            frame = _sys._getframe(1)
-            while frame is not None:
-                if (frame.f_code.co_name == "_run"
-                        and "result" in frame.f_locals
-                        and "sel_item" in frame.f_locals):
-                    _result = frame.f_locals["result"]
-                    _sel = frame.f_locals["sel_item"]
-                    _pick = (_sel.get("pick") if isinstance(_sel, dict) else "") or ""
-                    _result["clicked_outcome_name"] = _pick
-                    _result["clicked_button_text"] = _pick
-                    _result["clicked_button_odds"] = "-110"
-                    break
-                frame = frame.f_back
+            _idx = page.leg_progress  # 0-based index of the current leg
+            _pick = ""
+            if 0 <= _idx < len(page.planned_selections):
+                _pick = page.planned_selections[_idx].get("pick") or ""
+            ba._LAST_OUTCOME_CLICK["text"] = f"{_pick} -110" if _pick else None
             page.bump_progress()
             return "clicked_outcome_mock"
         monkeypatch.setattr(ba, "_click_outcome_reliably", _fake_click_outcome)
 
-    # ── Critical: ``_safe_click`` success + progressive slip bump.
-    # The 1X2-only fallback at the very end of the per-leg flow
-    # calls ``_safe_click`` with the outcome selector list; bump
-    # the progress counter there too so that path stays in sync
-    # with the ``_click_outcome_reliably`` branch above.  Applies
-    # the same frame-walking fix for ``clicked_outcome_name``.
+    # ``_safe_click`` success + progressive slip bump.  The 1X2
+    # last-ditch fallback at the end of the per-leg flow uses
+    # ``_safe_click`` with the generic outcome selector list; a
+    # real Playwright click does NOT populate
+    # ``_LAST_OUTCOME_CLICK`` — so we leave the text unset and let
+    # production's ``pick`` fallback supply the label.
     outcome_sentinels = (
         "[data-testid='outcome']", "data-testid=\"outcome\"",
         "data-testid='outcome'", "odds-button", "data-outcomename",
@@ -740,23 +732,13 @@ def _patch_worker_helpers(monkeypatch, page: MockBetwayPage,
             if any(s in item for s in outcome_sentinels):
                 return True
         return False
-    import sys as _sys
     async def _fake_safe_click(page_, options, timeout=5000):
         if _is_outcome_click(options):
-            frame = _sys._getframe(1)
-            while frame is not None:
-                if (frame.f_code.co_name == "_run"
-                        and "result" in frame.f_locals
-                        and "sel_item" in frame.f_locals):
-                    _result = frame.f_locals["result"]
-                    _sel = frame.f_locals["sel_item"]
-                    _pick = (_sel.get("pick") if isinstance(_sel, dict) else "") or ""
-                    _result["clicked_outcome_name"] = _pick
-                    _result["clicked_button_text"] = _pick
-                    _result["clicked_button_odds"] = "-110"
-                    break
-                frame = frame.f_back
             page.bump_progress()
+            # 1X2 fallback never fills _LAST_OUTCOME_CLICK on real
+            # Playwright; leave it empty so production's ``pick``
+            # fallback kicks in.
+            ba._LAST_OUTCOME_CLICK["text"] = None
         return True
     if hasattr(ba, "_safe_click"):
         monkeypatch.setattr(ba, "_safe_click", _fake_safe_click)
@@ -1040,6 +1022,7 @@ def test_real_run_missing_outer_quote_with_valid_group_quotes_aborts(monkeypatch
                    "combined_decimal": None, "method": "returns_div_stake"},
         slip_state_after_leg=progressive,
         fixture_html=fixture_html,
+        planned_selections=MIXED_SELECTIONS,
     )
     res = _invoke_run(MIXED_SELECTIONS, page, monkeypatch)
     _assert_no_unrelated_early_exit(res)
@@ -1096,6 +1079,7 @@ def test_real_run_missing_selection_aborts_before_stake(monkeypatch):
                    "combined_decimal": None, "method": "returns_div_stake"},
         slip_state_after_leg=progressive,
         fixture_html=fixture_html,
+        planned_selections=MIXED_SELECTIONS,
     )
     res = _invoke_run(MIXED_SELECTIONS, page, monkeypatch)
     _assert_no_unrelated_early_exit(res)
@@ -1140,6 +1124,7 @@ def test_real_run_verifier_exception_aborts_without_fallback(monkeypatch):
                    "combined_decimal": None, "method": "returns_div_stake"},
         slip_state_after_leg=progressive,
         fixture_html=fixture_html,
+        planned_selections=MIXED_SELECTIONS,
     )
     res = _invoke_run(MIXED_SELECTIONS, page, monkeypatch)
     _assert_no_unrelated_early_exit(res)
@@ -1192,6 +1177,7 @@ def test_real_run_valid_mixed_slip_runs_past_authentication(monkeypatch):
         },
         slip_state_after_leg=progressive,
         fixture_html=fixture_html,
+        planned_selections=MIXED_SELECTIONS,
     )
     res = _invoke_run(MIXED_SELECTIONS, page, monkeypatch)
     _assert_no_unrelated_early_exit(res)

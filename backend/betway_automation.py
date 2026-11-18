@@ -7776,6 +7776,43 @@ async def _run(
                         pass
                     continue
                 added += 1
+                # Iter 304d-v4 — Capture actual clicked-outcome metadata
+                # consistently for the non-DNB/DC branches too
+                # (1X2 variants loop, Over/Under, BTTS, 1X2 positional
+                # fallback).  ``_click_outcome_reliably`` always records
+                # the button's visible text in
+                # ``_LAST_OUTCOME_CLICK["text"]``; the DNB/DC branch
+                # fills ``result["clicked_outcome_name"]`` eagerly, the
+                # other branches did not — leaving the field empty and
+                # tripping the legacy pre-stake name-level guard which
+                # marks every successfully-added leg as missing even
+                # though the structured identity match succeeds.
+                # Prefer Betway's actual button label (strip the trailing
+                # odds token if present).  When the button text was
+                # unreadable (e.g. 1X2 ``_safe_click`` fallback), fall
+                # back to the planned ``pick`` so downstream reporting
+                # has a stable label.  The strict identity + quote
+                # verifiers below are UNCHANGED — they continue to
+                # reject any mismatch between the plan and the slip
+                # exactly as before.
+                if not result.get("clicked_outcome_name"):
+                    _btn_text = (_LAST_OUTCOME_CLICK.get("text") or "").strip()
+                    _label: Optional[str] = None
+                    if _btn_text:
+                        _parts = _btn_text.replace("−", "-").split()
+                        if _parts and re.fullmatch(
+                            r"[+-]\d{2,}|\d+\.\d{2}", _parts[-1] or ""
+                        ):
+                            _label = " ".join(_parts[:-1]).strip() or None
+                        else:
+                            _label = _btn_text
+                    if not _label:
+                        _label = pick
+                    result["clicked_outcome_name"] = _label
+                    if not result.get("clicked_button_text"):
+                        result["clicked_button_text"] = _btn_text or _label
+                    if not result.get("clicked_outcome_label"):
+                        result["clicked_outcome_label"] = _label
                 # Ticket #298874 - non-DNB/Double Chance legs (Over/Under, ...) never set
                 # clicked_button_odds, so the pre-place combined-odds check saw no price
                 # and aborted the whole slip.  Take the price from the clicked button's

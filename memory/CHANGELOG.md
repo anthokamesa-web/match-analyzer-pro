@@ -8020,3 +8020,22 @@ No real-money Betway placements performed. Pre-existing data-drift failures in `
 - `tests/test_iter304d_outer_quote_and_real_run.py`: **11 passed** (7 fast + 4 `@slow` with `--run-slow`).
 - `tests/test_iter303*.py` + `tests/test_iter304*.py`: **82 passed, 0 failed** (fast suite).
 - No production code (`betway_automation.py`, `betway_slip_plan.py`, etc.) was modified.
+
+---
+
+## Iter 304d-v4 (Feb 2026) — Production fix: consistent outcome-name capture across all click branches
+
+### Problem
+`_click_outcome_reliably` records every outcome button's visible text in `_LAST_OUTCOME_CLICK["text"]`, but `result["clicked_outcome_name"]` was only assigned by the DNB / Double-Chance branch. For ordinary 1X2, Over/Under and BTTS legs the field stayed empty, so the legacy pre-stake name-level guard at `betway_automation.py:8072` marked every correctly-placed selection as missing despite the structured identity + quote verifiers passing.
+
+### Production fix
+- **`backend/betway_automation.py`** — new capture block immediately after `added += 1` inside the per-leg flow. When `result["clicked_outcome_name"]` is still `None`, it is derived from `_LAST_OUTCOME_CLICK["text"]`: the trailing odds token (e.g. "-110" or "1.90") is stripped and the remaining label becomes `clicked_outcome_name`, `clicked_button_text` and `clicked_outcome_label` (unless already set). If the button text is unreadable (e.g. 1X2 `_safe_click` last-ditch fallback on real Playwright), the planned `pick` is used as the stable label. The strict identity and quote verifiers that run afterwards are **unchanged** — any mismatch between plan and slip is still rejected exactly as before.
+
+### Test-mock cleanup
+- **`backend/tests/test_iter304d_outer_quote_and_real_run.py`** — removed every `sys._getframe` mutation; the worker tests now only mock DOM/locator responses and normal helper outputs. `_fake_click_outcome` writes a realistic `"<pick> -110"` string into the real module-level `_LAST_OUTCOME_CLICK` (mimicking Betway's DOM side-effect); `_fake_safe_click` leaves `_LAST_OUTCOME_CLICK` empty so production's `pick` fallback is exercised on the 1X2 last-ditch path.
+- `MockBetwayPage` now carries a `planned_selections` list so the fake outcome click can report the correct per-leg button text.
+
+### Test results
+- `tests/test_iter304d_outer_quote_and_real_run.py`: **11 passed** (7 fast + 4 `@slow` with `--run-slow`).
+- `tests/test_iter303*.py` + `tests/test_iter304*.py` fast suite: **89 passed, 0 failed**.
+- Positive test reaches stake entry with `slip_match_report.ok=True` and `slip_quote_report.quote_provenance=outer_bookmaker`. Negative tests report their specific pre-stake rejection reasons (outer-quote missing / slip_leg_missing_after_add / verifier raised) with no stake fill or Place Bet click.
