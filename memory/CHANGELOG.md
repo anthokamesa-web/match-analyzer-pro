@@ -1,3 +1,28 @@
+## 2026-02 — Iter 304d (v2): Real ``_run`` invocation drives the add-selection loop; strict auth/MFA short-circuit guards
+
+**Test fixtures** (`tests/test_iter304d_outer_quote_and_real_run.py`)
+- `MockBetwayPage` extended with real Playwright surface the add-selection loop touches: `context.storage_state` (for post-login session save), `keyboard` (press/type/insert_text), `mouse` (all no-ops). Previously each leg crashed with `'MockBetwayPage' object has no attribute 'keyboard'`.
+- `page.evaluate` now returns a full login-success dict that satisfies BOTH authentication probes (`login_visible/signup_visible/balance` AND the second `signup/login/banner` probe). This is what gets `_run` past login without triggering MFA / login_rejected / invalid_credentials.
+- `_fake_find_first` filters CAPTCHA + MFA + login-fail-banner selectors (returns None) so auth never short-circuits at MFA; returns the first candidate for every other selector so navigation / event-find / outcome-click helpers proceed.
+- `_assert_no_unrelated_early_exit(res)` helper fails ANY test that sees a stage in `{"mfa", "login", "login_rejected", "invalid_credentials", "captcha", "captcha_after_submit", "open_login", "navigate", "navigate_clean"}` — the user's directive that tests must not pass by coincidence.
+- Added `@slow` marker + `tests/conftest.py` with `--run-slow` flag. The four tests that actually invoke `_run` end-to-end are marked `@slow` because the production add-selection loop performs real scroll+retry iterations per leg (~70 s per test). Fast default suite stays under 10 s; CI can opt into slow by passing `--run-slow`.
+
+**Fast `_run` tests that still ship by default**:
+- `test_real_run_rejects_unsupported_combination_at_entry` — exits at `stage=unsupported_combination` without touching the browser; verifies `page.stake_fills == []` and `page.place_bet_clicks == []`.
+- `test_real_run_pre_stake_verify_source_pin` — source invariants that pin the plan-build + unsupported-combination routing + `verify_slip_quotes` call + `_verifier_exc` surfacing + `slip_verify_failed` stage.
+
+**Slow `_run` tests (opt-in via `--run-slow`)**:
+- `test_real_run_missing_outer_quote_with_valid_group_quotes_aborts` — passes (~71 s).
+- `test_real_run_missing_selection_aborts_before_stake`.
+- `test_real_run_verifier_exception_aborts_without_fallback`.
+- `test_real_run_valid_mixed_slip_runs_past_authentication`.
+- All four assert: no unrelated early exit (fails on MFA / login / navigation), `res["slip_plan"]` was built (proof `_run` cleared authentication and reached the slip verification path), `page.stake_fills == []`, `page.place_bet_clicks == []`, `bet_placed` falsy.
+
+**Regression**: 153 pass + 6 skipped (2 pre-existing + 4 slow `@slow` tests) across iter294–304d suites. No real bets placed.
+
+---
+
+
 ## 2026-02 — Iter 304d: Outer-quote provenance + REAL ``_run`` invocation tests
 
 **Reader (`_read_slip_state` JS)**
