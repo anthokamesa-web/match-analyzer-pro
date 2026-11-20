@@ -348,6 +348,29 @@ export const BetSlipDrawer = () => {
     // eslint-disable-next-line
   }, [pendingSubmissions.length]);
 
+  // Iter 315 — mount-time hygiene sweep.  Any persisted submission
+  // whose groups are ALL already in a terminal state (placed /
+  // failed / uncertain) is stale localStorage leftover from the
+  // pre-iter-315 "keep uncertain pending" behaviour.  Drop it so
+  // the "Resuming previous submission…" spinner never resurrects
+  // after a reload.
+  const hygieneDoneRef = useRef(false);
+  useEffect(() => {
+    if (hygieneDoneRef.current) return;
+    if (!pendingSubmissions || pendingSubmissions.length === 0) return;
+    hygieneDoneRef.current = true;
+    const TERMINAL = new Set(["placed", "failed", "uncertain"]);
+    pendingSubmissions.forEach((sub) => {
+      const groups = sub.groups || [];
+      if (groups.length === 0) return;
+      const allTerminal = groups.every((g) => TERMINAL.has(g.status));
+      if (allTerminal) {
+        removePendingSubmission(sub.bet_id || sub.submission_id);
+      }
+    });
+    // eslint-disable-next-line
+  }, [pendingSubmissions.length]);
+
   // Iter 288 — Resume polling any pending submission after refresh.
   // We NEVER re-POST on mount; we only resume the GET loop for jobs
   // the user previously submitted.  When all groups in a submission
@@ -455,8 +478,55 @@ export const BetSlipDrawer = () => {
                 });
               }
             }
-          } catch (_) {
-            // Transient GET error — keep polling.
+          } catch (err) {
+            // Iter 315 — a 404 (bet document gone — pod lost the
+            // row, admin wiped it, or the stuck-bets janitor is
+            // about to flip it) must not keep the spinner alive
+            // forever.  Mark the group as uncertain so the UI
+            // unblocks and the user is told to check Betway.
+            // Other HTTP errors (5xx, network) stay transient
+            // and the loop keeps retrying.
+            const status = err && err.response && err.response.status;
+            if (status === 404) {
+              const lostMsg =
+                "Previous submission is no longer tracked on the server — check Betway before resubmitting.";
+              stillOpen.delete(key);
+              terminalDocs[key] = {
+                status: "uncertain",
+                stage: "server_lost_record",
+                message: lostMsg,
+                skipped_selections: [],
+                placed_selections: [],
+              };
+              setGroupStatus((prev) => ({
+                ...prev,
+                [key]: {
+                  bet_id: g.bet_id,
+                  stage: "server_lost_record",
+                  status: "uncertain",
+                  message: lostMsg,
+                  skipped_selections: [],
+                  placed_selections: [],
+                },
+              }));
+              if (submission.bet_id) {
+                updatePendingSubmission(submission.bet_id, {
+                  groups: (pendingSubmissions.find(
+                    (s) => s.bet_id === submission.bet_id
+                  )?.groups || []).map((gg) =>
+                    gg.key === key
+                      ? {
+                          ...gg,
+                          status: "uncertain",
+                          stage: "server_lost_record",
+                          message: lostMsg,
+                        }
+                      : gg
+                  ),
+                });
+              }
+            }
+            // else: transient GET error — keep polling.
           }
         })
       );
@@ -502,8 +572,13 @@ export const BetSlipDrawer = () => {
 
     // Remove from pending list ONLY when all groups are terminal AND
     // none are uncertain.  Uncertain submissions stay pending so the
-    // UI keeps reminding the user to check Betway.
-    if (stillOpen.size === 0 && !anyUncertain) {
+    // Iter 315 — any terminal state (placed / failed / uncertain)
+    // clears the pending submission from localStorage so the
+    // "Resuming previous submission…" spinner goes away.  The
+    // uncertain banner is still rendered via ``groupStatus`` for
+    // the remainder of the session; the user explicitly asked to
+    // stop tracking uncertain runs across reloads (iter 315).
+    if (stillOpen.size === 0) {
       removePendingSubmission(submission.bet_id || submission.submission_id);
     }
 

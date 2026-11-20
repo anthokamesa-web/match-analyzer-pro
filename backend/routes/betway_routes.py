@@ -77,7 +77,7 @@ class BetwayParlayIn(BaseModel):
     # eligibility/odds routes (50 / 200).
     selections: List[BetwaySelection] = Field(min_length=1, max_length=30)
     accepted_disclaimer: bool
-    action: str = Field(default="place", pattern="^(place|booking_code)$")
+    action: str = Field(default="place", pattern="^(place|booking_code|verify_only|preview)$")
     # True iff every selection in this parlay is live.  Mixed slips are
     # split client-side into two parallel requests (one pre-match, one
     # live) because Betway regulates them into separate parlays.
@@ -91,6 +91,16 @@ class BetwayParlayIn(BaseModel):
     # or verified, the slip is rejected.  Default True for Bet Slip
     # submissions so a smaller-than-requested slip is never placed.
     require_all_legs: bool = True
+    # Iter 315 — large-slip reliability.  When True, the pre-flight
+    # leg-availability filter DROPS unavailable legs (fixture not on
+    # Betway, league not supported, HT sub-tab historically missing)
+    # instead of rejecting the slip.  The slip is still rejected if
+    # the remaining leg count falls below ``min_legs`` (or 1 when
+    # ``min_legs`` is omitted).  Mutually complementary with
+    # ``require_all_legs``: when ``allow_shorter_slip`` is True the
+    # all-or-nothing block never fires on availability failures.
+    allow_shorter_slip: bool = False
+    min_legs: Optional[int] = Field(default=None, ge=1, le=30)
 
 
 class AvailabilityQuery(BaseModel):
@@ -389,7 +399,9 @@ def build_betway_router(db) -> APIRouter:
         # We NEVER silently drop rejected legs — ``require_all_legs``
         # Bet Slip submissions get a 422 listing each failed leg with
         # its machine reason so the UI can explain what's wrong.
-        from betway_eligibility import check_many, is_placeable
+        from betway_eligibility import (
+            check_many, is_placeable, preflight_selections,
+        )
 
         # Iter 304 — reject unsupported combinations synchronously
         # so the client sees the precise reason BEFORE the background
@@ -416,10 +428,56 @@ def build_betway_router(db) -> APIRouter:
                 },
             )
 
-        eligibility_results = await check_many(
-            db, [s.model_dump() for s in payload.selections]
+        # Iter 315 — pre-flight leg-availability filter.
+        #   • Always drops explicitly-unavailable legs.
+        #   • Drops HT legs whose league has recently failed the
+        #     "1st Half" sub-tab check (memoised from past
+        #     ``betway_bets.skipped_selections``).
+        #   • ``allow_shorter_slip`` + ``min_legs`` govern whether
+        #     the caller proceeds with the kept legs or fails.
+        preflight = await preflight_selections(
+            db,
+            [s.model_dump() for s in payload.selections],
+            allow_shorter_slip=bool(payload.allow_shorter_slip),
+            min_legs=payload.min_legs,
         )
-        if payload.require_all_legs:
+        if not preflight["proceed"]:
+            # Iter 315 — the response carries BOTH ``skipped_legs``
+            # (new, per-leg reason + fixture label + market_label)
+            # AND ``failed_legs`` (legacy shape kept in sync with
+            # existing iter-289/291 clients).  Future callers should
+            # prefer ``skipped_legs``.
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": (
+                        f"{len(preflight['skipped'])} selection(s) failed "
+                        "pre-placement availability check — no bet placed."
+                    ),
+                    "skipped_legs": preflight["skipped"],
+                    "failed_legs": preflight["skipped"],
+                    "kept_count": len(preflight["kept"]),
+                    "min_legs": preflight["min_legs"],
+                    "allow_shorter_slip": preflight["allow_shorter_slip"],
+                },
+            )
+        # Replace the payload's selections with the kept subset so
+        # the worker only sees legs the pre-flight cleared.
+        _kept_selections = [
+            payload.selections[i] for i in preflight["kept_indices"]
+        ]
+        _preflight_skipped = preflight["skipped"]
+
+        # Belt-and-suspenders: the legacy ``require_all_legs`` gate
+        # still fires on any remaining ``unavailable`` state from
+        # ``check_many``.  With the pre-flight above, this is now
+        # a no-op when ``allow_shorter_slip`` is False (the
+        # pre-flight already failed) and when True the kept legs
+        # have already been cleared.  Kept for defence in depth.
+        eligibility_results = await check_many(
+            db, [s.model_dump() for s in _kept_selections]
+        )
+        if payload.require_all_legs and not payload.allow_shorter_slip:
             blocked = [
                 {"index": i, **v}
                 for i, v in enumerate(eligibility_results)
@@ -446,12 +504,20 @@ def build_betway_router(db) -> APIRouter:
             "status": "pending",
             "stake": float(payload.stake),
             "bet_type": payload.bet_type,
-            "action": payload.action,  # "place" or "booking_code"
+            "action": payload.action,  # "place" | "booking_code" | "verify_only" | "preview"
             "is_live": bool(payload.is_live),
             "require_all_legs": bool(payload.require_all_legs),
+            "allow_shorter_slip": bool(payload.allow_shorter_slip),
+            "min_legs": payload.min_legs,
             "submission_id": payload.submission_id,
             "payload_hash": payload_hash,
+            # Iter 315 — persist BOTH the original selections (for
+            # audit / idempotency) and the kept subset (used by the
+            # worker).  ``preflight_skipped`` lets the UI explain the
+            # dropped legs without re-running the filter.
             "selections": [s.model_dump() for s in payload.selections],
+            "kept_selections": [s.model_dump() for s in _kept_selections],
+            "preflight_skipped": _preflight_skipped,
             "stage": "queued",
             "progress": {"phase": "queued", "detail": "Awaiting browser slot"},
             "queued_at": now,
@@ -582,18 +648,36 @@ def build_betway_router(db) -> APIRouter:
                 except Exception as _e:
                     logger.warning(f"[betway-parlay] on_stage persist err: {_e}")
 
-            # Compute placement timeout (post-lock only).  Each leg
-            # needs ~10-12s end-to-end + ~40s fixed login/confirm.
-            # Iter 292 — timeout budget scales with leg count.
-            # Each leg needs ~10-12s end-to-end (navigate → score
-            # card → click odds → wait for slip entry).  Plus
-            # ~40-50s fixed (login + place-bet confirmation).  At 15
-            # legs we need ~450s of placement time + a 90s floor:
-            # ``90 + (15 * 30) = 540s`` (9 minutes).  Cap at 600s
-            # so ``SLOT_WAIT_HARD_CAP_S + timeout_s`` stays under
-            # the 20-min BackgroundTask ceiling.
-            leg_count = max(1, len(payload_.selections))
-            timeout_s = min(90 + (leg_count * 30), 600)
+            # Iter 315 — budget scaled to match live timings.
+            # Formula: ``60 + leg_count * 50`` seconds.  Examples:
+            # 1 leg = 110s, 5 legs = 310s, 10 legs = 560s,
+            # 15 legs = 810s.  No upper cap — the whole slip must
+            # fit inside ``SLOT_WAIT_HARD_CAP_S + timeout_s``.
+            # The background worker is spawned via asyncio.create_task
+            # (not FastAPI BackgroundTasks) so there is no implicit
+            # 20-min ceiling; the only ceiling is uvicorn's graceful-
+            # shutdown window which is already handled by the
+            # ``_inflight_parlay_tasks`` cancel path.
+            # Use the pre-flight-kept count (which is what the worker
+            # actually places) rather than the submitted count.
+            _worker_selections = [
+                s.model_dump() for s in _kept_selections
+            ] if _kept_selections else [
+                s.model_dump() for s in payload_.selections
+            ]
+            leg_count = max(1, len(_worker_selections))
+            timeout_s = 60 + (leg_count * 50)
+
+            # Iter 315 — ``preview`` is a client-friendly alias for
+            # ``verify_only``: the worker logs in, verifies every
+            # leg can be added to the slip and reports expected
+            # payout, but NEVER clicks Place Bet.  Both aliases are
+            # accepted at the HTTP layer; the inner worker only
+            # sees ``verify_only``.
+            _worker_action = (
+                "verify_only" if payload_.action in ("preview", "verify_only")
+                else payload_.action
+            )
 
             try:
                 # PHASE 1: Acquire the Browserless slot — bounded by a
@@ -603,7 +687,7 @@ def build_betway_router(db) -> APIRouter:
                 # queue waits always resolve in time.
                 SLOT_WAIT_HARD_CAP_S = 600
                 async def _acquire_slot():
-                    async with placement_lock(label=f"bet_slip_parlay:{payload_.action}"):
+                    async with placement_lock(label=f"bet_slip_parlay:{_worker_action}"):
                         _queue_stop.set()
                         await db.betway_bets.update_one(
                             {"id": bet_id_},
@@ -626,9 +710,9 @@ def build_betway_router(db) -> APIRouter:
                                 username=username,
                                 password=password,
                                 stake=float(payload_.stake),
-                                selections=[s.model_dump() for s in payload_.selections],
+                                selections=_worker_selections,
                                 betway_url=account_doc.get("betway_url"),
-                                action=payload_.action,
+                                action=_worker_action,
                                 require_all_legs=bool(payload_.require_all_legs),
                                 on_stage=_on_stage,
                             ),

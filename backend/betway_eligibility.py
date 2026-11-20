@@ -219,3 +219,166 @@ BLOCKING_STATES = frozenset({"unavailable"})
 def is_placeable(verdict_doc: Dict[str, Any]) -> bool:
     """True iff the state isn't an explicit ``unavailable``."""
     return verdict_doc.get("state") not in BLOCKING_STATES
+
+
+# ── HT-subtab memo (iter 315) ──────────────────────────────────────
+
+def _is_ht_market(market_label: Optional[str]) -> bool:
+    """A selection targets the Betway 1st-Half sub-tab when its market
+    label starts with ``HT`` or contains ``first half`` / ``1st half``.
+    This matches the same detection used by the Playwright worker
+    (``is_ht_market`` in ``betway_automation.py``)."""
+    mt = (market_label or "").strip().lower()
+    if not mt:
+        return False
+    return (
+        mt.startswith("ht")
+        or "1st half" in mt
+        or "first half" in mt
+        or "halftime" in mt
+        or "half time" in mt
+    )
+
+
+async def ht_subtab_unavailable_leagues(
+    db, lookback_days: int = 7, min_hits: int = 1,
+) -> set:
+    """Iter 315 — memo of leagues where recent Betway runs have
+    recorded ``ht_subtab_not_found`` for any leg.  Used by the
+    pre-flight filter to drop HT legs whose league no longer renders
+    a "1st Half" sub-tab on Betway.
+
+    Returns a set of lowercased ``"country|league"`` keys.  The
+    memo is derived from the ``betway_bets`` collection
+    (`skipped_selections[].reason == 'ht_subtab_not_found'`) over
+    the last ``lookback_days`` days, requiring at least ``min_hits``
+    distinct runs before marking a league unavailable.  Falls back
+    to an empty set on any Mongo failure — the pre-flight then
+    treats HT as available, mirroring the pre-iter-315 behaviour.
+    """
+    try:
+        from datetime import datetime, timedelta, timezone
+        cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+        cutoff_iso = cutoff.isoformat()
+        counts: Dict[str, int] = {}
+        # ``skipped_selections`` is persisted as a list on each
+        # ``betway_bets`` doc; it carries per-leg ``reason``,
+        # ``league`` and ``country``.
+        cursor = db.betway_bets.find(
+            {
+                "updated_at": {"$gte": cutoff_iso},
+                "skipped_selections.reason": "ht_subtab_not_found",
+            },
+            {"_id": 0, "skipped_selections": 1},
+        )
+        async for row in cursor:
+            for leg in (row or {}).get("skipped_selections") or []:
+                if (leg or {}).get("reason") != "ht_subtab_not_found":
+                    continue
+                league = (leg.get("league") or "").strip().lower()
+                country = (leg.get("country") or "").strip().lower()
+                if not league:
+                    continue
+                key = f"{country}|{league}"
+                counts[key] = counts.get(key, 0) + 1
+        return {k for k, n in counts.items() if n >= min_hits}
+    except Exception:
+        return set()
+
+
+async def preflight_selections(
+    db,
+    selections: List[Dict[str, Any]],
+    *,
+    allow_shorter_slip: bool = False,
+    min_legs: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Iter 315 — pre-flight filter for Bet Slip submissions.
+
+    Combines the existing league/fixture ``check_many`` verdict with
+    the HT sub-tab memo (``ht_subtab_unavailable_leagues``) and
+    separates the selections into two buckets:
+
+      * ``kept`` — legs cleared for placement, in original order.
+      * ``skipped`` — legs rejected by the pre-flight.  Each entry
+                     carries the leg ``index``, ``reason``,
+                     ``league``, ``country``, ``fixture_label`` and
+                     ``market_label`` so the UI can explain the drop.
+
+    ``allow_shorter_slip=False`` keeps the pre-iter-315 all-or-nothing
+    behaviour: when any leg is skipped the caller MUST fail the
+    whole slip.  ``True`` lets the caller proceed with ``kept``
+    provided ``len(kept) >= max(1, min_legs or 1)``.
+
+    Returns a diagnostic dict:
+      {
+        "kept":     [<selection>, ...],
+        "kept_indices": [<original index>, ...],
+        "skipped":  [{index, reason, league, country,
+                      fixture_label, market_label}, ...],
+        "allow_shorter_slip": bool,
+        "min_legs": int,
+        "proceed": bool,   # True ⇒ caller can place the kept slip
+      }
+    """
+    if not selections:
+        return {
+            "kept": [], "kept_indices": [], "skipped": [],
+            "allow_shorter_slip": allow_shorter_slip,
+            "min_legs": int(min_legs or 1), "proceed": False,
+        }
+
+    history = await get_history(db)
+    verdicts = [
+        await check_selection_eligibility(db, s, history=history)
+        for s in selections
+    ]
+    ht_memo = await ht_subtab_unavailable_leagues(db)
+
+    kept: List[Dict[str, Any]] = []
+    kept_indices: List[int] = []
+    skipped: List[Dict[str, Any]] = []
+    for idx, (sel, ver) in enumerate(zip(selections, verdicts)):
+        league = (sel.get("league") or "").strip()
+        country = (sel.get("country") or "").strip()
+        market = (sel.get("market_type") or sel.get("market") or "")
+        fixture_label = (
+            f"{sel.get('home_team') or '?'} vs {sel.get('away_team') or '?'}"
+        )
+        drop_reason = None
+        if ver.get("state") in BLOCKING_STATES:
+            drop_reason = ver.get("reason") or "unavailable"
+        elif _is_ht_market(market):
+            memo_key = f"{country.lower()}|{league.lower()}"
+            if memo_key in ht_memo:
+                drop_reason = "ht_subtab_not_found"
+        if drop_reason:
+            skipped.append({
+                "index": idx,
+                "reason": drop_reason,
+                "league": league,
+                "country": country,
+                "fixture_label": fixture_label,
+                "market_label": market,
+                "verdict_state": ver.get("state"),
+                # Iter 315 — legacy aliases kept so iter-289/291/292
+                # clients continue to see ``state`` + ``pick`` on
+                # each rejected leg.
+                "state": ver.get("state") or "unavailable",
+                "pick": sel.get("pick"),
+            })
+        else:
+            kept.append(sel)
+            kept_indices.append(idx)
+
+    min_floor = int(min_legs or 1)
+    if allow_shorter_slip:
+        proceed = len(kept) >= max(1, min_floor)
+    else:
+        proceed = len(skipped) == 0
+    return {
+        "kept": kept, "kept_indices": kept_indices,
+        "skipped": skipped,
+        "allow_shorter_slip": allow_shorter_slip,
+        "min_legs": min_floor, "proceed": proceed,
+    }

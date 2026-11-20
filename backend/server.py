@@ -7013,6 +7013,26 @@ async def startup_tv_indexes():
 
 
 @app.on_event("startup")
+async def startup_stuck_bets_janitor():
+    """Iter 315 — flip stuck ``running`` bets to ``uncertain`` once
+    on boot (so the "Resuming previous submission…" spinner clears
+    after a pod restart) and keep a 5-min loop going for any run
+    that crashes while the pod is alive."""
+    try:
+        from betway_stuck_janitor import (
+            mark_stuck_running_bets_uncertain,
+            start_stuck_bets_janitor,
+        )
+        async def _boot():
+            summary = await mark_stuck_running_bets_uncertain(db)
+            logger.info(f"[startup] stuck-bets janitor boot sweep: {summary}")
+            start_stuck_bets_janitor(db)
+        _bg(_boot, "stuck_bets_janitor")
+    except Exception as e:  # pragma: no cover
+        logger.warning(f"[startup] stuck-bets janitor failed to start: {e}")
+
+
+@app.on_event("startup")
 async def startup_load_quantum_calibration_meta():
     """Iter 206 — re-prime the Quantum high-delta sets so the heavy
     blend weight kicks in for Quantum predictions on the first request
