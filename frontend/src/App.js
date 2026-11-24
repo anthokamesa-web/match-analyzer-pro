@@ -55,6 +55,7 @@ import GoldDossierPage from "./pages/GoldDossierPage";
 import GoldAccuracyPage from "./pages/GoldAccuracyPage";
 import GoldMissAnalyzerPage from "./pages/GoldMissAnalyzerPage";
 import GoldExpertPage from "./pages/GoldExpertPage";
+import TargetPayoutPage from "./pages/TargetPayoutPage";
 import MobileBottomNav from "./components/MobileBottomNav";
 import LivePushNotifier from "./components/LivePushNotifier";
 import RequireAuth from "./components/RequireAuth";
@@ -127,6 +128,7 @@ function App() {
                   <Route path="/styleguide-v2" element={<StyleguideV2Page />} />
                   <Route path="/styleguide-v3" element={<StyleguideV3Page />} />
                   <Route path="/betway-leagues" element={<RequireAuth><BetwayLeaguesPage /></RequireAuth>} />
+                  <Route path="/target-payout" element={<RequireAuth><TargetPayoutPage /></RequireAuth>} />
                   <Route path="/team-aliases" element={<RequireAuth><TeamAliasesPage /></RequireAuth>} />
                   <Route path="/gold" element={<RequireAuth><GoldOverviewPage /></RequireAuth>} />
                   <Route path="/gold/daily-picks" element={<RequireAuth><GoldDailyPicksPage /></RequireAuth>} />
