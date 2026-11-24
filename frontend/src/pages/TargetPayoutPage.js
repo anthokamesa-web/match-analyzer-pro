@@ -16,12 +16,13 @@ import axios from "axios";
 import {
   Target, TrendingUp, Shield, Zap, Sparkles, DollarSign, ListTree, Info,
   ChevronDown, ChevronRight, CheckSquare, Square, MinusSquare, Lock,
-  Save, RotateCcw, Layers,
+  Save, RotateCcw, Layers, PlusCircle, AlertTriangle, Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { API } from "../App";
 import { useAuth } from "../context/AuthContext";
+import { useBetSlip } from "../context/BetSlipContext";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -1000,6 +1001,53 @@ const STRATEGY_META = {
   aggressive:   { label: "Aggressive",   accent: "amber",   icon: Zap },
 };
 
+// Phase 5 — maximum tolerated 1X2 odds drift before we force the
+// user to review before dropping into the BetSlip.  5% matches the
+// Betway slip's own "odds changed" nudge.
+const ODDS_DRIFT_THRESHOLD = 0.05;
+
+/** Phase 5 — pure helper: compute recalculated combined odds for
+ *  a slip whose per-leg odds have been refreshed from the Betway
+ *  availability endpoint.  Returns ``{combined, drift_legs}`` where
+ *  ``drift_legs`` is a list of `{index, stored, current, delta_pct}`
+ *  for every leg whose odds moved beyond the threshold. */
+export function recalcSlip(legs, refreshedByKey) {
+  let combined = 1;
+  const drift_legs = [];
+  const refreshed_legs = legs.map((leg, i) => {
+    const key = `${leg.home_team}||${leg.away_team}||${leg.league}||${leg.country}`;
+    const r = refreshedByKey && refreshedByKey[key];
+    const stored = Number(leg.odds) || null;
+    let current = stored;
+    // Only 1X2 markets have a cheap refresh path — leave everything
+    // else at the stored odds (iter-315 pre-flight re-checks at place).
+    const mt = String(leg.market_type || "").toLowerCase();
+    if (r && (mt.includes("match result") || mt.includes("1x2"))) {
+      const pick = String(leg.prediction || "").toLowerCase();
+      let got = null;
+      if (pick.includes("home")) got = r.home;
+      else if (pick.includes("draw")) got = r.draw;
+      else if (pick.includes("away")) got = r.away;
+      if (got != null && Number.isFinite(Number(got))) {
+        current = Number(got);
+      }
+    }
+    if (current != null) combined *= current;
+    if (stored != null && current != null && stored !== current) {
+      const delta_pct = (current - stored) / stored;
+      if (Math.abs(delta_pct) >= ODDS_DRIFT_THRESHOLD) {
+        drift_legs.push({ index: i, stored, current, delta_pct });
+      }
+    }
+    return { ...leg, odds: current };
+  });
+  return {
+    combined_odds: combined,
+    refreshed_legs,
+    drift_legs,
+  };
+}
+
 export function BuildResults({ state }) {
   if (state.loading) {
     return (
@@ -1109,6 +1157,141 @@ function StrategyCard({ alt }) {
     meta.accent === "emerald" ? "text-emerald-400"
     : meta.accent === "amber" ? "text-amber-400"
     : "text-indigo-400";
+
+  // Phase 5 — Add to BetSlip flow: validate availability + odds via
+  // the existing /betway/availability/odds endpoint before bulk-
+  // adding the legs into the existing BetSlipContext.
+  const { token } = useAuth() || {};
+  const { bulkAddPicks, setDrawerOpen } = useBetSlip();
+  const [validation, setValidation] = useState(null);
+  const [checking, setChecking] = useState(false);
+
+  const authHeaders = useMemo(
+    () => (token ? { Authorization: `Bearer ${token}` } : {}),
+    [token]
+  );
+
+  const runValidation = useCallback(async () => {
+    setChecking(true);
+    setValidation(null);
+    try {
+      const matches = alt.legs.map((l) => ({
+        home_team: l.home_team,
+        away_team: l.away_team,
+        league: l.league,
+        country: l.country,
+      }));
+      let refreshedByKey = {};
+      let unmatched_legs = [];
+      try {
+        const { data } = await axios.post(
+          `${API}/betway/availability/odds`,
+          { matches },
+          { headers: authHeaders }
+        );
+        const rows = data?.results || data?.odds || [];
+        rows.forEach((r, i) => {
+          const leg = alt.legs[i];
+          if (!leg) return;
+          const key = `${leg.home_team}||${leg.away_team}||${leg.league}||${leg.country}`;
+          // Matched when we have at least one of home/draw/away.
+          const matched =
+            r &&
+            (r.home != null || r.draw != null || r.away != null || r.href || r.matched);
+          if (matched) {
+            refreshedByKey[key] = r;
+          } else {
+            unmatched_legs.push({
+              index: i,
+              home_team: leg.home_team,
+              away_team: leg.away_team,
+              league: leg.league,
+              reason: r?.reason || "fixture_not_on_betway_calendar",
+            });
+          }
+        });
+      } catch (e) {
+        // Endpoint unreachable — surface the issue but still allow
+        // the user to proceed with STORED odds (Betway's own slip
+        // validator is the last line of defence).
+        toast.message(
+          "Couldn't refresh odds — using the odds from the build.",
+          { description: "Betway will re-validate at placement." }
+        );
+      }
+      const recalc = recalcSlip(alt.legs, refreshedByKey);
+      setValidation({
+        unmatched_legs,
+        drift_legs: recalc.drift_legs,
+        refreshed_legs: recalc.refreshed_legs,
+        recalculated_combined_odds: recalc.combined_odds,
+      });
+    } finally {
+      setChecking(false);
+    }
+  }, [alt, authHeaders]);
+
+  const sendToBetSlip = useCallback(
+    (opts = {}) => {
+      const { force = false } = opts;
+      const v = validation;
+      if (!v) return;
+      if (v.unmatched_legs.length > 0) {
+        toast.error(
+          "Some legs couldn't be mapped onto Betway's calendar — remove or rebuild before adding."
+        );
+        return;
+      }
+      if (v.drift_legs.length > 0 && !force) {
+        toast.error(
+          "Odds have changed since the build — review the diff before adding."
+        );
+        return;
+      }
+      // Convert each leg into the existing BetSlipContext pick shape.
+      const picks = v.refreshed_legs.map((leg) => ({
+        fixture_id: leg.fixture_id,
+        match_id: leg.match_id,
+        home_team: leg.home_team,
+        away_team: leg.away_team,
+        league: leg.league,
+        country: leg.country,
+        kickoff: leg.kickoff_at,
+        market_type: leg.market_type,
+        prediction: leg.prediction,
+        odds: leg.odds,
+        confidence: leg.confidence,
+        risk_level: leg.risk_level,
+        is_live: false,
+        source: "target_payout_builder",
+        build_strategy: alt.strategy,
+      }));
+      const summary = bulkAddPicks(picks);
+      if (summary.added === 0) {
+        toast.message(
+          "Every leg was already on your slip.",
+          { description: `${summary.skipped_duplicates} duplicate(s) skipped.` }
+        );
+      } else {
+        const skip = summary.skipped_duplicates
+          ? ` · ${summary.skipped_duplicates} duplicate(s) skipped`
+          : "";
+        toast.success(
+          `Added ${summary.added} leg(s) to BetSlip${skip}.`
+        );
+        setDrawerOpen(true);
+      }
+    },
+    [validation, bulkAddPicks, setDrawerOpen, alt.strategy]
+  );
+
+  const canAdd =
+    validation &&
+    validation.unmatched_legs.length === 0 &&
+    validation.drift_legs.length === 0;
+  const hasDrift = validation && validation.drift_legs.length > 0;
+  const hasUnmatched = validation && validation.unmatched_legs.length > 0;
+
   return (
     <Card
       data-testid={`strategy-${alt.strategy}`}
@@ -1143,12 +1326,159 @@ function StrategyCard({ alt }) {
             <LegRow key={idx} leg={leg} />
           ))}
         </div>
+
+        {/* Phase 5 — Validation state (surfaced INSIDE the card) -- */}
+        {validation && (
+          <ValidationPanel
+            validation={validation}
+            originalCombined={alt.combined_odds}
+            stake={alt.stake}
+            strategy={alt.strategy}
+          />
+        )}
+
+        {/* Action row ----------------------------------------- */}
+        <div className="pt-3 border-t border-slate-800 space-y-2">
+          {!validation && (
+            <Button
+              data-testid={`validate-${alt.strategy}`}
+              onClick={runValidation}
+              disabled={checking}
+              className="w-full bg-slate-800 hover:bg-slate-700 text-slate-100"
+              size="sm"
+            >
+              {checking ? (
+                <><Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                  Checking availability…</>
+              ) : (
+                <><PlusCircle className="h-4 w-4 mr-1" />
+                  Add to BetSlip</>
+              )}
+            </Button>
+          )}
+          {validation && !canAdd && (
+            <div className="flex gap-2">
+              <Button
+                data-testid={`recheck-${alt.strategy}`}
+                variant="outline"
+                size="sm"
+                onClick={runValidation}
+                disabled={checking}
+                className="flex-1 border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+              >
+                {checking ? (
+                  <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Re-checking…</>
+                ) : (
+                  <>Re-check availability</>
+                )}
+              </Button>
+              {hasDrift && !hasUnmatched && (
+                <Button
+                  data-testid={`add-after-review-${alt.strategy}`}
+                  size="sm"
+                  onClick={() => sendToBetSlip({ force: true })}
+                  className="flex-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
+                >
+                  Add anyway at new odds
+                </Button>
+              )}
+            </div>
+          )}
+          {canAdd && (
+            <Button
+              data-testid={`confirm-add-${alt.strategy}`}
+              onClick={() => sendToBetSlip()}
+              className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+              size="sm"
+            >
+              <PlusCircle className="h-4 w-4 mr-1" />
+              Confirm &amp; add {alt.leg_count} legs to BetSlip
+            </Button>
+          )}
+        </div>
+
         <p className="text-[10px] text-slate-500 leading-snug">
           Joint probability is an approximation —{" "}
           {alt.joint_probability_method}
         </p>
       </CardContent>
     </Card>
+  );
+}
+
+function ValidationPanel({ validation, originalCombined, stake, strategy }) {
+  const { unmatched_legs, drift_legs, recalculated_combined_odds } = validation;
+  const recalcPayout = recalculated_combined_odds * stake;
+  if (unmatched_legs.length === 0 && drift_legs.length === 0) {
+    return (
+      <div
+        data-testid={`validation-ok-${strategy}`}
+        className="bg-emerald-500/10 border border-emerald-500/40 rounded-md p-3 text-xs text-emerald-300"
+      >
+        All legs matched on Betway — odds unchanged.  Combined odds
+        stay at <span className="font-mono">{originalCombined.toFixed(2)}</span>.
+      </div>
+    );
+  }
+  return (
+    <div
+      data-testid={`validation-issues-${strategy}`}
+      className="bg-amber-500/5 border border-amber-500/40 rounded-md p-3 space-y-2 text-xs"
+    >
+      <div className="flex items-center gap-2 text-amber-300 font-semibold">
+        <AlertTriangle className="h-4 w-4" />
+        {unmatched_legs.length > 0
+          ? "Some selections couldn't be mapped onto Betway"
+          : "Odds have changed since the build"}
+      </div>
+      {unmatched_legs.length > 0 && (
+        <ul className="space-y-1 text-slate-300 list-disc pl-5">
+          {unmatched_legs.map((u) => (
+            <li key={u.index}>
+              <span className="text-slate-100">{u.home_team} vs {u.away_team}</span>{" "}
+              <span className="text-slate-500">({u.league})</span>{" "}
+              — <span className="text-slate-400 font-mono">{u.reason}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {drift_legs.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-slate-400">
+            Review odds changes before adding:
+          </div>
+          {drift_legs.map((d) => (
+            <div key={d.index} className="flex items-center justify-between text-slate-300">
+              <span>Leg {d.index + 1}</span>
+              <span className="font-mono">
+                <span className="text-slate-500 line-through mr-1">
+                  {d.stored.toFixed(2)}
+                </span>
+                <span className={d.delta_pct >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                  {d.current.toFixed(2)}
+                </span>
+                <span className="text-slate-500 ml-1">
+                  ({d.delta_pct >= 0 ? "+" : ""}
+                  {(d.delta_pct * 100).toFixed(1)}%)
+                </span>
+              </span>
+            </div>
+          ))}
+          <div className="flex items-center justify-between pt-1 border-t border-slate-800 text-slate-400">
+            <span>Recalculated combined</span>
+            <span className="font-mono text-slate-100">
+              {recalculated_combined_odds.toFixed(2)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-slate-400">
+            <span>Recalculated payout</span>
+            <span className="font-mono text-emerald-300">
+              ${recalcPayout.toFixed(2)}
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

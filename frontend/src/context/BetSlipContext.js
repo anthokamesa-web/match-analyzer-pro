@@ -102,6 +102,42 @@ export const BetSlipProvider = ({ children }) => {
     setDrawerOpen(true);
   }, []);
 
+  // Phase 5 — bulk-add used by the Target Payout Builder to drop
+  // every leg of a generated slip into the drawer in ONE state
+  // write (so the drawer doesn't thrash while rendering 15 legs).
+  // Returns a summary: {added, skipped_duplicates, mapped_picks}.
+  // Picks keep their canonical ``fixture_id-market_type-prediction``
+  // id so the same dedupe logic as single-pick addition applies —
+  // a leg already in the slip is skipped, not duplicated.
+  const bulkAddPicks = useCallback((incoming) => {
+    const summary = { added: 0, skipped_duplicates: 0, mapped_picks: [] };
+    if (!Array.isArray(incoming) || incoming.length === 0) return summary;
+    setPicks((prev) => {
+      const existing = new Set(prev.map((p) => p.id));
+      const next = [...prev];
+      for (const pick of incoming) {
+        if (!pick || pick.fixture_id == null || !pick.market_type || !pick.prediction) {
+          continue; // malformed — caller already validated, but be defensive
+        }
+        const id = pickId(pick.fixture_id, pick.market_type, pick.prediction);
+        if (existing.has(id)) {
+          summary.skipped_duplicates += 1;
+          continue;
+        }
+        existing.add(id);
+        const merged = { ...pick, id };
+        next.push(merged);
+        summary.mapped_picks.push(merged);
+        summary.added += 1;
+      }
+      return next;
+    });
+    if (summary.added > 0) {
+      setDrawerOpen(true);
+    }
+    return summary;
+  }, []);
+
   const removePick = useCallback((id) => {
     setPicks((prev) => prev.filter((p) => p.id !== id));
   }, []);
@@ -178,6 +214,7 @@ export const BetSlipProvider = ({ children }) => {
       count: picks.length,
       isPicked,
       addPick,
+      bulkAddPicks,
       removePick,
       removePickIds,
       togglePick,
@@ -196,6 +233,7 @@ export const BetSlipProvider = ({ children }) => {
       picks,
       isPicked,
       addPick,
+      bulkAddPicks,
       removePick,
       removePickIds,
       togglePick,
