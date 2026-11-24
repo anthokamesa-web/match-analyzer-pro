@@ -21,12 +21,19 @@ frontend.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from datetime import datetime, timezone
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from auth import build_auth_deps
 from target_payout_candidates import assemble_candidate_pool
+from target_payout_markets import (
+    MARKET_CATEGORIES,
+    default_preferences,
+    sanitise_preferences,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +44,19 @@ def _parse_csv(v: Optional[str]) -> list:
     if not v:
         return []
     return [p.strip() for p in str(v).split(",") if p.strip()]
+
+
+class MarketPreferencesIn(BaseModel):
+    """Phase 3 — what the UI POSTs to save market preferences."""
+    enabled_market_ids: List[str] = Field(
+        default_factory=list,
+        description=(
+            "List of market_ids (from GET /target-payout/market-catalog) "
+            "the user wants enabled.  Unknown / unsupported ids are "
+            "silently filtered out server-side before storage."
+        ),
+        max_length=200,
+    )
 
 
 def build_target_payout_router(db) -> APIRouter:
@@ -134,5 +154,131 @@ def build_target_payout_router(db) -> APIRouter:
         # already sees on every other authenticated endpoint.
         pool["user_id"] = user.get("id")
         return pool
+
+    # ───────────────────────────────────────────────────────────────
+    # Phase 3 — market preferences
+    #
+    # Collection: ``db.target_payout_prefs``
+    #   { id, user_id, enabled_market_ids: [str], version:int,
+    #     created_at, updated_at }
+    # Index: (user_id) unique.  Idempotent upsert on save.
+    # ───────────────────────────────────────────────────────────────
+    async def _ensure_prefs_index():
+        try:
+            await db.target_payout_prefs.create_index(
+                [("user_id", 1)],
+                unique=True,
+                name="tp_prefs_user_uq",
+            )
+        except Exception as exc:
+            logger.warning(f"[target-payout] prefs index err: {exc}")
+
+    # Fire-and-forget — repeat calls are idempotent.
+    try:
+        import asyncio as _aio
+        _aio.get_running_loop().create_task(_ensure_prefs_index())
+    except RuntimeError:
+        # No loop yet; the startup hook below will handle it.
+        pass
+
+    @router.get("/market-catalog")
+    async def get_market_catalog(user=Depends(get_current_user)):
+        """Return the full category / market tree the UI renders.
+        Flags each market as ``supported`` (Betway integration can
+        place it) or not (``unsupported_reason`` tells the user
+        why).  This endpoint is static per deploy — safe to cache
+        client-side."""
+        return {
+            "categories": MARKET_CATEGORIES,
+            "defaults": default_preferences(),
+        }
+
+    @router.get("/preferences")
+    async def get_preferences(user=Depends(get_current_user)):
+        """Load the current user's saved market preferences.  Falls
+        back to :func:`default_preferences` the first time a user
+        opens the builder (every supported market enabled)."""
+        doc = await db.target_payout_prefs.find_one(
+            {"user_id": user["id"]}, {"_id": 0},
+        )
+        if not doc:
+            return {
+                **default_preferences(),
+                "source": "default",
+            }
+        # Re-sanitise on read so a server-side catalog change that
+        # removed a market also clears it from the saved list.
+        return {
+            **sanitise_preferences({
+                "enabled_market_ids": doc.get("enabled_market_ids") or []
+            }),
+            "source": "saved",
+            "updated_at": doc.get("updated_at"),
+        }
+
+    @router.put("/preferences")
+    async def save_preferences(
+        payload: MarketPreferencesIn = Body(...),
+        user=Depends(get_current_user),
+    ):
+        """Upsert the user's market preferences.  Unknown /
+        unsupported ids are stripped before storage.  Returns the
+        canonical saved shape so the client can hydrate directly
+        from the response without a second GET."""
+        canonical = sanitise_preferences({
+            "enabled_market_ids": payload.enabled_market_ids,
+        })
+        now = datetime.now(timezone.utc).isoformat()
+        existing = await db.target_payout_prefs.find_one(
+            {"user_id": user["id"]}, {"_id": 0, "created_at": 1},
+        )
+        await db.target_payout_prefs.update_one(
+            {"user_id": user["id"]},
+            {
+                "$set": {
+                    "user_id": user["id"],
+                    "enabled_market_ids": canonical["enabled_market_ids"],
+                    "version": canonical["version"],
+                    "updated_at": now,
+                },
+                "$setOnInsert": {
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+        )
+        return {
+            **canonical,
+            "source": "saved",
+            "updated_at": now,
+            "created_at": (existing or {}).get("created_at") or now,
+        }
+
+    @router.delete("/preferences")
+    async def reset_preferences(user=Depends(get_current_user)):
+        """Reset to the default (every supported market enabled).
+        Equivalent to POSTing the default set, but kept as a
+        separate verb so the UI's "Reset to Default" button can
+        call it without having to know the current defaults."""
+        defaults = default_preferences()
+        now = datetime.now(timezone.utc).isoformat()
+        await db.target_payout_prefs.update_one(
+            {"user_id": user["id"]},
+            {
+                "$set": {
+                    "user_id": user["id"],
+                    "enabled_market_ids": defaults["enabled_market_ids"],
+                    "version": defaults["version"],
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+        return {
+            **defaults,
+            "source": "default",
+            "updated_at": now,
+        }
 
     return router

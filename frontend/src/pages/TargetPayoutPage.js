@@ -11,10 +11,17 @@
 // Pure configuration UI reusing shadcn primitives + the existing
 // NDAKUBET slate-950 design system.
 
-import { useMemo, useState, useEffect } from "react";
-import { Target, TrendingUp, Shield, Zap, Sparkles, DollarSign, ListTree, Info } from "lucide-react";
+import { useMemo, useState, useEffect, useCallback } from "react";
+import axios from "axios";
+import {
+  Target, TrendingUp, Shield, Zap, Sparkles, DollarSign, ListTree, Info,
+  ChevronDown, ChevronRight, CheckSquare, Square, MinusSquare, Lock,
+  Save, RotateCcw, Layers,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { API } from "../App";
+import { useAuth } from "../context/AuthContext";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
@@ -36,6 +43,9 @@ export const LEGS_DEFAULT = 8;
 
 // sessionStorage key — Phase 3 picks this up to seed the search.
 export const TARGET_PAYOUT_CONFIG_KEY = "nd::target-payout::config";
+
+// Phase 3 — in-page cache key for the catalogue (static per deploy).
+const MARKET_CATALOG_CACHE_KEY = "nd::target-payout::market-catalog";
 
 const TARGET_TYPES = [
   {
@@ -217,7 +227,7 @@ export default function TargetPayoutPage() {
               <Target className="h-8 w-8 text-emerald-400" />
               Target Payout Builder
               <Badge className="bg-indigo-500/20 text-indigo-300 border-0 text-xs">
-                Beta · Phase 2
+                Beta · Phase 3
               </Badge>
             </h1>
             <p className="text-slate-400 mt-2 max-w-2xl">
@@ -491,6 +501,9 @@ export default function TargetPayoutPage() {
             </CardContent>
           </Card>
         </div>
+
+        {/* Market Preferences (Phase 3) ------------------------- */}
+        <MarketPreferences />
       </div>
     </div>
   );
@@ -511,4 +524,433 @@ function fmtMoney(v) {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0) return "—";
   return `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+// ─── Market Preferences (Phase 3) ────────────────────────────────
+
+/** Fetch the market catalogue once and cache it in sessionStorage.
+ *  The catalogue is static per deploy so a stale cache is safe
+ *  across a session. */
+function useMarketCatalog(authHeaders) {
+  const [catalog, setCatalog] = useState(() => {
+    try {
+      const cached = window.sessionStorage.getItem(MARKET_CATALOG_CACHE_KEY);
+      return cached ? JSON.parse(cached) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [loading, setLoading] = useState(!catalog);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (catalog) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        setLoading(true);
+        const { data } = await axios.get(
+          `${API}/target-payout/market-catalog`,
+          { headers: authHeaders }
+        );
+        if (cancelled) return;
+        setCatalog(data);
+        try {
+          window.sessionStorage.setItem(
+            MARKET_CATALOG_CACHE_KEY,
+            JSON.stringify(data)
+          );
+        } catch { /* quota — fine */ }
+      } catch (e) {
+        if (!cancelled) setError(e?.message || "Failed to load catalog");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line
+  }, []);
+
+  return { catalog, loading, error };
+}
+
+export function MarketPreferences() {
+  const { token } = useAuth() || {};
+  const authHeaders = useMemo(
+    () => (token ? { Authorization: `Bearer ${token}` } : {}),
+    [token]
+  );
+  const { catalog, loading: catalogLoading, error: catalogError } =
+    useMarketCatalog(authHeaders);
+
+  const [enabled, setEnabled] = useState(() => new Set());
+  const [expanded, setExpanded] = useState(() => new Set());
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState(null);
+
+  // Load saved preferences once we have a token.
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data } = await axios.get(
+          `${API}/target-payout/preferences`,
+          { headers: authHeaders }
+        );
+        if (cancelled) return;
+        setEnabled(new Set(data.enabled_market_ids || []));
+        setLastSavedAt(data.updated_at || null);
+        setPrefsLoaded(true);
+      } catch (e) {
+        if (!cancelled) {
+          toast.error("Couldn't load your market preferences — using defaults.");
+          setPrefsLoaded(true);
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [token, authHeaders]);
+
+  // Expand every category by default so users SEE the markets they
+  // can toggle on first load.
+  useEffect(() => {
+    if (!catalog) return;
+    setExpanded(new Set(catalog.categories.map((c) => c.id)));
+  }, [catalog]);
+
+  const supportedIds = useMemo(() => {
+    if (!catalog) return new Set();
+    const s = new Set();
+    for (const c of catalog.categories) {
+      for (const m of c.markets) {
+        if (m.supported) s.add(m.id);
+      }
+    }
+    return s;
+  }, [catalog]);
+
+  const toggleMarket = useCallback((mid) => {
+    if (!supportedIds.has(mid)) return;  // hard-locked unsupported
+    setEnabled((prev) => {
+      const next = new Set(prev);
+      if (next.has(mid)) next.delete(mid); else next.add(mid);
+      return next;
+    });
+    setDirty(true);
+  }, [supportedIds]);
+
+  const toggleCategory = useCallback((cat) => {
+    const catSupported = cat.markets.filter((m) => m.supported);
+    if (catSupported.length === 0) return;
+    const allOn = catSupported.every((m) => enabled.has(m.id));
+    setEnabled((prev) => {
+      const next = new Set(prev);
+      for (const m of catSupported) {
+        if (allOn) next.delete(m.id); else next.add(m.id);
+      }
+      return next;
+    });
+    setDirty(true);
+  }, [enabled]);
+
+  const toggleExpanded = useCallback((catId) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) next.delete(catId); else next.add(catId);
+      return next;
+    });
+  }, []);
+
+  const enableAll = useCallback(() => {
+    if (!catalog) return;
+    setEnabled(new Set(Array.from(supportedIds)));
+    setDirty(true);
+  }, [catalog, supportedIds]);
+
+  const disableAll = useCallback(() => {
+    setEnabled(new Set());
+    setDirty(true);
+  }, []);
+
+  const save = useCallback(async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const { data } = await axios.put(
+        `${API}/target-payout/preferences`,
+        { enabled_market_ids: Array.from(enabled) },
+        { headers: authHeaders }
+      );
+      setEnabled(new Set(data.enabled_market_ids || []));
+      setLastSavedAt(data.updated_at || null);
+      setDirty(false);
+      toast.success(
+        `Saved — ${data.enabled_market_ids.length} markets enabled.`
+      );
+    } catch (e) {
+      toast.error("Failed to save preferences.");
+    } finally {
+      setSaving(false);
+    }
+  }, [saving, enabled, authHeaders]);
+
+  const resetDefaults = useCallback(async () => {
+    setSaving(true);
+    try {
+      const { data } = await axios.delete(
+        `${API}/target-payout/preferences`,
+        { headers: authHeaders }
+      );
+      setEnabled(new Set(data.enabled_market_ids || []));
+      setLastSavedAt(data.updated_at || null);
+      setDirty(false);
+      toast.success("Preferences reset to default.");
+    } catch (e) {
+      toast.error("Failed to reset preferences.");
+    } finally {
+      setSaving(false);
+    }
+  }, [authHeaders]);
+
+  const categoryState = useCallback(
+    (cat) => {
+      const supported = cat.markets.filter((m) => m.supported);
+      if (supported.length === 0) return "none";
+      const on = supported.filter((m) => enabled.has(m.id)).length;
+      if (on === 0) return "none";
+      if (on === supported.length) return "all";
+      return "some";
+    },
+    [enabled]
+  );
+
+  if (catalogError) {
+    return (
+      <Card className="bg-slate-900/70 border-rose-800" data-testid="market-prefs-error">
+        <CardContent className="p-6 text-rose-300 text-sm">
+          Failed to load the market catalog: {catalogError}
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (catalogLoading || !catalog || !prefsLoaded) {
+    return (
+      <Card className="bg-slate-900/70 border-slate-800" data-testid="market-prefs-loading">
+        <CardContent className="p-6 text-slate-400 text-sm">
+          Loading market preferences…
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const enabledCount = Array.from(enabled).filter((id) => supportedIds.has(id)).length;
+  const totalSupported = supportedIds.size;
+
+  return (
+    <Card className="bg-slate-900/70 border-slate-800" data-testid="market-preferences">
+      <CardHeader>
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-slate-200">
+              <Layers className="h-5 w-5 text-indigo-400" />
+              Market Preferences
+            </CardTitle>
+            <p className="text-sm text-slate-400 mt-1">
+              Choose which Betway markets the builder can pick from.
+              Disabled markets will never appear in a generated slip.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Badge
+              data-testid="market-prefs-counter"
+              className="bg-slate-800 text-slate-300 border-slate-700 font-mono"
+            >
+              {enabledCount}/{totalSupported} enabled
+            </Badge>
+            {lastSavedAt && !dirty && (
+              <Badge className="bg-emerald-500/15 text-emerald-300 border-0 text-xs">
+                Saved
+              </Badge>
+            )}
+            {dirty && (
+              <Badge className="bg-amber-500/15 text-amber-300 border-0 text-xs"
+                     data-testid="market-prefs-dirty-badge">
+                Unsaved
+              </Badge>
+            )}
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            data-testid="enable-all-markets"
+            variant="outline"
+            size="sm"
+            onClick={enableAll}
+            className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+          >
+            <CheckSquare className="h-4 w-4 mr-1" /> Enable All
+          </Button>
+          <Button
+            data-testid="disable-all-markets"
+            variant="outline"
+            size="sm"
+            onClick={disableAll}
+            className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+          >
+            <Square className="h-4 w-4 mr-1" /> Disable All
+          </Button>
+          <div className="flex-1" />
+          <Button
+            data-testid="reset-market-prefs"
+            variant="outline"
+            size="sm"
+            onClick={resetDefaults}
+            disabled={saving}
+            className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+          >
+            <RotateCcw className="h-4 w-4 mr-1" /> Reset to Default
+          </Button>
+          <Button
+            data-testid="save-market-prefs"
+            onClick={save}
+            disabled={saving || !dirty}
+            className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+            size="sm"
+          >
+            <Save className="h-4 w-4 mr-1" />
+            {saving ? "Saving…" : "Save Preferences"}
+          </Button>
+        </div>
+
+        <div className="space-y-2" data-testid="market-category-list">
+          {catalog.categories.map((cat) => {
+            const state = categoryState(cat);
+            const isExpanded = expanded.has(cat.id);
+            const supportedInCat = cat.markets.filter((m) => m.supported).length;
+            const CategoryCheckIcon =
+              state === "all" ? CheckSquare
+                : state === "some" ? MinusSquare
+                : Square;
+            const ChevIcon = isExpanded ? ChevronDown : ChevronRight;
+            return (
+              <div
+                key={cat.id}
+                data-testid={`market-category-${cat.id}`}
+                className="rounded-lg border border-slate-800 bg-slate-950/40 overflow-hidden"
+              >
+                <div className="flex items-stretch">
+                  <button
+                    type="button"
+                    data-testid={`category-expand-${cat.id}`}
+                    onClick={() => toggleExpanded(cat.id)}
+                    className="flex-1 px-4 py-3 flex items-center gap-3 text-left hover:bg-slate-900 transition"
+                  >
+                    <ChevIcon className="h-4 w-4 text-slate-500 shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-semibold text-slate-100 text-sm">
+                        {cat.label}
+                      </div>
+                      <div className="text-xs text-slate-500 truncate">
+                        {cat.description}
+                      </div>
+                    </div>
+                    {supportedInCat === 0 && (
+                      <Badge className="bg-slate-800 text-slate-500 border-0 text-[10px]">
+                        <Lock className="h-3 w-3 mr-1" /> Not supported
+                      </Badge>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`category-toggle-${cat.id}`}
+                    disabled={supportedInCat === 0}
+                    onClick={() => toggleCategory(cat)}
+                    className="px-4 flex items-center border-l border-slate-800 hover:bg-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                  >
+                    <CategoryCheckIcon
+                      className={`h-5 w-5 ${
+                        state === "all"
+                          ? "text-emerald-400"
+                          : state === "some"
+                          ? "text-amber-400"
+                          : "text-slate-600"
+                      }`}
+                    />
+                  </button>
+                </div>
+                {isExpanded && (
+                  <div className="border-t border-slate-800 bg-slate-950/60 divide-y divide-slate-900">
+                    {cat.markets.map((mk) => (
+                      <MarketRow
+                        key={mk.id}
+                        market={mk}
+                        checked={enabled.has(mk.id)}
+                        onToggle={() => toggleMarket(mk.id)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function MarketRow({ market, checked, onToggle }) {
+  const supported = !!market.supported;
+  const Icon = checked ? CheckSquare : Square;
+  return (
+    <button
+      type="button"
+      data-testid={`market-row-${market.id}`}
+      disabled={!supported}
+      onClick={onToggle}
+      className={`w-full px-4 py-2.5 flex items-center gap-3 text-left transition ${
+        supported
+          ? "hover:bg-slate-900 cursor-pointer"
+          : "cursor-not-allowed opacity-60"
+      }`}
+    >
+      {supported ? (
+        <Icon
+          data-testid={`market-check-${market.id}`}
+          className={`h-4 w-4 shrink-0 ${checked ? "text-emerald-400" : "text-slate-600"}`}
+        />
+      ) : (
+        <Lock className="h-4 w-4 shrink-0 text-slate-600" />
+      )}
+      <div className="flex-1 min-w-0">
+        <div className="text-sm text-slate-200 flex items-center gap-2">
+          {market.label}
+          {!supported && (
+            <Badge className="bg-slate-800 text-slate-500 border-0 text-[10px]">
+              Not on Betway
+            </Badge>
+          )}
+          {supported && market.note && (
+            <Badge className="bg-slate-800/60 text-slate-400 border-0 text-[10px]">
+              Note
+            </Badge>
+          )}
+        </div>
+        {!supported && market.unsupported_reason && (
+          <div className="text-xs text-slate-500 mt-0.5">
+            {market.unsupported_reason}
+          </div>
+        )}
+        {supported && market.note && (
+          <div className="text-xs text-slate-500 mt-0.5">{market.note}</div>
+        )}
+      </div>
+    </button>
+  );
 }
