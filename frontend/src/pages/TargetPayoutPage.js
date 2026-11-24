@@ -17,6 +17,7 @@ import {
   Target, TrendingUp, Shield, Zap, Sparkles, DollarSign, ListTree, Info,
   ChevronDown, ChevronRight, CheckSquare, Square, MinusSquare, Lock,
   Save, RotateCcw, Layers, PlusCircle, AlertTriangle, Loader2,
+  ClipboardCopy, ExternalLink, CheckCircle2, Hand, Rocket,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -1292,6 +1293,54 @@ function StrategyCard({ alt }) {
   const hasDrift = validation && validation.drift_legs.length > 0;
   const hasUnmatched = validation && validation.unmatched_legs.length > 0;
 
+  // ── Phase 6 — placement flow state ────────────────────────────
+  // placementStage: idle → added → review → placing → placed | failed
+  const [placementStage, setPlacementStage] = useState("idle");
+  const [placementResult, setPlacementResult] = useState(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [addedPicks, setAddedPicks] = useState([]);
+  const { reserveSubmissionId, addPendingSubmission } = useBetSlip();
+
+  // Wrap the Phase 5 sendToBetSlip so a success moves us into the
+  // "added" stage (which enables Phase 6's REVIEW & PLACE BET).
+  const sendAndRevealPhase6 = useCallback(
+    (opts = {}) => {
+      const v = validation;
+      if (!v) return;
+      if (v.unmatched_legs.length > 0 || (v.drift_legs.length > 0 && !opts.force)) {
+        sendToBetSlip(opts);
+        return;
+      }
+      const picks = v.refreshed_legs.map((leg) => ({
+        fixture_id: leg.fixture_id,
+        match_id: leg.match_id,
+        home_team: leg.home_team,
+        away_team: leg.away_team,
+        league: leg.league,
+        country: leg.country,
+        kickoff: leg.kickoff_at,
+        market_type: leg.market_type,
+        prediction: leg.prediction,
+        odds: leg.odds,
+        confidence: leg.confidence,
+        risk_level: leg.risk_level,
+        is_live: false,
+        source: "target_payout_builder",
+        build_strategy: alt.strategy,
+      }));
+      const summary = bulkAddPicks(picks);
+      if (summary.added > 0) {
+        toast.success(`Added ${summary.added} leg(s) to BetSlip.`);
+      } else if (summary.skipped_duplicates > 0) {
+        toast.message("Every leg was already on your slip — proceeding to review.");
+      }
+      setDrawerOpen(true);
+      setAddedPicks(picks);
+      setPlacementStage("added");
+    },
+    [validation, sendToBetSlip, bulkAddPicks, setDrawerOpen, alt.strategy]
+  );
+
   return (
     <Card
       data-testid={`strategy-${alt.strategy}`}
@@ -1328,7 +1377,7 @@ function StrategyCard({ alt }) {
         </div>
 
         {/* Phase 5 — Validation state (surfaced INSIDE the card) -- */}
-        {validation && (
+        {validation && placementStage === "idle" && (
           <ValidationPanel
             validation={validation}
             originalCombined={alt.combined_odds}
@@ -1337,65 +1386,140 @@ function StrategyCard({ alt }) {
           />
         )}
 
-        {/* Action row ----------------------------------------- */}
-        <div className="pt-3 border-t border-slate-800 space-y-2">
-          {!validation && (
-            <Button
-              data-testid={`validate-${alt.strategy}`}
-              onClick={runValidation}
-              disabled={checking}
-              className="w-full bg-slate-800 hover:bg-slate-700 text-slate-100"
-              size="sm"
-            >
-              {checking ? (
-                <><Loader2 className="h-4 w-4 mr-1 animate-spin" />
-                  Checking availability…</>
-              ) : (
-                <><PlusCircle className="h-4 w-4 mr-1" />
-                  Add to BetSlip</>
-              )}
-            </Button>
-          )}
-          {validation && !canAdd && (
-            <div className="flex gap-2">
+        {/* Action row (Phase 5 → 6) --------------------------- */}
+        {placementStage === "idle" && (
+          <div className="pt-3 border-t border-slate-800 space-y-2">
+            {!validation && (
               <Button
-                data-testid={`recheck-${alt.strategy}`}
-                variant="outline"
-                size="sm"
+                data-testid={`validate-${alt.strategy}`}
                 onClick={runValidation}
                 disabled={checking}
-                className="flex-1 border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+                className="w-full bg-slate-800 hover:bg-slate-700 text-slate-100"
+                size="sm"
               >
                 {checking ? (
-                  <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Re-checking…</>
+                  <><Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                    Checking availability…</>
                 ) : (
-                  <>Re-check availability</>
+                  <><PlusCircle className="h-4 w-4 mr-1" />
+                    Add to BetSlip</>
                 )}
               </Button>
-              {hasDrift && !hasUnmatched && (
+            )}
+            {validation && !canAdd && (
+              <div className="flex gap-2">
                 <Button
-                  data-testid={`add-after-review-${alt.strategy}`}
+                  data-testid={`recheck-${alt.strategy}`}
+                  variant="outline"
                   size="sm"
-                  onClick={() => sendToBetSlip({ force: true })}
-                  className="flex-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
+                  onClick={runValidation}
+                  disabled={checking}
+                  className="flex-1 border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
                 >
-                  Add anyway at new odds
+                  {checking ? (
+                    <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Re-checking…</>
+                  ) : (<>Re-check availability</>)}
                 </Button>
-              )}
+                {hasDrift && !hasUnmatched && (
+                  <Button
+                    data-testid={`add-after-review-${alt.strategy}`}
+                    size="sm"
+                    onClick={() => sendAndRevealPhase6({ force: true })}
+                    className="flex-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
+                  >
+                    Add anyway at new odds
+                  </Button>
+                )}
+              </div>
+            )}
+            {canAdd && (
+              <Button
+                data-testid={`confirm-add-${alt.strategy}`}
+                onClick={() => sendAndRevealPhase6()}
+                className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+                size="sm"
+              >
+                <PlusCircle className="h-4 w-4 mr-1" />
+                Confirm &amp; add {alt.leg_count} legs to BetSlip
+              </Button>
+            )}
+          </div>
+        )}
+
+        {/* Phase 6 — Placement options ------------------------- */}
+        {placementStage === "added" && (
+          <div className="pt-3 border-t border-slate-800 space-y-2"
+               data-testid={`placement-options-${alt.strategy}`}>
+            <div className="text-xs text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Legs added to BetSlip
             </div>
+            <div className="grid grid-cols-1 gap-2">
+              <Button
+                data-testid={`review-place-${alt.strategy}`}
+                onClick={() => setPlacementStage("review")}
+                className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+                size="sm"
+              >
+                <Rocket className="h-4 w-4 mr-1" /> Review &amp; Place Bet
+              </Button>
+              <Button
+                data-testid={`place-manually-${alt.strategy}`}
+                onClick={() => setManualOpen(true)}
+                variant="outline"
+                className="w-full border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+                size="sm"
+              >
+                <Hand className="h-4 w-4 mr-1" /> Place Bet Manually
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {placementStage === "review" && (
+          <ReviewPanel
+            alt={alt}
+            picks={addedPicks.length ? addedPicks : alt.legs}
+            onCancel={() => setPlacementStage("added")}
+            onConfirmed={(result) => {
+              setPlacementResult(result);
+              setPlacementStage(result.ok ? "placed" : "failed");
+            }}
+            reserveSubmissionId={reserveSubmissionId}
+            addPendingSubmission={addPendingSubmission}
+            authHeaders={authHeaders}
+          />
+        )}
+
+        {placementStage === "placing" && (
+          <div
+            data-testid={`placement-placing-${alt.strategy}`}
+            className="bg-slate-800/40 border border-slate-700 rounded-md p-3 text-xs text-slate-300 flex items-center gap-2"
+          >
+            <Loader2 className="h-4 w-4 animate-spin" />
+            Submitting your slip to Betway…
+          </div>
+        )}
+
+        {(placementStage === "placed" || placementStage === "failed")
+          && placementResult && (
+            <PlacementResult
+              result={placementResult}
+              strategy={alt.strategy}
+              onDismiss={() => {
+                setPlacementStage("added");
+                setPlacementResult(null);
+              }}
+            />
           )}
-          {canAdd && (
-            <Button
-              data-testid={`confirm-add-${alt.strategy}`}
-              onClick={() => sendToBetSlip()}
-              className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
-              size="sm"
-            >
-              <PlusCircle className="h-4 w-4 mr-1" />
-              Confirm &amp; add {alt.leg_count} legs to BetSlip
-            </Button>
-          )}
-        </div>
+
+        {manualOpen && (
+          <ManualPanel
+            alt={alt}
+            picks={addedPicks.length ? addedPicks : alt.legs}
+            onClose={() => setManualOpen(false)}
+            authHeaders={authHeaders}
+          />
+        )}
 
         <p className="text-[10px] text-slate-500 leading-snug">
           Joint probability is an approximation —{" "}
@@ -1526,6 +1650,362 @@ function ResultRow({ label, value, mono, emerald, testid }) {
       >
         {value}
       </span>
+    </div>
+  );
+}
+
+// ─── Phase 6 — placement UI ──────────────────────────────────────
+
+function ReviewPanel({ alt, picks, onCancel, onConfirmed,
+                       reserveSubmissionId, addPendingSubmission,
+                       authHeaders }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [checked, setChecked] = useState(false);
+
+  // Fingerprint identical to the one BetSlipDrawer would compute —
+  // reserveSubmissionId is idempotent per (uid, fingerprint) so a
+  // retry of the exact same slip reuses the same submission_id and
+  // hits the server-side payload_hash dedupe at /betway/parlay.
+  const fingerprint = useMemo(() => {
+    const ids = picks
+      .map((p) => `${p.fixture_id}-${p.market_type}-${p.prediction}`)
+      .sort();
+    return ids.join("|") + `|stake=${alt.stake}`;
+  }, [picks, alt.stake]);
+
+  const place = useCallback(async () => {
+    if (submitting || !checked) return;
+    setSubmitting(true);
+    try {
+      const submission_id = reserveSubmissionId
+        ? reserveSubmissionId(fingerprint)
+        : null;
+      const selections = picks.map((p) => ({
+        match_id: String(p.match_id || ""),
+        home_team: p.home_team,
+        away_team: p.away_team,
+        market_label: p.market_type,
+        pick: p.prediction,
+        odds: Number(p.odds),
+        confidence: Number(p.confidence || 0),
+        league: p.league,
+        country: p.country,
+        is_live: false,
+      }));
+      const body = {
+        stake: Number(alt.stake),
+        bet_type: "accumulator",
+        action: "place",
+        is_live: false,
+        require_all_legs: true,
+        submission_id,
+        accepted_disclaimer: true,
+        selections,
+      };
+      const { data } = await axios.post(
+        `${API}/betway/parlay`, body, { headers: authHeaders },
+      );
+      // Register with BetSlipContext so BetSlipDrawer's poll loop
+      // picks the submission up and surfaces status in the drawer.
+      if (data?.bet_id && addPendingSubmission) {
+        addPendingSubmission({
+          bet_id: data.bet_id,
+          submission_id,
+          groups: [{
+            key: `tpb-${alt.strategy}`,
+            bet_id: data.bet_id,
+            status: data.status || "pending",
+            label: `Target Payout · ${alt.strategy}`,
+          }],
+          created_at: new Date().toISOString(),
+          source: "target_payout_builder",
+        });
+      }
+      toast.success(
+        data.status === "placed"
+          ? "Bet placed successfully."
+          : "Submission accepted — track status in the BetSlip."
+      );
+      onConfirmed({ ok: true, ...data });
+    } catch (e) {
+      const detail = e?.response?.data?.detail;
+      const msg =
+        (detail && typeof detail === "object" && detail.message)
+          ? detail.message
+          : (typeof detail === "string" ? detail : e?.message)
+            || "Placement failed";
+      toast.error(String(msg));
+      onConfirmed({
+        ok: false,
+        error: String(msg),
+        skipped_legs: detail?.skipped_legs || detail?.failed_legs || [],
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  }, [submitting, checked, picks, alt, fingerprint,
+      reserveSubmissionId, addPendingSubmission, authHeaders, onConfirmed]);
+
+  return (
+    <div
+      data-testid={`review-panel-${alt.strategy}`}
+      className="bg-emerald-500/5 border border-emerald-500/40 rounded-md p-3 space-y-3 text-xs"
+    >
+      <div className="font-semibold text-emerald-300 flex items-center gap-2">
+        <Rocket className="h-4 w-4" /> Final review before placement
+      </div>
+      <ul className="space-y-1 text-slate-300 max-h-48 overflow-y-auto pr-1">
+        {picks.map((p, i) => (
+          <li key={i} className="flex items-center justify-between gap-2">
+            <span className="truncate">
+              <span className="text-slate-500">{i + 1}.</span>{" "}
+              {p.home_team} vs {p.away_team}{" "}
+              <span className="text-slate-500">· {p.market_type} · {p.prediction}</span>
+            </span>
+            <span className="font-mono text-slate-200 shrink-0">
+              {Number(p.odds || 0).toFixed(2)}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t border-emerald-500/30 pt-2">
+        <ResultRow label="Stake" value={`$${alt.stake.toFixed(2)}`} mono />
+        <ResultRow label="Combined odds" value={alt.combined_odds.toFixed(2)} mono />
+        <ResultRow label="Total payout" value={`$${alt.potential_total_payout.toFixed(2)}`} mono emerald />
+        <ResultRow label="Net profit" value={`$${alt.potential_net_profit.toFixed(2)}`} mono emerald />
+      </div>
+      <label className="flex items-start gap-2 text-slate-300 cursor-pointer"
+             data-testid={`review-confirm-checkbox-${alt.strategy}`}>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => setChecked(e.target.checked)}
+          className="mt-0.5 accent-emerald-500"
+        />
+        <span className="leading-snug">
+          I have reviewed every selection, the current odds and the stake
+          of <span className="font-mono text-slate-100">${alt.stake.toFixed(2)}</span>,
+          and authorize NDAKUBET to place this bet on my Betway account.
+        </span>
+      </label>
+      <div className="flex items-center gap-2">
+        <Button
+          data-testid={`review-cancel-${alt.strategy}`}
+          variant="outline"
+          size="sm"
+          onClick={onCancel}
+          disabled={submitting}
+          className="flex-1 border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+        >
+          Cancel
+        </Button>
+        <Button
+          data-testid={`place-bet-confirm-${alt.strategy}`}
+          size="sm"
+          onClick={place}
+          disabled={!checked || submitting}
+          className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold"
+        >
+          {submitting ? (
+            <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Placing…</>
+          ) : (
+            <><Rocket className="h-4 w-4 mr-1" />Confirm &amp; place bet</>
+          )}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function PlacementResult({ result, strategy, onDismiss }) {
+  const status = result?.status || (result.ok ? "pending" : "failed");
+  const uncertain = status === "uncertain";
+  const placed = status === "placed";
+  return (
+    <div
+      data-testid={`placement-result-${strategy}`}
+      className={`rounded-md p-3 text-xs space-y-2 border ${
+        placed
+          ? "bg-emerald-500/10 border-emerald-500/40"
+          : uncertain
+          ? "bg-amber-500/10 border-amber-500/40"
+          : status === "pending"
+          ? "bg-indigo-500/10 border-indigo-500/40"
+          : "bg-rose-500/10 border-rose-500/40"
+      }`}
+    >
+      <div className="font-semibold flex items-center gap-2
+          ${placed ? 'text-emerald-300' : uncertain ? 'text-amber-300' : 'text-rose-300'}"
+      >
+        {placed && <CheckCircle2 className="h-4 w-4 text-emerald-300" />}
+        {uncertain && <AlertTriangle className="h-4 w-4 text-amber-300" />}
+        {status === "pending" && <Loader2 className="h-4 w-4 animate-spin text-indigo-300" />}
+        {status === "failed" && <AlertTriangle className="h-4 w-4 text-rose-300" />}
+        <span className="capitalize">{status}</span>
+      </div>
+      {result?.bet_id && (
+        <div className="text-slate-400">
+          Bet id:{" "}
+          <span className="font-mono text-slate-100 break-all">{result.bet_id}</span>
+        </div>
+      )}
+      {result?.bet_id_betway && (
+        <div className="text-slate-400">
+          Betway reference:{" "}
+          <span className="font-mono text-emerald-300 break-all">
+            {result.bet_id_betway}
+          </span>
+        </div>
+      )}
+      {uncertain && (
+        <p className="text-amber-200 leading-snug">
+          Placement status is uncertain.  Check your Betway account before
+          resubmitting — NDAKUBET will NOT auto-retry.
+        </p>
+      )}
+      {!result.ok && result.error && (
+        <p className="text-rose-200 leading-snug">{result.error}</p>
+      )}
+      {(result?.skipped_legs || []).length > 0 && (
+        <ul className="list-disc pl-5 text-slate-300 space-y-0.5">
+          {result.skipped_legs.map((s, i) => (
+            <li key={i}>
+              <span className="text-slate-500">{s.fixture_label || s.home_team}:</span>{" "}
+              <span className="text-slate-400 font-mono">{s.reason}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex items-center gap-2 pt-1">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={onDismiss}
+          data-testid={`placement-dismiss-${strategy}`}
+          className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+        >
+          Dismiss
+        </Button>
+        {result?.bet_id && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              try {
+                window.sessionStorage.setItem(
+                  "nd::betslip::last_bet_id",
+                  result.bet_id,
+                );
+              } catch { /* noop */ }
+              toast.message(
+                "Opening BetSlip — status updates there.",
+              );
+            }}
+            data-testid={`placement-view-slip-${strategy}`}
+            className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+          >
+            View in BetSlip
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ManualPanel({ alt, picks, onClose, authHeaders }) {
+  const [betwayUrl, setBetwayUrl] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data } = await axios.get(
+          `${API}/betway/account`, { headers: authHeaders },
+        );
+        if (!cancelled) setBetwayUrl(data?.betway_url || null);
+      } catch { /* no account linked — fallback below */ }
+    })();
+    return () => { cancelled = true; };
+  }, [authHeaders]);
+
+  const clipboardText = useMemo(() => {
+    const lines = [
+      `NDAKUBET — Target Payout Builder slip (${alt.strategy})`,
+      `Stake: $${alt.stake.toFixed(2)} · Combined odds: ${alt.combined_odds.toFixed(2)}`,
+      `Potential payout: $${alt.potential_total_payout.toFixed(2)} (net $${alt.potential_net_profit.toFixed(2)})`,
+      "",
+      "Legs:",
+      ...picks.map((p, i) => {
+        const kickoff = p.kickoff || p.kickoff_at || "";
+        return `  ${i + 1}. ${p.home_team} vs ${p.away_team} — ${p.league || ""} (${p.country || ""})`
+          + `\n     ${p.market_type} · ${p.prediction} · odds ${Number(p.odds || 0).toFixed(2)}`
+          + (kickoff ? `\n     Kickoff: ${kickoff}` : "");
+      }),
+    ];
+    return lines.join("\n");
+  }, [alt, picks]);
+
+  const copy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(clipboardText);
+      toast.success("BetSlip copied to clipboard.");
+    } catch {
+      toast.error("Copy failed — long-press the text block to select.");
+    }
+  }, [clipboardText]);
+
+  const openBetway = useCallback(() => {
+    const url =
+      betwayUrl ||
+      "https://betway.co.za/soccer/";
+    window.open(url, "_blank", "noopener,noreferrer");
+  }, [betwayUrl]);
+
+  return (
+    <div
+      data-testid={`manual-panel-${alt.strategy}`}
+      className="bg-slate-800/40 border border-slate-700 rounded-md p-3 space-y-3 text-xs"
+    >
+      <div className="font-semibold text-slate-100 flex items-center gap-2">
+        <Hand className="h-4 w-4" /> Place manually
+      </div>
+      <pre
+        data-testid={`manual-text-${alt.strategy}`}
+        className="bg-slate-950 border border-slate-800 rounded p-2 text-slate-300 whitespace-pre-wrap text-[11px] max-h-60 overflow-y-auto"
+      >
+        {clipboardText}
+      </pre>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          data-testid={`copy-betslip-${alt.strategy}`}
+          size="sm"
+          onClick={copy}
+          variant="outline"
+          className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+        >
+          <ClipboardCopy className="h-4 w-4 mr-1" /> Copy BetSlip
+        </Button>
+        <Button
+          data-testid={`open-betway-${alt.strategy}`}
+          size="sm"
+          onClick={openBetway}
+          variant="outline"
+          className="border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-100"
+        >
+          <ExternalLink className="h-4 w-4 mr-1" /> Open Betway
+        </Button>
+        <div className="flex-1" />
+        <Button
+          size="sm"
+          onClick={onClose}
+          variant="ghost"
+          className="text-slate-400"
+        >
+          Close
+        </Button>
+      </div>
+      <p className="text-[10px] text-slate-500">
+        Manual placement never triggers automated submission.
+      </p>
     </div>
   );
 }
