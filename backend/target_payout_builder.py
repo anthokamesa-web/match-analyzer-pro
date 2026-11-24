@@ -44,9 +44,10 @@ never mis-represents it as an exact figure.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 
 # ── Strategy knobs ────────────────────────────────────────────────
@@ -341,6 +342,7 @@ def generate_strategies(
     *,
     config: Dict[str, Any],
     candidate_pool: List[Dict[str, Any]],
+    stage_sink: Optional[Callable[[str, float], None]] = None,
 ) -> Dict[str, Any]:
     """Core entrypoint.  Returns the full build result dict with one
     alternative per strategy where a valid slip exists, and
@@ -353,6 +355,13 @@ def generate_strategies(
     ``candidate_pool`` must already be filtered to the user's
     enabled markets (``market_whitelist`` on the candidate query)
     AND pre-match-only (iter-315 pre-flight already enforces).
+
+    Phase 7 — ``stage_sink(stage_id, elapsed_ms)`` is called after
+    each real internal phase (``evaluate_probabilities``,
+    ``optimize_combinations``, ``validate_target_payout``) so the
+    route handler can surface actual timings in its response.
+    The sink is optional — callers that don't need telemetry pass
+    ``None`` and the function behaves exactly as before.
     """
     stake = float(config.get("stake") or 0)
     target = float(config.get("target") or 0)
@@ -370,13 +379,22 @@ def generate_strategies(
 
     alternatives: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    # Accumulators for the three real sub-phases we time across all
+    # three strategies.  Reported in ms via ``stage_sink`` once we
+    # finish the loop so a single sink call reflects the TOTAL cost
+    # of the phase (never fabricated — just summed real timings).
+    t_eval_ms = 0.0
+    t_optim_ms = 0.0
+    t_valid_ms = 0.0
     # Always build all three strategies so the UI can show the user
     # the full tri-pane output.  ``requested_profile`` is kept so
     # callers can surface a "your pick" highlight.
     for strategy in ("conservative", "balanced", "aggressive"):
+        _t0 = time.perf_counter()
         scored = _scored_candidates(
             candidate_pool, conf_floor=CONF_FLOOR[strategy],
         )
+        t_eval_ms += (time.perf_counter() - _t0) * 1000.0
         if len(scored) < 2:
             skipped.append({
                 "strategy": strategy,
@@ -387,6 +405,7 @@ def generate_strategies(
                 ),
             })
             continue
+        _t0 = time.perf_counter()
         beam = _run_beam(
             scored,
             target_odds=target_odds,
@@ -394,10 +413,13 @@ def generate_strategies(
             weights=STRATEGY_WEIGHTS[strategy],
             strategy=strategy,
         )
+        t_optim_ms += (time.perf_counter() - _t0) * 1000.0
         # Pick the highest-scoring slip that actually hits the
         # target AND survives combinability.
+        _t0 = time.perf_counter()
         winners = [s for s in beam if _slip_hits_target(s, target_odds)]
         winners = [s for s in winners if _validate_combinability(s)]
+        t_valid_ms += (time.perf_counter() - _t0) * 1000.0
         if not winners:
             # Could not hit target — report WHY (best effort got
             # closest-but-shy slip's odds).
@@ -432,6 +454,15 @@ def generate_strategies(
             winner, stake=stake, target=target, target_type=target_type,
             target_odds=target_odds, strategy=strategy,
         ))
+
+    if stage_sink is not None:
+        try:
+            stage_sink("evaluate_probabilities", t_eval_ms)
+            stage_sink("optimize_combinations", t_optim_ms)
+            stage_sink("validate_target_payout", t_valid_ms)
+        except Exception:
+            # Never let telemetry break the core result.
+            pass
 
     return {
         "ok": True,

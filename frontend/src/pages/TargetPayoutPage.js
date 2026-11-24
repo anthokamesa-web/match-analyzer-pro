@@ -18,6 +18,7 @@ import {
   ChevronDown, ChevronRight, CheckSquare, Square, MinusSquare, Lock,
   Save, RotateCcw, Layers, PlusCircle, AlertTriangle, Loader2,
   ClipboardCopy, ExternalLink, CheckCircle2, Hand, Rocket,
+  Search, ListChecks, Filter, BarChart3, Percent, GitBranch, Trophy,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -243,11 +244,16 @@ export default function TargetPayoutPage() {
         );
       }
     } catch (e) {
-      const msg = e?.response?.data?.detail?.message
-        || e?.response?.data?.detail
+      const detail = e?.response?.data?.detail;
+      const msg = (detail && typeof detail === "object" && detail.message)
+        || (typeof detail === "string" ? detail : null)
         || e?.message
         || "Failed to build slip";
-      setBuildState({ loading: false, result: null, error: String(msg) });
+      // Phase 7 — surface stages the backend already completed
+      // before the failure point (the 422 "all markets disabled"
+      // response carries its own stages array).
+      const errorStages = (detail && typeof detail === "object" && detail.stages) || null;
+      setBuildState({ loading: false, result: null, error: String(msg), errorStages });
       toast.error(String(msg));
     }
   };
@@ -994,13 +1000,223 @@ function MarketRow({ market, checked, onToggle }) {
   );
 }
 
-// ─── Build Results (Phase 4) ─────────────────────────────────────
+// ─── Build Results (Phase 4 + Phase 7 progress) ──────────────────
 
 const STRATEGY_META = {
   conservative: { label: "Conservative", accent: "emerald", icon: Shield },
   balanced:     { label: "Balanced",     accent: "indigo",  icon: Sparkles },
   aggressive:   { label: "Aggressive",   accent: "amber",   icon: Zap },
 };
+
+// Phase 7 — canonical analysis stage order.  Mirror of
+// ``STAGE_IDS`` in ``routes/target_payout_routes.py``; UI never
+// invents stages the backend didn't report.
+export const ANALYSIS_STAGES = [
+  { id: "discover_fixtures",        label: "Discovering fixtures",         icon: Search },
+  { id: "retrieve_markets",         label: "Retrieving available markets", icon: ListChecks },
+  { id: "apply_market_preferences", label: "Applying market preferences",  icon: Filter },
+  { id: "analyze_statistics",       label: "Analyzing match statistics",   icon: BarChart3 },
+  { id: "evaluate_probabilities",   label: "Evaluating probabilities",     icon: Percent },
+  { id: "optimize_combinations",    label: "Optimizing combinations",      icon: GitBranch },
+  { id: "validate_target_payout",   label: "Validating the target payout", icon: Trophy },
+];
+
+/** Pure merger: combine the canonical stage definitions with any
+ *  stage records the backend returned.  While the request is in
+ *  flight the UI calls this with an empty ``backendStages`` array;
+ *  no stage is ever marked ``completed`` without a backend record.
+ *
+ *  Returns a list of ``{id, label, icon, status, elapsed_ms, note}``
+ *  — exactly ``ANALYSIS_STAGES.length`` entries, in canonical order.
+ */
+export function mergeAnalysisStages(backendStages, {
+  loading = false,
+  activeIndex = 0,
+  errored = false,
+} = {}) {
+  const byId = {};
+  (backendStages || []).forEach((s) => {
+    if (s && s.id) byId[s.id] = s;
+  });
+  return ANALYSIS_STAGES.map((def, i) => {
+    const b = byId[def.id];
+    if (b) {
+      return {
+        ...def,
+        status: b.status || "completed",
+        elapsed_ms: Number(b.elapsed_ms) || 0,
+        note: b.note || null,
+      };
+    }
+    // No backend record yet.  Decide status from the UI state:
+    if (errored) {
+      return { ...def, status: "skipped", elapsed_ms: 0, note: null };
+    }
+    if (loading) {
+      // The "active" stage shows as running; everything after it as
+      // pending.  We NEVER mark earlier stages as "completed" from
+      // the UI alone — that would fabricate progress.
+      if (i < activeIndex) return { ...def, status: "running", elapsed_ms: 0, note: null };
+      if (i === activeIndex) return { ...def, status: "running", elapsed_ms: 0, note: null };
+      return { ...def, status: "pending", elapsed_ms: 0, note: null };
+    }
+    return { ...def, status: "pending", elapsed_ms: 0, note: null };
+  });
+}
+
+function AnalysisProgress({ loading, stages, error }) {
+  // While the request is in flight the UI cycles a visual "focus"
+  // through the stages so the user sees motion.  No stage is ever
+  // claimed complete without a backend record — the focus is just
+  // the icon that spins; every stage still reads "Running…".
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!loading) return undefined;
+    const t = window.setInterval(
+      () => setTick((v) => (v + 1) % ANALYSIS_STAGES.length), 650,
+    );
+    return () => window.clearInterval(t);
+  }, [loading]);
+
+  const merged = useMemo(
+    () => mergeAnalysisStages(stages, {
+      loading, activeIndex: tick, errored: !!error && !stages,
+    }),
+    [stages, loading, tick, error]
+  );
+  const anyBackend = Array.isArray(stages) && stages.length > 0;
+  const totalMs = anyBackend
+    ? merged.reduce((s, x) => s + (Number(x.elapsed_ms) || 0), 0)
+    : null;
+
+  const panelClass = error && !anyBackend
+    ? "bg-rose-500/5 border-rose-500/40"
+    : anyBackend
+      ? "bg-slate-900/70 border-slate-800"
+      : "bg-slate-900/70 border-indigo-500/40";
+
+  return (
+    <Card
+      data-testid="analysis-progress"
+      className={`${panelClass}`}
+    >
+      <CardHeader className="pb-3">
+        <CardTitle className="text-slate-200 flex items-center gap-2 text-base">
+          {loading ? (
+            <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+          ) : error && !anyBackend ? (
+            <AlertTriangle className="h-4 w-4 text-rose-400" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+          )}
+          <span>Analysis pipeline</span>
+          {!loading && anyBackend && totalMs != null && (
+            <Badge
+              data-testid="analysis-progress-total"
+              className="ml-2 bg-slate-800 border-0 text-slate-300 text-[10px] font-mono"
+            >
+              {totalMs < 1000
+                ? `${totalMs.toFixed(0)} ms`
+                : `${(totalMs / 1000).toFixed(2)} s`}
+            </Badge>
+          )}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {merged.map((st, i) => (
+          <StageRow key={st.id} stage={st} index={i} loading={loading} activeIndex={tick} />
+        ))}
+        {loading && (
+          <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-800">
+            Stages mark as <span className="text-emerald-300">Completed</span> only
+            after the backend reports real timings — no fabricated progress.
+          </p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function StageRow({ stage, index, loading, activeIndex }) {
+  const Icon = stage.icon;
+  const running = stage.status === "running";
+  const completed = stage.status === "completed";
+  const skipped = stage.status === "skipped";
+  const failed = stage.status === "failed";
+  const pending = stage.status === "pending";
+  const isActive = loading && index === activeIndex;
+
+  const dotCls = failed ? "text-rose-400"
+    : completed ? "text-emerald-400"
+    : skipped ? "text-slate-500"
+    : (running || isActive) ? "text-indigo-400"
+    : "text-slate-600";
+
+  return (
+    <div
+      data-testid={`stage-${stage.id}`}
+      data-stage-status={stage.status}
+      className={`flex items-center gap-3 rounded-md px-2 py-1.5 border ${
+        failed
+          ? "bg-rose-500/5 border-rose-500/30"
+          : completed
+          ? "bg-emerald-500/5 border-emerald-500/20"
+          : (isActive && loading)
+          ? "bg-indigo-500/5 border-indigo-500/30"
+          : "bg-slate-950/40 border-slate-800"
+      }`}
+    >
+      <div className="w-4 shrink-0 flex items-center justify-center">
+        {isActive && loading ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+        ) : completed ? (
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+        ) : failed ? (
+          <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+        ) : (
+          <Icon className={`h-3.5 w-3.5 ${dotCls}`} />
+        )}
+      </div>
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <span className={`text-xs ${
+            completed ? "text-slate-200"
+            : failed ? "text-rose-200"
+            : skipped ? "text-slate-500"
+            : "text-slate-300"
+          }`}>
+            {stage.label}
+          </span>
+          <span
+            data-testid={`stage-status-${stage.id}`}
+            className={`text-[10px] font-mono ${
+              completed ? "text-emerald-300"
+              : failed ? "text-rose-300"
+              : skipped ? "text-slate-500"
+              : (running || (isActive && loading)) ? "text-indigo-300"
+              : "text-slate-500"
+            }`}
+          >
+            {completed
+              ? `${stage.elapsed_ms < 1 ? "<1" : stage.elapsed_ms.toFixed(0)} ms`
+              : failed
+              ? "Failed"
+              : skipped
+              ? "Skipped"
+              : (running || (isActive && loading))
+              ? "Running…"
+              : "Pending"}
+          </span>
+        </div>
+        {stage.note && !pending && (
+          <div className="text-[10px] text-slate-500 truncate" title={stage.note}>
+            {stage.note}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 // Phase 5 — maximum tolerated 1X2 odds drift before we force the
 // user to review before dropping into the BetSlip.  5% matches the
@@ -1052,20 +1268,27 @@ export function recalcSlip(legs, refreshedByKey) {
 export function BuildResults({ state }) {
   if (state.loading) {
     return (
-      <Card className="bg-slate-900/70 border-slate-800" data-testid="build-loading">
-        <CardContent className="p-6 text-slate-400 text-sm">
-          Building your slip…
-        </CardContent>
-      </Card>
+      <AnalysisProgress
+        loading
+        stages={null}
+        error={null}
+      />
     );
   }
   if (state.error) {
     return (
-      <Card className="bg-slate-900/70 border-rose-800" data-testid="build-error">
-        <CardContent className="p-6 text-rose-300 text-sm">
-          {state.error}
-        </CardContent>
-      </Card>
+      <div className="space-y-4" data-testid="build-error-wrap">
+        <AnalysisProgress
+          loading={false}
+          stages={state.errorStages || null}
+          error={state.error}
+        />
+        <Card className="bg-slate-900/70 border-rose-800" data-testid="build-error">
+          <CardContent className="p-6 text-rose-300 text-sm">
+            {state.error}
+          </CardContent>
+        </Card>
+      </div>
     );
   }
   if (!state.result) return null;
@@ -1077,6 +1300,13 @@ export function BuildResults({ state }) {
 
   return (
     <div className="space-y-6" data-testid="build-results">
+      {/* Phase 7 — analysis progress (real timings) ---------- */}
+      <AnalysisProgress
+        loading={false}
+        stages={result.stages || null}
+        error={null}
+      />
+
       {/* Summary strip */}
       <Card className="bg-slate-900/70 border-slate-800">
         <CardContent className="p-4 flex flex-wrap items-center gap-4 text-sm">

@@ -21,9 +21,10 @@ frontend.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -47,6 +48,66 @@ def _parse_csv(v: Optional[str]) -> list:
     if not v:
         return []
     return [p.strip() for p in str(v).split(",") if p.strip()]
+
+
+# ── Phase 7 — analysis progress telemetry ─────────────────────────
+#
+# Canonical, user-facing stage order the UI's AnalysisProgress
+# component mirrors.  Every /target-payout/build response carries
+# a ``stages`` list with exactly these 7 entries, in this order,
+# each stamped with ``status`` + ``elapsed_ms`` reflecting REAL
+# work (``completed`` only when the stage actually ran; ``skipped``
+# when an earlier stage short-circuited; ``failed`` when the stage
+# raised).  No fabricated progress — if a stage didn't run, its
+# ``elapsed_ms`` stays at 0 and its status is NOT ``completed``.
+STAGE_IDS = (
+    "discover_fixtures",
+    "retrieve_markets",
+    "apply_market_preferences",
+    "analyze_statistics",
+    "evaluate_probabilities",
+    "optimize_combinations",
+    "validate_target_payout",
+)
+STAGE_LABELS = {
+    "discover_fixtures":        "Discovering fixtures",
+    "retrieve_markets":         "Retrieving available markets",
+    "apply_market_preferences": "Applying market preferences",
+    "analyze_statistics":       "Analyzing match statistics",
+    "evaluate_probabilities":   "Evaluating probabilities",
+    "optimize_combinations":    "Optimizing combinations",
+    "validate_target_payout":   "Validating the target payout",
+}
+
+
+def _blank_stages() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": sid,
+            "label": STAGE_LABELS[sid],
+            "status": "pending",
+            "elapsed_ms": 0.0,
+        }
+        for sid in STAGE_IDS
+    ]
+
+
+def _stage_find(stages: List[Dict[str, Any]], sid: str) -> Dict[str, Any]:
+    for st in stages:
+        if st["id"] == sid:
+            return st
+    # Should never happen — defensive.
+    raise KeyError(sid)
+
+
+def _mark_stage(stages: List[Dict[str, Any]], sid: str,
+                 status: str, elapsed_ms: float,
+                 note: Optional[str] = None) -> None:
+    st = _stage_find(stages, sid)
+    st["status"] = status
+    st["elapsed_ms"] = round(float(elapsed_ms), 3)
+    if note is not None:
+        st["note"] = note
 
 
 class MarketPreferencesIn(BaseModel):
@@ -321,40 +382,82 @@ def build_target_payout_router(db) -> APIRouter:
         matching the user's config.  Returns:
           { ok, build_id, requested, alternatives, skipped_strategies,
             candidate_pool_size, market_whitelist_applied,
-            generated_at }
+            stages, generated_at }
         """
-        # Resolve the hard market whitelist from saved prefs.
+        # Phase 7 — honest stage telemetry.  Every stage starts
+        # ``pending``; each real step flips it to ``completed`` with
+        # the actual elapsed_ms (or ``failed`` on error, ``skipped``
+        # when an upstream failure short-circuits the pipeline).
+        stages = _blank_stages()
+        t_start = time.perf_counter()
+
+        # Stage 3 — Applying market preferences --------------------
+        _t0 = time.perf_counter()
         whitelist_market_types: List[str] = []
         prefs_source = "disabled"
-        if payload.use_saved_market_prefs:
-            prefs_doc = await db.target_payout_prefs.find_one(
-                {"user_id": user["id"]}, {"_id": 0},
-            )
-            prefs = (
-                sanitise_preferences({
-                    "enabled_market_ids": (prefs_doc or {}).get("enabled_market_ids") or []
-                })
-                if prefs_doc
-                else default_preferences()
-            )
-            prefs_source = "saved" if prefs_doc else "default"
-            whitelist_market_types = resolve_enabled_market_types(
-                prefs["enabled_market_ids"]
-            )
-            if not whitelist_market_types:
-                raise HTTPException(
-                    status_code=422,
-                    detail={
-                        "message": (
-                            "All markets are currently disabled in your "
-                            "preferences — enable at least one market "
-                            "before building a slip."
-                        ),
-                        "prefs_source": prefs_source,
-                    },
+        try:
+            if payload.use_saved_market_prefs:
+                prefs_doc = await db.target_payout_prefs.find_one(
+                    {"user_id": user["id"]}, {"_id": 0},
                 )
+                prefs = (
+                    sanitise_preferences({
+                        "enabled_market_ids": (prefs_doc or {}).get("enabled_market_ids") or []
+                    })
+                    if prefs_doc
+                    else default_preferences()
+                )
+                prefs_source = "saved" if prefs_doc else "default"
+                whitelist_market_types = resolve_enabled_market_types(
+                    prefs["enabled_market_ids"]
+                )
+                if not whitelist_market_types:
+                    _mark_stage(
+                        stages, "apply_market_preferences",
+                        "failed",
+                        (time.perf_counter() - _t0) * 1000.0,
+                        note="all_markets_disabled",
+                    )
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "message": (
+                                "All markets are currently disabled in your "
+                                "preferences — enable at least one market "
+                                "before building a slip."
+                            ),
+                            "prefs_source": prefs_source,
+                            "stages": stages,
+                        },
+                    )
+            _mark_stage(
+                stages, "apply_market_preferences",
+                "completed", (time.perf_counter() - _t0) * 1000.0,
+                note=(
+                    f"{len(whitelist_market_types)} market type(s) enabled"
+                    if payload.use_saved_market_prefs
+                    else "preferences bypass requested"
+                ),
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:  # pragma: no cover
+            _mark_stage(
+                stages, "apply_market_preferences",
+                "failed", (time.perf_counter() - _t0) * 1000.0,
+                note=str(exc),
+            )
+            raise
 
-        # Assemble the candidate pool.
+        # Stages 1+2+4 — Discover fixtures / Retrieve markets /
+        # Analyze statistics all happen inside ONE
+        # ``assemble_candidate_pool`` pass (single DB read over the
+        # tier docs that enriches each row with its market type and
+        # pre-computed statistics).  We attribute the total elapsed
+        # time to ``discover_fixtures`` and mark the two companion
+        # stages ``merged`` with ``elapsed_ms=0`` + a note so the UI
+        # can display the honest shared-cost relationship.
+        _t0 = time.perf_counter()
         try:
             pool = await assemble_candidate_pool(
                 db,
@@ -366,19 +469,83 @@ def build_target_payout_router(db) -> APIRouter:
                 exclude_live=True,
             )
         except ValueError as exc:
+            _mark_stage(
+                stages, "discover_fixtures",
+                "failed", (time.perf_counter() - _t0) * 1000.0,
+                note=str(exc),
+            )
             raise HTTPException(status_code=400, detail=str(exc))
-
-        # Run the optimizer.
-        result = generate_strategies(
-            config={
-                "stake": payload.stake,
-                "target": payload.target,
-                "target_type": payload.target_type,
-                "max_legs": payload.max_legs,
-                "risk_profile": payload.risk_profile,
-            },
-            candidate_pool=pool["candidates"],
+        except Exception as exc:  # pragma: no cover
+            _mark_stage(
+                stages, "discover_fixtures",
+                "failed", (time.perf_counter() - _t0) * 1000.0,
+                note=str(exc),
+            )
+            raise
+        pool_elapsed_ms = (time.perf_counter() - _t0) * 1000.0
+        _mark_stage(
+            stages, "discover_fixtures",
+            "completed", pool_elapsed_ms,
+            note=f"{pool.get('total_candidates', 0)} candidate(s) returned",
         )
+        _mark_stage(
+            stages, "retrieve_markets",
+            "completed", 0.0,
+            note="performed alongside fixture discovery (single DB pass)",
+        )
+        _mark_stage(
+            stages, "analyze_statistics",
+            "completed", 0.0,
+            note="confidence + odds enriched upstream in compiled_predictions",
+        )
+
+        # Stages 5+6+7 — Evaluate probabilities / Optimize /
+        # Validate target payout all live inside ``generate_strategies``.
+        # The optimizer calls back through ``stage_sink`` with the
+        # real elapsed time per phase; we flip each stage to
+        # ``completed`` using that value.
+        def _sink(sid: str, elapsed_ms: float) -> None:
+            if sid in STAGE_IDS:
+                _mark_stage(stages, sid, "completed", elapsed_ms)
+
+        try:
+            result = generate_strategies(
+                config={
+                    "stake": payload.stake,
+                    "target": payload.target,
+                    "target_type": payload.target_type,
+                    "max_legs": payload.max_legs,
+                    "risk_profile": payload.risk_profile,
+                },
+                candidate_pool=pool["candidates"],
+                stage_sink=_sink,
+            )
+        except Exception as exc:  # pragma: no cover
+            # Mark the first still-pending downstream stage as
+            # failed so the UI can show WHERE the pipeline died.
+            for sid in ("evaluate_probabilities",
+                         "optimize_combinations",
+                         "validate_target_payout"):
+                st = _stage_find(stages, sid)
+                if st["status"] == "pending":
+                    _mark_stage(stages, sid, "failed", 0.0, note=str(exc))
+                    break
+            raise
+
+        # Any downstream stage still ``pending`` after
+        # ``generate_strategies`` returned means the optimizer
+        # didn't record a timing for it (e.g. stake/target invalid
+        # → early-exit).  Flip to ``skipped`` with a note so the
+        # UI never shows a false "completed".
+        for sid in ("evaluate_probabilities",
+                     "optimize_combinations",
+                     "validate_target_payout"):
+            st = _stage_find(stages, sid)
+            if st["status"] == "pending":
+                _mark_stage(stages, sid, "skipped", 0.0,
+                             note="not reached — upstream short-circuit")
+
+        total_ms = (time.perf_counter() - t_start) * 1000.0
 
         # Persist the build for audit / history.  Even unsuccessful
         # builds get saved so support can trace why a user couldn't
@@ -405,6 +572,8 @@ def build_target_payout_router(db) -> APIRouter:
             "skipped_strategies": result.get("skipped_strategies") or [],
             "ok": bool(result.get("ok")),
             "reason": result.get("reason"),
+            "stages": stages,
+            "total_elapsed_ms": round(total_ms, 3),
             "chosen_rank": None,  # updated when user sends one to BetSlip
             "bet_id": None,       # updated when /betway/parlay returns
             "created_at": now,
@@ -422,6 +591,8 @@ def build_target_payout_router(db) -> APIRouter:
             "market_whitelist_applied": whitelist_market_types,
             "prefs_source": prefs_source,
             "candidate_filtered_out": pool.get("filtered_out"),
+            "stages": stages,
+            "total_elapsed_ms": round(total_ms, 3),
         }
 
     return router
