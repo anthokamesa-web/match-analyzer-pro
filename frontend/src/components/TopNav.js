@@ -12,6 +12,7 @@ import {
   Zap, User, LogIn, Clock, Archive, BarChart3, Sparkles, Trophy, Star,
   Activity, ChevronDown, Wallet, LogOut, Settings, Search as SearchIcon,
   CalendarDays, ShieldCheck, Target, LayoutGrid, Radio, Brain, Layers, Users,
+  Crosshair,
 } from "lucide-react";
 import SearchBar from "./SearchBar";
 import {
@@ -34,8 +35,9 @@ const LIVE_LINKS = [
 
 // "Predict ▾" — every prediction / betting surface, with Markets nested.
 const PREDICT_TOP = [
-  { to: "/coach",             label: "Bet Coach",   icon: Wallet,   testid: "coach-nav-btn" },
-  { to: "/account/betslips",  label: "Daily Slips", icon: Sparkles, testid: "nav-betslips-btn" },
+  { to: "/coach",             label: "Bet Coach",      icon: Wallet,    testid: "coach-nav-btn" },
+  { to: "/account/betslips",  label: "Daily Slips",    icon: Sparkles,  testid: "nav-betslips-btn" },
+  { to: "/target-payout",     label: "Target Payout",  icon: Crosshair, testid: "target-payout-nav-btn" },
 ];
 const PREDICT_MARKETS = [
   { to: "/halftime",       labelKey: "nav.halftime", label: "Halftime",       icon: Clock,       testid: "halftime-nav-btn" },
