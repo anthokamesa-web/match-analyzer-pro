@@ -157,10 +157,90 @@ async def _load_compiled_tiers(db, day: str) -> List[Dict[str, Any]]:
     return out
 
 
+async def _load_compiled_for_date(db, date_str: str) -> List[Dict[str, Any]]:
+    """Fetch every tier's ``compiled_predictions`` doc whose
+    authoritative ``date`` field (ISO datetime at UTC midnight)
+    matches the given ``YYYY-MM-DD``.  This is the correction
+    path that lets users target a specific historical date; the
+    Schedule's Quantum Engine stores the prediction date on the
+    parent doc, so we match on that rather than on individual
+    match kickoffs.
+
+    Returns an empty list when no docs exist for that date —
+    the builder MUST NOT substitute match-kickoff dates or
+    fall through to a nearby day.
+    """
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    try:
+        # Accept ``YYYY-MM-DD`` or any ISO prefix; always normalise
+        # to the UTC calendar day.
+        day = _dt.strptime(date_str.strip()[:10], "%Y-%m-%d").date()
+    except (ValueError, AttributeError):
+        raise ValueError(
+            f"Invalid prediction_date {date_str!r} — expected YYYY-MM-DD."
+        )
+    start = _dt(day.year, day.month, day.day, tzinfo=_tz.utc)
+    end = start + _td(days=1)
+    # Store format is a tz-aware ISO string; range-match it as a
+    # string so missing/malformed values don't crash the query.
+    start_iso = start.isoformat()
+    end_iso = end.isoformat()
+    out: List[Dict[str, Any]] = []
+    cursor = db.compiled_predictions.find(
+        {"date": {"$gte": start_iso, "$lt": end_iso}},
+        {"_id": 0},
+    )
+    async for doc in cursor:
+        out.append(doc)
+    return out
+
+
+async def available_prediction_dates(db) -> List[Dict[str, Any]]:
+    """Return every distinct ``date`` present in
+    ``compiled_predictions``, with the total prediction count per
+    date summed across tiers.  Powers the UI's date-picker
+    availability list (section 3 of the correction).
+
+    Shape:
+        [{date: "YYYY-MM-DD", total_predictions: int,
+          tiers: {gold: int, diamond: int, ...}}, ...]
+        sorted by date descending.
+
+    Implementation note: uses ``find`` + Python-side aggregation
+    (not ``$group``) so the function is portable across Motor and
+    the in-memory test fakes.  The scan is cheap — at most
+    ``days × tiers`` docs (~10 rows in production).
+    """
+    by_date: Dict[str, Dict[str, Any]] = {}
+    try:
+        cursor = db.compiled_predictions.find(
+            {},
+            {"_id": 0, "date": 1, "tier": 1, "predictions": 1},
+        )
+        async for doc in cursor:
+            raw_date = str(doc.get("date") or "")[:10]
+            if not raw_date:
+                continue
+            tier = str(doc.get("tier") or "gold").lower()
+            count = len(doc.get("predictions") or [])
+            slot = by_date.setdefault(raw_date, {
+                "date": raw_date,
+                "total_predictions": 0,
+                "tiers": {},
+            })
+            slot["total_predictions"] += count
+            slot["tiers"][tier] = slot["tiers"].get(tier, 0) + count
+    except Exception:
+        return []
+
+    return sorted(by_date.values(), key=lambda r: r["date"], reverse=True)
+
+
 async def assemble_candidate_pool(
     db,
     *,
     date_window: str = "today",
+    prediction_date: Optional[str] = None,
     min_confidence: float = 55.0,
     league_whitelist: Optional[Iterable[str]] = None,
     league_blacklist: Optional[Iterable[str]] = None,
@@ -171,52 +251,51 @@ async def assemble_candidate_pool(
 
     See module docstring for the full data-flow.
 
+    Correction (2026-02):
+        ``prediction_date`` — explicit ``YYYY-MM-DD`` targeting a
+        historical / future bucket by the AUTHORITATIVE per-doc
+        ``date`` field (not kickoff).  When provided, overrides
+        ``date_window`` and performs a single scoped query.  No
+        fallback to match-kickoff date; empty result → empty pool.
+
     Returns a dict:
         {
           "date_window": str,
+          "prediction_date": str|None,
           "generated_at": iso8601,
           "total_candidates": int,
           "filtered_out": {min_confidence, league, market, ht_memo,
                            live, status},
           "candidates": [<candidate>, ...],
         }
-
-    Each candidate:
-        {
-          "match_id":    str,
-          "fixture_id":  int|None,
-          "home_team":   str,
-          "away_team":   str,
-          "league":      str,
-          "country":     str,
-          "kickoff_at":  iso|None,
-          "status":      str,
-          "market_type": str,
-          "prediction":  str,
-          "odds":        float|None,
-          "confidence":  float,
-          "risk_level":  str|None,
-          "tier":        "diamond"|"platinum"|"gold"|"silver"|"bronze",
-          "edge":        float|None,
-          "trust_score": int|None,
-        }
     """
-    # Date window → list of ``compiled_predictions.day`` labels.
-    dw = (date_window or "today").strip().lower()
-    if dw == "today":
-        days = ["today"]
-    elif dw == "tomorrow":
-        days = ["tomorrow"]
-    elif dw in ("next_7_days", "7d", "week"):
-        # Phase 1 — compiled_predictions only carries today+tomorrow
-        # buckets.  Return the union; Phase 2 may extend this by
-        # joining ``gold_fixture_grades`` by kickoff range.
-        days = ["today", "tomorrow"]
+    # Date resolution.  ``prediction_date`` wins when provided.
+    docs_by_label: List[Dict[str, Any]] = []
+    effective_prediction_date: Optional[str] = None
+    if prediction_date:
+        docs_by_label = await _load_compiled_for_date(db, prediction_date)
+        effective_prediction_date = str(prediction_date).strip()[:10]
+        # Relative ``date_window`` still returned for compat, but
+        # the actual query path bypassed labels.
+        dw = "custom_date"
     else:
-        raise ValueError(
-            f"Unsupported date_window: {date_window!r} — expected "
-            "'today', 'tomorrow' or 'next_7_days'."
-        )
+        dw = (date_window or "today").strip().lower()
+        if dw == "today":
+            days = ["today"]
+        elif dw == "tomorrow":
+            days = ["tomorrow"]
+        elif dw in ("next_7_days", "7d", "week"):
+            # Phase 1 — compiled_predictions only carries today+tomorrow
+            # buckets.  Return the union; Phase 2 may extend this by
+            # joining ``gold_fixture_grades`` by kickoff range.
+            days = ["today", "tomorrow"]
+        else:
+            raise ValueError(
+                f"Unsupported date_window: {date_window!r} — expected "
+                "'today', 'tomorrow' or 'next_7_days'."
+            )
+        for day in days:
+            docs_by_label.extend(await _load_compiled_tiers(db, day))
 
     lw = _norm_set(league_whitelist)
     lb = _norm_set(league_blacklist)
@@ -247,11 +326,9 @@ async def assemble_candidate_pool(
         "status": 0,
     }
 
-    for day in days:
-        docs = await _load_compiled_tiers(db, day)
-        for doc in docs:
-            tier = str(doc.get("tier") or "").strip().lower() or "gold"
-            for pred in doc.get("predictions") or []:
+    for doc in docs_by_label:
+        tier = str(doc.get("tier") or "").strip().lower() or "gold"
+        for pred in doc.get("predictions") or []:
                 match = pred.get("match") or {}
                 match_id = match.get("id") or match.get("match_id")
                 if not match_id:
@@ -373,6 +450,7 @@ async def assemble_candidate_pool(
 
     return {
         "date_window": dw,
+        "prediction_date": effective_prediction_date,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total_candidates": len(candidates),
         "filtered_out": dropped,

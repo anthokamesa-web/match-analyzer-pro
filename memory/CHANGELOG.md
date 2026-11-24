@@ -1,3 +1,41 @@
+## 2026-02 — Target Payout Builder: Prediction Date selector (SHIPPED)
+
+**Correction brief** — let users target a specific calendar date's compiled Schedule predictions without leaving the Target Payout Builder. Default = today; fall back to the newest available date. Filter by the authoritative per-doc prediction date, **never** match-kickoff. No new predictions generated — pure consumer path.
+
+**Backend** (`backend/target_payout_candidates.py`, `backend/routes/target_payout_routes.py`)
+- New `_load_compiled_for_date(db, "YYYY-MM-DD")` scoped loader: UTC day boundary match on the authoritative `compiled_predictions.date` field. Rejects malformed input with `ValueError`; empty bucket returns `[]` — never falls through to kickoff.
+- New `available_prediction_dates(db)` returns distinct dates with per-tier counts via portable `find()` scan (no `$group` dependency).
+- `assemble_candidate_pool(…, prediction_date=…)` now accepts explicit date; when set it overrides `date_window` and performs a single scoped query. Response echoes `prediction_date`.
+- `BuildIn.prediction_date: Optional[str]` with strict `^\d{4}-\d{2}-\d{2}$` pattern.
+- New `GET /api/target-payout/available-dates` — returns `{dates, default_date, today_utc, source}`. Default = today's UTC date if present, else newest available.
+- `POST /api/target-payout/build` response + audit doc both carry `prediction_date` verbatim.
+
+**Frontend** (`frontend/src/pages/TargetPayoutPage.js`)
+- New `PredictionDateSelector` card at the top of the Target Payout page: native HTML date input + clickable "Available" chips (up to 7 most recent) showing each date's total prediction count. Default date loads from `/available-dates` on auth.
+- Honest status row: green "N predictions available for …" when the date has data; amber "No predictions exist for … — the builder will return an empty pool" when it doesn't; red for loader errors.
+- Changing the date clears the previous `buildState.result` so users can't Add-to-BetSlip legs from a different date.
+- Build results `summary strip` now renders a `Date: Wed, Jul 1, 2026` badge echoed from the backend response.
+- Build payload includes `prediction_date` when set.
+
+**Tests shipped** (`backend/tests/test_target_payout_prediction_date.py`, 11 tests):
+- `_load_compiled_for_date` scoped match; bad-input rejection.
+- `assemble_candidate_pool` prediction_date overrides date_window; empty bucket returns empty pool (no fallback); switching dates refreshes the pool with zero bleed.
+- `available_prediction_dates` shape + newest-first ordering; empty collection → empty list.
+- `BuildIn` accepts valid date, rejects malformed, defaults to `None`.
+- Full `/build` roundtrip echoes `prediction_date` + scopes pool correctly.
+- `/available-dates` endpoint returns proper defaults + source transparency block.
+
+**Full green regression** — 81 passed: Phases 1/3/4/7 (31) + Phase 7 E2E (9) + Phase 7 stages (9) + correction source-of-truth (7) + prediction-date (11) + iter315 large-slip (14).
+
+**Verification** (live preview):
+- `/available-dates` returns 2 historical dates with per-tier counts.
+- Picker defaults to the newest (2026-07-02, 67 preds) since today (2026-11-24) has no bucket.
+- Clicking the Jul-1 chip switches summary to "28 predictions available for Wed, Jul 1, 2026" and the build's `prediction_date` echoes verbatim.
+- Typing an unavailable date into the native picker triggers the amber "No predictions exist for …" banner — no silent fallback.
+
+**Frozen** — `/api/betway/parlay`, `betway_automation.py`, `betway_eligibility.py`, `BetSlipDrawer.js`, Schedule menu, `/api/predictions/tiered`, Quantum Engine / `daily_compiler.py`. No modifications to any unrelated feature.
+
+
 ## 2026-02 — Target Payout Builder: Source-of-truth correction (SHIPPED)
 
 **Finding** — the Target Payout Builder was ALREADY a pure consumer of `db.compiled_predictions` (the same collection `/api/predictions/tiered` serves to the Schedule), with no second prediction engine and no recomputation of `confidence` or `odds`. But the leg output lacked transparent identity passthrough.

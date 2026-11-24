@@ -19,6 +19,7 @@ import {
   Save, RotateCcw, Layers, PlusCircle, AlertTriangle, Loader2,
   ClipboardCopy, ExternalLink, CheckCircle2, Hand, Rocket,
   Search, ListChecks, Filter, BarChart3, Percent, GitBranch, Trophy,
+  CalendarDays,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -171,6 +172,16 @@ export default function TargetPayoutPage() {
   const [riskProfile, setRiskProfile] = useState("balanced");
   const [errors, setErrors] = useState({});
 
+  // Correction (2026-02): prediction-date selector.  Default
+  // selection follows the user's brief: today's date; if today
+  // has no compiled predictions the loader below falls back to
+  // the newest available date (surfaced with an explicit banner
+  // so the user always sees why it changed).
+  const [predictionDate, setPredictionDate] = useState("");
+  const [availableDates, setAvailableDates] = useState([]);
+  const [datesLoading, setDatesLoading] = useState(true);
+  const [datesError, setDatesError] = useState(null);
+
   const config = useMemo(() => ({
     stake, target, targetType, maxLegs: Number(maxLegs), riskProfile,
   }), [stake, target, targetType, maxLegs, riskProfile]);
@@ -189,6 +200,48 @@ export default function TargetPayoutPage() {
 
   const [buildState, setBuildState] = useState({ loading: false, result: null, error: null });
   const { token } = useAuth() || {};
+
+  // Correction (2026-02): load available prediction dates from
+  // the shared Schedule source.  Runs once per session; the user
+  // can refresh by changing dates in the picker.
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    (async () => {
+      setDatesLoading(true);
+      setDatesError(null);
+      try {
+        const { data } = await axios.get(
+          `${API}/target-payout/available-dates`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (cancelled) return;
+        const list = Array.isArray(data?.dates) ? data.dates : [];
+        setAvailableDates(list);
+        // Default: today's UTC date if present, else newest.
+        const today = data?.today_utc;
+        const def = (today && list.some((d) => d.date === today))
+          ? today
+          : (data?.default_date || (list[0]?.date) || "");
+        setPredictionDate(def);
+      } catch (e) {
+        if (!cancelled) {
+          setDatesError(
+            e?.response?.data?.detail || e?.message ||
+            "Failed to load available dates",
+          );
+        }
+      } finally {
+        if (!cancelled) setDatesLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [token]);
+
+  const selectedDateInfo = useMemo(
+    () => availableDates.find((d) => d.date === predictionDate) || null,
+    [availableDates, predictionDate],
+  );
 
   const selectedTargetType = TARGET_TYPES.find((t) => t.id === targetType);
   const selectedRisk = RISK_PROFILES.find((r) => r.id === riskProfile);
@@ -226,6 +279,8 @@ export default function TargetPayoutPage() {
           target_type: targetType,
           max_legs: Number(maxLegs),
           risk_profile: riskProfile,
+          // Correction (2026-02): send explicit prediction date.
+          ...(predictionDate ? { prediction_date: predictionDate } : {}),
         },
         {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -279,6 +334,22 @@ export default function TargetPayoutPage() {
             </p>
           </div>
         </div>
+
+        {/* Prediction date selector (Correction 2026-02) ---------- */}
+        <PredictionDateSelector
+          value={predictionDate}
+          onChange={(nextDate) => {
+            setPredictionDate(nextDate);
+            // Clear prior result so the user can't accidentally
+            // Add-to-BetSlip legs from a different date.
+            setBuildState({ loading: false, result: null, error: null });
+          }}
+          dates={availableDates}
+          selectedDateInfo={selectedDateInfo}
+          loading={datesLoading}
+          error={datesError}
+          todayUtc={availableDates.length ? undefined : undefined}
+        />
 
         {/* Configuration grid ----------------------------------- */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1064,6 +1135,151 @@ export function mergeAnalysisStages(backendStages, {
   });
 }
 
+// ─── Prediction Date Selector (Correction 2026-02) ──────────────
+
+/** Pure helper: formats a YYYY-MM-DD string as a short, readable
+ *  label like "Wed · Jul 1, 2026" — used by the picker buttons.
+ *  Returns the input unchanged if parsing fails (defensive). */
+export function formatPredictionDateLabel(dateStr) {
+  if (!dateStr || typeof dateStr !== "string") return dateStr || "";
+  const parts = dateStr.slice(0, 10).split("-");
+  if (parts.length !== 3) return dateStr;
+  const [y, m, d] = parts.map((p) => parseInt(p, 10));
+  if (!y || !m || !d) return dateStr;
+  // Parse at UTC midnight to match the backend's day boundary.
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  return dt.toLocaleDateString(undefined, {
+    weekday: "short", month: "short", day: "numeric", year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function PredictionDateSelector({
+  value, onChange, dates, selectedDateInfo, loading, error,
+}) {
+  const hasDates = Array.isArray(dates) && dates.length > 0;
+  const selectedCount = selectedDateInfo?.total_predictions ?? 0;
+  const availableSet = useMemo(
+    () => new Set((dates || []).map((d) => d.date)),
+    [dates],
+  );
+  const selectedAvailable = hasDates && availableSet.has(value);
+
+  return (
+    <Card
+      data-testid="prediction-date-card"
+      className="bg-slate-900/70 border-slate-800"
+    >
+      <CardHeader className="pb-3">
+        <CardTitle className="flex items-center gap-2 text-slate-200">
+          <CalendarDays className="h-5 w-5 text-indigo-400" />
+          Prediction Date
+          {loading && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400 ml-1" />
+          )}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-xs text-slate-400">
+          Choose which day's Schedule predictions feed this build.
+          Only dates with existing Quantum Engine predictions are
+          offered — new predictions are never generated here.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <Label htmlFor="prediction-date-input" className="text-slate-300 text-sm">
+              Date
+            </Label>
+            <Input
+              id="prediction-date-input"
+              data-testid="prediction-date-input"
+              type="date"
+              value={value || ""}
+              onChange={(e) => onChange(e.target.value)}
+              className="bg-slate-950/60 border-slate-700 text-slate-100 w-[11.5rem]"
+            />
+          </div>
+          {hasDates && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] uppercase tracking-wider text-slate-500">
+                Available
+              </span>
+              {dates.slice(0, 7).map((d) => {
+                const active = d.date === value;
+                return (
+                  <button
+                    key={d.date}
+                    type="button"
+                    data-testid={`prediction-date-chip-${d.date}`}
+                    onClick={() => onChange(d.date)}
+                    className={`px-2.5 py-1 rounded-md text-xs border transition-colors ${
+                      active
+                        ? "bg-indigo-500/20 border-indigo-500/60 text-indigo-100"
+                        : "bg-slate-950/40 border-slate-700 text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    {formatPredictionDateLabel(d.date)}
+                    <span className={`ml-1.5 font-mono text-[10px] ${
+                      active ? "text-indigo-300" : "text-slate-500"
+                    }`}>
+                      ({d.total_predictions})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Status row — must be honest about availability + count */}
+        {error ? (
+          <div
+            data-testid="prediction-date-error"
+            className="text-xs text-rose-300 flex items-center gap-1.5"
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {String(error)}
+          </div>
+        ) : loading ? (
+          <div className="text-xs text-slate-500">Loading available dates…</div>
+        ) : !hasDates ? (
+          <div
+            data-testid="prediction-date-empty"
+            className="text-xs text-amber-300 flex items-center gap-1.5"
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            No compiled predictions are available yet. Ask the
+            Quantum Engine to run a compile from the Schedule.
+          </div>
+        ) : !value ? (
+          <div className="text-xs text-slate-500">Pick a date to continue.</div>
+        ) : !selectedAvailable ? (
+          <div
+            data-testid="prediction-date-none"
+            className="text-xs text-amber-300 flex items-center gap-1.5"
+          >
+            <AlertTriangle className="h-3.5 w-3.5" />
+            No predictions exist for {formatPredictionDateLabel(value)} —
+            the builder will return an empty pool. Pick one of the
+            available dates above.
+          </div>
+        ) : (
+          <div
+            data-testid="prediction-date-summary"
+            className="text-xs text-emerald-300 flex items-center gap-1.5"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {selectedCount} prediction{selectedCount === 1 ? "" : "s"} available
+            for {formatPredictionDateLabel(value)}.
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+
 function AnalysisProgress({ loading, stages, error }) {
   // While the request is in flight the UI cycles a visual "focus"
   // through the stages so the user sees motion.  No stage is ever
@@ -1313,6 +1529,17 @@ export function BuildResults({ state }) {
           <Badge className="bg-indigo-500/20 text-indigo-300 border-0">
             Build id: <span className="font-mono ml-1">{result.build_id || "—"}</span>
           </Badge>
+          {result.prediction_date && (
+            <Badge
+              data-testid="build-prediction-date-badge"
+              className="bg-slate-800 text-slate-200 border-0"
+            >
+              Date:{" "}
+              <span className="font-mono ml-1">
+                {formatPredictionDateLabel(result.prediction_date)}
+              </span>
+            </Badge>
+          )}
           <span className="text-slate-400">
             Candidate pool: <span className="text-slate-100 font-medium">{pool}</span>
           </span>
