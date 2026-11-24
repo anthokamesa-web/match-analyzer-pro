@@ -1,0 +1,51 @@
+{
+  "summary": "Phase 7 E2E validation of Target Payout Builder (backend + frontend). All requested UI flows verified: config formulas (20/500 TP=25.00, NP=26.00), 19/19 supported markets (25 catalog rows incl. 6 locked unsupported), toggle/Disable All/Enable All/Reset persist across reload via PUT/DELETE /preferences, Analysis Pipeline 7 stages in canonical order — never 'completed' while loading (verified with a 3s artificially delayed response: running/pending only), all 'completed' with elapsed badges + total badge after response, 0-alternative path shows no-alternatives + skipped-strategies reasons, 422 all-disabled path shows apply_market_preferences=failed with downstream pending. Reachable path (stake 20/target 60/aggressive) renders strategy-aggressive card with all fields. Real availability validation correctly shows validation-issues (all 5 legs fixture_not_on_betway_calendar) and offers no confirm. Happy path (validation-ok → confirm-add → BetSlipDrawer opens → placement-options → review-panel checkbox gating → cancel → manual-panel → Open Betway new tab) verified by MOCKING /betway/availability/odds in Playwright since no real leg maps. Zero POST /api/betway/parlay fired on manual/review paths (intercepted). Existing BetSlip regression OK (Place Parlay = data-testid 'betslip-checkout'). No real bet placed. IMPORTANT finding: candidate pool 'today' contains only 2026-07-01 fixtures (~5 months in the past; now = 2026-11-24).",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "POST /api/target-payout/build (target_payout_candidates.assemble_candidate_pool)", "issue": "No kickoff-time guard. date_window='today' returned 34 candidates ALL with kickoff_at 2026-07-01 (server date 2026-11-24). Only status codes / live_match_state are checked, so stale compiled_predictions docs with 'NS' status flow straight into generated slips. Add a hard filter kickoff_at > now (+ small buffer) and an upper bound for the window.", "priority": "HIGH"},
+      {"endpoint": "POST /api/betway/parlay", "issue": "Eligibility/preflight gate does NOT reject an obviously fake fixture synchronously. Payload {action:'place', accepted_disclaimer:true, selections:[{match_id:'999999999', home_team:'TEST_Home FC', away_team:'TEST_Away FC', market_label:'Match Winner', pick:'Home'}]} returned 200 pending and launched a REAL Betway browser session that logged into testuser1's linked account and tried to add the leg (ended 'failed' — fixture not found; no bet placed; bet doc deleted). The request expected 422. preflight_selections should reject legs whose match_id/teams don't resolve to a known upcoming fixture before spawning automation.", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "POST /api/target-payout/build", "issue": "retrieve_markets and analyze_statistics are marked 'completed' with elapsed_ms=0 (comment in code says 'merged'). Notes explain it, but a dedicated 'merged' status would be more honest than 'completed'."},
+      {"endpoint": "POST /api/target-payout/build", "issue": "Same single Aggressive slip (4.31, 5 legs) returned regardless of risk_profile; it is labelled risk_classification 'low' despite 21% joint probability. Leg confidence 99% (Classic value) differs from the match page model probability of 43.3% for the same 1X2 Home Win, which inflates joint probability."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "AnalysisProgress header", "issue": "On the 422 all-markets-disabled path the header shows a green CheckCircle (success) because anyBackend=true, although a stage failed. Header icon should be AlertTriangle/rose when any stage status is 'failed'.", "selector": "[data-testid='analysis-progress']", "priority": "LOW"},
+      {"component": "mergeAnalysisStages", "issue": "Fallback `status: b.status || 'completed'` fabricates 'completed' if the backend record lacks status — contradicts the no-fabrication rule; default to 'pending'.", "selector": "n/a", "priority": "LOW"}
+    ],
+    "integration_issues": [
+      {"flow": "StrategyCard runValidation", "issue": "If POST /betway/availability/odds throws (network/5xx), unmatched_legs stays [] and the card shows validation-ok + confirm-add (fail-open). Should render a distinct 'could not verify' state requiring explicit user acknowledgement.", "affected_selectors": ["validation-ok-{strategy}", "confirm-add-{strategy}"]},
+      {"flow": "Manual placement Open Betway", "issue": "Opens https://betway.com/g/en/sports instead of the user's linked betway_url region (en-ca).", "affected_selectors": ["open-betway-{strategy}"]},
+      {"flow": "Confirm & add → BetSlipDrawer", "issue": "Drawer stake stays at $1.00 while builder stake is $20; if the user uses the drawer's Place Parlay instead of Review & Place, the stake differs from the built target.", "affected_selectors": ["betslip-stake"]}
+    ],
+    "design_issues": [
+      {"screen": "Target Payout header/CTA", "issues": ["Stale copy: badge 'Beta · Phase 4', subtitle '...then — in the next phase — assemble a slip', CTA helper 'Validates the configuration and prepares it for the next phase. No bets placed yet.' — outdated now that build + placement exist."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_target_payout_phase7_e2e_api.py", "/app/test_reports/pytest/tp_phase7_e2e_api.xml", "/app/test_reports/pytest/tp_phase_all.xml"],
+  "action_items": [
+    "HIGH: add kickoff_at > now filter in assemble_candidate_pool (stale July fixtures currently produce slips)",
+    "HIGH: /api/betway/parlay preflight must synchronously 422 unknown/non-existent fixtures instead of launching a live Betway session",
+    "Make validation fail-closed (or explicit 'unverified' state) when /betway/availability/odds errors",
+    "AnalysisProgress header icon should reflect failed stages; remove 'completed' default in mergeAnalysisStages",
+    "Open Betway should use the user's linked betway_url; consider passing builder stake to the drawer",
+    "Update stale 'Phase 4 / next phase' copy on the page"
+  ],
+  "critical_code_review_comments": [
+    "TargetPayoutPage.js is 2242 lines — split AnalysisProgress, StrategyCard, ReviewPanel/ManualPanel, MarketPreferences into separate modules",
+    "target_payout_routes.py 422 detail is a dict (good) but FastAPI pydantic 422s are lists — frontend handles both; fine",
+    "runValidation maps availability rows by index (rows[i] ↔ legs[i]); safe only if backend preserves order — prefer keying by teams",
+    "Existing phase1/3/4/7 suites are pure unit tests and need backend .env loaded (FERNET_KEY) or phase3 test fails at import"
+  ],
+  "updated_files": ["/app/backend/tests/test_target_payout_phase7_e2e_api.py"],
+  "success_rate": {"backend": "100% of Target Payout endpoints (49/49 incl. 40 unit + 9 HTTP; 1 flaky auth-guard timeout passed on retry); /betway/parlay fake-fixture contract FAILED expectation (200 instead of 422)", "frontend": "~93% (all requested flows pass; happy validation path verified only with mocked availability)"},
+  "flaky_tests": ["test_build_requires_auth — 1/2 failure (43s run, likely ingress timeout), passed on retry"],
+  "test_credentials": "testuser1@ndakubet.com / strongpass123 (from /app/memory/test_credentials.md). Auth: bcrypt $2b$ OK, lockout 429 after 5 fails OK (tested on a TEST user, deleted). Auth uses Bearer JWT in localStorage, no httpOnly app cookie.",
+  "seed_data_creation": "None kept. Created & deleted: 1 TEST user (lockout test), 1 betway_bets doc id 83acbd95-3be2-4af5-ad6c-d645de60066c (status failed, deleted by id). target_payout_builds audit docs were created by build calls (normal app behaviour). testuser1 prefs restored to 19/19 defaults; BetSlip cleared.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Use /auth (not /login) for UI login; testids auth-email/auth-password/auth-submit. Place Parlay testid = betslip-checkout. Reachable target with current data: stake 20, target 60 (any target <=86), risk aggressive → 1 aggressive slip of 5 legs; real availability returns all legs unmapped so mock /api/betway/availability/odds with {results:[{matched:true}...]} to reach confirm-add/placement-options. NEVER POST /api/betway/parlay with accepted_disclaimer:true (it launches a real Betway session) — test_target_payout_phase7_e2e_api.py uses a disclaimer=false 400 gate instead. Run unit suites with `set -a; . /app/backend/.env`.",
+  "rca of the issue": "Stale fixtures: assemble_candidate_pool loads compiled_predictions for the 'today' tier docs and gates only on status/live — compiled docs from 2026-07-01 still carry pre-match status, and nothing compares kickoff to now. Parlay fake-fixture: preflight_selections only drops explicitly-unavailable legs / HT-memo leagues; an unknown match_id/team pair is not flagged unavailable so proceed=True and the background worker launches."
+}

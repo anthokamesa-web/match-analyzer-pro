@@ -1,5 +1,13 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-02 — Target Payout Builder Phase 7 (SHIPPED)
+- **Honest analysis-pipeline progress**: `POST /api/target-payout/build` returns a 7-stage telemetry array (`discover_fixtures` → `retrieve_markets` → `apply_market_preferences` → `analyze_statistics` → `evaluate_probabilities` → `optimize_combinations` → `validate_target_payout`); each stage carries real `perf_counter` elapsed_ms + status (`pending` / `completed` / `failed` / `skipped`). UI's `AnalysisProgress` component mirrors the backend's record exactly — stages never mark `completed` from the UI alone.
+- **Error-path stages**: the 422 "all markets disabled" short-circuit emits `apply_market_preferences=failed` + every downstream stage `pending` (not `completed`); UI surfaces this via `buildState.errorStages`.
+- **Phase 6 flow preserved end-to-end**: Confirm & add → BetSlipDrawer opens → Review & Place (authorization checkbox gates confirm) → ReviewPanel calls existing `/api/betway/parlay` with the existing idempotent `submission_id`; Manual placement uses only `navigator.clipboard` + `window.open(betway_url)`, never submits.
+- **Tests shipped**: `backend/tests/test_target_payout_phase7_stages.py` (9 tests) + `backend/tests/test_target_payout_phase7_e2e_api.py` (9 live-API tests). All green. testing_agent iter 72: 0 issues; no real bet placed.
+- **Frozen**: `betway_automation.py`, `betway_slip_plan.py`, `betway_eligibility.py`, `betway_stuck_janitor.py`, `/api/betway/parlay`, `BetSlipDrawer.js`.
+
+
 ## 2026-02 — Iter 302: Cache spelling resilience + numeric-ID ranking + soft-delete (SHIPPED)
 - `is_match_available` tries every candidate spelling (original, canonical, every alias of the matching INTL row) so the cache resolves regardless of which spelling landed first. UEFA / CONCACAF / CAF stay DISTINCT — each alias scoped to one seed row.
 - Fixture-diagnostic ranking and schedule scans accept numeric `fixture_id`, string `match_id`, and UUID `id` interchangeably.

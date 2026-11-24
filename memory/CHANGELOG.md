@@ -1,3 +1,25 @@
+## 2026-02 — Target Payout Builder Phase 7: Analysis pipeline progress + full integration (SHIPPED)
+
+**Backend** (`backend/target_payout_builder.py`, `backend/routes/target_payout_routes.py`)
+- `generate_strategies(..., stage_sink=None)` now records real `perf_counter` elapsed timings for the three internal phases (`evaluate_probabilities`, `optimize_combinations`, `validate_target_payout`) and emits them via the optional sink. A buggy sink can never corrupt the result (wrapped in a defensive try/except). Backwards-compatible: existing callers pass no sink and behave identically.
+- `POST /api/target-payout/build` response now carries a canonical 7-item `stages` list in this order: `discover_fixtures`, `retrieve_markets`, `apply_market_preferences`, `analyze_statistics`, `evaluate_probabilities`, `optimize_combinations`, `validate_target_payout` — each `{id, label, status, elapsed_ms, note?}`. Statuses: `pending` (never reached), `completed` (real elapsed_ms), `failed` (exception path), `skipped` (short-circuited). The 422 "all markets disabled" error detail now includes the `stages` list with `apply_market_preferences=failed` and every downstream stage `pending` — no fabricated "completed" states anywhere.
+- `total_elapsed_ms` added to both the build response and the persisted `target_payout_builds` audit doc.
+
+**Frontend** (`frontend/src/pages/TargetPayoutPage.js`)
+- New `AnalysisProgress` + `StageRow` components rendered during loading and after the response. During loading all stages show as `running`/`pending` with a cycling spinner focus — the UI never flips a stage to `completed` without a backend record. On response the 7 stages get their real backend-reported `status` + `elapsed_ms` badge + optional `note`. `analysis-progress-total` badge shows the summed real elapsed time.
+- New exported pure helper `mergeAnalysisStages(backendStages, {loading, activeIndex, errored})` consolidates the merge logic for reuse in tests.
+- `onGenerate` error handler now forwards the backend's `detail.stages` array into `buildState.errorStages` so the Analysis Pipeline card renders on failure too (e.g. the all-markets-disabled 422 path).
+
+**Tests**
+- `backend/tests/test_target_payout_phase7_stages.py` — 9 tests: `stage_sink` wiring, backwards compatibility, invalid-input early-exit emits nothing, buggy-sink isolation, canonical order, blank-stages shape, `_mark_stage` mutation, happy-path end-to-end with fake DB (all 7 completed), 422 path (prefs failed, downstream pending).
+- `backend/tests/test_target_payout_phase7_e2e_api.py` — 9 live-API tests (added by testing agent): auth gate, market catalog shape, prefs round-trip, build unreachable with 7 completed stages, build reachable, 422 all-disabled stages, 422 invalid stake, parlay disclaimer gate, parlay schema validation.
+- All 18 Phase 7 tests pass; Phases 1/3/4 regression (31 tests) green; iter315 large-slip reliability (14 tests) green.
+
+**E2E validation** (testing_agent iteration_72): all 11 Target Payout Builder flows verified end-to-end (config formulas, 19 supported markets, preferences persistence, Analysis Pipeline honest progression, 0-alternative path, 422 all-disabled path, reachable path, Add to BetSlip validation gate, Review & Place checkbox gate, Manual panel with zero automated-submit, existing BetSlip regression). **No real bet placed.** 0 issues.
+
+**Rules respected** — existing `betway_automation.py`, `betway_slip_plan.py`, `betway_eligibility.py`, `/api/betway/parlay`, `BetSlipDrawer.js` untouched; no duplicated services; no fabricated progress ("stages mark as Completed only after the backend reports real timings" nudge text shown during loading).
+
+
 ## 2026-02 — Iter 304d (v2): Real ``_run`` invocation drives the add-selection loop; strict auth/MFA short-circuit guards
 
 **Test fixtures** (`tests/test_iter304d_outer_quote_and_real_run.py`)
