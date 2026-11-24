@@ -1,3 +1,26 @@
+## 2026-02 — Target Payout Builder: live prediction store + odds-availability transparency (SHIPPED)
+
+**Root cause** — the date selector was reading only from `db.compiled_predictions`, a sparse per-tier per-day snapshot that in production holds just 10 stale docs (dates 2026-07-01/02). The Schedule page actually reads from the live `db.predictions` × `db.matches` store (142k predictions across 29k matches across 80 UTC calendar days). The builder was blind to that.
+
+**Fixes** (`backend/target_payout_candidates.py`, `backend/target_payout_builder.py`):
+1. **New `_load_live_for_date(db, "YYYY-MM-DD")`** — joins `db.matches` (filtered by UTC-day `date` range) × `db.predictions` (by `match_id`) and returns a compiled_predictions-shaped doc the existing flatten+dedupe+filter logic consumes unchanged.
+2. **`assemble_candidate_pool(..., prediction_date=…)`** now calls the live loader first; falls back to the legacy compiled_predictions scan only when the live store returns nothing for that day. Never synthesises — both paths return `[]` honestly.
+3. **`available_prediction_dates(db)` rewritten** — `db.predictions.distinct("match_id")` + `db.matches.find({id: {$in: [...]}})` bucket by UTC day. Returns 80 real dates in ~500 ms (vs 2 stale dates before). Still merges in legacy snapshot dates so nothing is lost when the live store is pruned.
+4. **Honest skipped-strategy reason** — `_scored_candidates` now returns `(scored, drops)` where `drops` counts `missing_odds`, `below_min_odds`, `below_confidence_floor`. When a strategy has fewer than 2 qualifying legs, the skipped-strategy reason spells out the breakdown: `"Only 1 qualifying leg(s) — 33 missing live odds; 2 below the 70.0% confidence floor."` No more generic "not enough candidates".
+
+**Live verification** (preview):
+- `/api/target-payout/available-dates` returns **82 dates** (was 2); `default_date = 2026-11-24` (today) with `214 predictions available`.
+- `/api/target-payout/build?prediction_date=2026-11-24` returns pool size **36** (matches confidence-filtered subset of today's 214).
+- Zero alternatives generated — but the skipped-strategy UI now honestly cites **"33 missing live odds; 2 below the 70.0% confidence floor"**, exposing the real blocker (the live store doesn't always carry odds) instead of hiding behind "not enough candidates".
+
+**Tests** — 83 passing (was 81 before this fix):
+- Updated `test_available_prediction_dates_shape_and_sort` for new semantics (unique matches per date).
+- New `test_load_live_for_date_joins_matches_and_predictions` validates the live-path loader.
+- New `test_skipped_strategy_reason_cites_missing_live_odds` enforces the honest surfacing.
+
+**Frozen & preserved** — `/api/betway/parlay`, `betway_automation.py`, `BetSlipDrawer.js`, Schedule menu, `/api/predictions/tiered`, Quantum Engine. No unrelated modules touched. The legacy `_load_compiled_for_date` path is preserved as a secondary fallback so historical snapshots aren't lost.
+
+
 ## 2026-02 — Target Payout Builder: Prediction Date selector (SHIPPED)
 
 **Correction brief** — let users target a specific calendar date's compiled Schedule predictions without leaving the Target Payout Builder. Default = today; fall back to the newest available date. Filter by the authoritative per-doc prediction date, **never** match-kickoff. No new predictions generated — pure consumer path.

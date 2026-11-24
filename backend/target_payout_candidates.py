@@ -160,20 +160,12 @@ async def _load_compiled_tiers(db, day: str) -> List[Dict[str, Any]]:
 async def _load_compiled_for_date(db, date_str: str) -> List[Dict[str, Any]]:
     """Fetch every tier's ``compiled_predictions`` doc whose
     authoritative ``date`` field (ISO datetime at UTC midnight)
-    matches the given ``YYYY-MM-DD``.  This is the correction
-    path that lets users target a specific historical date; the
-    Schedule's Quantum Engine stores the prediction date on the
-    parent doc, so we match on that rather than on individual
-    match kickoffs.
-
-    Returns an empty list when no docs exist for that date —
-    the builder MUST NOT substitute match-kickoff dates or
-    fall through to a nearby day.
+    matches the given ``YYYY-MM-DD``.  LEGACY path — kept as a
+    fallback for the small (10-doc) per-day tiered snapshot.
+    The live-data path lives in ``_load_live_for_date`` below.
     """
     from datetime import datetime as _dt, timezone as _tz, timedelta as _td
     try:
-        # Accept ``YYYY-MM-DD`` or any ISO prefix; always normalise
-        # to the UTC calendar day.
         day = _dt.strptime(date_str.strip()[:10], "%Y-%m-%d").date()
     except (ValueError, AttributeError):
         raise ValueError(
@@ -181,8 +173,6 @@ async def _load_compiled_for_date(db, date_str: str) -> List[Dict[str, Any]]:
         )
     start = _dt(day.year, day.month, day.day, tzinfo=_tz.utc)
     end = start + _td(days=1)
-    # Store format is a tz-aware ISO string; range-match it as a
-    # string so missing/malformed values don't crash the query.
     start_iso = start.isoformat()
     end_iso = end.isoformat()
     out: List[Dict[str, Any]] = []
@@ -195,45 +185,150 @@ async def _load_compiled_for_date(db, date_str: str) -> List[Dict[str, Any]]:
     return out
 
 
+async def _load_live_for_date(db, date_str: str) -> List[Dict[str, Any]]:
+    """Live path: join ``db.matches`` × ``db.predictions`` for
+    the given UTC calendar day and return a single
+    compiled_predictions-shaped doc the existing flatten + dedupe
+    + filter logic can consume unchanged.
+
+    This is the authoritative source the Schedule page reads.
+    ``compiled_predictions`` is a sparse per-day tiered snapshot
+    that may be days or weeks stale (one doc per tier per label),
+    whereas ``db.predictions`` carries ~142k rolling per-fixture
+    prediction docs that mirror the live engine output.
+
+    Returns an empty list when the selected day has no fixtures
+    with predictions — NEVER falls through to kickoff or to a
+    different date.
+    """
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    try:
+        day = _dt.strptime(date_str.strip()[:10], "%Y-%m-%d").date()
+    except (ValueError, AttributeError):
+        raise ValueError(
+            f"Invalid prediction_date {date_str!r} — expected YYYY-MM-DD."
+        )
+    start = _dt(day.year, day.month, day.day, tzinfo=_tz.utc)
+    end = start + _td(days=1)
+    start_iso = start.isoformat()
+    end_iso = end.isoformat()
+
+    # 1) Matches playing on this UTC day.
+    match_rows: List[Dict[str, Any]] = []
+    try:
+        cursor = db.matches.find(
+            {"date": {"$gte": start_iso, "$lt": end_iso}},
+            {"_id": 0, "id": 1, "fixture_id": 1, "status": 1,
+             "date": 1, "league": 1, "home_team": 1, "away_team": 1,
+             "timestamp": 1, "match_day": 1},
+        )
+        async for m in cursor:
+            match_rows.append(m)
+    except Exception:
+        return []
+    if not match_rows:
+        return []
+    match_ids = [m.get("id") for m in match_rows if m.get("id")]
+
+    # 2) Predictions for these matches — one $in query.
+    pred_by_match: Dict[str, Dict[str, Any]] = {}
+    try:
+        cursor = db.predictions.find(
+            {"match_id": {"$in": match_ids}},
+            {"_id": 0, "match_id": 1, "markets": 1, "generated_at": 1},
+        )
+        async for p in cursor:
+            pred_by_match[str(p.get("match_id") or "")] = p
+    except Exception:
+        return []
+
+    # 3) Assemble into the compiled_predictions shape the existing
+    # flatten + dedupe + filter logic expects.
+    preds: List[Dict[str, Any]] = []
+    for m in match_rows:
+        mid = str(m.get("id") or "")
+        p = pred_by_match.get(mid)
+        if not p or not p.get("markets"):
+            continue
+        preds.append({
+            "match": m,
+            "top_predictions": p.get("markets") or [],
+            "generated_at": p.get("generated_at"),
+        })
+    if not preds:
+        return []
+    return [{
+        "day": "custom_date",
+        "tier": "gold",
+        "date": start_iso,
+        "predictions": preds,
+    }]
+
+
 async def available_prediction_dates(db) -> List[Dict[str, Any]]:
-    """Return every distinct ``date`` present in
-    ``compiled_predictions``, with the total prediction count per
-    date summed across tiers.  Powers the UI's date-picker
-    availability list (section 3 of the correction).
+    """Return every distinct UTC calendar day for which the
+    Schedule's live prediction store (``db.predictions``) has at
+    least one match-level prediction row.  Powers the UI's
+    date-picker availability list.
 
     Shape:
-        [{date: "YYYY-MM-DD", total_predictions: int,
-          tiers: {gold: int, diamond: int, ...}}, ...]
-        sorted by date descending.
+        [{date: "YYYY-MM-DD", total_predictions: int},
+         ...]  sorted by date descending.
 
-    Implementation note: uses ``find`` + Python-side aggregation
-    (not ``$group``) so the function is portable across Motor and
-    the in-memory test fakes.  The scan is cheap — at most
-    ``days × tiers`` docs (~10 rows in production).
+    Semantics: ``date`` is the MATCH DATE (the UTC day the fixture
+    is played) — same semantic the Schedule page uses.  Counts
+    reflect the number of matches on that day that have >= 1
+    prediction row (not the raw count of market entries, which
+    would inflate numbers).
+
+    Also merges in any dates that only exist in the legacy
+    ``compiled_predictions`` snapshot so nothing is lost when the
+    live store is pruned.
     """
-    by_date: Dict[str, Dict[str, Any]] = {}
+    counts: Dict[str, int] = {}
+
+    # ── Live path: db.predictions × db.matches ────────────────────
+    try:
+        pred_match_ids = await db.predictions.distinct("match_id")
+    except Exception:
+        pred_match_ids = []
+    if pred_match_ids:
+        try:
+            cursor = db.matches.find(
+                {"id": {"$in": pred_match_ids}},
+                {"_id": 0, "id": 1, "date": 1},
+            )
+            async for m in cursor:
+                d = str(m.get("date") or "")[:10]
+                if not d:
+                    continue
+                counts[d] = counts.get(d, 0) + 1
+        except Exception:
+            pass
+
+    # ── Legacy compiled_predictions snapshot (additive) ───────────
     try:
         cursor = db.compiled_predictions.find(
-            {},
-            {"_id": 0, "date": 1, "tier": 1, "predictions": 1},
+            {}, {"_id": 0, "date": 1, "predictions": 1},
         )
         async for doc in cursor:
             raw_date = str(doc.get("date") or "")[:10]
             if not raw_date:
                 continue
-            tier = str(doc.get("tier") or "gold").lower()
             count = len(doc.get("predictions") or [])
-            slot = by_date.setdefault(raw_date, {
-                "date": raw_date,
-                "total_predictions": 0,
-                "tiers": {},
-            })
-            slot["total_predictions"] += count
-            slot["tiers"][tier] = slot["tiers"].get(tier, 0) + count
+            # Legacy docs are per-tier; the live path already
+            # accounts for unique matches, so only use the legacy
+            # count when the live path missed the date entirely.
+            if raw_date not in counts and count > 0:
+                counts[raw_date] = count
     except Exception:
-        return []
+        pass
 
-    return sorted(by_date.values(), key=lambda r: r["date"], reverse=True)
+    out = [
+        {"date": d, "total_predictions": n}
+        for d, n in counts.items()
+    ]
+    return sorted(out, key=lambda r: r["date"], reverse=True)
 
 
 async def assemble_candidate_pool(
@@ -273,10 +368,16 @@ async def assemble_candidate_pool(
     docs_by_label: List[Dict[str, Any]] = []
     effective_prediction_date: Optional[str] = None
     if prediction_date:
-        docs_by_label = await _load_compiled_for_date(db, prediction_date)
+        # Live path first (joins ``db.matches`` × ``db.predictions``
+        # — the same source the Schedule renders from); fall back
+        # to the legacy ``compiled_predictions`` tiered snapshot
+        # only when the live store has nothing for that day.  We
+        # NEVER synthesise predictions — both paths return [] when
+        # no data exists for the chosen date.
+        docs_by_label = await _load_live_for_date(db, prediction_date)
+        if not docs_by_label:
+            docs_by_label = await _load_compiled_for_date(db, prediction_date)
         effective_prediction_date = str(prediction_date).strip()[:10]
-        # Relative ``date_window`` still returned for compat, but
-        # the actual query path bypassed labels.
         dw = "custom_date"
     else:
         dw = (date_window or "today").strip().lower()

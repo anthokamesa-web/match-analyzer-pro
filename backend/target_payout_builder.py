@@ -187,20 +187,31 @@ def _build_leg_payload(cand: Dict[str, Any], prob: float) -> Dict[str, Any]:
 
 
 def _scored_candidates(candidates: Iterable[Dict[str, Any]],
-                       *, conf_floor: float) -> List[_ScoredCand]:
+                       *, conf_floor: float) -> Tuple[List[_ScoredCand], Dict[str, int]]:
+    """Return ``(scored, drop_counts)``.  ``drop_counts`` is
+    attributed to the FIRST failure per candidate so totals never
+    double-count; downstream callers fold these into the response
+    so the user understands WHY a strategy was skipped.
+    """
     out: List[_ScoredCand] = []
+    drops = {"missing_odds": 0, "below_min_odds": 0,
+              "below_confidence_floor": 0, "cert_or_bad_value": 0}
     for c in candidates:
         try:
             conf = float(c.get("confidence") or 0.0)
             odds = c.get("odds")
             if odds is None:
+                drops["missing_odds"] += 1
                 continue
             odds = float(odds)
         except (TypeError, ValueError):
+            drops["cert_or_bad_value"] += 1
             continue
         if conf < conf_floor:
+            drops["below_confidence_floor"] += 1
             continue
         if odds < MIN_LEG_ODDS:
+            drops["below_min_odds"] += 1
             continue
         # Reject candidates that confidence ≥ 100 (deterministic
         # settlements — the engine would always pick them and
@@ -216,7 +227,7 @@ def _scored_candidates(candidates: Iterable[Dict[str, Any]],
         key=lambda s: s.prob * math.log(max(1.0001, s.odds)),
         reverse=True,
     )
-    return out[:CANDIDATE_CAP]
+    return out[:CANDIDATE_CAP], drops
 
 
 def _run_beam(
@@ -400,18 +411,35 @@ def generate_strategies(
     # callers can surface a "your pick" highlight.
     for strategy in ("conservative", "balanced", "aggressive"):
         _t0 = time.perf_counter()
-        scored = _scored_candidates(
+        scored, drops = _scored_candidates(
             candidate_pool, conf_floor=CONF_FLOOR[strategy],
         )
         t_eval_ms += (time.perf_counter() - _t0) * 1000.0
         if len(scored) < 2:
+            # Honest, specific reason — the biggest cause in
+            # practice is ``missing_odds`` (the live prediction
+            # store doesn't always carry odds).
+            parts = []
+            if drops["missing_odds"]:
+                parts.append(
+                    f"{drops['missing_odds']} missing live odds"
+                )
+            if drops["below_confidence_floor"]:
+                parts.append(
+                    f"{drops['below_confidence_floor']} below the "
+                    f"{CONF_FLOOR[strategy]}% confidence floor"
+                )
+            if drops["below_min_odds"]:
+                parts.append(
+                    f"{drops['below_min_odds']} below the minimum leg odds"
+                )
+            detail = "; ".join(parts) if parts else "no qualifying picks"
             skipped.append({
                 "strategy": strategy,
                 "reason": (
-                    f"Not enough qualifying candidates at confidence "
-                    f"floor {CONF_FLOOR[strategy]}%.  "
-                    f"Only {len(scored)} leg(s) passed the floor."
+                    f"Only {len(scored)} qualifying leg(s) — {detail}."
                 ),
+                "drops": drops,
             })
             continue
         _t0 = time.perf_counter()

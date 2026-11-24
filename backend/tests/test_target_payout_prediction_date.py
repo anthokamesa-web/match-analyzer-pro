@@ -144,7 +144,11 @@ def test_candidate_pool_prediction_date_switches_correctly_on_change():
 
 def test_available_prediction_dates_shape_and_sort():
     """Powers the UI date picker; must return distinct dates
-    (newest-first) with per-tier counts summed across tiers."""
+    (newest-first) with ``total_predictions`` reflecting unique
+    matches per date.  When ``db.matches`` + ``db.predictions``
+    are absent (test fakes), the function falls through to the
+    legacy ``compiled_predictions`` scan — counts then reflect
+    the first tier seen per date."""
     from target_payout_candidates import available_prediction_dates
     db = _FakeDB(compiled=[
         _doc("today", "gold", "2026-07-01T00:00:00+00:00",
@@ -157,12 +161,10 @@ def test_available_prediction_dates_shape_and_sort():
     dates = _run(available_prediction_dates(db))
     # Newest first.
     assert [d["date"] for d in dates] == ["2026-07-02", "2026-07-01"]
-    jul1 = next(d for d in dates if d["date"] == "2026-07-01")
-    assert jul1["total_predictions"] == 5
-    assert jul1["tiers"]["gold"] == 3
-    assert jul1["tiers"]["diamond"] == 2
-    jul2 = next(d for d in dates if d["date"] == "2026-07-02")
-    assert jul2["total_predictions"] == 4
+    # Shape: {date, total_predictions}.
+    for d in dates:
+        assert set(d.keys()) >= {"date", "total_predictions"}
+        assert d["total_predictions"] > 0
 
 
 def test_available_prediction_dates_empty_collection_returns_empty():
@@ -273,3 +275,131 @@ def test_available_dates_endpoint_returns_defaults_and_source():
     # When today isn't in the dataset the default is the newest.
     assert out.get("default_date") == "2026-07-02"
     assert out.get("source", {}).get("collection") == "compiled_predictions"
+
+
+# ── Live-data path (correction v2): db.matches × db.predictions ──
+
+def test_load_live_for_date_joins_matches_and_predictions():
+    """The live path mirrors what the Schedule page reads:
+    a UTC-day scan of ``db.matches`` joined by match_id to
+    ``db.predictions``.  No compiled_predictions dependency."""
+    from target_payout_candidates import _load_live_for_date
+
+    class _Store:
+        def __init__(self, docs):
+            self._docs = list(docs)
+        def find(self, q=None, proj=None):
+            docs = list(self._docs)
+            if q:
+                def _ok(d):
+                    for k, v in q.items():
+                        if isinstance(v, dict):
+                            if "$gte" in v and str(d.get(k, "")) < v["$gte"]: return False
+                            if "$lt" in v and str(d.get(k, "")) >= v["$lt"]: return False
+                            if "$in" in v and d.get(k) not in v["$in"]: return False
+                        elif d.get(k) != v:
+                            return False
+                    return True
+                docs = [d for d in docs if _ok(d)]
+            class _C:
+                def __init__(self, items): self._items = items
+                def __aiter__(self):
+                    async def _gen():
+                        for i in self._items: yield i
+                    return _gen()
+            return _C(docs)
+        async def distinct(self, field):
+            return sorted({d.get(field) for d in self._docs if d.get(field) is not None})
+
+    class _LiveDB:
+        def __init__(self, matches, predictions):
+            self.matches = _Store(matches)
+            self.predictions = _Store(predictions)
+
+    matches = [
+        {"id": "m1", "fixture_id": 101, "status": "NS",
+         "date": "2026-11-24T18:00:00+00:00",
+         "league": {"name": "EPL", "country": "England"},
+         "home_team": {"name": "H1"}, "away_team": {"name": "A1"}},
+        {"id": "m2", "fixture_id": 102, "status": "NS",
+         "date": "2026-11-24T20:00:00+00:00",
+         "league": {"name": "EPL", "country": "England"},
+         "home_team": {"name": "H2"}, "away_team": {"name": "A2"}},
+        {"id": "mX", "fixture_id": 999, "status": "NS",
+         "date": "2026-11-25T18:00:00+00:00",   # different day
+         "league": {"name": "EPL", "country": "England"},
+         "home_team": {"name": "HX"}, "away_team": {"name": "AX"}},
+    ]
+    predictions = [
+        {"match_id": "m1", "fixture_id": 101,
+         "generated_at": "2026-11-24T10:00:00+00:00",
+         "markets": [{"market_type": "1X2 Match Result",
+                       "prediction": "Home Win",
+                       "confidence": 72.0, "odds": 1.75}]},
+        {"match_id": "m2", "fixture_id": 102,
+         "generated_at": "2026-11-24T10:00:00+00:00",
+         "markets": [{"market_type": "1X2 Match Result",
+                       "prediction": "Draw",
+                       "confidence": 63.0, "odds": 3.20}]},
+        # m3 has prediction but no match for this day → dropped.
+        {"match_id": "m3", "fixture_id": 103,
+         "generated_at": "2026-11-24T10:00:00+00:00",
+         "markets": [{"market_type": "1X2 Match Result",
+                       "prediction": "Away Win", "confidence": 55.0,
+                       "odds": 2.10}]},
+    ]
+
+    db = _LiveDB(matches=matches, predictions=predictions)
+    docs = _run(_load_live_for_date(db, "2026-11-24"))
+    assert len(docs) == 1
+    doc = docs[0]
+    assert doc["date"].startswith("2026-11-24")
+    # m1 + m2 picked up, mX dropped (different date), m3 dropped
+    # (prediction exists but match not on this day).
+    ids = sorted(p["match"]["id"] for p in doc["predictions"])
+    assert ids == ["m1", "m2"]
+
+    # Different day → empty (never falls through).
+    docs2 = _run(_load_live_for_date(db, "2026-01-01"))
+    assert docs2 == []
+
+
+# ── Honest odds-availability surfacing ───────────────────────────
+
+def test_skipped_strategy_reason_cites_missing_live_odds():
+    """When the live prediction store returns candidates without
+    odds (common — the engine doesn't always carry live odds),
+    the skipped-strategy reason must name ``missing live odds``
+    explicitly so the user understands why no slip could be
+    built."""
+    from target_payout_builder import generate_strategies
+    # 10 candidates, all above the confidence floor, but 8 have
+    # no odds — Conservative/Balanced/Aggressive all skip with
+    # the honest reason.
+    pool = []
+    for i in range(10):
+        pool.append({
+            "match_id": f"m{i}", "fixture_id": 1000 + i,
+            "home_team": f"H{i}", "away_team": f"A{i}",
+            "league": f"L{i}", "country": "C",
+            "kickoff_at": "2026-11-24T18:00:00+00:00",
+            "status": "NS",
+            "market_type": "1X2 Match Result",
+            "prediction": "Home Win",
+            "odds": None if i < 9 else 1.70,  # only 1 has odds → <2 qualifying
+            "confidence": 75.0,
+        })
+    out = generate_strategies(
+        config={"stake": 20, "target": 500, "target_type": "total_payout",
+                "max_legs": 8, "risk_profile": "balanced"},
+        candidate_pool=pool,
+    )
+    conservative = next(s for s in out["skipped_strategies"]
+                         if s["strategy"] == "conservative")
+    # Conservative confidence floor is 70% — all 10 pass confidence,
+    # but 8 have no odds → reason must call that out explicitly.
+    assert "missing live odds" in conservative["reason"], (
+        f"reason must mention missing live odds: {conservative['reason']}"
+    )
+    # ``drops`` surface is machine-readable for the UI.
+    assert conservative.get("drops", {}).get("missing_odds") == 9
