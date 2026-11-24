@@ -7668,3 +7668,115 @@ Applied the V3 Quiet Precision design system (via `/app/frontend/src/components/
 **Open on this task**:
 - Rerun the verify-only probe when the next auto-slip is produced while matches are still pre-kickoff.
 - OR run a synthetic 3-leg from confirmed-on-Betway top-5 league matches (e.g., next evening EPL / La Liga / Ligue 1 / Serie A fixtures) to produce a real 60s-target measurement.
+
+---
+
+## Target Payout Builder — Phase 0 Spec (locked 2026-11-20)
+
+### Feature
+User enters a target payout and stake; the app returns up to 3 ranked pre-match parlays whose combined odds hit the target, filtered + scored by user-supplied constraints, then drops the chosen slip into the existing BetSlip for review + placement.
+
+### Inputs (user, "full control")
+- `stake` (float, required, >0)
+- `target_payout` (float, required, > stake)
+- `max_legs` (int, default 8, hard cap = platform ceiling, currently 15)
+- `min_confidence` (float 0-1, default 0.55)
+- `date_window` (enum: `today` | `tomorrow` | `next_7_days`, default `today`)
+- `league_whitelist` (list[str], optional)
+- `league_blacklist` (list[str], optional)
+- `market_whitelist` (list[str], optional — e.g. `["Match Result","Over/Under 2.5","BTTS"]`)
+- `exclude_live` (bool, hardcoded True for v1 — pre-match only)
+
+### Objective function (locked: "Safest slip that hits target")
+Primary: maximise mean confidence of kept legs.
+Secondary: minimise `abs(combined_odds * stake - target_payout)` once the target is met.
+Tertiary: minimise leg count.
+Hard constraints:
+- `combined_odds * stake >= target_payout`
+- `len(legs) <= max_legs`
+- every leg has `confidence >= min_confidence`
+- every leg is combinable per `betway_slip_plan.build_slip_plan`
+- every leg passes `betway_eligibility.preflight_selections`
+- HT legs excluded for leagues flagged by the iter-315 HT memo
+- no two legs on the same fixture unless `build_slip_plan` accepts the combination
+- pre-match only (kickoff > now + buffer)
+
+### Output (locked: "Top 3 alternatives")
+```
+POST /api/target-payout/build → {
+  build_id: str,
+  requested: {...echo of inputs...},
+  alternatives: [            # up to 3, ranked by objective
+    {
+      rank: 1,
+      legs: [{fixture_id, home, away, league, country, kickoff_at,
+              market_type, pick, odds, confidence}, ...],
+      combined_odds: float,
+      projected_payout: float,
+      mean_confidence: float,
+      leg_count: int,
+      skipped_candidates: [{reason, fixture, market_label}, ...],
+    }, ...
+  ],
+  candidate_pool_size: int,
+  built_at: iso8601,
+}
+```
+
+### Persistence (locked: "Save every build")
+New Mongo collection `target_payout_builds`:
+```
+{
+  id: uuid,
+  user_id: str,
+  requested: {...},       # exact input echo
+  alternatives: [...],     # as returned
+  chosen_rank: int|null,  # updated when user sends one to BetSlip
+  bet_id: str|null,       # populated once /api/betway/parlay returns
+  created_at, updated_at,
+}
+```
+
+### Reused infrastructure (no rebuilds)
+- `betway_slip_plan.build_slip_plan` — authoritative combinability gate
+- `betway_eligibility.preflight_selections` (iter 315) — availability gate
+- `POST /api/betway/parlay` (iter 315) — placement; already supports `allow_shorter_slip`, `min_legs`, `preview`/`verify_only`, `place`
+- `BetSlipContext` — slip state (needs a tiny `bulkAddLegs` helper in Phase 3)
+- `BetSlipDrawer` — review + submit UI (unchanged beyond a "Built from Target Payout" badge in Phase 3)
+- Gold/Quantum prediction endpoints — source of candidate legs (read-only)
+
+### Modified files (planned, additive only)
+- `frontend/src/context/BetSlipContext.js` — add `bulkAddLegs(legs)` (Phase 3)
+- `frontend/src/components/BetSlipDrawer.js` — "Built from Target Payout" badge (Phase 3)
+- `frontend/src/App.js` — new route `/target-payout` (Phase 3)
+
+### New files (planned)
+- `backend/routes/target_payout_routes.py` — endpoints
+- `backend/target_payout_builder.py` — search algorithm
+- `backend/target_payout_candidates.py` — candidate-pool assembly
+- `backend/tests/test_target_payout_*.py` — TDD per phase
+- `frontend/src/pages/TargetPayoutPage.js`
+- `frontend/src/api/targetPayout.js`
+
+### Frozen files (not touched)
+`betway_automation.py`, `betway_slip_plan.py`, `betway_eligibility.py`, `betway_stuck_janitor.py`, Playwright worker, `/api/betway/parlay` handler.
+
+### Phased rollout
+- Phase 0 — Spec (this doc). ✅ 2026-11-20
+- Phase 1 — `GET /api/target-payout/candidates` + tests. No UI. Zero placement impact.
+- Phase 2 — `POST /api/target-payout/build` + tests. Greedy + beam search.
+- Phase 3 — `TargetPayoutPage` + `bulkAddLegs` + route. Hands off to existing BetSlip.
+- Phase 4 — Preview / Place use existing `/api/betway/parlay` (no backend change).
+- Phase 5 — Saved-builds history page.
+
+### Risks (tracked)
+1. Odds drift between build and placement — pre-flight re-check at submit.
+2. Combinatorial blow-up — greedy seed + beam width ≤ 50.
+3. HT memo cold-start — first run has empty memo; lean on `verdict_state` from `check_many`.
+4. Prediction freshness — exclude fixtures with `status in finished/live` via existing P2 filter (also fixes the pending Issue 2 side effect).
+5. Autopilot racing the user — existing `placement_lock` already serialises; no code change.
+
+### Open items deferred to later phases
+- Pacing / cooldown between auto-builds (Phase 5)
+- Templates / saved filter presets (Phase 5)
+- Confidence model tuning (out of scope — predictions team)

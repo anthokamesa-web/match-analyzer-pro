@@ -102,6 +102,34 @@ async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
     return AutoBetConfig.from_dict(doc)
 
 
+def _parlay_verdict_message(verdict) -> str:
+    """Ticket 314737 — human-readable rejection text for a parlay slip.
+
+    ``ParlayVerdict.reasons`` only carries SLIP-level failures; per-leg
+    failures (odds below min_odds, confidence, market) live in
+    ``leg_verdicts[i].reasons``.  Joining only the slip-level list gave
+    an empty string, so the UI showed the bare word "rejected" with no
+    cause.  Include both, prefixing leg reasons with the leg number.
+    """
+    parts = list(getattr(verdict, "reasons", None) or [])
+    for i, lv in enumerate(getattr(verdict, "leg_verdicts", None) or [], 1):
+        for r in (getattr(lv, "reasons", None) or []):
+            parts.append(f"leg {i}: {r}")
+    return "; ".join(parts) or "rejected"
+
+
+def _odds_in_band(odds, lo: float, hi: float) -> bool:
+    """Ticket 314737 — True when a leg's price lies inside the user's
+    per-leg band (``AutoBetConfig.min_odds`` .. ``max_odds``), i.e. the
+    leg would pass ``parlay_engine._validate_leg``'s odds checks.
+    Missing / non-numeric odds are treated as out of band."""
+    try:
+        o = float(odds or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return lo <= o <= hi
+
+
 # Ticket 288530-NR — kickoff lead resolver for Name-review retries.
 # We re-use the X5 Rollover user config value (0-240 min) because
 # that's the "kickoff lead" the user already configures elsewhere.
@@ -603,6 +631,18 @@ async def _run_parlay_tick(
     parlay_target = float(cfg.parlay_target_odds or 2.0)
     parlay_max = float(cfg.parlay_max_odds or 100.0)
 
+    # Ticket 314737 — apply the user's per-leg odds band at SELECTION
+    # time.  The risk gate (``parlay_engine._validate_leg``) rejects any
+    # leg priced outside ``autobet_cfg.min_odds`` / ``max_odds``, but the
+    # picker never looked at that band, so a top-ranked 1.07 favourite
+    # (min_odds 1.10) was put on EVERY slip and every tick was rejected
+    # (58 rejected slips on 2026-11-20).  Skip such legs here so the slip
+    # grows from legs the gate will actually accept.
+    autobet_cfg = await _load_autobet_config(db, user_id)
+    _ab_min_odds = float(autobet_cfg.min_odds)
+    _ab_max_odds = float(autobet_cfg.max_odds)
+    dropped_odds_band = 0
+
     # Reproduce the dedup machinery from ``select_top_n`` so we can
     # evaluate candidates one at a time and stop the instant the
     # combined odds reach the target.
@@ -636,6 +676,9 @@ async def _run_parlay_tick(
     dropped_already_used = 0
     unique_fixtures_seen = 0
     for c in ranked_for_pick:
+        if not _odds_in_band(c.estimated_odds, _ab_min_odds, _ab_max_odds):
+            dropped_odds_band += 1
+            continue
         if c.dedup_key in local_used:
             dropped_already_used += 1
             continue
@@ -679,6 +722,9 @@ async def _run_parlay_tick(
         "dropped_fingerprint": dropped_fingerprint,
         "dropped_already_used": dropped_already_used,
         "dropped_odds_ceiling": dropped_odds_ceiling,
+        "dropped_odds_band": dropped_odds_band,
+        "autobet_min_odds": _ab_min_odds,
+        "autobet_max_odds": _ab_max_odds,
         "running_combined": round(running_combined, 4),
         "parlay_min_legs": parlay_min_legs,
         "parlay_target": parlay_target,
@@ -706,6 +752,7 @@ async def _run_parlay_tick(
             k: counters.get(k, 0) for k in (
                 "dropped_same_fixture", "dropped_fingerprint",
                 "dropped_already_used", "dropped_odds_ceiling",
+                "dropped_odds_band",
             ) if counters.get(k, 0)
         }
         if build_reasons:
@@ -760,7 +807,7 @@ async def _run_parlay_tick(
         "hard_cap_legs": PARLAY_HARD_CAP_LEGS,
     }
 
-    autobet_cfg = await _load_autobet_config(db, user_id)
+    # ``autobet_cfg`` was loaded above (Ticket 314737) for the odds band.
     if not autobet_cfg.enabled:
         envelope["skip_reason"] = "auto-bet master kill switch OFF"
         envelope["duration_ms"] = int((time.time() - started) * 1000)
@@ -848,7 +895,7 @@ async def _run_parlay_tick(
     if not verdict.ok:
         doc["state"] = AutoBetState.REJECTED.value
         doc["timeline"].append({"state": AutoBetState.REJECTED.value, "note": "parlay risk gates failed", "at": now})
-        doc["message"] = "; ".join(verdict.reasons) or "rejected"
+        doc["message"] = _parlay_verdict_message(verdict)
         await db.auto_parlay_slips.insert_one(doc)
         envelope["placed_bet_id"] = slip_id
         envelope["skip_reason"] = f"parlay rejected by risk gates: {doc['message']}"
@@ -2280,8 +2327,13 @@ def build_autopilot_router(db) -> APIRouter:
                 dropped_fingerprint = 0
                 dropped_already_used = 0
                 dropped_odds_ceiling = 0
+                dropped_odds_band = 0
                 dropped_daily_blacklist = 0
                 running = 1.0
+                # Ticket 314737 — mirror the live builder's per-leg odds band.
+                _sim_ab = await _load_autobet_config(db, user_id)
+                _sim_min_odds = float(_sim_ab.min_odds)
+                _sim_max_odds = float(_sim_ab.max_odds)
                 # Seed from the live "already used today" sets so the
                 # sim honours same-day limits, not a blank slate.
                 local_used: set = set(today_combined_used)
@@ -2310,6 +2362,9 @@ def build_autopilot_router(db) -> APIRouter:
                     # ``autopilot_engine.build_candidates`` — NOT a
                     # helper on the module; the previous import of
                     # ``_dedup_key`` was broken.
+                    if not _odds_in_band(c.estimated_odds, _sim_min_odds, _sim_max_odds):
+                        dropped_odds_band += 1
+                        continue
                     dk = c.dedup_key
                     if dk in local_used:
                         dropped_already_used += 1
@@ -2357,6 +2412,7 @@ def build_autopilot_router(db) -> APIRouter:
                     "dropped_fingerprint": dropped_fingerprint,
                     "dropped_already_used": dropped_already_used,
                     "dropped_odds_ceiling": dropped_odds_ceiling,
+                    "dropped_odds_band": dropped_odds_band,
                     "dropped_daily_blacklist": dropped_daily_blacklist,
                     "running_combined": round(running, 4),
                     # 2026-11-13 (Task 4) — a confident
