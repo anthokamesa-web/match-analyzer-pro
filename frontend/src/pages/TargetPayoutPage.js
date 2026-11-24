@@ -184,7 +184,13 @@ export default function TargetPayoutPage() {
     setErrors(next);
   }, [stake, target, targetType, maxLegs, riskProfile, errors, config]);
 
-  const onGenerate = () => {
+  const [buildState, setBuildState] = useState({ loading: false, result: null, error: null });
+  const { token } = useAuth() || {};
+
+  const selectedTargetType = TARGET_TYPES.find((t) => t.id === targetType);
+  const selectedRisk = RISK_PROFILES.find((r) => r.id === riskProfile);
+
+  const onGenerate = async () => {
     const { ok, errors: errs } = validateConfig(config);
     setErrors(errs);
     if (!ok) {
@@ -202,19 +208,47 @@ export default function TargetPayoutPage() {
     };
     try {
       window.sessionStorage.setItem(
-        TARGET_PAYOUT_CONFIG_KEY,
-        JSON.stringify(prepared)
+        TARGET_PAYOUT_CONFIG_KEY, JSON.stringify(prepared),
       );
-    } catch {
-      /* quota exceeded — the toast + state hand-off still works */
-    }
-    toast.success(
-      `Config ready — required combined odds ${combinedOdds.toFixed(2)}`
-    );
-  };
+    } catch { /* quota — ok */ }
 
-  const selectedTargetType = TARGET_TYPES.find((t) => t.id === targetType);
-  const selectedRisk = RISK_PROFILES.find((r) => r.id === riskProfile);
+    // Phase 4 — call the optimizer and render three strategies.
+    setBuildState({ loading: true, result: null, error: null });
+    try {
+      const { data } = await axios.post(
+        `${API}/target-payout/build`,
+        {
+          stake: Number(stake),
+          target: Number(target),
+          target_type: targetType,
+          max_legs: Number(maxLegs),
+          risk_profile: riskProfile,
+        },
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }
+      );
+      setBuildState({ loading: false, result: data, error: null });
+      const builtCount = (data.alternatives || []).length;
+      if (builtCount === 0) {
+        toast.message(
+          "No slip hit your target — scroll down for why.",
+          { description: "The engine will not force picks to hit a target." }
+        );
+      } else {
+        toast.success(
+          `Built ${builtCount} strateg${builtCount === 1 ? "y" : "ies"} — scroll for details.`
+        );
+      }
+    } catch (e) {
+      const msg = e?.response?.data?.detail?.message
+        || e?.response?.data?.detail
+        || e?.message
+        || "Failed to build slip";
+      setBuildState({ loading: false, result: null, error: String(msg) });
+      toast.error(String(msg));
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100" data-testid="target-payout-page">
@@ -227,7 +261,7 @@ export default function TargetPayoutPage() {
               <Target className="h-8 w-8 text-emerald-400" />
               Target Payout Builder
               <Badge className="bg-indigo-500/20 text-indigo-300 border-0 text-xs">
-                Beta · Phase 3
+                Beta · Phase 4
               </Badge>
             </h1>
             <p className="text-slate-400 mt-2 max-w-2xl">
@@ -504,6 +538,9 @@ export default function TargetPayoutPage() {
 
         {/* Market Preferences (Phase 3) ------------------------- */}
         <MarketPreferences />
+
+        {/* Build results (Phase 4) ------------------------------ */}
+        <BuildResults state={buildState} />
       </div>
     </div>
   );
@@ -952,5 +989,213 @@ function MarketRow({ market, checked, onToggle }) {
         )}
       </div>
     </button>
+  );
+}
+
+// ─── Build Results (Phase 4) ─────────────────────────────────────
+
+const STRATEGY_META = {
+  conservative: { label: "Conservative", accent: "emerald", icon: Shield },
+  balanced:     { label: "Balanced",     accent: "indigo",  icon: Sparkles },
+  aggressive:   { label: "Aggressive",   accent: "amber",   icon: Zap },
+};
+
+export function BuildResults({ state }) {
+  if (state.loading) {
+    return (
+      <Card className="bg-slate-900/70 border-slate-800" data-testid="build-loading">
+        <CardContent className="p-6 text-slate-400 text-sm">
+          Building your slip…
+        </CardContent>
+      </Card>
+    );
+  }
+  if (state.error) {
+    return (
+      <Card className="bg-slate-900/70 border-rose-800" data-testid="build-error">
+        <CardContent className="p-6 text-rose-300 text-sm">
+          {state.error}
+        </CardContent>
+      </Card>
+    );
+  }
+  if (!state.result) return null;
+
+  const result = state.result;
+  const alts = result.alternatives || [];
+  const skipped = result.skipped_strategies || [];
+  const pool = result.candidate_pool_size || 0;
+
+  return (
+    <div className="space-y-6" data-testid="build-results">
+      {/* Summary strip */}
+      <Card className="bg-slate-900/70 border-slate-800">
+        <CardContent className="p-4 flex flex-wrap items-center gap-4 text-sm">
+          <Badge className="bg-indigo-500/20 text-indigo-300 border-0">
+            Build id: <span className="font-mono ml-1">{result.build_id || "—"}</span>
+          </Badge>
+          <span className="text-slate-400">
+            Candidate pool: <span className="text-slate-100 font-medium">{pool}</span>
+          </span>
+          {Array.isArray(result.market_whitelist_applied) && (
+            <span className="text-slate-400">
+              Markets applied:{" "}
+              <span className="text-slate-100 font-medium">
+                {result.market_whitelist_applied.length}
+              </span>
+            </span>
+          )}
+          <span className="text-slate-400">
+            Required odds:{" "}
+            <span className="text-emerald-300 font-mono">
+              {Number(result.requested?.required_combined_odds || 0).toFixed(2)}
+            </span>
+          </span>
+        </CardContent>
+      </Card>
+
+      {/* Alternatives */}
+      {alts.length === 0 && (
+        <Card className="bg-slate-900/70 border-amber-800" data-testid="no-alternatives">
+          <CardContent className="p-6 space-y-3">
+            <div className="text-amber-300 font-semibold flex items-center gap-2">
+              <Info className="h-5 w-5" /> No qualifying slip hit your target
+            </div>
+            <p className="text-sm text-slate-400">
+              The engine will not force picks to reach a target when the
+              numbers don't support it. Try raising Max Legs, lowering the
+              Financial Target, or widening enabled markets.
+            </p>
+          </CardContent>
+        </Card>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4" data-testid="strategy-grid">
+        {alts.map((a) => (
+          <StrategyCard key={a.strategy} alt={a} />
+        ))}
+      </div>
+
+      {/* Skipped strategies — explain why */}
+      {skipped.length > 0 && (
+        <Card className="bg-slate-900/70 border-slate-800" data-testid="skipped-strategies">
+          <CardHeader>
+            <CardTitle className="text-sm text-slate-300 flex items-center gap-2">
+              <Info className="h-4 w-4 text-slate-500" /> Strategies with no qualifying slip
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            {skipped.map((s) => (
+              <div key={s.strategy} className="flex gap-3">
+                <span className="text-slate-400 w-28 shrink-0 capitalize">{s.strategy}</span>
+                <span className="text-slate-500">{s.reason}</span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function StrategyCard({ alt }) {
+  const meta = STRATEGY_META[alt.strategy] || STRATEGY_META.balanced;
+  const Icon = meta.icon;
+  const accentRing =
+    meta.accent === "emerald" ? "border-emerald-500/60"
+    : meta.accent === "amber" ? "border-amber-500/60"
+    : "border-indigo-500/60";
+  const accentIcon =
+    meta.accent === "emerald" ? "text-emerald-400"
+    : meta.accent === "amber" ? "text-amber-400"
+    : "text-indigo-400";
+  return (
+    <Card
+      data-testid={`strategy-${alt.strategy}`}
+      className={`bg-slate-900/70 border ${accentRing}`}
+    >
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-slate-100 flex items-center gap-2 text-base">
+            <Icon className={`h-4 w-4 ${accentIcon}`} /> {meta.label}
+          </CardTitle>
+          <Badge className="bg-slate-800 border-0 text-slate-300 text-[10px] font-mono">
+            {alt.leg_count}&nbsp;legs
+          </Badge>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
+          <ResultRow label="Combined odds" value={alt.combined_odds.toFixed(2)} mono testid={`combined-odds-${alt.strategy}`} />
+          <ResultRow label="Stake" value={`$${alt.stake.toFixed(2)}`} mono />
+          <ResultRow label="Total payout" value={`$${alt.potential_total_payout.toFixed(2)}`} mono emerald testid={`payout-${alt.strategy}`} />
+          <ResultRow label="Net profit" value={`$${alt.potential_net_profit.toFixed(2)}`} mono emerald />
+          <ResultRow
+            label="Joint probability"
+            value={`${(alt.approx_joint_probability * 100).toFixed(2)}%`}
+            mono
+            testid={`joint-prob-${alt.strategy}`}
+          />
+          <ResultRow label="Risk" value={alt.risk_classification} mono />
+        </div>
+        <div className="border-t border-slate-800 pt-3 space-y-2">
+          {alt.legs.map((leg, idx) => (
+            <LegRow key={idx} leg={leg} />
+          ))}
+        </div>
+        <p className="text-[10px] text-slate-500 leading-snug">
+          Joint probability is an approximation —{" "}
+          {alt.joint_probability_method}
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
+function LegRow({ leg }) {
+  const kickoff = leg.kickoff_at
+    ? new Date(leg.kickoff_at).toLocaleString(undefined, {
+        month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+      })
+    : "—";
+  return (
+    <div className="text-xs bg-slate-950/60 border border-slate-800 rounded-md p-2 space-y-1">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-semibold text-slate-200 truncate">
+            {leg.home_team} vs {leg.away_team}
+          </div>
+          <div className="text-slate-500 truncate">
+            {leg.league} · {leg.country} · {kickoff}
+          </div>
+        </div>
+        <Badge className="bg-slate-800 border-0 text-slate-300 text-[10px] font-mono shrink-0">
+          {Number(leg.odds || 0).toFixed(2)}
+        </Badge>
+      </div>
+      <div className="flex items-center justify-between text-slate-300">
+        <span className="truncate">
+          <span className="text-slate-500">{leg.market_type} ·</span>{" "}
+          {leg.prediction}
+        </span>
+        <span className="text-slate-400 font-mono shrink-0">
+          {Number(leg.confidence || 0).toFixed(1)}%
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ResultRow({ label, value, mono, emerald, testid }) {
+  return (
+    <div className="flex items-center justify-between">
+      <span className="text-slate-500">{label}</span>
+      <span
+        data-testid={testid}
+        className={`${mono ? "font-mono" : ""} ${emerald ? "text-emerald-300" : "text-slate-100"}`}
+      >
+        {value}
+      </span>
+    </div>
   );
 }

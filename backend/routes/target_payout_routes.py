@@ -21,6 +21,7 @@ frontend.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -28,10 +29,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import build_auth_deps
+from target_payout_builder import generate_strategies
 from target_payout_candidates import assemble_candidate_pool
 from target_payout_markets import (
     MARKET_CATEGORIES,
     default_preferences,
+    resolve_enabled_market_types,
     sanitise_preferences,
 )
 
@@ -57,6 +60,26 @@ class MarketPreferencesIn(BaseModel):
         ),
         max_length=200,
     )
+
+
+class BuildIn(BaseModel):
+    """Phase 4 — request to build three ranked strategies from the
+    current user's configuration + saved market preferences."""
+    stake: float = Field(gt=0, le=10000)
+    target: float = Field(gt=0, le=10_000_000)
+    target_type: str = Field(pattern="^(total_payout|net_profit)$")
+    max_legs: int = Field(ge=2, le=20)
+    risk_profile: str = Field(pattern="^(conservative|balanced|aggressive)$")
+    # Candidate-pool scoping (defaults match the Phase 2 UI).
+    date_window: str = Field(
+        default="today", pattern="^(today|tomorrow|next_7_days)$",
+    )
+    min_confidence: float = Field(default=55.0, ge=0.0, le=100.0)
+    league_whitelist: List[str] = Field(default_factory=list, max_length=200)
+    league_blacklist: List[str] = Field(default_factory=list, max_length=200)
+    # When False, the saved preferences are ignored and ALL supported
+    # markets are considered.  Default True — spec compliance.
+    use_saved_market_prefs: bool = True
 
 
 def build_target_payout_router(db) -> APIRouter:
@@ -279,6 +302,126 @@ def build_target_payout_router(db) -> APIRouter:
             **defaults,
             "source": "default",
             "updated_at": now,
+        }
+
+    # ───────────────────────────────────────────────────────────────
+    # Phase 4 — build endpoint
+    #
+    # Assembles the candidate pool with the user's saved market
+    # preferences applied as a HARD whitelist, then calls the
+    # optimizer to produce three ranked strategies.  Persists every
+    # build to ``db.target_payout_builds`` (audit trail).
+    # ───────────────────────────────────────────────────────────────
+    @router.post("/build")
+    async def build_strategies(
+        payload: BuildIn = Body(...),
+        user=Depends(get_current_user),
+    ):
+        """Generate Conservative / Balanced / Aggressive slips
+        matching the user's config.  Returns:
+          { ok, build_id, requested, alternatives, skipped_strategies,
+            candidate_pool_size, market_whitelist_applied,
+            generated_at }
+        """
+        # Resolve the hard market whitelist from saved prefs.
+        whitelist_market_types: List[str] = []
+        prefs_source = "disabled"
+        if payload.use_saved_market_prefs:
+            prefs_doc = await db.target_payout_prefs.find_one(
+                {"user_id": user["id"]}, {"_id": 0},
+            )
+            prefs = (
+                sanitise_preferences({
+                    "enabled_market_ids": (prefs_doc or {}).get("enabled_market_ids") or []
+                })
+                if prefs_doc
+                else default_preferences()
+            )
+            prefs_source = "saved" if prefs_doc else "default"
+            whitelist_market_types = resolve_enabled_market_types(
+                prefs["enabled_market_ids"]
+            )
+            if not whitelist_market_types:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": (
+                            "All markets are currently disabled in your "
+                            "preferences — enable at least one market "
+                            "before building a slip."
+                        ),
+                        "prefs_source": prefs_source,
+                    },
+                )
+
+        # Assemble the candidate pool.
+        try:
+            pool = await assemble_candidate_pool(
+                db,
+                date_window=payload.date_window,
+                min_confidence=payload.min_confidence,
+                league_whitelist=payload.league_whitelist,
+                league_blacklist=payload.league_blacklist,
+                market_whitelist=whitelist_market_types or None,
+                exclude_live=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        # Run the optimizer.
+        result = generate_strategies(
+            config={
+                "stake": payload.stake,
+                "target": payload.target,
+                "target_type": payload.target_type,
+                "max_legs": payload.max_legs,
+                "risk_profile": payload.risk_profile,
+            },
+            candidate_pool=pool["candidates"],
+        )
+
+        # Persist the build for audit / history.  Even unsuccessful
+        # builds get saved so support can trace why a user couldn't
+        # hit their target.
+        build_id = f"tpb-{uuid.uuid4()}"
+        now = datetime.now(timezone.utc).isoformat()
+        doc = {
+            "id": build_id,
+            "user_id": user["id"],
+            "requested": result.get("requested") or {
+                "stake": payload.stake,
+                "target": payload.target,
+                "target_type": payload.target_type,
+                "max_legs": payload.max_legs,
+                "risk_profile": payload.risk_profile,
+            },
+            "date_window": payload.date_window,
+            "min_confidence": payload.min_confidence,
+            "market_whitelist_applied": whitelist_market_types,
+            "prefs_source": prefs_source,
+            "candidate_pool_size": pool["total_candidates"],
+            "candidate_filtered_out": pool.get("filtered_out"),
+            "alternatives": result.get("alternatives") or [],
+            "skipped_strategies": result.get("skipped_strategies") or [],
+            "ok": bool(result.get("ok")),
+            "reason": result.get("reason"),
+            "chosen_rank": None,  # updated when user sends one to BetSlip
+            "bet_id": None,       # updated when /betway/parlay returns
+            "created_at": now,
+            "updated_at": now,
+        }
+        try:
+            await db.target_payout_builds.insert_one({**doc})
+        except Exception as exc:
+            logger.warning(f"[target-payout] build persist failed: {exc}")
+
+        return {
+            **result,
+            "build_id": build_id,
+            "candidate_pool_size": pool["total_candidates"],
+            "market_whitelist_applied": whitelist_market_types,
+            "prefs_source": prefs_source,
+            "candidate_filtered_out": pool.get("filtered_out"),
         }
 
     return router
