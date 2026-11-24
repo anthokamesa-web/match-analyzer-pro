@@ -593,6 +593,22 @@ def build_target_payout_router(db) -> APIRouter:
             "candidate_filtered_out": pool.get("filtered_out"),
             "stages": stages,
             "total_elapsed_ms": round(total_ms, 3),
+            # ── Correction (2026-02): source-of-truth transparency ──
+            # Every leg the builder returns is a direct pass-through
+            # from the Schedule's Quantum Engine output in the shared
+            # ``compiled_predictions`` collection.  No second engine,
+            # no recomputation of confidence or odds, no new IDs.
+            "predictions_source": {
+                "collection": "compiled_predictions",
+                "endpoint": "/api/predictions/tiered",
+                "mode": "read-only",
+                "note": (
+                    "Target Payout Builder is a pure consumer of the "
+                    "Schedule's Quantum Engine predictions — it only "
+                    "picks and combines existing predictions, it never "
+                    "regenerates them."
+                ),
+            },
         }
 
     return router

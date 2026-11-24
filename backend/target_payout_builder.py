@@ -158,6 +158,11 @@ def _build_leg_payload(cand: Dict[str, Any], prob: float) -> Dict[str, Any]:
     """Convert a candidate dict to the leg shape the frontend
     consumes (and that later phases will forward to
     ``POST /api/betway/parlay`` via ``BetSlipContext.bulkAddLegs``).
+
+    Correction (2026-02): ``prediction_key`` + ``generated_at`` +
+    ``source`` are passed through verbatim from the Schedule's
+    Quantum Engine output in ``compiled_predictions`` — no values
+    are recomputed; the builder is a pure consumer.
     """
     return {
         "match_id":    str(cand.get("match_id") or ""),
@@ -174,6 +179,10 @@ def _build_leg_payload(cand: Dict[str, Any], prob: float) -> Dict[str, Any]:
         "risk_level":  cand.get("risk_level"),
         "tier":        cand.get("tier"),
         "individual_probability": round(prob, 4),
+        # ── Correction (2026-02): source-of-truth passthrough ──
+        "prediction_key": cand.get("prediction_key"),
+        "generated_at":   cand.get("generated_at"),
+        "source":         cand.get("source") or "compiled_predictions",
     }
 
 

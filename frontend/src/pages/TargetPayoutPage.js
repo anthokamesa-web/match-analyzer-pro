@@ -1333,6 +1333,37 @@ export function BuildResults({ state }) {
         </CardContent>
       </Card>
 
+      {/* Source-of-truth transparency (Correction 2026-02) --- */}
+      {result.predictions_source && (
+        <Card
+          data-testid="predictions-source-card"
+          className="bg-emerald-500/5 border-emerald-500/30"
+        >
+          <CardContent className="p-3 flex items-start gap-3 text-xs text-emerald-200">
+            <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0 text-emerald-400" />
+            <div className="space-y-0.5">
+              <div className="font-medium">
+                Picks pulled directly from the Schedule's Quantum Engine
+              </div>
+              <div className="text-emerald-300/80">
+                Source:{" "}
+                <span className="font-mono">
+                  {result.predictions_source.endpoint || "/api/predictions/tiered"}
+                </span>{" "}
+                · Mode:{" "}
+                <span className="font-mono">
+                  {result.predictions_source.mode || "read-only"}
+                </span>
+              </div>
+              <div className="text-slate-400">
+                {result.predictions_source.note ||
+                  "Target Payout Builder is a pure consumer of existing predictions — it never regenerates them."}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Alternatives */}
       {alts.length === 0 && (
         <Card className="bg-slate-900/70 border-amber-800" data-testid="no-alternatives">

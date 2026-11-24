@@ -344,6 +344,22 @@ async def assemble_candidate_pool(
                         "tier": tier,
                         "edge": mkt.get("edge"),
                         "trust_score": mkt.get("trust_score"),
+                        # ── Correction (2026-02): identity passthrough ──
+                        # ``prediction_key`` is the composite identity
+                        # the Schedule's Quantum Engine already uses to
+                        # pin a (fixture, market, pick) row.  Every
+                        # downstream surface (BetSlip, Betway placement,
+                        # audit) references this exact tuple — no new
+                        # IDs are minted here.
+                        "prediction_key": "|".join(key),
+                        # Original compiled-prediction timestamp so the
+                        # UI can show "generated N minutes ago" without
+                        # re-reading the parent doc.
+                        "generated_at": pred.get("generated_at"),
+                        # Transparency marker: every candidate is a
+                        # direct pass-through from the Schedule's
+                        # Quantum Engine output.  No recomputation.
+                        "source": "compiled_predictions",
                     }
                     prev = best.get(key)
                     if prev is None or conf > float(prev.get("confidence") or 0):

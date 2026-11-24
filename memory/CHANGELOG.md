@@ -1,3 +1,27 @@
+## 2026-02 — Target Payout Builder: Source-of-truth correction (SHIPPED)
+
+**Finding** — the Target Payout Builder was ALREADY a pure consumer of `db.compiled_predictions` (the same collection `/api/predictions/tiered` serves to the Schedule), with no second prediction engine and no recomputation of `confidence` or `odds`. But the leg output lacked transparent identity passthrough.
+
+**Correction** (minimal, targeted):
+- `backend/target_payout_candidates.py`: each candidate now carries `prediction_key` (composite `match_id|market|pick` identity used throughout the app), `generated_at` (Quantum Engine timestamp from parent prediction doc), and an explicit `source: "compiled_predictions"` marker.
+- `backend/target_payout_builder.py`: `_build_leg_payload` passes `prediction_key`, `generated_at`, and `source` through to every generated leg verbatim — zero recomputation.
+- `backend/routes/target_payout_routes.py`: build response now includes a `predictions_source` block (`{collection, endpoint: "/api/predictions/tiered", mode: "read-only", note}`) so clients, support, and audit can verify no second engine.
+- `frontend/src/pages/TargetPayoutPage.js`: added a green `predictions-source-card` under the Analysis Pipeline summary strip that surfaces the shared endpoint + read-only mode + the correction note.
+
+**Tests shipped** — `backend/tests/test_target_payout_correction_source_of_truth.py` (7 tests, all green):
+1. Pool passes through `confidence` + `odds` byte-for-byte.
+2. Pool stamps `prediction_key`, `generated_at`, and `source` on every candidate.
+3. Legs carry `source` + `prediction_key` + `generated_at`; every leg's (match_id, market, pick) tuple exists in the source pool — no fabricated picks.
+4. Legs preserve `confidence` + `odds` byte-for-byte from source.
+5. Disabled markets never appear in pool OR legs (DB-level whitelist, not display).
+6. Build response advertises `predictions_source` with the shared endpoint.
+7. Empty pool returns zero alternatives with explanations — never fabricates.
+
+**Full green regression** — 70 passed: Phases 1/3/4/7 (31) + Phase 7 E2E API (9) + Phase 7 stages (9) + correction (7) + iter315 large-slip (14).
+
+**Frozen** — `/api/betway/parlay`, `betway_automation.py`, `betway_eligibility.py`, `BetSlipDrawer.js`, Schedule menu, `/api/predictions/tiered`, Quantum Engine / `daily_compiler.py`.
+
+
 ## 2026-02 — Target Payout Builder Phase 7: Analysis pipeline progress + full integration (SHIPPED)
 
 **Backend** (`backend/target_payout_builder.py`, `backend/routes/target_payout_routes.py`)
