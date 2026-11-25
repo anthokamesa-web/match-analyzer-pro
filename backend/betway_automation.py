@@ -575,7 +575,13 @@ _LEAGUE_URL_MAP: Dict[str, str] = {
     "europa conference league":      "/sports/grp/soccer/uefa-club-competitions/uefa-conference-league",
     "uefa champions league women":   "/sports/grp/soccer/uefa-club-competitions/uefa-champions-league-women",
     "uefa europa cup women":         "/sports/grp/soccer/uefa-club-competitions/uefa-europa-cup-women",
-    "uefa youth league":             "/sports/grp/soccer/uefa-club-competitions/uefa-youth-league",
+    # ``uefa youth league`` removed (2026-11 Autopilot) — the hand-coded
+    # path ``/sports/grp/soccer/uefa-club-competitions/uefa-youth-league``
+    # redirects to Betway Canada's ``/notfound`` page (verified 404),
+    # which caused every Youth-League leg to fall into the live-surface
+    # search and fail with ``betway_redirect: live``.  Dropping the row
+    # lets the normal catalog-sync / seen-ledger path handle it when
+    # Betway actually starts carrying this competition again.
     # Americas
     "mls":                 "/sports/grp/soccer/usa/mls",
     "major league soccer": "/sports/grp/soccer/usa/mls",
@@ -5439,12 +5445,12 @@ _REDIRECT_TEXT_RE = re.compile(
 
 
 async def _detect_betway_redirect(page, *, target_url_hint: Optional[str] = None) -> Optional[str]:
-    """Return a short reason string ('parlayclub' / 'promo' / 'home') if
-    the live page looks like a Betway redirect away from a specific
-    league / event URL, else None.  Used by the placement path to
-    distinguish a redirect-caused "wrong page" from a real
-    match_not_found (where the league page is correct but the fixture
-    isn't listed).
+    """Return a short reason string ('parlayclub' / 'promo' / 'home' /
+    'live' / 'league_url_dead') if the live page looks like a Betway
+    redirect away from a specific league / event URL, else None.  Used
+    by the placement path to distinguish a redirect-caused "wrong
+    page" from a real match_not_found (where the league page is
+    correct but the fixture isn't listed).
     """
     try:
         cur_url = (page.url or "")
@@ -5456,6 +5462,14 @@ async def _detect_betway_redirect(page, *, target_url_hint: Optional[str] = None
         return "parlayclub"
     if "/promotions" in cur_url_lc or "/promo/" in cur_url_lc or "/offers" in cur_url_lc:
         return "promo"
+    # Ticket (2026-11 Autopilot) — Betway redirects a hardcoded league
+    # path that is no longer (or never was) listed in this country's
+    # menu to ``/notfound``.  Treat it as its own reason so the
+    # caller can (a) skip Name Review, (b) record it as
+    # ``league_url_dead`` instead of ``betway_redirect: live``, and
+    # (c) let ``betway_supported_leagues`` auto-disable the league.
+    if "/notfound" in cur_url_lc:
+        return "league_url_dead"
     # In-play surface: when the search box empties into Betway's live
     # page (`/sports/live?categoryFilter=soccer`), the "fixtures" the
     # bot would otherwise scrape are match clocks + scores, not real

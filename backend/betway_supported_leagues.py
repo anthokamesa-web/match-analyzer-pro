@@ -46,7 +46,22 @@ _REACHED_STAGES = {
     "verified_pre_place",
 }
 _REACHED_STATES = {"placed", "settled", "needs_review"}
-_MNF_PREFIXES = ("match_not_found", "couldn't locate", "betway doesn't currently list")
+# 2026-11 (Autopilot UEFA Youth League ticket) — three additional
+# per-leg skip reasons now count as evidence a league isn't actually
+# listed on Betway's menu.  Previously the only auto-disable triggers
+# were ``match_not_found`` / ``couldn't locate`` / ``betway doesn't
+# currently list``; a league that produced the newer
+# ``no pre-match fixtures found`` / ``betway_redirect: <reason>`` /
+# ``league_url_dead`` reasons would fail silently on every tick
+# forever without ever tripping the ``_MATCH_NOT_FOUND_LIMIT`` guard.
+_MNF_PREFIXES = (
+    "match_not_found",
+    "couldn't locate",
+    "betway doesn't currently list",
+    "no pre-match fixtures found",
+    "betway_redirect",
+    "league_url_dead",
+)
 
 _cache: Dict[str, Any] = {"at": 0.0}
 
@@ -228,7 +243,19 @@ async def _load_mnf_counts(db, whitelist_index: Optional[Dict[str, Any]] = None)
             # still keys to ``unitedstates`` (matching what
             # ``verdict`` will query with).
             canonical_pair = (_key(league_in), _country_key(country_in))
-        if not all(canonical_pair):
+        # 2026-11 (Autopilot UEFA Youth League ticket — item 3) —
+        # previously we required BOTH components to be truthy via
+        # ``all(canonical_pair)``.  International rows have
+        # ``country=None`` → ``_country_key`` → ``""`` so their
+        # pair was always skipped here and NO intl league could
+        # ever accumulate MNF counts, which meant the new
+        # ``league_url_dead`` / ``betway_redirect`` /
+        # ``no pre-match fixtures found`` reasons could never
+        # trip the auto-disable limit for leagues like UEFA Youth
+        # League.  Only the LEFT component (league name) is
+        # required to be truthy; empty country is legitimate for
+        # intl rows and matches what ``verdict`` queries with.
+        if not canonical_pair[0]:
             continue
         pair = canonical_pair
         reasons = [
@@ -313,7 +340,27 @@ async def get_history(db) -> Dict[str, Any]:
                     ext.add((ck, nk))
         except Exception as e:
             logger.warning(f"[betway-supported] extensions load failed: {e}")
-        _cache["data"] = {**wl, "mnf": mnf, "seen": seen, "extensions": ext}
+        # 2026-11 (Autopilot UEFA Youth League ticket — item 4) —
+        # Build the set of international-league names the seen-ledger
+        # has EVER recorded (any country_normalized value).  Used by
+        # ``verdict`` below to reject seed-only intl rows that
+        # betway_league_last_seen has never confirmed on Betway's
+        # menu — the Autopilot picker then naturally backfills with
+        # the next-ranked candidate because the rejected leg just
+        # drops out of the eligible pool.
+        intl_seen_names: Set[str] = set()
+        try:
+            async for row in db["betway_league_last_seen"].find(
+                {}, {"_id": 0, "normalized": 1},
+            ):
+                nk = row.get("normalized") or ""
+                if nk:
+                    intl_seen_names.add(nk)
+        except Exception as e:
+            logger.warning(f"[betway-supported] intl_seen load failed: {e}")
+        _cache["data"] = {**wl, "mnf": mnf, "seen": seen,
+                           "extensions": ext,
+                           "intl_seen_names": intl_seen_names}
         _cache["at"] = now
     return _cache["data"]
 
@@ -430,6 +477,22 @@ def verdict(history: Dict[str, Any], league: Optional[str],
             if (ck, nk) not in seen:
                 return False, "league_not_recently_seen_on_betway"
     if row.get("is_international"):
+        # 2026-11 (Autopilot UEFA Youth League ticket — item 4) —
+        # reject seed-only intl rows that the seen-ledger has
+        # NEVER confirmed on Betway's live menu.  This stops the
+        # picker from rebuilding a slip around a competition the
+        # scraper never actually found on Betway, which is the
+        # exact failure mode behind the Youth-League tickets.
+        # Non-seed intl rows (ones that reached us via extensions
+        # or manual admin seeding) are exempt.  When the ledger
+        # IS populated but THIS row is missing, we also check the
+        # extensions set so a catalog-sync hit still rescues it.
+        if row.get("source") == "seed":
+            intl_seen_names: set = history.get("intl_seen_names") or set()
+            if intl_seen_names and nk not in intl_seen_names:
+                ext: Set[Tuple[str, str]] = history.get("extensions") or set()
+                if not any(enk == nk for (_eck, enk) in ext):
+                    return False, "international_not_seen_on_betway"
         return True, "international_competition"
     return True, "reached_whitelist"
 

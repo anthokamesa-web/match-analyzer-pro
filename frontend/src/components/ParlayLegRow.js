@@ -44,6 +44,12 @@ export const LegScoreChip = ({ leg }) => {
 };
 
 export const LegRow = ({ leg }) => {
+  const hasFailure = !!leg.failure_reason;
+  // Show a concise failure reason — Betway's internal strings are
+  // long; take the leading token(s) so the chip stays readable.
+  const failureShort = hasFailure
+    ? String(leg.failure_reason).replace(/^\s+/, "").slice(0, 60)
+    : "";
   return (
     <li className="py-2 flex items-start justify-between gap-3 text-sm">
       <div className="min-w-0 flex-1">
@@ -59,14 +65,26 @@ export const LegRow = ({ leg }) => {
             <span className="text-slate-500 ml-2">@ {Number(leg.odds).toFixed(2)}</span>
           )}
         </div>
-        {leg.failure_reason && (
-          <div className="text-rose-300 text-[11px] mt-1 flex items-center gap-1" data-testid="leg-failure-reason">
-            <span className="font-semibold">Failed:</span>
-            <span className="text-rose-200/80">{leg.failure_reason}</span>
+        {hasFailure && (
+          <div
+            className="text-rose-300/80 text-[11px] mt-1"
+            data-testid="leg-failure-reason"
+            title={leg.failure_reason}
+          >
+            {leg.failure_reason}
           </div>
         )}
       </div>
-      <div className="shrink-0 pt-0.5">
+      <div className="shrink-0 pt-0.5 flex items-center gap-1.5">
+        {hasFailure && (
+          <span
+            className="inline-flex items-center gap-1 text-[9px] uppercase tracking-[0.14em] font-bold text-amber-200 bg-amber-500/15 border border-amber-500/40 rounded-full px-1.5 py-0.5"
+            data-testid="leg-not-placed-pill"
+            title={failureShort}
+          >
+            Not placed
+          </span>
+        )}
         <HitTrackerBadge tracker={leg.tracker || "pending"} />
       </div>
     </li>
