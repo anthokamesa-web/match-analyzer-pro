@@ -1609,7 +1609,13 @@ export function BuildResults({ state }) {
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4" data-testid="strategy-grid">
         {alts.map((a) => (
-          <StrategyCard key={a.strategy} alt={a} />
+          <StrategyCard
+            key={a.strategy}
+            alt={a}
+            candidatePool={result.candidate_pool || []}
+            targetPayout={Number(result.requested?.target || 0)}
+            targetType={result.requested?.target_type || "payout"}
+          />
         ))}
       </div>
 
@@ -1635,7 +1641,18 @@ export function BuildResults({ state }) {
   );
 }
 
-function StrategyCard({ alt }) {
+// 2026-11-III — stable identity for a leg across removal / replacement.
+// Falls back through fixture_id / market_type / prediction so a candidate
+// row (which lacks match_id) still produces a deterministic key.
+function legKey(leg) {
+  if (!leg) return "";
+  const fid = leg.fixture_id ?? leg.match_id ?? "";
+  const m = leg.market_type || leg.market_label || leg.market || "";
+  const p = leg.prediction || leg.pick || "";
+  return `${fid}||${m}||${p}`;
+}
+
+function StrategyCard({ alt, candidatePool = [], targetPayout = 0, targetType = "payout" }) {
   const meta = STRATEGY_META[alt.strategy] || STRATEGY_META.balanced;
   const Icon = meta.icon;
   const accentRing =
@@ -1655,16 +1672,167 @@ function StrategyCard({ alt }) {
   const [validation, setValidation] = useState(null);
   const [checking, setChecking] = useState(false);
 
+  // 2026-11-III — per-card mutation state.
+  //   removedKeys     : stable legKeys the user (or bulk-remove)
+  //                     has struck from this slip.
+  //   replacementsByOriginalKey : stable legKey of the DROPPED leg
+  //                     → candidate row that replaced it.
+  const [removedKeys, setRemovedKeys] = useState(() => new Set());
+  const [replacementsByOriginalKey, setReplacementsByOriginalKey] = useState(
+    () => new Map()
+  );
+
+  // 2026-11-III — derived active legs.  Original legs with
+  //   * replacements swapped in at the same position
+  //   * removed legs filtered out entirely
+  // Everything downstream (validation, picks, fingerprint, odds)
+  // runs off this list.
+  const activeLegs = useMemo(() => {
+    return (alt.legs || [])
+      .map((leg) => {
+        const k = legKey(leg);
+        if (removedKeys.has(k)) return null;
+        const repl = replacementsByOriginalKey.get(k);
+        return repl ? { ...leg, ...repl } : leg;
+      })
+      .filter(Boolean);
+  }, [alt.legs, removedKeys, replacementsByOriginalKey]);
+
+  const activeCombinedOdds = useMemo(() => {
+    if (activeLegs.length === 0) return 0;
+    return activeLegs.reduce(
+      (acc, l) => acc * Number(l.odds || 1), 1
+    );
+  }, [activeLegs]);
+  const activePayout = activeCombinedOdds * Number(alt.stake || 0);
+  const activeNetProfit = activePayout - Number(alt.stake || 0);
+  const isMutated =
+    removedKeys.size > 0 || replacementsByOriginalKey.size > 0;
+  // Resolve the user's dollar target so we can warn when the new
+  // payout drops below it.  ``target_type`` can be "payout" or
+  // "net_profit" (the backend already echoes both in requested).
+  const effectiveTarget =
+    targetType === "net_profit"
+      ? Number(targetPayout || 0) + Number(alt.stake || 0)
+      : Number(targetPayout || 0);
+  const belowTarget =
+    isMutated && effectiveTarget > 0 && activePayout < effectiveTarget;
+
   const authHeaders = useMemo(
     () => (token ? { Authorization: `Bearer ${token}` } : {}),
     [token]
   );
 
+  // Candidate-pool bookkeeping — which prediction_keys are already
+  // on the slip (so "replace" doesn't offer a fixture we already have).
+  const activeFixtureIds = useMemo(
+    () => new Set(activeLegs.map((l) => String(l.fixture_id || ""))),
+    [activeLegs]
+  );
+  const activeLegKeys = useMemo(
+    () => new Set(activeLegs.map((l) => legKey(l))),
+    [activeLegs]
+  );
+
+  // Return the highest-confidence candidate not already on the slip,
+  // not on a fixture we already have, and (optionally) matching a
+  // preferred market.  Candidate pool is pre-filtered by the backend
+  // to only Betway-live leagues.
+  const pickReplacement = useCallback(
+    (droppedLeg) => {
+      const preferMarket = (droppedLeg?.market_type || "").toLowerCase();
+      // Sort by confidence desc so the "next best" is deterministic.
+      const sorted = [...(candidatePool || [])].sort(
+        (a, b) => Number(b.confidence || 0) - Number(a.confidence || 0),
+      );
+      const pickFrom = (filter) =>
+        sorted.find(
+          (c) =>
+            filter(c) &&
+            !activeFixtureIds.has(String(c.fixture_id || "")) &&
+            !activeLegKeys.has(legKey(c))
+        );
+      // Prefer same market first (keeps the slip's risk profile).
+      return (
+        pickFrom((c) => (c.market_type || "").toLowerCase() === preferMarket) ||
+        pickFrom(() => true) ||
+        null
+      );
+    },
+    [candidatePool, activeFixtureIds, activeLegKeys]
+  );
+
+  const removeLeg = useCallback((leg) => {
+    const k = legKey(leg);
+    setRemovedKeys((prev) => {
+      const next = new Set(prev);
+      next.add(k);
+      return next;
+    });
+    setReplacementsByOriginalKey((prev) => {
+      if (!prev.has(k)) return prev;
+      const next = new Map(prev);
+      next.delete(k);
+      return next;
+    });
+    setValidation(null);   // force a re-check with the new leg set
+  }, []);
+
+  const replaceLeg = useCallback(
+    (droppedLeg) => {
+      const picked = pickReplacement(droppedLeg);
+      if (!picked) {
+        toast.error(
+          "No spare candidate available — try removing this leg or rebuilding."
+        );
+        return;
+      }
+      const originalKey = legKey(droppedLeg);
+      setReplacementsByOriginalKey((prev) => {
+        const next = new Map(prev);
+        next.set(originalKey, picked);
+        return next;
+      });
+      setRemovedKeys((prev) => {
+        if (!prev.has(originalKey)) return prev;
+        const next = new Set(prev);
+        next.delete(originalKey);
+        return next;
+      });
+      setValidation(null);   // new leg → re-check
+      toast.success(
+        `Swapped in ${picked.home_team} vs ${picked.away_team} (${picked.market_type} · ${picked.prediction}).`,
+      );
+    },
+    [pickReplacement]
+  );
+
+  const continueWithMapped = useCallback(() => {
+    if (!validation) return;
+    const unmappedKeys = new Set(
+      validation.unmatched_legs
+        .filter((u) => u.reason !== "odds_unavailable")
+        .map((u) => legKey(activeLegs[u.index]))
+        .filter(Boolean)
+    );
+    if (unmappedKeys.size === 0) return;
+    setRemovedKeys((prev) => {
+      const next = new Set(prev);
+      unmappedKeys.forEach((k) => next.add(k));
+      return next;
+    });
+    setValidation(null);
+    toast.message(
+      `Dropped ${unmappedKeys.size} unmapped leg${unmappedKeys.size === 1 ? "" : "s"} — re-checking the rest.`
+    );
+  }, [validation, activeLegs]);
+
   const runValidation = useCallback(async () => {
+    if (activeLegs.length === 0) return;
     setChecking(true);
     setValidation(null);
     try {
-      const matches = alt.legs.map((l) => ({
+      const matches = activeLegs.map((l) => ({
         home_team: l.home_team,
         away_team: l.away_team,
         league: l.league,
@@ -1680,7 +1848,7 @@ function StrategyCard({ alt }) {
         );
         const rows = data?.results || data?.odds || [];
         rows.forEach((r, i) => {
-          const leg = alt.legs[i];
+          const leg = activeLegs[i];
           if (!leg) return;
           const key = `${leg.home_team}||${leg.away_team}||${leg.league}||${leg.country}`;
           // 2026-11-II — ``matched`` is now the authoritative flag:
@@ -1728,7 +1896,7 @@ function StrategyCard({ alt }) {
           { description: "Betway will re-validate at placement." }
         );
       }
-      const recalc = recalcSlip(alt.legs, refreshedByKey);
+      const recalc = recalcSlip(activeLegs, refreshedByKey);
       setValidation({
         unmatched_legs,
         drift_legs: recalc.drift_legs,
@@ -1738,13 +1906,21 @@ function StrategyCard({ alt }) {
     } finally {
       setChecking(false);
     }
-  }, [alt, authHeaders]);
+  }, [activeLegs, authHeaders]);
 
   const sendToBetSlip = useCallback(
     (opts = {}) => {
       const { force = false } = opts;
       const v = validation;
       if (!v) return;
+      // 2026-11-III — must have at least 2 active legs to form a
+      // parlay.  Below that → Rebuild is the honest path.
+      if (activeLegs.length < 2) {
+        toast.error(
+          "You need at least 2 legs to form a parlay. Rebuild to pick fresh picks."
+        );
+        return;
+      }
       // 2026-11-II — ``odds_unavailable`` legs are on the Betway
       // calendar; only ``fixture_not_on_betway_calendar`` is a
       // hard block.  Betway re-validates at placement time anyway.
@@ -1797,11 +1973,12 @@ function StrategyCard({ alt }) {
         setDrawerOpen(true);
       }
     },
-    [validation, bulkAddPicks, setDrawerOpen, alt.strategy]
+    [validation, bulkAddPicks, setDrawerOpen, alt.strategy, activeLegs.length]
   );
 
   const canAdd =
     validation &&
+    activeLegs.length >= 2 &&
     validation.unmatched_legs.filter(
       (u) => u.reason !== "odds_unavailable"
     ).length === 0 &&
@@ -1812,6 +1989,7 @@ function StrategyCard({ alt }) {
     validation.unmatched_legs.filter(
       (u) => u.reason !== "odds_unavailable"
     ).length > 0;
+  const tooFewLegs = activeLegs.length < 2;
 
   // ── Phase 6 — placement flow state ────────────────────────────
   // placementStage: idle → added → review → placing → placed | failed
@@ -1827,6 +2005,10 @@ function StrategyCard({ alt }) {
     (opts = {}) => {
       const v = validation;
       if (!v) return;
+      if (activeLegs.length < 2) {
+        sendToBetSlip(opts);   // delegates to the ≥2 legs toast.
+        return;
+      }
       if (
         v.unmatched_legs.filter((u) => u.reason !== "odds_unavailable").length > 0 ||
         (v.drift_legs.length > 0 && !opts.force)
@@ -1861,7 +2043,7 @@ function StrategyCard({ alt }) {
       setAddedPicks(picks);
       setPlacementStage("added");
     },
-    [validation, sendToBetSlip, bulkAddPicks, setDrawerOpen, alt.strategy]
+    [validation, sendToBetSlip, bulkAddPicks, setDrawerOpen, alt.strategy, activeLegs.length]
   );
 
   return (
@@ -1874,17 +2056,80 @@ function StrategyCard({ alt }) {
           <CardTitle className="text-slate-100 flex items-center gap-2 text-base">
             <Icon className={`h-4 w-4 ${accentIcon}`} /> {meta.label}
           </CardTitle>
-          <Badge className="bg-slate-800 border-0 text-slate-300 text-[10px] font-mono">
-            {alt.leg_count}&nbsp;legs
+          <Badge
+            data-testid={`leg-count-${alt.strategy}`}
+            className={`border-0 text-[10px] font-mono ${isMutated ? "bg-amber-500/20 text-amber-200" : "bg-slate-800 text-slate-300"}`}
+          >
+            {isMutated && (
+              <span className="line-through text-slate-500 mr-1">
+                {alt.leg_count}
+              </span>
+            )}
+            {activeLegs.length}&nbsp;legs
           </Badge>
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
-          <ResultRow label="Combined odds" value={alt.combined_odds.toFixed(2)} mono testid={`combined-odds-${alt.strategy}`} />
+          <ResultRow
+            label="Combined odds"
+            value={
+              isMutated ? (
+                <>
+                  <span className="text-slate-500 line-through mr-1">
+                    {Number(alt.combined_odds).toFixed(2)}
+                  </span>
+                  <span className="text-slate-100">
+                    {Number(activeCombinedOdds).toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                Number(alt.combined_odds).toFixed(2)
+              )
+            }
+            mono
+            testid={`combined-odds-${alt.strategy}`}
+          />
           <ResultRow label="Stake" value={`$${alt.stake.toFixed(2)}`} mono />
-          <ResultRow label="Total payout" value={`$${alt.potential_total_payout.toFixed(2)}`} mono emerald testid={`payout-${alt.strategy}`} />
-          <ResultRow label="Net profit" value={`$${alt.potential_net_profit.toFixed(2)}`} mono emerald />
+          <ResultRow
+            label="Total payout"
+            value={
+              isMutated ? (
+                <>
+                  <span className="text-slate-500 line-through mr-1">
+                    ${Number(alt.potential_total_payout).toFixed(2)}
+                  </span>
+                  <span className={belowTarget ? "text-rose-300" : "text-emerald-300"}>
+                    ${activePayout.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                `$${Number(alt.potential_total_payout).toFixed(2)}`
+              )
+            }
+            mono
+            emerald={!isMutated}
+            testid={`payout-${alt.strategy}`}
+          />
+          <ResultRow
+            label="Net profit"
+            value={
+              isMutated ? (
+                <>
+                  <span className="text-slate-500 line-through mr-1">
+                    ${Number(alt.potential_net_profit).toFixed(2)}
+                  </span>
+                  <span className={belowTarget ? "text-rose-300" : "text-emerald-300"}>
+                    ${activeNetProfit.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                `$${Number(alt.potential_net_profit).toFixed(2)}`
+              )
+            }
+            mono
+            emerald={!isMutated}
+          />
           <ResultRow
             label="Joint probability"
             value={`${(alt.approx_joint_probability * 100).toFixed(2)}%`}
@@ -1893,10 +2138,34 @@ function StrategyCard({ alt }) {
           />
           <ResultRow label="Risk" value={alt.risk_classification} mono />
         </div>
+        {belowTarget && (
+          <div
+            data-testid={`below-target-warning-${alt.strategy}`}
+            className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/40 rounded-md p-2"
+          >
+            New payout of <span className="font-mono">${activePayout.toFixed(2)}</span>{" "}
+            falls below your target of{" "}
+            <span className="font-mono">${effectiveTarget.toFixed(2)}</span> —
+            stake is unchanged.  Remove a weaker leg or rebuild for a fresh slip.
+          </div>
+        )}
         <div className="border-t border-slate-800 pt-3 space-y-2">
-          {alt.legs.map((leg, idx) => (
-            <LegRow key={idx} leg={leg} />
+          {activeLegs.map((leg, idx) => (
+            <LegRow
+              key={legKey(leg) || idx}
+              leg={leg}
+              onRemove={activeLegs.length > 1 ? () => removeLeg(leg) : null}
+              testidPrefix={`leg-${alt.strategy}-${idx}`}
+            />
           ))}
+          {activeLegs.length === 0 && (
+            <div
+              data-testid={`all-legs-removed-${alt.strategy}`}
+              className="text-xs text-slate-500"
+            >
+              All legs removed — rebuild to pick fresh picks.
+            </div>
+          )}
         </div>
 
         {/* Phase 5 — Validation state (surfaced INSIDE the card) -- */}
@@ -1906,13 +2175,31 @@ function StrategyCard({ alt }) {
             originalCombined={alt.combined_odds}
             stake={alt.stake}
             strategy={alt.strategy}
+            activeLegs={activeLegs}
+            onRemoveLeg={(idx) => removeLeg(activeLegs[idx])}
+            onReplaceLeg={(idx) => replaceLeg(activeLegs[idx])}
+            onContinueWithMapped={continueWithMapped}
+            hasSpareCandidates={(candidatePool || []).length > 0}
           />
         )}
 
         {/* Action row (Phase 5 → 6) --------------------------- */}
         {placementStage === "idle" && (
           <div className="pt-3 border-t border-slate-800 space-y-2">
-            {!validation && (
+            {tooFewLegs && (
+              <div className="flex gap-2">
+                <Button
+                  data-testid={`too-few-legs-rebuild-${alt.strategy}`}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+                  className="flex-1 border-rose-500/60 bg-rose-500/10 hover:bg-rose-500/20 text-rose-100"
+                >
+                  Rebuild — need at least 2 legs
+                </Button>
+              </div>
+            )}
+            {!tooFewLegs && !validation && (
               <Button
                 data-testid={`validate-${alt.strategy}`}
                 onClick={runValidation}
@@ -1929,7 +2216,7 @@ function StrategyCard({ alt }) {
                 )}
               </Button>
             )}
-            {validation && !canAdd && (
+            {!tooFewLegs && validation && !canAdd && (
               <div className="flex gap-2">
                 <Button
                   data-testid={`recheck-${alt.strategy}`}
@@ -1963,7 +2250,7 @@ function StrategyCard({ alt }) {
                 size="sm"
               >
                 <PlusCircle className="h-4 w-4 mr-1" />
-                Confirm &amp; add {alt.leg_count} legs to BetSlip
+                Confirm &amp; add {activeLegs.length} legs to BetSlip
               </Button>
             )}
           </div>
@@ -2001,7 +2288,7 @@ function StrategyCard({ alt }) {
         {placementStage === "review" && (
           <ReviewPanel
             alt={alt}
-            picks={addedPicks.length ? addedPicks : alt.legs}
+            picks={addedPicks.length ? addedPicks : activeLegs}
             onCancel={() => setPlacementStage("added")}
             onConfirmed={(result) => {
               setPlacementResult(result);
@@ -2038,7 +2325,7 @@ function StrategyCard({ alt }) {
         {manualOpen && (
           <ManualPanel
             alt={alt}
-            picks={addedPicks.length ? addedPicks : alt.legs}
+            picks={addedPicks.length ? addedPicks : activeLegs}
             onClose={() => setManualOpen(false)}
             authHeaders={authHeaders}
           />
@@ -2053,7 +2340,11 @@ function StrategyCard({ alt }) {
   );
 }
 
-function ValidationPanel({ validation, originalCombined, stake, strategy }) {
+function ValidationPanel({
+  validation, originalCombined, stake, strategy,
+  activeLegs = [], onRemoveLeg, onReplaceLeg,
+  onContinueWithMapped, hasSpareCandidates = false,
+}) {
   const { unmatched_legs, drift_legs, recalculated_combined_odds } = validation;
   const recalcPayout = recalculated_combined_odds * stake;
   // 2026-11-II — split calendar misses (block) from odds-only
@@ -2089,15 +2380,76 @@ function ValidationPanel({ validation, originalCombined, stake, strategy }) {
           : "Odds have changed since the build"}
       </div>
       {unmatched_hard.length > 0 && (
+        <>
+          <ul
+            data-testid={`validation-hard-misses-${strategy}`}
+            className="space-y-1.5 text-slate-300"
+          >
+            {unmatched_hard.map((u) => (
+              <li
+                key={`h-${u.index}`}
+                data-testid={`validation-hard-row-${strategy}-${u.index}`}
+                className="flex items-start justify-between gap-2 bg-slate-950/50 border border-slate-800 rounded-md p-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-slate-100 truncate">
+                    {u.home_team} vs {u.away_team}
+                  </div>
+                  <div className="text-slate-500 truncate">
+                    {u.league} ·{" "}
+                    <span className="font-mono">{u.reason}</span>
+                  </div>
+                </div>
+                <div className="flex gap-1 shrink-0">
+                  {onReplaceLeg && hasSpareCandidates && (
+                    <button
+                      type="button"
+                      data-testid={`replace-leg-${strategy}-${u.index}`}
+                      onClick={() => onReplaceLeg(u.index)}
+                      className="px-2 py-1 text-[10px] rounded border border-indigo-500/50 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-200"
+                      title="Swap in the next best unused candidate"
+                    >
+                      Replace
+                    </button>
+                  )}
+                  {onRemoveLeg && activeLegs.length > 1 && (
+                    <button
+                      type="button"
+                      data-testid={`remove-leg-${strategy}-${u.index}`}
+                      onClick={() => onRemoveLeg(u.index)}
+                      className="px-2 py-1 text-[10px] rounded border border-rose-500/50 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+          {onContinueWithMapped &&
+            activeLegs.length - unmatched_hard.length >= 2 && (
+              <button
+                type="button"
+                data-testid={`continue-with-mapped-${strategy}`}
+                onClick={onContinueWithMapped}
+                className="w-full px-3 py-2 text-[11px] rounded border border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 font-semibold"
+              >
+                Continue with {activeLegs.length - unmatched_hard.length} mapped leg
+                {activeLegs.length - unmatched_hard.length === 1 ? "" : "s"}
+              </button>
+          )}
+        </>
+      )}
+      {unmatched_soft.length > 0 && (
         <ul
-          data-testid={`validation-hard-misses-${strategy}`}
-          className="space-y-1 text-slate-300 list-disc pl-5"
+          data-testid={`validation-soft-misses-${strategy}`}
+          className="space-y-1 text-slate-400 list-disc pl-5"
         >
-          {unmatched_hard.map((u) => (
-            <li key={`h-${u.index}`}>
-              <span className="text-slate-100">{u.home_team} vs {u.away_team}</span>{" "}
+          {unmatched_soft.map((u) => (
+            <li key={`s-${u.index}`}>
+              <span className="text-slate-200">{u.home_team} vs {u.away_team}</span>{" "}
               <span className="text-slate-500">({u.league})</span>{" "}
-              — <span className="text-slate-400 font-mono">{u.reason}</span>
+              — <span className="text-amber-300/80">odds pending; Betway will revalidate at placement</span>
             </li>
           ))}
         </ul>
@@ -2156,14 +2508,17 @@ function ValidationPanel({ validation, originalCombined, stake, strategy }) {
   );
 }
 
-function LegRow({ leg }) {
+function LegRow({ leg, onRemove, testidPrefix }) {
   const kickoff = leg.kickoff_at
     ? new Date(leg.kickoff_at).toLocaleString(undefined, {
         month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
       })
     : "—";
   return (
-    <div className="text-xs bg-slate-950/60 border border-slate-800 rounded-md p-2 space-y-1">
+    <div
+      data-testid={testidPrefix || undefined}
+      className="text-xs bg-slate-950/60 border border-slate-800 rounded-md p-2 space-y-1"
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="font-semibold text-slate-200 truncate">
@@ -2173,9 +2528,22 @@ function LegRow({ leg }) {
             {leg.league} · {leg.country} · {kickoff}
           </div>
         </div>
-        <Badge className="bg-slate-800 border-0 text-slate-300 text-[10px] font-mono shrink-0">
-          {Number(leg.odds || 0).toFixed(2)}
-        </Badge>
+        <div className="flex items-center gap-1 shrink-0">
+          <Badge className="bg-slate-800 border-0 text-slate-300 text-[10px] font-mono">
+            {Number(leg.odds || 0).toFixed(2)}
+          </Badge>
+          {onRemove && (
+            <button
+              type="button"
+              data-testid={testidPrefix ? `${testidPrefix}-remove` : undefined}
+              onClick={onRemove}
+              className="text-slate-500 hover:text-rose-300 transition-colors text-[10px] px-1"
+              title="Remove this leg"
+            >
+              ✕
+            </button>
+          )}
+        </div>
       </div>
       <div className="flex items-center justify-between text-slate-300">
         <span className="truncate">

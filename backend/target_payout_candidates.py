@@ -414,6 +414,27 @@ async def assemble_candidate_pool(
             s = (label or "").strip().lower()
             return s.startswith("ht") or "first half" in s or "1st half" in s
 
+    # 2026-11-III — Betway calendar pre-filter.  The candidate pool
+    # must never contain legs whose (country, league) pair isn't
+    # currently on Betway's menu — otherwise Target Payout builds
+    # slips that always fail "Add to BetSlip" with
+    # ``fixture_not_on_betway_calendar``.  ``betway_league_last_seen``
+    # is the same collection BetSlip eligibility uses.
+    # Fail-open: if the collection is empty or the import fails,
+    # skip this gate so an availability-service hiccup doesn't
+    # wipe out every candidate.
+    betway_live_keys: Optional[Set[Tuple[str, str]]] = None
+    try:
+        from betway_league_last_seen import (
+            recently_seen_keys, _norm as _bw_norm,
+            _country_norm as _bw_country_norm,
+        )
+        betway_live_keys = await recently_seen_keys(db)
+        if not betway_live_keys:
+            betway_live_keys = None   # fail-open
+    except Exception:
+        betway_live_keys = None
+
     live_fids = await _live_fixture_ids(db) if exclude_live else set()
 
     # Dedupe table keyed on (match_id, market_type, prediction).
@@ -425,6 +446,7 @@ async def assemble_candidate_pool(
         "ht_memo": 0,
         "live": 0,
         "status": 0,
+        "not_on_betway_calendar": 0,
     }
 
     for doc in docs_by_label:
@@ -468,6 +490,19 @@ async def assemble_candidate_pool(
                 if lb and league_key in lb:
                     league_pass = False
 
+                # 2026-11-III — Betway-calendar gate.  Skip every
+                # candidate whose (country, league) hasn't been seen
+                # on Betway's menu in the last recency window.
+                # Counted per fixture (once, before the markets loop)
+                # so ``dropped["not_on_betway_calendar"]`` reflects
+                # real fixture counts, not inflated per-market counts.
+                betway_pass = True
+                if betway_live_keys is not None:
+                    _ck = _bw_country_norm(country)
+                    _nk = _bw_norm(league)
+                    if _nk and (_ck, _nk) not in betway_live_keys:
+                        betway_pass = False
+
                 for mkt in pred.get("top_predictions") or []:
                     market_type = str(mkt.get("market_type") or "").strip()
                     prediction = str(mkt.get("prediction") or "").strip()
@@ -493,6 +528,9 @@ async def assemble_candidate_pool(
                         continue
                     if not league_pass:
                         dropped["league"] += 1
+                        continue
+                    if not betway_pass:
+                        dropped["not_on_betway_calendar"] += 1
                         continue
                     market_key = _norm_key(market_type)
                     if mw and market_key not in mw:

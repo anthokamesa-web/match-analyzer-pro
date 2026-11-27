@@ -650,6 +650,27 @@ def build_target_payout_router(db) -> APIRouter:
             **result,
             "build_id": build_id,
             "candidate_pool_size": pool["total_candidates"],
+            # 2026-11-III — expose a compact candidate list so the UI
+            # can offer "Replace with next best pick" when a leg
+            # fails Betway validation.  Capped at 100 rows and
+            # stripped to only the fields the UI needs.
+            "candidate_pool": [
+                {
+                    "match_id": c.get("match_id"),
+                    "fixture_id": c.get("fixture_id"),
+                    "home_team": c.get("home_team"),
+                    "away_team": c.get("away_team"),
+                    "league": c.get("league"),
+                    "country": c.get("country"),
+                    "kickoff_at": c.get("kickoff_at"),
+                    "market_type": c.get("market_type"),
+                    "prediction": c.get("prediction"),
+                    "odds": c.get("odds"),
+                    "confidence": c.get("confidence"),
+                    "prediction_key": c.get("prediction_key"),
+                }
+                for c in (pool["candidates"] or [])[:100]
+            ],
             "market_whitelist_applied": whitelist_market_types,
             "prefs_source": prefs_source,
             "candidate_filtered_out": pool.get("filtered_out"),

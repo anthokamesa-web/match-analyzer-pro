@@ -7916,3 +7916,78 @@ never consulted when `country` was supplied.
   and flagged as hard miss).
 - `POST ...` with a nonsense team → `null` (real miss, still
   blocks — correct).
+
+
+────────────────────────────────────────────────────────────
+## 2026-11-27 — Target Payout: leg mutation + Betway candidate gate
+
+### Problems
+1. Target Payout "Add to BetSlip" blocked the whole slip when ANY leg
+   was `fixture_not_on_betway_calendar` — there was no way to drop or
+   replace just the bad legs because `StrategyCard` only read `alt`.
+2. `target_payout_candidates` happily emitted candidates for leagues
+   that aren't on the Betway menu right now — the root reason bad
+   legs appeared in the first place.
+
+### Fix (`frontend/src/pages/TargetPayoutPage.js`)
+1. `StrategyCard` now owns `removedKeys` + `replacementsByOriginalKey`
+   state.  A derived `activeLegs` memo swaps in replacements and
+   filters out removed legs; everything downstream (validation,
+   `canAdd`, `sendToBetSlip`, `sendAndRevealPhase6`,
+   `ReviewPanel.picks`, `ManualPanel.picks`, submission fingerprint)
+   runs off that list.
+2. `ValidationPanel` now renders each hard-miss row with:
+   * **Remove** button — moves the leg's stable key into `removedKeys`.
+   * **Replace** button — swaps in the highest-confidence candidate
+     from `result.candidate_pool` whose fixture isn't already on the
+     slip; prefers same market, falls back to next best.  Hidden when
+     no spares exist.
+   * **Continue with N mapped legs** — bulk-removes every hard-miss
+     leg.  Hidden if the resulting slip would fall below 2 legs.
+3. Mutated cards show new combined odds / payout / net profit with
+   the originals struck through, and an amber **below-target
+   warning** when the new payout drops below the user's target
+   (stake unchanged).
+4. New rules enforced in both `sendToBetSlip` and
+   `sendAndRevealPhase6`: if `activeLegs.length < 2`, we reject the
+   add and surface a **Rebuild** CTA in the action row.
+5. Submission fingerprint is already computed from `picks` (now
+   derived from `activeLegs`) so idempotency shifts with mutations.
+6. Leg key: `${fixture_id}||${market_type}||${prediction}`.
+
+### Fix (`backend/target_payout_candidates.py`)
+- `assemble_candidate_pool` consults
+  `betway_league_last_seen.recently_seen_keys(db)` and drops every
+  candidate whose `(country_norm, league_norm)` pair isn't in the
+  live set.  Dropped count surfaced as
+  `filtered_out["not_on_betway_calendar"]`.
+- **Fail-open**: empty ledger / import failure → gate skipped so an
+  availability outage doesn't wipe the pool.
+
+### API (`routes/target_payout_routes.py`)
+- Build response now returns `candidate_pool: [...]` (top 100,
+  compact shape with `prediction_key`) so the frontend can offer
+  "Replace with next best pick" without a second round-trip.
+
+### Boundaries respected
+- `/api/betway/parlay` unchanged.
+- `BetSlipDrawer.js` unchanged — the drawer still consumes picks via
+  `bulkAddPicks`.
+- `betway_automation.py` unchanged.
+- `calibration.py` unchanged.
+
+### Tests
+- `tests/test_target_payout_betway_gate.py` (new) — 3 tests covering:
+  (1) Nigerian NPFL dropped when not in last-seen; English + Spanish
+  leagues pass through; `filtered_out["not_on_betway_calendar"] == 1`.
+  (2) Empty ledger → fail-open, every candidate passes.
+  (3) Country-norm handles casing / whitespace aliases.
+- **95/95 target-payout + odds-merge + autopilot-learning** suites
+  pass; **133/133** across the broader regression set.
+
+### Data-testids added
+`leg-count-${strategy}`, `below-target-warning-${strategy}`,
+`validation-hard-row-${strategy}-${i}`, `replace-leg-${strategy}-${i}`,
+`remove-leg-${strategy}-${i}`, `continue-with-mapped-${strategy}`,
+`too-few-legs-rebuild-${strategy}`, `all-legs-removed-${strategy}`,
+`leg-${strategy}-${i}`, `leg-${strategy}-${i}-remove`.
