@@ -795,6 +795,27 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         "streak-alerts@07:30 UTC", 7, 30, streak_alerts_job,
     )))
 
+    # 2026-11 — Autopilot self-learning rebuild.
+    #   * Every 30 minutes: 30-day window (drives auto-exclusions
+    #     + bucket-floor tuning).
+    #   * Nightly @ 23:45 UTC: 30d + 90d windows + miss-analyzer
+    #     tagging of every newly-missed Autopilot leg.
+    async def autopilot_learning_30m_job():
+        from autopilot_learning import run_30m_rebuild
+        return await run_30m_rebuild(db)
+
+    async def autopilot_learning_nightly_job():
+        from autopilot_learning import run_nightly_rebuild
+        api_key = os.environ.get("RAPIDAPI_KEY")
+        return await run_nightly_rebuild(db, api_key=api_key)
+
+    tasks.append(asyncio.create_task(_interval_loop(
+        "autopilot-learning@every-30m", 1800, autopilot_learning_30m_job,
+    )))
+    tasks.append(asyncio.create_task(_daily_loop(
+        "autopilot-learning@23:45 UTC", 23, 45, autopilot_learning_nightly_job,
+    )))
+
     # Iter 145o — Slack / Discord daily digest (only fires if a webhook URL is set).
     async def slack_discord_digest_job():
         from digest_webhook import send_digest

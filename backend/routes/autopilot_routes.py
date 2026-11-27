@@ -1276,7 +1276,26 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         except Exception as live_err:
             logger.warning(f"[autopilot] live fetch failed: {live_err}")
 
-    ranked = rank_candidates(payload, cfg, live_fixture_ids=live_ids)
+    # 2026-11 — self-learning snapshot (no-op when disabled).  The
+    # state loader caches for ~2 min so every tick doesn't re-scan
+    # the stats collection.
+    try:
+        from autopilot_learning import get_learning_state as _get_ls
+        learning_state = await _get_ls(db)
+    except Exception as e:
+        logger.warning(f"[autopilot] learning_state load failed: {e}")
+        learning_state = None
+
+    # Only pass the kwarg when we have a state — and fall back if
+    # the callee is a test stub that predates this parameter.
+    _rc_kwargs = {"live_fixture_ids": live_ids}
+    if learning_state is not None:
+        _rc_kwargs["learning_state"] = learning_state
+    try:
+        ranked = rank_candidates(payload, cfg, **_rc_kwargs)
+    except TypeError:
+        _rc_kwargs.pop("learning_state", None)
+        ranked = rank_candidates(payload, cfg, **_rc_kwargs)
 
     # 2026-02 — Shared eligibility filter (blacklist + conditional
     # Betway whitelist).  Previously inlined here with 100+ lines of
@@ -1529,7 +1548,13 @@ def build_autopilot_router(db) -> APIRouter:
 
         schedule = await get_day_schedule(db, today, engine="standard")
         payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
-        ranked = rank_candidates(payload, preview_cfg)
+        # 2026-11 — same learning snapshot used by the real tick.
+        try:
+            from autopilot_learning import get_learning_state as _get_ls
+            _ls = await _get_ls(db)
+        except Exception:
+            _ls = None
+        ranked = rank_candidates(payload, preview_cfg, learning_state=_ls)
         # Iter 90b — filter blacklisted leagues from preview too
         bl = set()
         try:
@@ -1552,7 +1577,8 @@ def build_autopilot_router(db) -> APIRouter:
                     if hasattr(next_schedule, "model_dump")
                     else next_schedule.dict()
                 )
-                next_ranked = rank_candidates(next_payload, preview_cfg)
+                next_ranked = rank_candidates(next_payload, preview_cfg,
+                                               learning_state=_ls)
                 if bl:
                     next_ranked = [
                         c for c in next_ranked if (c.league or "").strip().lower() not in bl
@@ -1816,7 +1842,13 @@ def build_autopilot_router(db) -> APIRouter:
 
         # ── 3) ranking (confidence / kickoff / markets) ──────────
         cfg = await _load_config(db, user["id"])
-        ranked = rank_candidates({"leagues": sched_leagues}, cfg, now=now)
+        try:
+            from autopilot_learning import get_learning_state as _get_ls
+            _ls = await _get_ls(db)
+        except Exception:
+            _ls = None
+        ranked = rank_candidates({"leagues": sched_leagues}, cfg, now=now,
+                                   learning_state=_ls)
         # Iter 302 — a fixture's match_id in the schedule may be a
         # string while the matches collection stored a numeric
         # fixture_id (or vice versa).  Accept EITHER identifier when
@@ -2084,7 +2116,12 @@ def build_autopilot_router(db) -> APIRouter:
 
         schedule = await get_day_schedule(db, today, engine="standard")
         payload = schedule.model_dump() if hasattr(schedule, "model_dump") else schedule.dict()
-        ranked_initial = rank_candidates(payload, cfg)
+        try:
+            from autopilot_learning import get_learning_state as _get_ls
+            _ls = await _get_ls(db)
+        except Exception:
+            _ls = None
+        ranked_initial = rank_candidates(payload, cfg, learning_state=_ls)
 
         # 2026-02 — Share the exact eligibility pipeline the live tick
         # runs.  Previously this endpoint ran the Betway-supported
@@ -2816,7 +2853,12 @@ def build_autopilot_router(db) -> APIRouter:
                     "reason": f"schedule fetch failed: {e}",
                     "kept_legs": kept_legs, "refill_candidates": []}
 
-        ranked = rank_candidates(payload, cfg)
+        try:
+            from autopilot_learning import get_learning_state as _get_ls
+            _ls = await _get_ls(db)
+        except Exception:
+            _ls = None
+        ranked = rank_candidates(payload, cfg, learning_state=_ls)
         # Blacklist + supported leagues (mirror main tick).
         try:
             from betway_league_blacklist import all_blacklisted_leagues
@@ -3441,5 +3483,45 @@ def build_autopilot_router(db) -> APIRouter:
         )
         doc.pop("_id", None)
         return doc
+
+    # ─────────────────── Autopilot Learning admin ─────────────────
+
+    @router.get("/learning/overview")
+    async def learning_overview(user=Depends(get_current_user)):
+        """Payload for the Autopilot Learning panel."""
+        from autopilot_learning import get_overview
+        return await get_overview(db)
+
+    @router.post("/learning/toggle")
+    async def learning_toggle(
+        body: Dict[str, Any] = Body(...),
+        user=Depends(get_current_user),
+    ):
+        from autopilot_learning import set_enabled
+        enabled = bool(body.get("enabled", True))
+        return await set_enabled(db, enabled)
+
+    @router.post("/learning/exclusions/restore")
+    async def learning_exclusion_restore(
+        body: Dict[str, Any] = Body(...),
+        user=Depends(get_current_user),
+    ):
+        from autopilot_learning import restore_exclusion
+        pair_id = str(body.get("pair_id") or "").strip()
+        if not pair_id:
+            raise HTTPException(status_code=400,
+                                 detail="pair_id is required")
+        out = await restore_exclusion(db, pair_id)
+        if not out.get("ok"):
+            raise HTTPException(status_code=404,
+                                 detail=out.get("reason") or "not_found")
+        return out
+
+    @router.post("/learning/rebuild")
+    async def learning_rebuild_now(user=Depends(get_current_user)):
+        """Admin-triggered manual rebuild — same path the 30-min cron
+        uses."""
+        from autopilot_learning import run_30m_rebuild
+        return await run_30m_rebuild(db)
 
     return router

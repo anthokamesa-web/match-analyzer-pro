@@ -373,6 +373,7 @@ def rank_candidates(
     config: AutopilotConfig,
     now: Optional[datetime] = None,
     live_fixture_ids: Optional[set] = None,
+    learning_state: Optional[Any] = None,
 ) -> List[Candidate]:
     """Walk a /api/schedule/day response and emit a RANKED list of
     Candidates that pass the autopilot filters. Highest score first.
@@ -380,6 +381,13 @@ def rank_candidates(
     When `live_fixture_ids` is provided and `config.include_live_fixtures`
     is True, matches already in-play are still eligible — their
     kickoff-ahead gate is bypassed and the candidate is marked is_live.
+
+    ``learning_state`` (2026-11): optional ``LearningState`` from
+    ``autopilot_learning.get_learning_state`` — when enabled, adjusts
+    each candidate's score by the user's own historical hit rate on
+    the (league, country, market) pair, skips pairs that cross the
+    auto-exclusion threshold, and enforces bucket-floor min_confidence.
+    Pass ``None`` (default) to opt out — pure base-score behaviour.
 
     Pure — no I/O.
     """
@@ -503,6 +511,38 @@ def rank_candidates(
                         "is_live": is_live,
                     },
                 )
+                # 2026-11 — self-learning rank adjustment.  No-op
+                # when ``learning_state`` is None or disabled; when
+                # applied, may drop the candidate entirely (hard
+                # exclusion or bucket-floor veto).
+                if learning_state is not None:
+                    try:
+                        from autopilot_learning import adjust_candidate_score
+                        new_score, meta = adjust_candidate_score(
+                            cand.score,
+                            league=league_name, country=league_country,
+                            market_label=mt, confidence=conf,
+                            state=learning_state,
+                        )
+                        if new_score is None:
+                            # Learning vetoed this candidate.  Record
+                            # the reason on the audit trail for the
+                            # drop and skip to the next market.
+                            cand.evaluation_record["learning"] = meta
+                            cand.evaluation_record["eligibility_status"] = "REJECTED"
+                            cand.evaluation_record["rejection_reasons"] = [
+                                meta.get("reason") or "learning_veto"
+                            ]
+                            # Don't append — candidate is removed.
+                            continue
+                        if meta.get("applied"):
+                            cand.score = new_score
+                            cand.evaluation_record["learning"] = meta
+                            cand.evaluation_record["selection_score"] = new_score
+                    except Exception:
+                        # Learning is a soft-boost; never let it crash
+                        # the picker.  The base score always stands.
+                        pass
                 out.append(cand)
     out.sort(key=lambda c: -c.score)
     return out

@@ -23,7 +23,7 @@ import {
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "../components/ui/dialog";
-import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History } from "lucide-react";
+import { AlertTriangle, Target, Layers, Repeat, BarChart3, Gauge, History, Brain } from "lucide-react";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
 import X5RolloverPanel from "./X5RolloverPanel";
@@ -42,7 +42,7 @@ const STATE_BADGE = {
   name_review: { label: "Name review", cls: "bg-sky-500/25 text-sky-200" },
 };
 
-const VALID_TABS = ["overview", "daily", "x5", "t20", "history"];
+const VALID_TABS = ["overview", "daily", "x5", "t20", "history", "learning"];
 
 // ─────────────────────────────────────────────────────────────
 // All leg hit-tracker + live-score fields come from the backend's
@@ -64,6 +64,186 @@ const _PLACED_STATES = new Set([
   "placed", "settled", "won", "lost", "pushed", "void",
   "cashed_out", "awaiting_settlement",
 ]);
+
+
+// ────────────────── Autopilot Learning panel (2026-11) ─────────
+
+const _fmtPct = (v) => (v == null ? "—" : `${(Number(v) * 100).toFixed(1)}%`);
+const _fmtRoi = (v) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${(Number(v) * 100).toFixed(1)}%`);
+
+const LearningPanel = ({ activeTab }) => {
+  const { token } = useAuth();
+  const auth = token ? { Authorization: `Bearer ${token}` } : {};
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError(null);
+    try {
+      const { data: d } = await axios.get(
+        `${API}/autopilot/learning/overview`,
+        { headers: auth, timeout: 20000 },
+      );
+      setData(d);
+    } catch (e) {
+      setError(e?.response?.data?.detail || e?.message || "Load failed");
+    } finally { setLoading(false); }
+  }, [token]);
+
+  useEffect(() => { if (activeTab === "learning") load(); }, [activeTab, load]);
+
+  const onToggle = async (next) => {
+    setBusy(true);
+    try {
+      await axios.post(`${API}/autopilot/learning/toggle`,
+        { enabled: next }, { headers: auth });
+      await load();
+    } catch (e) {
+      setError(e?.response?.data?.detail || e?.message || "Toggle failed");
+    } finally { setBusy(false); }
+  };
+
+  const onRestore = async (pair_id) => {
+    setBusy(true);
+    try {
+      await axios.post(`${API}/autopilot/learning/exclusions/restore`,
+        { pair_id }, { headers: auth });
+      await load();
+    } catch (e) {
+      setError(e?.response?.data?.detail || e?.message || "Restore failed");
+    } finally { setBusy(false); }
+  };
+
+  const onRebuild = async () => {
+    setBusy(true);
+    try {
+      await axios.post(`${API}/autopilot/learning/rebuild`, {},
+        { headers: auth, timeout: 60000 });
+      await load();
+    } catch (e) {
+      setError(e?.response?.data?.detail || e?.message || "Rebuild failed");
+    } finally { setBusy(false); }
+  };
+
+  if (loading) return <div className="text-slate-400 text-sm p-4" data-testid="learning-loading">Loading learning data…</div>;
+  if (error) return <div className="text-rose-300 text-sm p-4" data-testid="learning-error">{String(error)}</div>;
+  if (!data) return null;
+
+  const enabled = !!data.enabled;
+
+  return (
+    <div className="space-y-4" data-testid="learning-panel">
+      <div className="flex items-center justify-between gap-3 p-3 rounded-md border border-slate-800 bg-slate-900/60">
+        <div className="flex items-center gap-3">
+          <Brain className={`h-5 w-5 ${enabled ? "text-indigo-400" : "text-slate-500"}`} />
+          <div>
+            <div className="text-slate-200 text-sm font-medium">Self-learning feedback loop</div>
+            <div className="text-xs text-slate-500">
+              Uses YOUR settled bets to nudge the Autopilot picker. Never overrides your confidence / market filters — only adds a soft rank boost and a hard veto on pairs below 45% hit rate over 20+ legs.
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" data-testid="learning-toggle-button" disabled={busy}
+            onClick={() => onToggle(!enabled)}
+            className={`px-3 py-1.5 rounded-md text-xs border transition-colors ${enabled ? "bg-indigo-500/20 border-indigo-500/60 text-indigo-100" : "bg-slate-950/60 border-slate-700 text-slate-300"}`}>
+            {enabled ? "Enabled" : "Disabled"}
+          </button>
+          <button type="button" data-testid="learning-rebuild-button" disabled={busy}
+            onClick={onRebuild}
+            className="px-3 py-1.5 rounded-md text-xs border border-slate-700 bg-slate-950/60 text-slate-200 hover:bg-slate-800">
+            Rebuild now
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <StatsTable title="Best leagues" rows={data.best_leagues}
+          renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
+          testid="learning-best-leagues" highlight="emerald" />
+        <StatsTable title="Worst leagues" rows={data.worst_leagues}
+          renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
+          testid="learning-worst-leagues" highlight="rose" />
+        <StatsTable title="Best markets" rows={data.best_markets}
+          renderKey={(k) => `${k[0] || "?"}`}
+          testid="learning-best-markets" highlight="emerald" />
+        <StatsTable title="Worst markets" rows={data.worst_markets}
+          renderKey={(k) => `${k[0] || "?"}`}
+          testid="learning-worst-markets" highlight="rose" />
+      </div>
+
+      <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3">
+        <div className="text-sm text-amber-200 font-medium mb-2">Auto-excluded (league / market) pairs</div>
+        {(!data.exclusions || data.exclusions.length === 0) ? (
+          <div className="text-xs text-slate-500">None — nothing has crossed the 45% / 20-leg floor yet.</div>
+        ) : (
+          <ul className="space-y-1.5" data-testid="learning-exclusions-list">
+            {data.exclusions.map((ex) => (
+              <li key={ex.pair_id} className="flex items-center justify-between gap-3 text-xs bg-slate-950/40 border border-slate-800 rounded px-2 py-1.5">
+                <div className="min-w-0">
+                  <div className="text-slate-200 truncate">
+                    {ex.league || "?"} <span className="text-slate-500">· {ex.country || "intl"} ·</span> <span className="text-slate-300">{ex.market_label || "?"}</span>
+                  </div>
+                  <div className="text-slate-500">{ex.legs} legs · hit rate {_fmtPct(ex.hit_rate)} · ROI {_fmtRoi(ex.roi)}{ex.restored ? " · (restored)" : ""}</div>
+                </div>
+                {!ex.restored && (
+                  <button type="button" data-testid={`learning-restore-${ex.pair_id}`} disabled={busy}
+                    onClick={() => onRestore(ex.pair_id)}
+                    className="shrink-0 px-2 py-1 rounded-md text-[11px] border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20">
+                    Restore
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="rounded-md border border-slate-800 bg-slate-900/60 p-3">
+        <div className="text-sm text-slate-200 font-medium mb-2">Recent miss reasons</div>
+        {(!data.recent_misses || data.recent_misses.length === 0) ? (
+          <div className="text-xs text-slate-500">No tagged misses yet — the nightly job runs at 23:45 UTC.</div>
+        ) : (
+          <ul className="space-y-1" data-testid="learning-recent-misses">
+            {data.recent_misses.slice(0, 15).map((m, i) => (
+              <li key={i} className="text-xs text-slate-300 bg-slate-950/40 border border-slate-800 rounded px-2 py-1">
+                <div className="text-slate-200">{m.league} <span className="text-slate-500">·</span> {m.market} <span className="text-slate-500">·</span> {m.pick} <span className="text-slate-500">@ {m.odds}</span></div>
+                <div className="text-slate-400 italic">{m.miss_reason}</div>
+                {m.miss_tags && m.miss_tags.length > 0 && (
+                  <div className="text-[10px] text-indigo-300 mt-0.5">{m.miss_tags.map((t) => `#${t}`).join(" ")}</div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const StatsTable = ({ title, rows, renderKey, testid, highlight }) => {
+  const border = highlight === "emerald" ? "border-emerald-500/30 bg-emerald-500/5" : "border-rose-500/30 bg-rose-500/5";
+  return (
+    <div className={`rounded-md border ${border} p-3`} data-testid={testid}>
+      <div className="text-sm text-slate-200 font-medium mb-2">{title}</div>
+      {(!rows || rows.length === 0) ? (
+        <div className="text-xs text-slate-500">Not enough data yet.</div>
+      ) : (
+        <ul className="space-y-1">
+          {rows.slice(0, 7).map((r, i) => (
+            <li key={i} className="text-xs flex items-center justify-between bg-slate-950/40 border border-slate-800 rounded px-2 py-1">
+              <span className="text-slate-200 truncate min-w-0 pr-2">{renderKey(r.key || [])}</span>
+              <span className="shrink-0 text-slate-400 font-mono">{r.legs} legs · {_fmtPct(r.hit_rate)} · ROI {_fmtRoi(r.roi)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
 
 const HistoryByDate = ({ days, todayBets, renderBet }) => {
   // Merge today's live bets into the matching day bucket (replace
@@ -766,6 +946,13 @@ export default function AutopilotPage() {
               >
                 <History className="h-4 w-4" /> History
               </TabsTrigger>
+              <TabsTrigger
+                value="learning"
+                className="relative px-0 pb-3 pt-0 rounded-none bg-transparent data-[state=active]:bg-transparent data-[state=active]:shadow-none text-[13px] gap-1.5 text-[color:var(--v3-text-3)] data-[state=active]:text-[color:var(--v3-text)] after:absolute after:left-0 after:right-0 after:-bottom-px after:h-px after:bg-transparent data-[state=active]:after:bg-[color:var(--v3-text)]"
+                data-testid="autopilot-tab-learning"
+              >
+                <Brain className="h-4 w-4" /> Learning
+              </TabsTrigger>
             </TabsList>
           </div>
 
@@ -1092,6 +1279,11 @@ export default function AutopilotPage() {
               todayBets={bets}
               renderBet={renderBetCard}
             />
+          </TabsContent>
+
+          {/* ─────────────────────── LEARNING ─────────────────────── */}
+          <TabsContent value="learning" className="space-y-4 mt-4">
+            <LearningPanel activeTab={activeTab} />
           </TabsContent>
         </Tabs>
       </div>
