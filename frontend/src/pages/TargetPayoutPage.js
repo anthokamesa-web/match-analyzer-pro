@@ -1683,12 +1683,32 @@ function StrategyCard({ alt }) {
           const leg = alt.legs[i];
           if (!leg) return;
           const key = `${leg.home_team}||${leg.away_team}||${leg.league}||${leg.country}`;
-          // Matched when we have at least one of home/draw/away.
+          // 2026-11-II — ``matched`` is now the authoritative flag:
+          // the backend sets ``matched: true`` whenever the fixture
+          // itself resolved in the Betway cache, even when the
+          // 1X2 strip is still being parsed.  Treat ``matched`` OR
+          // the presence of ANY odds/href as "on calendar" so a
+          // calendar_v2 shell doesn't look like a hard miss.
+          const anyOdds =
+            r && (r.home != null || r.draw != null || r.away != null);
           const matched =
-            r &&
-            (r.home != null || r.draw != null || r.away != null || r.href || r.matched);
+            !!r && (r.matched === true || anyOdds || !!r.href);
           if (matched) {
-            refreshedByKey[key] = r;
+            if (anyOdds) {
+              refreshedByKey[key] = r;
+            } else {
+              // On the Betway calendar but odds not yet parsed —
+              // distinct bucket so the UI can say "we'll use the
+              // stored odds and Betway re-validates at placement".
+              unmatched_legs.push({
+                index: i,
+                home_team: leg.home_team,
+                away_team: leg.away_team,
+                league: leg.league,
+                kickoff: r.kickoff || null,
+                reason: "odds_unavailable",
+              });
+            }
           } else {
             unmatched_legs.push({
               index: i,
@@ -1725,7 +1745,13 @@ function StrategyCard({ alt }) {
       const { force = false } = opts;
       const v = validation;
       if (!v) return;
-      if (v.unmatched_legs.length > 0) {
+      // 2026-11-II — ``odds_unavailable`` legs are on the Betway
+      // calendar; only ``fixture_not_on_betway_calendar`` is a
+      // hard block.  Betway re-validates at placement time anyway.
+      const hardMisses = v.unmatched_legs.filter(
+        (u) => u.reason !== "odds_unavailable"
+      );
+      if (hardMisses.length > 0) {
         toast.error(
           "Some legs couldn't be mapped onto Betway's calendar — remove or rebuild before adding."
         );
@@ -1776,10 +1802,16 @@ function StrategyCard({ alt }) {
 
   const canAdd =
     validation &&
-    validation.unmatched_legs.length === 0 &&
+    validation.unmatched_legs.filter(
+      (u) => u.reason !== "odds_unavailable"
+    ).length === 0 &&
     validation.drift_legs.length === 0;
   const hasDrift = validation && validation.drift_legs.length > 0;
-  const hasUnmatched = validation && validation.unmatched_legs.length > 0;
+  const hasUnmatched =
+    validation &&
+    validation.unmatched_legs.filter(
+      (u) => u.reason !== "odds_unavailable"
+    ).length > 0;
 
   // ── Phase 6 — placement flow state ────────────────────────────
   // placementStage: idle → added → review → placing → placed | failed
@@ -1795,7 +1827,10 @@ function StrategyCard({ alt }) {
     (opts = {}) => {
       const v = validation;
       if (!v) return;
-      if (v.unmatched_legs.length > 0 || (v.drift_legs.length > 0 && !opts.force)) {
+      if (
+        v.unmatched_legs.filter((u) => u.reason !== "odds_unavailable").length > 0 ||
+        (v.drift_legs.length > 0 && !opts.force)
+      ) {
         sendToBetSlip(opts);
         return;
       }
@@ -2021,6 +2056,14 @@ function StrategyCard({ alt }) {
 function ValidationPanel({ validation, originalCombined, stake, strategy }) {
   const { unmatched_legs, drift_legs, recalculated_combined_odds } = validation;
   const recalcPayout = recalculated_combined_odds * stake;
+  // 2026-11-II — split calendar misses (block) from odds-only
+  // misses (warning).
+  const unmatched_hard = unmatched_legs.filter(
+    (u) => u.reason !== "odds_unavailable"
+  );
+  const unmatched_soft = unmatched_legs.filter(
+    (u) => u.reason === "odds_unavailable"
+  );
   if (unmatched_legs.length === 0 && drift_legs.length === 0) {
     return (
       <div
@@ -2039,17 +2082,36 @@ function ValidationPanel({ validation, originalCombined, stake, strategy }) {
     >
       <div className="flex items-center gap-2 text-amber-300 font-semibold">
         <AlertTriangle className="h-4 w-4" />
-        {unmatched_legs.length > 0
+        {unmatched_hard.length > 0
           ? "Some selections couldn't be mapped onto Betway"
+          : unmatched_soft.length > 0 && drift_legs.length === 0
+          ? "Odds pending on some legs — Betway will revalidate"
           : "Odds have changed since the build"}
       </div>
-      {unmatched_legs.length > 0 && (
-        <ul className="space-y-1 text-slate-300 list-disc pl-5">
-          {unmatched_legs.map((u) => (
-            <li key={u.index}>
+      {unmatched_hard.length > 0 && (
+        <ul
+          data-testid={`validation-hard-misses-${strategy}`}
+          className="space-y-1 text-slate-300 list-disc pl-5"
+        >
+          {unmatched_hard.map((u) => (
+            <li key={`h-${u.index}`}>
               <span className="text-slate-100">{u.home_team} vs {u.away_team}</span>{" "}
               <span className="text-slate-500">({u.league})</span>{" "}
               — <span className="text-slate-400 font-mono">{u.reason}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {unmatched_soft.length > 0 && (
+        <ul
+          data-testid={`validation-soft-misses-${strategy}`}
+          className="space-y-1 text-slate-400 list-disc pl-5"
+        >
+          {unmatched_soft.map((u) => (
+            <li key={`s-${u.index}`}>
+              <span className="text-slate-200">{u.home_team} vs {u.away_team}</span>{" "}
+              <span className="text-slate-500">({u.league})</span>{" "}
+              — <span className="text-amber-300/80">odds pending; Betway will revalidate at placement</span>
             </li>
           ))}
         </ul>

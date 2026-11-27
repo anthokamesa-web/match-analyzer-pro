@@ -3267,6 +3267,14 @@ def _resolve_cards_once(
 
     Returns the cards list on hit, ``None`` on miss / cross-country
     protection trigger.
+
+    2026-11-II — When the country-scoped bucket resolves but comes
+    exclusively from ``calendar_v2`` (null odds + empty href), we
+    ALSO pull the same league's legacy name-only bucket (which
+    carries the real 1X2 odds parsed from the main soccer page) and
+    merge the two.  Dedup keeps whichever copy of a fixture carries
+    odds and an href, so odds availability is no longer thrown away
+    the moment the user passes a country.
     """
     scoped_cards = _lookup_scoped_cards(league_name, country) if country else None
     norm_league = None
@@ -3280,6 +3288,19 @@ def _resolve_cards_once(
     if not norm_league:
         norm_league = _normalize_team(league_name or "")
     cards = scoped_cards if scoped_cards is not None else _CACHE["leagues"].get(norm_league)
+
+    # 2026-11-II — when we have a country-scoped bucket, overlay the
+    # legacy bucket for the same league so odds-bearing cards are
+    # never hidden behind calendar_v2 shells.  Only runs when a
+    # country was supplied (preserves cross-country protection).
+    if country and cards:
+        legacy_key = _normalize_team(league_name or "")
+        legacy_cards = (
+            _CACHE["leagues"].get(legacy_key) if legacy_key else None
+        )
+        if legacy_cards:
+            cards = _merge_cards_prefer_odds(cards, legacy_cards)
+
     if cards is None and not country:
         for k, v in _CACHE["leagues"].items():
             if norm_league in k or k in norm_league:
@@ -3288,6 +3309,80 @@ def _resolve_cards_once(
         if cards is None:
             cards = _token_overlap_lookup(norm_league)
     return cards
+
+
+def _card_has_odds(c: Dict[str, Any]) -> bool:
+    """A card is odds-bearing when at least one 1X2 decimal is set."""
+    return any(
+        c.get(k) is not None
+        for k in ("home_odds_decimal", "draw_odds_decimal",
+                   "away_odds_decimal")
+    )
+
+
+def _merge_cards_prefer_odds(
+    primary: List[Dict[str, Any]],
+    overlay: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Merge two card lists keyed by (normalised home, normalised
+    away).  When the same fixture appears in both lists, keep the
+    one that has odds + href; otherwise fall back to the primary
+    (country-scoped) copy so identity protection wins ties.
+
+    Fixtures that live in only one list are kept verbatim.  Any card
+    from ``overlay`` that has no home/away normalisation is appended
+    so we don't silently drop legacy entries.
+    """
+    def _k(c: Dict[str, Any]) -> Tuple[str, str]:
+        return (
+            _normalize_team(c.get("home") or ""),
+            _normalize_team(c.get("away") or ""),
+        )
+
+    merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    extras: List[Dict[str, Any]] = []
+    for c in primary:
+        k = _k(c)
+        if k == ("", ""):
+            extras.append(c)
+            continue
+        merged[k] = c
+    for c in overlay:
+        k = _k(c)
+        if k == ("", ""):
+            extras.append(c)
+            continue
+        existing = merged.get(k)
+        if existing is None:
+            merged[k] = c
+            continue
+        # Prefer the card that actually has odds + href.
+        existing_ok = _card_has_odds(existing) and bool(existing.get("href"))
+        overlay_ok = _card_has_odds(c) and bool(c.get("href"))
+        if overlay_ok and not existing_ok:
+            # Take the overlay's odds + href but preserve identity
+            # fields the primary (country-scoped) card contributed —
+            # kickoff, league / country metadata, and any other
+            # fields the scoped bucket owns.
+            promoted = dict(c)
+            for f in ("kickoff", "start_time", "start",
+                       "betway_country", "betway_league",
+                       "country", "league"):
+                if existing.get(f) and not promoted.get(f):
+                    promoted[f] = existing[f]
+            merged[k] = promoted
+            continue
+        # Partial overlay — paste odds / href into the kept card so
+        # the caller sees a single row with both identity + odds.
+        if _card_has_odds(c) and not _card_has_odds(existing):
+            for f in ("home_odds_decimal", "draw_odds_decimal",
+                       "away_odds_decimal", "home_odds_american",
+                       "draw_odds_american", "away_odds_american"):
+                if existing.get(f) is None and c.get(f) is not None:
+                    existing[f] = c[f]
+        if not existing.get("href") and c.get("href"):
+            existing["href"] = c["href"]
+    return list(merged.values()) + extras
 
 
 def _resolve_cards(
@@ -3518,8 +3613,19 @@ def get_match_odds(
 ) -> Optional[Dict[str, Any]]:
     """Return cached 1X2 decimal odds for a fixture.
 
-    Format: `{home: 2.40, draw: 3.20, away: 2.85, href: "..."}`.
-    None when the fixture isn't in the cache or odds couldn't be parsed.
+    Format: ``{matched, home, draw, away, href, kickoff}`` where
+    ``matched`` is ``True`` whenever the fixture itself resolved in
+    the cache — even if odds couldn't be parsed yet.  Callers can
+    distinguish "not on the Betway calendar" (``None`` return) from
+    "on calendar but odds missing" (``matched=True, home/draw/away
+    may be None``).
+
+    2026-11-II — When the best-scoring card has null odds (typical
+    for calendar_v2 shells), we look up the same fixture in the
+    league's legacy bucket and overlay its odds / href before
+    returning.  Prevents Target Payout / Betslip refresh from
+    rejecting a leg as "fixture_not_on_betway_calendar" when it is
+    on the calendar but only lacks the quick-odds strip.
     """
     if not (home_team and away_team and league_name):
         return None
@@ -3539,7 +3645,30 @@ def get_match_odds(
             best_card = card
     if not best_card or best_score == 0:
         return None
+
+    # 2026-11-II — If the resolved card has no odds, try the legacy
+    # bucket for the same league (country-independent) to pull the
+    # odds + href from the richer entry.
+    if not _card_has_odds(best_card):
+        legacy_key = _normalize_team(league_name or "")
+        legacy_cards = (
+            _CACHE["leagues"].get(legacy_key) if legacy_key else None
+        ) or []
+        for lc in legacy_cards:
+            if _score_card_for_match(home_team, away_team,
+                                       lc.get("norm") or "") > 0:
+                if not _card_has_odds(best_card) and _card_has_odds(lc):
+                    for f in ("home_odds_decimal", "draw_odds_decimal",
+                               "away_odds_decimal", "home_odds_american",
+                               "draw_odds_american", "away_odds_american"):
+                        if best_card.get(f) is None and lc.get(f) is not None:
+                            best_card[f] = lc[f]
+                if not best_card.get("href") and lc.get("href"):
+                    best_card["href"] = lc["href"]
+                break
+
     return {
+        "matched": True,
         "home": best_card.get("home_odds_decimal"),
         "draw": best_card.get("draw_odds_decimal"),
         "away": best_card.get("away_odds_decimal"),
@@ -3547,6 +3676,10 @@ def get_match_odds(
         "draw_american": best_card.get("draw_odds_american") or "",
         "away_american": best_card.get("away_odds_american") or "",
         "href": best_card.get("href") or "",
+        "kickoff": best_card.get("kickoff")
+                    or best_card.get("start_time")
+                    or best_card.get("start")
+                    or None,
     }
 
 

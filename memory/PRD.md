@@ -7844,3 +7844,75 @@ onto the leg. Result: aggregator always saw 0 settled legs, UI
   slips_newly_settled: 3}`.
 - `GET /api/autopilot/learning/overview` → `settled_legs_30d: 9`,
   `last_rebuild_at: 2026-11-27T05:25:45.175066+00:00`.
+
+
+────────────────────────────────────────────────────────────
+## 2026-11-27 — Target Payout: odds-merge fix (country-scoped vs legacy)
+
+### Problem
+`POST /api/betway/availability/odds` returned
+`{home:null, draw:null, away:null, href:""}` for every leg when
+`country` was set (e.g. Nottingham Forest vs Chelsea, Werder
+Bremen vs Borussia Mönchengladbach). Without country it returned
+real odds. Target Payout therefore flagged every leg as
+`fixture_not_on_betway_calendar` and blocked "Add to BetSlip".
+
+### Root cause
+`_resolve_cards_once` + `_lookup_scoped_cards` returned ONLY the
+country-scoped identity bucket `v1::d::<country>::<league>`.
+Those cards come from `calendar_v2` and carry null 1X2 decimals +
+empty href. The legacy `_normalize_team(league)` bucket (which
+carries the real odds parsed from the main soccer page) was
+never consulted when `country` was supplied.
+
+### Fix (`backend/betway_availability.py`)
+1. **`_resolve_cards_once`** — when a country-scoped bucket resolves
+   AND a country is supplied, the function now also pulls the
+   legacy bucket for the same league and calls
+   `_merge_cards_prefer_odds` to combine the two card lists.
+2. **`_merge_cards_prefer_odds` (new)** — dedupes by
+   `(normalized home, normalized away)`. When both buckets carry
+   the same fixture: keeps the card with odds + href; preserves
+   kickoff / country metadata from the country-scoped copy so
+   identity protection wins ties. Partial-overlay path pastes
+   missing fields into the kept card.
+3. **`get_match_odds`** — always returns `matched: true` + a
+   `kickoff` field when a fixture scored a match in the cache,
+   even when odds haven't been parsed yet. If the best-scoring
+   card has null odds, overlays odds + href from the legacy
+   bucket for the same fixture.
+
+### Fix (`frontend/src/pages/TargetPayoutPage.js`)
+1. Treat any `matched: true` row OR any row carrying odds/href as
+   "on calendar" (no longer requires non-null odds).
+2. Introduce `odds_unavailable` as a distinct reason — the fixture
+   IS on the Betway calendar but odds aren't parsed yet. Shown in
+   a separate amber warning list instead of the red hard-miss list.
+3. `canAdd` / `sendToBetSlip` / `sendAndRevealPhase6` now only
+   treat `fixture_not_on_betway_calendar` entries as blocking.
+   Betway re-validates odds at placement time anyway.
+4. New data-testids: `validation-hard-misses-<strategy>`,
+   `validation-soft-misses-<strategy>`.
+
+### Boundaries respected
+- Cross-country protection (Nigeria/Premier League vs
+  England/Premier League) unchanged: when the explicit country
+  doesn't resolve to a scoped bucket, we still return `None`
+  (regression-tested).
+- No change to `calibration.py` or placement-failure blacklists.
+
+### Tests
+- `backend/tests/test_betway_availability_odds_merge.py` (new) —
+  6 regression tests covering: odds overlay with country, happy
+  path without country, bucket merge semantics, `matched:true`
+  with null odds, cross-country protection still blocks,
+  `_merge_cards_prefer_odds` direct unit test. **6/6 passing.**
+- Full availability + autopilot suite: **70/70 passing.**
+
+### Live preview verification
+- `POST /api/betway/availability/odds` with `country=England`
+  for Manchester Utd vs Brentford → `{matched: true, home:null,
+  draw:null, away:null, href:""}` (previously was null-everything
+  and flagged as hard miss).
+- `POST ...` with a nonsense team → `null` (real miss, still
+  blocks — correct).
