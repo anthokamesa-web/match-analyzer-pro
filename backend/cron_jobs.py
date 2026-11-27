@@ -800,6 +800,8 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
     #     + bucket-floor tuning).
     #   * Nightly @ 23:45 UTC: 30d + 90d windows + miss-analyzer
     #     tagging of every newly-missed Autopilot leg.
+    #   * 2026-11-II — ONE-SHOT 15s after startup so a fresh pod
+    #     doesn't have to wait 30 min for the first stats row.
     async def autopilot_learning_30m_job():
         from autopilot_learning import run_30m_rebuild
         return await run_30m_rebuild(db)
@@ -809,6 +811,16 @@ def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
         api_key = os.environ.get("RAPIDAPI_KEY")
         return await run_nightly_rebuild(db, api_key=api_key)
 
+    async def autopilot_learning_startup_once():
+        try:
+            await asyncio.sleep(15)
+            logger.info("[cron] autopilot-learning@startup running first rebuild…")
+            out = await autopilot_learning_30m_job()
+            logger.info(f"[cron] autopilot-learning@startup done: {out}")
+        except Exception as e:
+            logger.exception(f"[cron] autopilot-learning@startup failed: {e}")
+
+    tasks.append(asyncio.create_task(autopilot_learning_startup_once()))
     tasks.append(asyncio.create_task(_interval_loop(
         "autopilot-learning@every-30m", 1800, autopilot_learning_30m_job,
     )))

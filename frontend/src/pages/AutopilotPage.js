@@ -132,6 +132,19 @@ const LearningPanel = ({ activeTab }) => {
   if (!data) return null;
 
   const enabled = !!data.enabled;
+  const settledLegs = Number(data.settled_legs_30d || 0);
+  const lastRebuild = data.last_rebuild_at || null;
+  const relRebuild = (() => {
+    if (!lastRebuild) return "never";
+    try {
+      const t = new Date(lastRebuild).getTime();
+      const diffS = Math.max(0, Math.floor((Date.now() - t) / 1000));
+      if (diffS < 60) return `${diffS}s ago`;
+      if (diffS < 3600) return `${Math.floor(diffS / 60)}m ago`;
+      if (diffS < 86400) return `${Math.floor(diffS / 3600)}h ago`;
+      return `${Math.floor(diffS / 86400)}d ago`;
+    } catch { return String(lastRebuild); }
+  })();
 
   return (
     <div className="space-y-4" data-testid="learning-panel">
@@ -145,17 +158,24 @@ const LearningPanel = ({ activeTab }) => {
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button type="button" data-testid="learning-toggle-button" disabled={busy}
-            onClick={() => onToggle(!enabled)}
-            className={`px-3 py-1.5 rounded-md text-xs border transition-colors ${enabled ? "bg-indigo-500/20 border-indigo-500/60 text-indigo-100" : "bg-slate-950/60 border-slate-700 text-slate-300"}`}>
-            {enabled ? "Enabled" : "Disabled"}
-          </button>
-          <button type="button" data-testid="learning-rebuild-button" disabled={busy}
-            onClick={onRebuild}
-            className="px-3 py-1.5 rounded-md text-xs border border-slate-700 bg-slate-950/60 text-slate-200 hover:bg-slate-800">
-            Rebuild now
-          </button>
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex items-center gap-2">
+            <button type="button" data-testid="learning-toggle-button" disabled={busy}
+              onClick={() => onToggle(!enabled)}
+              className={`px-3 py-1.5 rounded-md text-xs border transition-colors ${enabled ? "bg-indigo-500/20 border-indigo-500/60 text-indigo-100" : "bg-slate-950/60 border-slate-700 text-slate-300"}`}>
+              {enabled ? "Enabled" : "Disabled"}
+            </button>
+            <button type="button" data-testid="learning-rebuild-button" disabled={busy}
+              onClick={onRebuild}
+              className="px-3 py-1.5 rounded-md text-xs border border-slate-700 bg-slate-950/60 text-slate-200 hover:bg-slate-800">
+              Rebuild now
+            </button>
+          </div>
+          <div className="text-[11px] text-slate-500" data-testid="learning-status-line">
+            <span data-testid="learning-settled-count">{settledLegs}</span>{" "}
+            settled leg{settledLegs === 1 ? "" : "s"} · last rebuild{" "}
+            <span data-testid="learning-last-rebuild">{relRebuild}</span>
+          </div>
         </div>
       </div>
 

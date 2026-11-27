@@ -444,3 +444,263 @@ def test_rank_candidates_disabled_state_is_noop():
     # And NO learning meta attached.
     assert "learning" not in out[0].evaluation_record or \
             out[0].evaluation_record["learning"].get("applied") is False
+
+
+
+# ─── Integration: real stored slips → settler → aggregator ───────
+# These tests use mongomock_motor to feed through the entire path
+# an actual Autopilot run would take: a PLACED parlay slip whose
+# legs have NO pre-stored outcome, with finished matches /
+# prediction_results sitting in Mongo.  We assert the settler
+# persists the outcome back onto each leg, then the 30-day
+# rebuild sees the newly-settled legs (settled_legs_scanned > 0)
+# and the overview exposes the "N settled legs, last rebuild <time>"
+# marker.
+
+import asyncio
+import pytest
+
+try:
+    from mongomock_motor import AsyncMongoMockClient
+    _HAS_MOCK = True
+except ImportError:
+    _HAS_MOCK = False
+    AsyncMongoMockClient = None  # noqa: N816
+
+_skip_no_mock = pytest.mark.skipif(not _HAS_MOCK,
+                                    reason="mongomock_motor not installed")
+
+
+def _run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+async def _seed_placed_parlay_slip(db):
+    """Insert a realistic Autopilot slip + 2 finished matches +
+    prediction_results so the settler has material to work on."""
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    recent_iso = (now - timedelta(hours=1)).isoformat()
+    placed_iso = (now - timedelta(hours=3)).isoformat()
+
+    # Two finished matches.  Home wins both → home-pick leg hits,
+    # away-pick leg misses.
+    await db.matches.insert_many([
+        {"id": "match-A", "fixture_id": 1000001,
+         "status": "FT", "goals_home": 2, "goals_away": 0,
+         "ht_home": 1, "ht_away": 0, "minute": 90},
+        {"id": "match-B", "fixture_id": 1000002,
+         "status": "FT", "goals_home": 3, "goals_away": 1,
+         "ht_home": 2, "ht_away": 0, "minute": 90},
+    ])
+
+    # prediction_results rows - authoritative outcome store.
+    await db.prediction_results.insert_many([
+        {"fixture_id": 1000001,
+         "results": [{"market_label": "1X2 Match Result",
+                       "prediction": "Home", "outcome": True}]},
+        {"fixture_id": 1000002,
+         "results": [{"market_label": "1X2 Match Result",
+                       "prediction": "Away", "outcome": False}]},
+    ])
+
+    # Placed parlay slip - legs carry no outcome yet
+    # (parlay_tracker.enrich_slip never persisted it).  One leg
+    # carries ``quantum_confidence`` only, to prove normalize_leg
+    # reads that field.
+    await db.auto_parlay_slips.insert_one({
+        "id": "slip-settler-1",
+        "state": "placed",
+        "placed_at": placed_iso,
+        "updated_at": recent_iso,
+        "legs": [
+            {"match_id": "match-A", "fixture_id": 1000001,
+             "league": "EPL", "country": "England",
+             "market_label": "1X2 Match Result",
+             "pick": "Home", "canonical_side": "home",
+             "odds": 1.85, "placed_odds": 1.85,
+             "quantum_confidence": 72.0},
+            {"match_id": "match-B", "fixture_id": 1000002,
+             "league": "La Liga", "country": "Spain",
+             "market_label": "1X2 Match Result",
+             "pick": "Away", "canonical_side": "away",
+             "odds": 2.40, "placed_odds": 2.40,
+             "confidence": 61.0},
+        ],
+    })
+
+
+@_skip_no_mock
+def test_leg_settler_persists_outcomes_from_stored_slips():
+    """A placed parlay slip with finished matches should end up
+    with per-leg outcome + settled_at written back onto the slip,
+    and the aggregator should then count both legs."""
+    async def _main():
+        from autopilot_leg_settler import persist_settled_outcomes
+
+        db = AsyncMongoMockClient().test_db
+        await _seed_placed_parlay_slip(db)
+
+        res = await persist_settled_outcomes(db)
+        assert res["ok"] is True
+        assert res["slips_scanned"] == 1
+        assert res["legs_newly_settled"] == 2
+        assert res["slips_newly_settled"] == 1
+
+        slip = await db.auto_parlay_slips.find_one(
+            {"id": "slip-settler-1"}, {"_id": 0},
+        )
+        assert slip is not None
+        assert slip["state"] == "settled"
+        assert slip["slip_tracker"] == "miss"  # one hit + one miss
+        leg_a, leg_b = slip["legs"][0], slip["legs"][1]
+        assert leg_a["outcome"] == "win"
+        assert leg_a["tracker"] == "hit"
+        assert leg_a["settled_at"]
+        assert leg_b["outcome"] == "loss"
+        assert leg_b["tracker"] == "miss"
+        assert leg_b["settled_at"]
+
+        # Second pass is a no-op (idempotent).
+        res2 = await persist_settled_outcomes(db)
+        assert res2["ok"] is True
+        assert res2["legs_newly_settled"] == 0
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_rebuild_stats_sees_settler_output_end_to_end():
+    """Full chain: seed placed slip → rebuild_stats(window_days=30)
+    → settler persists outcomes → aggregator counts them → overview
+    exposes settled_legs_30d + last_rebuild_at."""
+    async def _main():
+        from autopilot_learning import (rebuild_stats, get_overview,
+                                          set_enabled)
+
+        db = AsyncMongoMockClient().test_db
+        await set_enabled(db, True)
+        await _seed_placed_parlay_slip(db)
+
+        out = await rebuild_stats(db, window_days=30)
+        assert out["settled_legs_scanned"] == 2
+        assert out["settler"]["ok"] is True
+        assert out["settler"]["legs_newly_settled"] == 2
+
+        ov = await get_overview(db)
+        assert ov["enabled"] is True
+        assert ov["settled_legs_30d"] == 2
+        assert ov["last_rebuild_at"]  # ISO string populated
+        assert ov["last_rebuild_30d_at"]
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_settler_skips_legs_with_failure_reason_and_non_placed_slips():
+    """A slip with no placed_at must be invisible to the settler;
+    a leg flagged failure_reason must never gain an outcome."""
+    async def _main():
+        from datetime import datetime, timezone, timedelta
+        from autopilot_leg_settler import persist_settled_outcomes
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        recent_iso = (now - timedelta(hours=1)).isoformat()
+
+        # Finished match used by both slips.
+        await db.matches.insert_one({
+            "id": "match-X", "fixture_id": 2000001,
+            "status": "FT", "goals_home": 1, "goals_away": 0,
+            "ht_home": 0, "ht_away": 0, "minute": 90,
+        })
+        await db.prediction_results.insert_one({
+            "fixture_id": 2000001,
+            "results": [{"market_label": "1X2 Match Result",
+                          "prediction": "Home", "outcome": True}],
+        })
+
+        # (1) Draft slip - never placed → must be skipped.
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-draft", "state": "draft",
+            "placed_at": None, "updated_at": recent_iso,
+            "legs": [{
+                "match_id": "match-X", "fixture_id": 2000001,
+                "league": "EPL", "country": "England",
+                "market_label": "1X2 Match Result",
+                "pick": "Home", "canonical_side": "home",
+                "odds": 1.9, "placed_odds": 1.9, "confidence": 70.0,
+            }],
+        })
+
+        # (2) Placed slip - one good leg + one leg carrying a
+        # failure_reason (league_url_dead).  Only the good leg
+        # should gain an outcome.
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-mixed", "state": "placed",
+            "placed_at": recent_iso, "updated_at": recent_iso,
+            "legs": [
+                {"match_id": "match-X", "fixture_id": 2000001,
+                 "league": "EPL", "country": "England",
+                 "market_label": "1X2 Match Result",
+                 "pick": "Home", "canonical_side": "home",
+                 "odds": 1.9, "placed_odds": 1.9, "confidence": 70.0},
+                {"match_id": "match-X", "fixture_id": 2000001,
+                 "league": "UEFA Youth League",
+                 "country": "International",
+                 "market_label": "1X2 Match Result",
+                 "pick": "Home", "canonical_side": "home",
+                 "odds": 1.5, "placed_odds": 1.5, "confidence": 68.0,
+                 "failure_reason": "league_url_dead"},
+            ],
+        })
+
+        res = await persist_settled_outcomes(db)
+        assert res["ok"] is True
+        # Only the mixed slip is "placed".  Only the good leg settles.
+        assert res["slips_scanned"] == 1
+        assert res["legs_newly_settled"] == 1
+
+        draft = await db.auto_parlay_slips.find_one(
+            {"id": "slip-draft"}, {"_id": 0, "legs": 1},
+        )
+        assert draft["legs"][0].get("outcome") is None
+
+        mixed = await db.auto_parlay_slips.find_one(
+            {"id": "slip-mixed"}, {"_id": 0},
+        )
+        assert mixed["legs"][0]["outcome"] == "win"
+        assert mixed["legs"][1].get("outcome") is None
+        assert mixed["legs"][1]["failure_reason"] == "league_url_dead"
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_extract_settled_legs_reads_quantum_confidence():
+    """The aggregator must bucket a leg by its quantum_confidence
+    when the display ``confidence`` field is absent."""
+    async def _main():
+        from datetime import datetime, timezone, timedelta
+        from autopilot_learning import _extract_settled_legs
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        recent_iso = (now - timedelta(hours=1)).isoformat()
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-qc", "state": "settled",
+            "placed_at": recent_iso, "updated_at": recent_iso,
+            "settled_at": recent_iso,
+            "legs": [{
+                "outcome": "win", "odds": 1.9, "placed_odds": 1.9,
+                "league": "EPL", "country": "England",
+                "market_label": "1X2 Match Result",
+                "pick": "Home", "canonical_side": "home",
+                "quantum_confidence": 78.0,  # no ``confidence`` key
+            }],
+        })
+        legs = await _extract_settled_legs(db, window_days=30)
+        assert len(legs) == 1
+        assert legs[0].confidence == 78.0
+
+    _run(_main())

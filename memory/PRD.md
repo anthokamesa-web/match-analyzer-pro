@@ -7788,3 +7788,59 @@ New Mongo collection `target_payout_builds`:
 - Pacing / cooldown between auto-builds (Phase 5)
 - Templates / saved filter presets (Phase 5)
 - Confidence model tuning (out of scope — predictions team)
+
+
+────────────────────────────────────────────────────────────
+## 2026-11-27 — Autopilot Learning: outcome persistence fix
+
+### Problem
+`autopilot_learning._extract_settled_legs` reads `leg.outcome` /
+`leg.tracker` from `auto_parlay_slips`, but `parlay_tracker.enrich_slip`
+only computes the tracker for display — it never persisted it back
+onto the leg. Result: aggregator always saw 0 settled legs, UI
+"Rebuild now" returned `settled_legs_scanned: 0`.
+
+### Fix
+1. **`backend/autopilot_leg_settler.py` (new)** — reuses
+   `parlay_tracker.enrich_leg` to compute hit/miss/void per leg,
+   then writes `outcome` + `tracker` + `settled_at` back onto every
+   placed Autopilot slip via Mongo positional updates. Idempotent
+   (skips legs that already have an outcome). Promotes slip to
+   `state=settled` once every leg is terminal.
+2. **`autopilot_learning.rebuild_stats`** now runs the settler
+   first (behind `persist_outcomes=True`), then aggregates.
+3. **Scope rules enforced** — `_extract_settled_legs` only reads
+   slips with `placed_at != null` and `state in {placed, settled,
+   won, lost, pushed, void, cashed_out}`, and `normalize_leg` /
+   the settler both skip any leg carrying `failure_reason`.
+4. **`normalize_leg`** now reads `confidence` OR
+   `quantum_confidence` (Autopilot legs only ever carry the
+   quantum field) so no leg bucket ends up "unknown".
+5. **Startup one-shot** — `cron_jobs.py` schedules
+   `autopilot-learning@startup` which runs the 30m rebuild 15s
+   after boot. Confirmed in prod-preview logs: scanned 12 slips,
+   newly-settled 9 legs on first pass, 0 on the second (idempotent).
+6. **Overview marker** — `rebuild_stats` now writes
+   `last_rebuild_at` + `last_rebuild_30d_settled_legs` onto
+   `autopilot_learning_settings`; `get_overview` surfaces them,
+   and the UI header shows **"N settled legs · last rebuild X ago"**
+   under the Enabled toggle.
+7. **Tests** — 4 new integration tests in
+   `tests/test_autopilot_learning.py` use `mongomock_motor` to
+   seed real-shape placed slips + matches + prediction_results,
+   then assert the settler persists outcomes, the aggregator
+   counts them, the overview exposes the marker, and a leg with
+   `failure_reason` never gains an outcome. **26/26 passing.**
+
+### Boundaries respected
+- `calibration.py` untouched.
+- `betway_supported_leagues` / `daily_leg_blacklist` untouched.
+- `parlay_tracker.enrich_slip` still runs for the display path —
+  the settler is additive, not a replacement.
+
+### Live preview verification
+- `POST /api/autopilot/learning/rebuild` → `settled_legs_scanned: 9`,
+  `settler: {slips_scanned: 12, legs_newly_settled: 9,
+  slips_newly_settled: 3}`.
+- `GET /api/autopilot/learning/overview` → `settled_legs_30d: 9`,
+  `last_rebuild_at: 2026-11-27T05:25:45.175066+00:00`.

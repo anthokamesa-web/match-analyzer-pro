@@ -171,6 +171,10 @@ def normalize_leg(
     """Return a ``_SettledLeg`` when the leg carries a usable outcome
     AND a non-null odds, else ``None``.  Pure — no DB access.
     """
+    # 2026-11-II — never learn from legs that never made it onto a
+    # real Betway bet (placement_failed, league_url_dead, etc.).
+    if leg.get("failure_reason"):
+        return None
     outcome = _tokenize_outcome(leg)
     if outcome is None or outcome == "void":
         return None   # void legs don't feed the learner
@@ -194,7 +198,14 @@ def normalize_leg(
     ).strip() or "Unknown Market"
     pick_side = _norm_pick_side(leg.get("pick"), leg.get("canonical_side"))
     try:
-        conf = float(leg.get("confidence")) if leg.get("confidence") is not None else None
+        # 2026-11-II — Autopilot slip legs carry ``quantum_confidence``
+        # (the Quantum Engine's calibrated 0-100 score); ``confidence``
+        # is the Schedule-side display field.  Accept either so the
+        # confidence buckets are never "unknown" on real slips.
+        raw_conf = (leg.get("confidence")
+                    if leg.get("confidence") is not None
+                    else leg.get("quantum_confidence"))
+        conf = float(raw_conf) if raw_conf is not None else None
     except (TypeError, ValueError):
         conf = None
     return _SettledLeg(
@@ -456,8 +467,15 @@ async def _extract_settled_legs(
     out: List[_SettledLeg] = []
 
     # ── auto_parlay_slips ──
+    # 2026-11-II — only learn from slips that were actually placed on
+    # Betway.  Drafts, rejects, failures without a placed_at and
+    # needs_review tickets never produced real settlement data.
+    placed_states = ["placed", "settled", "won", "lost", "pushed", "void",
+                      "cashed_out", "cashout"]
     cursor = db.auto_parlay_slips.find(
-        {"updated_at": {"$gte": cutoff_iso}},
+        {"updated_at": {"$gte": cutoff_iso},
+         "placed_at": {"$ne": None},
+         "state": {"$in": placed_states}},
         {"_id": 0, "id": 1, "legs": 1, "updated_at": 1, "placed_at": 1,
          "settled_at": 1, "state": 1},
     )
@@ -471,11 +489,15 @@ async def _extract_settled_legs(
     # ── auto_bet_tickets — single-leg tickets, settlement on the doc ──
     cursor = db.auto_bet_tickets.find(
         {"updated_at": {"$gte": cutoff_iso},
+         "placed_at": {"$ne": None},
          "settlement": {"$exists": True, "$ne": None}},
         {"_id": 0, "id": 1, "request": 1, "canonical": 1, "settlement": 1,
-         "updated_at": 1, "placed_at": 1, "odds": 1},
+         "updated_at": 1, "placed_at": 1, "odds": 1, "state": 1,
+         "failure_reason": 1},
     )
     async for t in cursor:
+        if t.get("failure_reason"):
+            continue
         req = t.get("request") or {}
         can = t.get("canonical") or {}
         settlement = t.get("settlement") or {}
@@ -487,7 +509,8 @@ async def _extract_settled_legs(
             "pick": can.get("pick") or req.get("pick"),
             "canonical_side": can.get("canonical_side"),
             "odds": t.get("odds") or can.get("odds"),
-            "confidence": can.get("confidence"),
+            "confidence": can.get("confidence")
+                          or can.get("quantum_confidence"),
             "outcome": settlement.get("outcome"),
             "fixture_id": req.get("fixture_id"),
             "match_id": req.get("match_id"),
@@ -503,14 +526,27 @@ async def _extract_settled_legs(
     return out
 
 
-async def rebuild_stats(db, *, window_days: int) -> Dict[str, Any]:
+async def rebuild_stats(db, *, window_days: int,
+                         persist_outcomes: bool = True) -> Dict[str, Any]:
     """Core rebuild job — scan settled legs in the given window,
     aggregate, persist, and update auto-exclusions / bucket floors.
 
     Idempotent: wipes the previous ``window_days`` rows before
     reinserting the fresh set.  Manual exclusions
     (``restored=False``) are preserved across runs.
+
+    When ``persist_outcomes`` is True (the default), we first run
+    the leg settler so the aggregator sees the freshest
+    hit/miss/void results.
     """
+    settler_result: Dict[str, Any] = {}
+    if persist_outcomes:
+        try:
+            from autopilot_leg_settler import persist_settled_outcomes
+            settler_result = await persist_settled_outcomes(db, limit=500)
+        except Exception as e:
+            logger.exception(f"[autopilot-learning] settler failed: {e}")
+            settler_result = {"ok": False, "error": str(e)[:200]}
     legs = await _extract_settled_legs(db, window_days=window_days)
     stats = aggregate_stats(legs)
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -605,6 +641,21 @@ async def rebuild_stats(db, *, window_days: int) -> Dict[str, Any]:
         floors_updated = len(floors)
 
     _STATE_CACHE["loaded_at"] = None   # bust the ``LearningState`` cache
+    # Persist a tiny "state-of-the-world" marker so the UI can tell
+    # the user WHEN the aggregator last ran (and WHAT it saw).
+    try:
+        await db.autopilot_learning_settings.update_one(
+            {"_id": _SETTINGS_ID},
+            {"$set": {
+                f"last_rebuild_{window_days}d_at": now_iso,
+                f"last_rebuild_{window_days}d_settled_legs": len(legs),
+                "last_rebuild_at": now_iso,
+                "updated_at": now_iso,
+            }, "$setOnInsert": {"created_at": now_iso}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"[autopilot-learning] marker write failed: {e}")
     return {
         "window_days": window_days,
         "settled_legs_scanned": len(legs),
@@ -613,6 +664,7 @@ async def rebuild_stats(db, *, window_days: int) -> Dict[str, Any]:
         "new_or_updated_exclusions": excl_new,
         "bucket_floors": floors_updated,
         "generated_at": now_iso,
+        "settler": settler_result,
     }
 
 
@@ -825,8 +877,27 @@ async def get_overview(db, *, top_n: int = 10) -> Dict[str, Any]:
         {"_id": "bucket_floors"}, {"_id": 0, "floors": 1, "updated_at": 1},
     ) or {}
 
+    # Status marker — "N settled legs · last rebuild <time>".  Written
+    # at the end of every rebuild_stats pass so the UI never has to
+    # guess.
+    settings_doc = await db.autopilot_learning_settings.find_one(
+        {"_id": _SETTINGS_ID},
+        {"_id": 0, "last_rebuild_at": 1,
+         "last_rebuild_30d_at": 1, "last_rebuild_30d_settled_legs": 1,
+         "last_rebuild_90d_at": 1, "last_rebuild_90d_settled_legs": 1},
+    ) or {}
+    settled_legs_30d = int(settings_doc.get("last_rebuild_30d_settled_legs") or 0)
+    last_rebuild_at = (settings_doc.get("last_rebuild_30d_at")
+                       or settings_doc.get("last_rebuild_at"))
+
     return {
         "enabled": enabled,
+        "settled_legs_30d": settled_legs_30d,
+        "settled_legs_90d": int(
+            settings_doc.get("last_rebuild_90d_settled_legs") or 0),
+        "last_rebuild_at": last_rebuild_at,
+        "last_rebuild_30d_at": settings_doc.get("last_rebuild_30d_at"),
+        "last_rebuild_90d_at": settings_doc.get("last_rebuild_90d_at"),
         "best_leagues": best_leagues,
         "worst_leagues": worst_leagues,
         "best_markets": best_markets,
