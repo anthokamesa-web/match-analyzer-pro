@@ -28,6 +28,7 @@ Wired from ``cron_jobs.py``:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from dataclasses import dataclass, field
@@ -748,12 +749,72 @@ async def get_learning_state(db, *, force_reload: bool = False) -> LearningState
 
 # ───────────────────────── Miss reasoning ────────────────────────
 
+_PLACED_SLIP_STATES = {
+    "placed", "settled", "won", "lost", "pushed", "void",
+    "cashed_out", "cashout",
+}
+
+# 2026-11-IV — ``analyze_miss`` pulls fixture data from Mongo across
+# several collections and may call RAPIDAPI_KEY-backed season
+# backfills.  Cap each call so one slow fixture can't block the
+# whole 30-min cycle.
+_ANALYZE_MISS_TIMEOUT_S = 60.0
+
+# Permanent miss_reason written when the fixture simply can't be
+# resolved via match_id → fixture_id.  Prevents the same leg from
+# being retried every 30 min forever.
+_MISS_REASON_FIXTURE_NOT_FOUND = "fixture_not_found"
+
+
+async def _resolve_fixture_id(db, leg: Dict[str, Any]) -> Optional[int]:
+    """Return a usable ``fixture_id`` for an Autopilot leg.
+
+    Autopilot slip legs carry ``match_id`` (which is the
+    ``matches.id`` string) plus ``kickoff_utc``, but no
+    ``fixture_id`` of their own.  The miss analyzer keys on
+    ``fixture_id`` (int), so we look it up on demand.
+    """
+    fid = leg.get("fixture_id")
+    try:
+        if fid is not None:
+            return int(fid)
+    except (TypeError, ValueError):
+        pass
+    match_id = leg.get("match_id") or leg.get("matches_id")
+    if not match_id:
+        return None
+    try:
+        m = await db.matches.find_one(
+            {"id": match_id},
+            {"_id": 0, "fixture_id": 1},
+        )
+    except Exception:
+        return None
+    if not m:
+        return None
+    try:
+        return int(m.get("fixture_id")) if m.get("fixture_id") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 async def tag_recent_missed_legs(db, *, limit: int = 100,
                                    api_key: Optional[str] = None,
                                    ) -> Dict[str, Any]:
     """Run the existing ``miss_analyzer.analyze_miss`` against every
     missed Autopilot leg that doesn't have a ``miss_reason`` yet, and
     save the verdict on the leg.
+
+    2026-11-IV hardening:
+      * Only scans legs on actually-placed slips.
+      * Skips legs that recorded a placement failure.
+      * Resolves ``fixture_id`` from ``match_id`` when missing.
+      * Falls back through ``kickoff_utc`` / ``kickoff_iso`` /
+        ``kickoff``.
+      * Falls back through ``confidence`` / ``quantum_confidence``.
+      * Wraps each analyze_miss call in a 60-second timeout.
+      * On ``None`` result, stamps ``miss_reason: fixture_not_found``
+        with a timestamp so the leg isn't retried forever.
     """
     try:
         from miss_analyzer import analyze_miss
@@ -762,10 +823,18 @@ async def tag_recent_missed_legs(db, *, limit: int = 100,
 
     processed = 0
     tagged = 0
+    fixture_not_found = 0
+    timeouts = 0
     cursor = db.auto_parlay_slips.find(
-        {"legs": {"$elemMatch":
+        {
+            # 2026-11-IV — only placed slips.  Draft / rejected
+            # slips never produced a real loss worth analysing.
+            "placed_at": {"$ne": None},
+            "state": {"$in": list(_PLACED_SLIP_STATES)},
+            "legs": {"$elemMatch":
                     {"outcome": {"$in": list(_LOSS_TOKENS)},
-                     "miss_reason": {"$exists": False}}}},
+                     "miss_reason": {"$exists": False}}},
+        },
         {"_id": 0, "id": 1, "legs": 1},
     ).limit(limit)
     async for slip in cursor:
@@ -776,23 +845,49 @@ async def tag_recent_missed_legs(db, *, limit: int = 100,
                 continue
             if leg.get("miss_reason"):
                 continue
+            # 2026-11-IV — a leg that never cleared placement isn't
+            # a "miss" in the analytics sense; it never carried a
+            # real stake.
+            if leg.get("failure_reason"):
+                continue
             processed += 1
+
+            fixture_id = await _resolve_fixture_id(db, leg)
+            kickoff = (leg.get("kickoff_utc")
+                        or leg.get("kickoff_iso")
+                        or leg.get("kickoff"))
+            confidence = (leg.get("confidence")
+                           if leg.get("confidence") is not None
+                           else leg.get("quantum_confidence"))
             pick_shim = {
-                "fixture_id": leg.get("fixture_id"),
-                "kickoff": leg.get("kickoff_iso") or leg.get("kickoff"),
+                "fixture_id": fixture_id,
+                "kickoff": kickoff,
                 "market_type": leg.get("market_label")
                     or leg.get("market_type"),
                 "prediction": leg.get("pick"),
-                "confidence": leg.get("confidence"),
+                "confidence": confidence,
                 "league": leg.get("league"),
                 "country": leg.get("country"),
             }
+
+            dossier: Optional[Dict[str, Any]] = None
             try:
-                dossier = await analyze_miss(db, pick_shim, api_key=api_key)
+                dossier = await asyncio.wait_for(
+                    analyze_miss(db, pick_shim, api_key=api_key),
+                    timeout=_ANALYZE_MISS_TIMEOUT_S,
+                )
+            except asyncio.TimeoutError:
+                timeouts += 1
+                dossier = {"verdict": None,
+                            "error": "analyzer_timeout"}
             except Exception as e:
                 dossier = {"verdict": None,
                             "error": f"analyzer_crashed: {e}"[:160]}
-            if dossier:
+
+            if dossier and (dossier.get("verdict")
+                             or dossier.get("summary")
+                             or dossier.get("tags")
+                             or dossier.get("root_causes")):
                 verdict = dossier.get("verdict") or dossier.get("summary")
                 tags = dossier.get("tags") or dossier.get("root_causes") or []
                 leg["miss_reason"] = (
@@ -802,13 +897,32 @@ async def tag_recent_missed_legs(db, *, limit: int = 100,
                 leg["miss_reason_at"] = datetime.now(timezone.utc).isoformat()
                 tagged += 1
                 changed = True
+            else:
+                # analyze_miss returned None (fixture couldn't be
+                # resolved) or returned an error envelope — persist
+                # a permanent miss_reason so the next rebuild
+                # doesn't try this leg again.
+                leg["miss_reason"] = _MISS_REASON_FIXTURE_NOT_FOUND
+                leg["miss_tags"] = []
+                leg["miss_reason_at"] = datetime.now(timezone.utc).isoformat()
+                if dossier and dossier.get("error"):
+                    leg["miss_analyzer_error"] = str(dossier["error"])[:160]
+                fixture_not_found += 1
+                changed = True
+
         if changed and slip.get("id"):
             await db.auto_parlay_slips.update_one(
                 {"id": slip["id"]},
                 {"$set": {"legs": legs,
                            "miss_tagged_at": datetime.now(timezone.utc).isoformat()}},
             )
-    return {"ok": True, "processed": processed, "tagged": tagged}
+    return {
+        "ok": True,
+        "processed": processed,
+        "tagged": tagged,
+        "fixture_not_found": fixture_not_found,
+        "timeouts": timeouts,
+    }
 
 
 # ───────────────────────── Admin overview ────────────────────────
@@ -890,6 +1004,12 @@ async def get_overview(db, *, top_n: int = 10) -> Dict[str, Any]:
     last_rebuild_at = (settings_doc.get("last_rebuild_30d_at")
                        or settings_doc.get("last_rebuild_at"))
 
+    # 2026-11-IV — empty-state progress: show the biggest sample
+    # we've accumulated per dimension so the user can see the
+    # learner working toward the auto-exclusion threshold instead
+    # of staring at "Not enough data yet" indefinitely.
+    progress = await _largest_sample_progress(db)
+
     return {
         "enabled": enabled,
         "settled_legs_30d": settled_legs_30d,
@@ -906,7 +1026,46 @@ async def get_overview(db, *, top_n: int = 10) -> Dict[str, Any]:
         "bucket_floors": tuning.get("floors") or {},
         "bucket_floors_updated_at": tuning.get("updated_at"),
         "recent_misses": recent_misses,
+        "progress": progress,
     }
+
+
+async def _largest_sample_progress(db) -> Dict[str, Any]:
+    """Return the largest ``legs`` sample we've accumulated per
+    dimension so the UI can render "largest pair: 14/20 legs".
+
+    ``AUTO_EXCLUDE_MIN_LEGS`` is the goal for pair-level rows; the
+    per-dimension top-row thresholds all live at 10 for display.
+    """
+    out: Dict[str, Any] = {
+        "target_legs": AUTO_EXCLUDE_MIN_LEGS,
+        "largest_pair": None,
+        "largest_league": None,
+        "largest_market": None,
+    }
+    try:
+        async def _max(dim: str) -> Optional[Dict[str, Any]]:
+            cursor = db.autopilot_learning_stats.find(
+                {"dimension": dim, "window_days": 30,
+                 "is_stale": {"$ne": True}},
+                {"_id": 0, "key": 1, "legs": 1, "hits": 1,
+                 "hit_rate": 1},
+            ).sort("legs", -1).limit(1)
+            async for d in cursor:
+                return d
+            return None
+        pair = await _max("league_market")
+        if pair:
+            out["largest_pair"] = pair
+        lg = await _max("league")
+        if lg:
+            out["largest_league"] = lg
+        mk = await _max("market")
+        if mk:
+            out["largest_market"] = mk
+    except Exception as e:
+        logger.warning(f"[autopilot-learning] progress query failed: {e}")
+    return out
 
 
 # ───────────────────────── Cron entry points ─────────────────────
@@ -915,11 +1074,23 @@ async def run_30m_rebuild(db) -> Dict[str, Any]:
     """Short-cadence rebuild: 30-day window only (the one that drives
     auto-exclusions and bucket-floor tuning).  Safe to run alongside
     user traffic — uses targeted queries and a wipe-before-insert
-    strategy (no partial-update races)."""
+    strategy (no partial-update races).
+
+    2026-11-IV — also runs ``tag_recent_missed_legs`` so the
+    "Recent miss reasons" panel fills in between nightly cycles.
+    """
     try:
         if not await is_enabled(db):
             return {"skipped": "disabled"}
-        return await rebuild_stats(db, window_days=30)
+        import os
+        api_key = os.environ.get("RAPIDAPI_KEY")
+        out = await rebuild_stats(db, window_days=30)
+        try:
+            miss = await tag_recent_missed_legs(db, limit=50,
+                                                 api_key=api_key)
+        except Exception as e:
+            miss = {"ok": False, "error": str(e)[:200]}
+        return {**out, "miss_tagging": miss}
     except Exception as e:
         logger.exception(f"[autopilot-learning] 30m rebuild failed: {e}")
         return {"error": str(e)[:200]}

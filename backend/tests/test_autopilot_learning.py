@@ -704,3 +704,322 @@ def test_extract_settled_legs_reads_quantum_confidence():
         assert legs[0].confidence == 78.0
 
     _run(_main())
+
+
+
+# ─── 2026-11-IV — tag_recent_missed_legs integration ─────────────
+
+@_skip_no_mock
+def test_tag_recent_missed_legs_resolves_fixture_id_from_match_id():
+    """A lost Autopilot leg that carries ``match_id`` +
+    ``kickoff_utc`` (but no ``fixture_id``, no ``kickoff``) must:
+      * resolve its fixture_id by looking up db.matches by id,
+      * pass that fixture_id + fallback kickoff + quantum_confidence
+        into miss_analyzer.analyze_miss,
+      * persist the resulting miss_reason onto the leg.
+    """
+    async def _main():
+        import autopilot_learning as al
+        from datetime import datetime, timezone, timedelta
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        placed_iso = (now - timedelta(hours=3)).isoformat()
+        recent_iso = (now - timedelta(hours=1)).isoformat()
+
+        # Companion match doc — this is where the fixture_id lives.
+        await db.matches.insert_one({
+            "id": "match-xyz",
+            "fixture_id": 7777001,
+            "status": "FT",
+            "goals_home": 0, "goals_away": 2,
+        })
+
+        # Placed slip with a LOST leg that only carries match_id +
+        # kickoff_utc + quantum_confidence (no fixture_id, no
+        # confidence, no kickoff).
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-mr-1",
+            "state": "placed",
+            "placed_at": placed_iso,
+            "updated_at": recent_iso,
+            "legs": [{
+                "match_id": "match-xyz",
+                "league": "EPL",
+                "country": "England",
+                "market_label": "1X2 Match Result",
+                "pick": "Home",
+                "odds": 1.9,
+                "placed_odds": 1.9,
+                "outcome": "loss",
+                "quantum_confidence": 72.0,
+                "kickoff_utc": (now - timedelta(days=1)).isoformat(),
+            }],
+        })
+
+        captured = {}
+
+        async def fake_analyze_miss(db_arg, pick, api_key=None):
+            captured["pick"] = pick
+            return {
+                "verdict": "away_counter_attack_dominated",
+                "tags": ["xg_delta_negative", "form_down"],
+            }
+
+        import miss_analyzer
+        miss_analyzer.analyze_miss = fake_analyze_miss  # type: ignore
+
+        res = await al.tag_recent_missed_legs(db, limit=10)
+        assert res["ok"] is True
+        assert res["processed"] == 1
+        assert res["tagged"] == 1
+        assert res["fixture_not_found"] == 0
+
+        pick = captured["pick"]
+        assert pick["fixture_id"] == 7777001, (
+            "fixture_id must be resolved from matches.id"
+        )
+        assert pick["kickoff"], "kickoff must fall back to kickoff_utc"
+        assert pick["confidence"] == 72.0, (
+            "confidence must fall back to quantum_confidence"
+        )
+
+        slip = await db.auto_parlay_slips.find_one(
+            {"id": "slip-mr-1"}, {"_id": 0, "legs": 1},
+        )
+        leg = slip["legs"][0]
+        assert leg["miss_reason"] == "away_counter_attack_dominated"
+        assert leg["miss_reason_at"]
+        assert "xg_delta_negative" in (leg.get("miss_tags") or [])
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_tag_recent_missed_legs_persists_fixture_not_found():
+    """When analyze_miss returns None (no fixture resolvable),
+    the leg must be stamped with miss_reason='fixture_not_found'
+    + timestamp so the same leg isn't retried every 30 min
+    forever."""
+    async def _main():
+        import autopilot_learning as al
+        from datetime import datetime, timezone, timedelta
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        placed_iso = (now - timedelta(hours=3)).isoformat()
+        recent_iso = (now - timedelta(hours=1)).isoformat()
+
+        # NO matches doc → _resolve_fixture_id returns None.
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-nf-1",
+            "state": "placed",
+            "placed_at": placed_iso,
+            "updated_at": recent_iso,
+            "legs": [{
+                "match_id": "match-ghost",
+                "league": "UEFA Youth League",
+                "country": "International",
+                "market_label": "1X2 Match Result",
+                "pick": "Home",
+                "odds": 1.8,
+                "placed_odds": 1.8,
+                "outcome": "loss",
+                "quantum_confidence": 68.0,
+                "kickoff_utc": (now - timedelta(days=2)).isoformat(),
+            }],
+        })
+
+        async def fake_analyze_miss(db_arg, pick, api_key=None):
+            return None   # mimics the real "fixture not found" path
+
+        import miss_analyzer
+        miss_analyzer.analyze_miss = fake_analyze_miss  # type: ignore
+
+        res = await al.tag_recent_missed_legs(db, limit=10)
+        assert res["ok"] is True
+        assert res["fixture_not_found"] == 1
+        assert res["tagged"] == 0
+
+        slip = await db.auto_parlay_slips.find_one(
+            {"id": "slip-nf-1"}, {"_id": 0, "legs": 1},
+        )
+        leg = slip["legs"][0]
+        assert leg["miss_reason"] == "fixture_not_found"
+        assert leg["miss_reason_at"]
+
+        # Second pass must be a no-op (idempotent — the leg now has
+        # a miss_reason and won't be retried).
+        res2 = await al.tag_recent_missed_legs(db, limit=10)
+        assert res2["processed"] == 0
+        assert res2["tagged"] == 0
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_tag_recent_missed_legs_skips_unplaced_and_failed_legs():
+    """Legs on unplaced slips and legs carrying failure_reason
+    must never reach analyze_miss."""
+    async def _main():
+        import autopilot_learning as al
+        from datetime import datetime, timezone, timedelta
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        recent_iso = (now - timedelta(hours=1)).isoformat()
+        placed_iso = (now - timedelta(hours=3)).isoformat()
+
+        await db.matches.insert_one({
+            "id": "m-x", "fixture_id": 9000001, "status": "FT",
+            "goals_home": 0, "goals_away": 1,
+        })
+
+        # (1) Draft slip - never placed.
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-draft", "state": "draft",
+            "placed_at": None, "updated_at": recent_iso,
+            "legs": [{
+                "match_id": "m-x", "outcome": "loss",
+                "league": "EPL", "market_label": "1X2 Match Result",
+                "pick": "Home", "odds": 1.9, "placed_odds": 1.9,
+                "quantum_confidence": 70.0,
+                "kickoff_utc": (now - timedelta(days=1)).isoformat(),
+            }],
+        })
+
+        # (2) Placed slip — one lost leg with failure_reason, one
+        # clean lost leg.  Only the clean one must be analysed.
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-mixed", "state": "placed",
+            "placed_at": placed_iso, "updated_at": recent_iso,
+            "legs": [
+                {"match_id": "m-x", "outcome": "loss",
+                 "league": "EPL", "country": "England",
+                 "market_label": "1X2 Match Result",
+                 "pick": "Home", "odds": 1.9, "placed_odds": 1.9,
+                 "quantum_confidence": 70.0,
+                 "kickoff_utc": (now - timedelta(days=1)).isoformat()},
+                {"match_id": "m-x", "outcome": "loss",
+                 "league": "UEFA Youth League",
+                 "country": "International",
+                 "market_label": "1X2 Match Result",
+                 "pick": "Home", "odds": 1.5, "placed_odds": 1.5,
+                 "quantum_confidence": 68.0,
+                 "failure_reason": "league_url_dead",
+                 "kickoff_utc": (now - timedelta(days=1)).isoformat()},
+            ],
+        })
+
+        calls = {"n": 0}
+
+        async def fake_analyze_miss(db_arg, pick, api_key=None):
+            calls["n"] += 1
+            return {"verdict": "tactical_mismatch", "tags": ["form"]}
+
+        import miss_analyzer
+        miss_analyzer.analyze_miss = fake_analyze_miss  # type: ignore
+
+        res = await al.tag_recent_missed_legs(db, limit=10)
+        assert res["ok"] is True
+        assert calls["n"] == 1, "only the clean lost leg should be analysed"
+        assert res["tagged"] == 1
+        assert res["processed"] == 1
+
+        draft = await db.auto_parlay_slips.find_one(
+            {"id": "slip-draft"}, {"_id": 0, "legs": 1},
+        )
+        assert draft["legs"][0].get("miss_reason") is None
+
+        mixed = await db.auto_parlay_slips.find_one(
+            {"id": "slip-mixed"}, {"_id": 0, "legs": 1},
+        )
+        assert mixed["legs"][0]["miss_reason"] == "tactical_mismatch"
+        # Failure-reason leg must not have gained a miss_reason.
+        assert mixed["legs"][1].get("miss_reason") is None
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_tag_recent_missed_legs_respects_timeout():
+    """A slow analyze_miss call must be cancelled by the 60s
+    timeout; the leg is then stamped fixture_not_found so it
+    isn't retried on every cycle."""
+    async def _main():
+        import autopilot_learning as al
+        from datetime import datetime, timezone, timedelta
+
+        # Temporarily shrink the timeout so the test is fast.
+        original_timeout = al._ANALYZE_MISS_TIMEOUT_S
+        al._ANALYZE_MISS_TIMEOUT_S = 0.05
+
+        db = AsyncMongoMockClient().test_db
+        now = datetime.now(timezone.utc)
+        placed_iso = (now - timedelta(hours=3)).isoformat()
+        await db.matches.insert_one({
+            "id": "m-slow", "fixture_id": 8888001, "status": "FT",
+            "goals_home": 0, "goals_away": 1,
+        })
+        await db.auto_parlay_slips.insert_one({
+            "id": "slip-slow", "state": "placed",
+            "placed_at": placed_iso, "updated_at": placed_iso,
+            "legs": [{
+                "match_id": "m-slow", "outcome": "loss",
+                "league": "EPL", "country": "England",
+                "market_label": "1X2 Match Result",
+                "pick": "Home", "odds": 1.9, "placed_odds": 1.9,
+                "quantum_confidence": 70.0,
+                "kickoff_utc": (now - timedelta(days=1)).isoformat(),
+            }],
+        })
+
+        async def slow_analyze(db_arg, pick, api_key=None):
+            await asyncio.sleep(10)   # intentionally longer than timeout
+
+        import miss_analyzer
+        miss_analyzer.analyze_miss = slow_analyze  # type: ignore
+
+        try:
+            res = await al.tag_recent_missed_legs(db, limit=10)
+            assert res["timeouts"] == 1
+            assert res["tagged"] == 0
+            assert res["fixture_not_found"] == 1   # stamped permanent
+            slip = await db.auto_parlay_slips.find_one(
+                {"id": "slip-slow"}, {"_id": 0, "legs": 1},
+            )
+            assert slip["legs"][0]["miss_reason"] == "fixture_not_found"
+            assert "analyzer_timeout" in (
+                slip["legs"][0].get("miss_analyzer_error") or ""
+            )
+        finally:
+            al._ANALYZE_MISS_TIMEOUT_S = original_timeout
+
+    _run(_main())
+
+
+@_skip_no_mock
+def test_overview_exposes_sample_progress():
+    """The overview endpoint must surface progress toward the
+    AUTO_EXCLUDE_MIN_LEGS threshold so the UI can render
+    'largest pair: 14/20 legs' instead of just 'no data'."""
+    async def _main():
+        import autopilot_learning as al
+
+        db = AsyncMongoMockClient().test_db
+        # Seed one league_market row below the auto-exclude floor
+        # but with a real sample.
+        await db.autopilot_learning_stats.insert_one({
+            "dimension": "league_market", "window_days": 30,
+            "key": ["EPL", "England", "1X2 Match Result"],
+            "legs": 14, "hits": 7, "hit_rate": 0.5,
+            "wilson_lower": 0.30, "roi": -0.02,
+        })
+        await al.set_enabled(db, True)
+
+        ov = await al.get_overview(db)
+        prog = ov.get("progress") or {}
+        assert prog["target_legs"] == al.AUTO_EXCLUDE_MIN_LEGS
+        assert prog["largest_pair"]["legs"] == 14
+
+    _run(_main())

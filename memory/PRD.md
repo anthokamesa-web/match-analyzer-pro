@@ -7991,3 +7991,87 @@ never consulted when `country` was supplied.
 `remove-leg-${strategy}-${i}`, `continue-with-mapped-${strategy}`,
 `too-few-legs-rebuild-${strategy}`, `all-legs-removed-${strategy}`,
 `leg-${strategy}-${i}`, `leg-${strategy}-${i}-remove`.
+
+
+────────────────────────────────────────────────────────────
+## 2026-12-01 — Autopilot Learning: miss_analyzer plumbing fix
+
+### Problem
+`autopilot_learning.tag_recent_missed_legs` fed `analyze_miss` a
+`pick_shim` keyed on `fixture_id` + `kickoff_iso`, but Autopilot
+slip legs never carry those fields — they have `match_id`
+(`matches.id`), `kickoff_utc`, and `quantum_confidence`.  Result:
+every lost leg returned `None`, no `miss_reason` ever landed,
+"Recent miss reasons" always empty, and the same legs were
+re-analysed every 30 min forever.
+
+### Fix (`backend/autopilot_learning.py`)
+1. **`_resolve_fixture_id(db, leg)`** — new helper.  If the leg
+   already has `fixture_id`, use it; otherwise look up
+   `db.matches.find_one({"id": leg["match_id"]})` and return its
+   `fixture_id`.
+2. **`tag_recent_missed_legs`** rewritten:
+   * `pick_shim.fixture_id` ← resolved via `_resolve_fixture_id`.
+   * `pick_shim.kickoff`    ← `kickoff_utc || kickoff_iso || kickoff`.
+   * `pick_shim.confidence` ← `confidence || quantum_confidence`.
+3. **Slip filter** — only scans slips with `placed_at != null` and
+   `state ∈ {placed, settled, won, lost, pushed, void,
+   cashed_out}`.  Legs with a `failure_reason` are skipped (never
+   carried a real stake).
+4. **60-second timeout** — each `analyze_miss` call is wrapped in
+   `asyncio.wait_for(..., 60.0)` so one slow fixture can't block
+   the whole cycle.  Timeouts counted as `fixture_not_found` so the
+   leg isn't retried next cycle.
+5. **Permanent "fixture_not_found" stamp** — when `analyze_miss`
+   returns `None` (or a crash/timeout envelope with no verdict), the
+   leg is stamped `miss_reason = "fixture_not_found"` +
+   `miss_reason_at = now` so the next rebuild skips it.
+6. **Return envelope** now includes
+   `processed / tagged / fixture_not_found / timeouts`.
+
+### Fix (`run_30m_rebuild`)
+- Now calls `tag_recent_missed_legs(limit=50)` at the end of every
+  30-min pass (previously only the nightly job ran it).  The
+  "Rebuild now" admin endpoint hits the same path, so pressing the
+  button always re-runs tagging.
+- `RAPIDAPI_KEY` is read from env and passed through for the
+  league-backfill path inside `analyze_miss`.
+
+### Fix (`get_overview`)
+- New `progress` block:
+  `{target_legs: 20, largest_pair: {...}, largest_league: {...},
+     largest_market: {...}}`.
+- Each `largest_*` row is the row with the most settled legs per
+  dimension (biggest sample we've accumulated).  Powers the
+  empty-state progress copy in the UI.
+
+### Fix (`frontend/src/pages/AutopilotPage.js`)
+- `StatsTable` now accepts `emptyProgress` — rendered under the
+  "Not enough data yet" line when the table is empty.
+- Each of the four stat tables wires the appropriate progress
+  string (`largest: EPL · England — 14/20 legs`,
+  `largest pair: 9/20 legs`).
+- Auto-excluded-pairs empty state picks up the same progress hint.
+
+### Boundaries respected
+- `calibration.py` untouched.
+- Placement-failure blacklists untouched.
+- No change to the public `analyze_miss` API — only the
+  `pick_shim` we feed it.
+
+### Tests
+5 new in `tests/test_autopilot_learning.py`:
+- `test_tag_recent_missed_legs_resolves_fixture_id_from_match_id`
+- `test_tag_recent_missed_legs_persists_fixture_not_found`
+- `test_tag_recent_missed_legs_skips_unplaced_and_failed_legs`
+- `test_tag_recent_missed_legs_respects_timeout`
+- `test_overview_exposes_sample_progress`
+
+**31/31 learning tests pass; 138/138 across target-payout + odds-merge + autopilot regression.**
+
+### Live preview verification
+- `POST /api/autopilot/learning/rebuild` → now returns a
+  `miss_tagging` block alongside `settler` + aggregator.
+- `GET /api/autopilot/learning/overview` → exposes
+  `progress.largest_pair = {legs: 9, target_legs: 20}` for UCL /
+  Over/Under 1.5 — proves the empty-state copy will render.

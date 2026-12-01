@@ -180,24 +180,59 @@ const LearningPanel = ({ activeTab }) => {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <StatsTable title="Best leagues" rows={data.best_leagues}
-          renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
-          testid="learning-best-leagues" highlight="emerald" />
-        <StatsTable title="Worst leagues" rows={data.worst_leagues}
-          renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
-          testid="learning-worst-leagues" highlight="rose" />
-        <StatsTable title="Best markets" rows={data.best_markets}
-          renderKey={(k) => `${k[0] || "?"}`}
-          testid="learning-best-markets" highlight="emerald" />
-        <StatsTable title="Worst markets" rows={data.worst_markets}
-          renderKey={(k) => `${k[0] || "?"}`}
-          testid="learning-worst-markets" highlight="rose" />
+        {(() => {
+          const prog = data.progress || {};
+          const target = Number(prog.target_legs || 20);
+          const fmt = (row, formatter) => {
+            if (!row || !row.legs) return null;
+            const label = formatter(row.key || []);
+            return `largest: ${label} — ${row.legs}/${target} legs`;
+          };
+          const lgLabel = fmt(prog.largest_league,
+            (k) => `${k[0] || "?"} · ${k[1] || "intl"}`);
+          const mkLabel = fmt(prog.largest_market,
+            (k) => `${k[0] || "?"}`);
+          const pairLabel = prog.largest_pair && prog.largest_pair.legs
+            ? `largest pair: ${prog.largest_pair.legs}/${target} legs`
+            : null;
+          return (
+            <>
+              <StatsTable title="Best leagues" rows={data.best_leagues}
+                renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
+                testid="learning-best-leagues" highlight="emerald"
+                emptyProgress={lgLabel || pairLabel} />
+              <StatsTable title="Worst leagues" rows={data.worst_leagues}
+                renderKey={(k) => `${k[0] || "?"} · ${k[1] || "intl"}`}
+                testid="learning-worst-leagues" highlight="rose"
+                emptyProgress={lgLabel || pairLabel} />
+              <StatsTable title="Best markets" rows={data.best_markets}
+                renderKey={(k) => `${k[0] || "?"}`}
+                testid="learning-best-markets" highlight="emerald"
+                emptyProgress={mkLabel || pairLabel} />
+              <StatsTable title="Worst markets" rows={data.worst_markets}
+                renderKey={(k) => `${k[0] || "?"}`}
+                testid="learning-worst-markets" highlight="rose"
+                emptyProgress={mkLabel || pairLabel} />
+            </>
+          );
+        })()}
       </div>
 
       <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3">
         <div className="text-sm text-amber-200 font-medium mb-2">Auto-excluded (league / market) pairs</div>
         {(!data.exclusions || data.exclusions.length === 0) ? (
-          <div className="text-xs text-slate-500">None — nothing has crossed the 45% / 20-leg floor yet.</div>
+          <div className="space-y-1" data-testid="learning-exclusions-empty">
+            <div className="text-xs text-slate-500">None — nothing has crossed the 45% / 20-leg floor yet.</div>
+            {data.progress?.largest_pair?.legs ? (
+              <div
+                data-testid="learning-exclusions-progress"
+                className="text-[11px] text-slate-500"
+              >
+                largest pair: {data.progress.largest_pair.legs}/
+                {data.progress.target_legs || 20} legs
+              </div>
+            ) : null}
+          </div>
         ) : (
           <ul className="space-y-1.5" data-testid="learning-exclusions-list">
             {data.exclusions.map((ex) => (
@@ -243,13 +278,23 @@ const LearningPanel = ({ activeTab }) => {
   );
 };
 
-const StatsTable = ({ title, rows, renderKey, testid, highlight }) => {
+const StatsTable = ({ title, rows, renderKey, testid, highlight, emptyProgress }) => {
   const border = highlight === "emerald" ? "border-emerald-500/30 bg-emerald-500/5" : "border-rose-500/30 bg-rose-500/5";
   return (
     <div className={`rounded-md border ${border} p-3`} data-testid={testid}>
       <div className="text-sm text-slate-200 font-medium mb-2">{title}</div>
       {(!rows || rows.length === 0) ? (
-        <div className="text-xs text-slate-500">Not enough data yet.</div>
+        <div className="space-y-1" data-testid={`${testid}-empty`}>
+          <div className="text-xs text-slate-500">Not enough data yet.</div>
+          {emptyProgress && (
+            <div
+              data-testid={`${testid}-progress`}
+              className="text-[11px] text-slate-500"
+            >
+              {emptyProgress}
+            </div>
+          )}
+        </div>
       ) : (
         <ul className="space-y-1">
           {rows.slice(0, 7).map((r, i) => (
