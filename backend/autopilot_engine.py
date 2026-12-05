@@ -18,7 +18,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,70 @@ PROVIDER_MARKET_MAP: Dict[str, str] = {
     # explicitly enabled by the user via POST /api/autopilot/config).
     "HT BTTS": "HT_BTTS",
     "HT O/U 0.5": "HT_OU_GOALS",
+    "HT Over/Under 0.5": "HT_OU_GOALS",
 }
+
+# 2026-12 — Public market-options catalogue for the Autopilot UI.
+# Built FROM ``PROVIDER_MARKET_MAP`` so the two never drift.
+#
+# Each entry is ``(canonical_label, canonical_key, group)``.  Aliases
+# in PROVIDER_MARKET_MAP ("1X2" ↔ "1X2 Match Result", "BTTS" ↔ "Both
+# Teams to Score (BTTS)", "HT O/U 0.5" ↔ "HT Over/Under 0.5") collapse
+# onto a single row — the longer / canonical spelling wins.
+#
+# The frontend renders checkboxes against these labels; the labels
+# are what the user sees on Schedule and what we store in
+# ``disabled_market_labels``.  Checking a box REMOVES the label from
+# that list; unchecking adds it.  Market filtering in
+# ``rank_candidates`` matches on label (not canonical key) so OU 1.5
+# and OU 2.5 can be toggled independently even though both canonicalise
+# to FT_OU_GOALS.
+_CANONICAL_LABEL_ALIASES: Dict[str, str] = {
+    # alias label  →  canonical display label
+    "1X2": "1X2 Match Result",
+    "BTTS": "Both Teams to Score (BTTS)",
+    "HT O/U 0.5": "HT Over/Under 0.5",
+}
+
+
+def _market_group(canonical_key: str, label: str) -> str:
+    """Pure helper — groups the options strictly by canonical key +
+    label pattern, not by provider wording.  Mirrors the UI's three
+    sections (Full-time result markets / Goal lines / Half-time)."""
+    if canonical_key.startswith("HT_"):
+        return "half_time"
+    if canonical_key in ("FT_OU_GOALS", "FT_BTTS"):
+        return "goals"
+    return "full_time"
+
+
+def _build_market_options() -> List[Dict[str, str]]:
+    seen: Dict[str, Dict[str, str]] = {}
+    for provider_label, canon in PROVIDER_MARKET_MAP.items():
+        display_label = _CANONICAL_LABEL_ALIASES.get(
+            provider_label, provider_label,
+        )
+        if display_label in seen:
+            continue
+        seen[display_label] = {
+            "label": display_label,
+            "canonical_key": canon,
+            "group": _market_group(canon, display_label),
+        }
+    # Stable deterministic order: Full-time → Goals → HT; then alpha.
+    _group_order = {"full_time": 0, "goals": 1, "half_time": 2}
+    return sorted(
+        seen.values(),
+        key=lambda o: (_group_order.get(o["group"], 9), o["label"]),
+    )
+
+
+AUTOPILOT_MARKET_OPTIONS: List[Dict[str, str]] = _build_market_options()
+
+
+# Exposed for route-side validation so an incoming
+# ``disabled_market_labels`` entry has to be one of the known labels.
+AUTOPILOT_MARKET_LABELS: Set[str] = {o["label"] for o in AUTOPILOT_MARKET_OPTIONS}
 
 # Fallback odds estimates per (canonical_key, prediction keyword) when the
 # schedule markets don't carry live odds. These are intentionally mid-range —
@@ -144,6 +207,12 @@ class AutopilotConfig:
     max_bets_per_day: int = 50              # hard ceiling
     scan_interval_minutes: int = 15         # spacing between placements
     allowed_markets: List[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_MARKETS))
+    # 2026-12 — user-facing per-LABEL market toggles (e.g. turn off
+    # "Over/Under 1.5" without affecting "Over/Under 2.5").  Filtered
+    # in ``rank_candidates`` AFTER the canonical allowed_markets check,
+    # so disabling a label never widens eligibility, only narrows it.
+    # Empty list = behave exactly as today (no label-level filter).
+    disabled_market_labels: List[str] = field(default_factory=list)
     kickoff_min_minutes_ahead: int = 15     # don't bet matches that already kicked off
     kickoff_max_hours_ahead: int = 20       # same-day only
     only_betway_eligible_leagues: bool = True
@@ -185,6 +254,7 @@ class AutopilotConfig:
             max_bets_per_day=int(d.get("max_bets_per_day", 50)),
             scan_interval_minutes=int(d.get("scan_interval_minutes", 15)),
             allowed_markets=list(d.get("allowed_markets") or DEFAULT_ALLOWED_MARKETS),
+            disabled_market_labels=list(d.get("disabled_market_labels") or []),
             kickoff_min_minutes_ahead=int(d.get("kickoff_min_minutes_ahead", 15)),
             kickoff_max_hours_ahead=int(d.get("kickoff_max_hours_ahead", 20)),
             only_betway_eligible_leagues=bool(d.get("only_betway_eligible_leagues", True)),
@@ -213,6 +283,7 @@ class AutopilotConfig:
             "max_bets_per_day": self.max_bets_per_day,
             "scan_interval_minutes": self.scan_interval_minutes,
             "allowed_markets": list(self.allowed_markets),
+            "disabled_market_labels": list(self.disabled_market_labels),
             "kickoff_min_minutes_ahead": self.kickoff_min_minutes_ahead,
             "kickoff_max_hours_ahead": self.kickoff_max_hours_ahead,
             "only_betway_eligible_leagues": self.only_betway_eligible_leagues,
@@ -424,6 +495,18 @@ def rank_candidates(
                 mt = m.get("market_type") or ""
                 canonical_key = PROVIDER_MARKET_MAP.get(mt)
                 if not canonical_key or canonical_key not in config.allowed_markets:
+                    continue
+                # 2026-12 — label-level toggle.  Lets the user disable
+                # "Over/Under 1.5" without affecting "Over/Under 2.5"
+                # even though both map to FT_OU_GOALS.  Runs AFTER
+                # ``allowed_markets`` so the label filter can only
+                # narrow eligibility, never widen it.  Learning
+                # exclusions still apply on top (unchanged).
+                if config.disabled_market_labels and mt in config.disabled_market_labels:
+                    logger.debug(
+                        "[autopilot-rank] market_disabled_by_user match=%s label=%s",
+                        match_id, mt,
+                    )
                     continue
                 prediction = m.get("prediction") or ""
                 tup = normalize_pick(canonical_key, prediction)

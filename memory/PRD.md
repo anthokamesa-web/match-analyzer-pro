@@ -8075,3 +8075,90 @@ re-analysed every 30 min forever.
 - `GET /api/autopilot/learning/overview` → exposes
   `progress.largest_pair = {legs: 9, target_legs: 20}` for UCL /
   Over/Under 1.5 — proves the empty-state copy will render.
+
+
+────────────────────────────────────────────────────────────
+## 2026-12-01 — Autopilot manual market checklist
+
+### Problem
+`AutopilotConfig.allowed_markets` filtered at the CANONICAL level
+(`FT_OU_GOALS`), so "Over/Under 1.5", "Over/Under 2.5" and
+"Over/Under 3.5" shared a single toggle — users couldn't disable
+just OU 1.5. Also the config schema silently dropped
+`include_live_fixtures`, `live_min_minute`, `live_max_minute`,
+`parlay_target_odds`, and `parlay_max_odds` on save because the
+Pydantic model never declared them.
+
+### Backend (`autopilot_engine.py`)
+- New `AUTOPILOT_MARKET_OPTIONS` catalogue built from
+  `PROVIDER_MARKET_MAP`. One entry per canonical label — aliases
+  collapse: "1X2" → "1X2 Match Result", "BTTS" → "Both Teams to
+  Score (BTTS)", "HT O/U 0.5" → "HT Over/Under 0.5". Groups:
+  `full_time`, `goals`, `half_time`.
+- New `AUTOPILOT_MARKET_LABELS` set for route-side validation.
+- `AutopilotConfig.disabled_market_labels: List[str] = []` added
+  to the dataclass + `from_dict`/`to_dict`.
+- `rank_candidates`: label filter runs AFTER `allowed_markets` so
+  it can only narrow, never widen. Learning `adjust_candidate_score`
+  path untouched. Rejections emit a debug log line tagged
+  `market_disabled_by_user`.
+
+### Backend (`routes/autopilot_routes.py`)
+- `AutopilotConfigIn` now declares the missing fields:
+  `disabled_market_labels`, `include_live_fixtures`,
+  `live_min_minute`, `live_max_minute`, `parlay_target_odds`,
+  `parlay_max_odds`. All optional, all validated.
+- `POST /autopilot/config` now:
+  * Rejects unknown market labels (400 with helpful list).
+  * Rejects "every label disabled" (400).
+  * Calls `_sync_autobet_allowed_markets` to UNION any enabled
+    canonical keys into `auto_bet_config.allowed_markets` so
+    `evaluate_risk_gates` + `parlay_engine` don't reject them.
+    **Never removes keys** (power users with a wider list keep it).
+- New `GET /autopilot/market-options` returns the catalogue +
+  per-user enabled state.
+- `GET /autopilot/candidates` already uses `_load_config` →
+  `rank_candidates`, so it honours the new filter automatically.
+
+### Frontend (`frontend/src/pages/AutopilotPage.js`)
+- New `MarketsCard` on the Daily tab, right below the
+  Configuration card. One checkbox per label grouped Full-time /
+  Goals lines / Half-time. "Select all" and "Select none" buttons.
+- Save button refuses to persist when every market is disabled
+  (frontend fast-fail + backend hard-fail).
+- Wires through the existing Save button — no new persistence code.
+- Note under the header: "Learning may still auto-exclude some
+  (league / market) pairs on top."
+- Loads `/autopilot/market-options` in `load()` alongside config.
+
+### Boundaries respected
+- `calibration.py` untouched.
+- `betway_supported_leagues` / `daily_leg_blacklist` untouched.
+- `autopilot_learning.py` untouched.
+- `auto_bet_config.allowed_markets` only ever UNIONED, never cleared.
+
+### Tests
+`tests/test_autopilot_market_checklist.py` — 8 new:
+- catalogue shape (aliases collapse correctly)
+- group wiring
+- canonical key consistency with PROVIDER_MARKET_MAP
+- `AutopilotConfig` round-trip
+- **regression guard**: empty `disabled_market_labels` == today's behaviour
+- **key assertion**: disabling OU 1.5 keeps OU 2.5 alive
+- label filter runs after `allowed_markets` (can only narrow)
+- disabling every OU label leaves 1X2 + BTTS alive
+
+**86/86** across autopilot + learning + target-payout + odds-merge suites.
+
+### Live preview verification
+- `GET /api/autopilot/market-options` → 9 options across 3 groups.
+- `POST /api/autopilot/config` with `{"disabled_market_labels":
+  ["Over/Under 1.5"]}` → persisted, `parlay_target_odds` + 
+  `include_live_fixtures` also round-trip.
+- Invalid label → 400 with the full list.
+- All labels disabled → 400 "at least one market must be enabled".
+
+New data-testids: `autopilot-markets-card`, `markets-select-all`,
+`markets-select-none`, `markets-group-<group>`,
+`market-checkbox-<slugified-label>`,
+`market-checkbox-<slug>-input`, `markets-all-disabled-warning`.

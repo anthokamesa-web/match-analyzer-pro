@@ -19,7 +19,7 @@ import logging
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -100,6 +100,58 @@ async def _save_config(db, user_id: str, cfg: AutopilotConfig) -> None:
 async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
     doc = await db.auto_bet_config.find_one({"user_id": user_id}, {"_id": 0})
     return AutoBetConfig.from_dict(doc)
+
+
+async def _sync_autobet_allowed_markets(
+    db, user_id: str, autopilot_cfg: AutopilotConfig,
+) -> None:
+    """2026-12 — Union any newly-enabled canonical market keys from
+    the autopilot config into ``auto_bet_config.allowed_markets``.
+
+    ``evaluate_risk_gates`` (auto_bet_engine.py:345) and
+    ``parlay_engine`` (L196) key on the AUTO-BET side's allowed
+    markets list, and that list is persisted separately.  If a user
+    turns ON HT markets or OU 1.5 here but their auto-bet config
+    was created before those keys existed, the engine would reject
+    every bet with ``market_not_allowed``.
+
+    Rules:
+      * ONLY add keys — never remove.  Autobet keeps its existing
+        breadth (so power users with a broader list aren't clipped).
+      * Compute the "needed" set from the autopilot canonical keys
+        MINUS any labels the user disabled.
+      * Short-circuit when nothing new is needed.
+    """
+    from autopilot_engine import (
+        PROVIDER_MARKET_MAP, AUTOPILOT_MARKET_LABELS,
+    )
+    disabled = set(autopilot_cfg.disabled_market_labels or [])
+    # If all labels for a canonical key are disabled, we DO NOT need
+    # that canonical key on the auto-bet side — but we also don't
+    # strip it (the rule is "never remove").  Just compute the
+    # positive need.
+    needed: Set[str] = set()
+    for label, canon in PROVIDER_MARKET_MAP.items():
+        if label not in AUTOPILOT_MARKET_LABELS:
+            # alias label (e.g. "1X2") — skip, we'll see its canonical
+            # display label in the loop too.
+            continue
+        if label in disabled:
+            continue
+        if canon in autopilot_cfg.allowed_markets:
+            needed.add(canon)
+    ab = await _load_autobet_config(db, user_id)
+    existing = set(ab.allowed_markets or [])
+    to_add = needed - existing
+    if not to_add:
+        return
+    merged = list(existing | to_add)
+    await db.auto_bet_config.update_one(
+        {"user_id": user_id},
+        {"$set": {"allowed_markets": merged,
+                   "updated_at": _iso_now()}},
+        upsert=True,
+    )
 
 
 def _parlay_verdict_message(verdict) -> str:
@@ -1175,14 +1227,28 @@ class AutopilotConfigIn(BaseModel):
     max_bets_per_day: Optional[int] = Field(default=None, ge=1, le=500)
     scan_interval_minutes: Optional[int] = Field(default=None, ge=1, le=240)
     allowed_markets: Optional[List[str]] = None
+    # 2026-12 — per-LABEL disable list.  Validated against
+    # AUTOPILOT_MARKET_OPTIONS in the update route so a typo can
+    # never slip past.  Empty list = behave exactly as today.
+    disabled_market_labels: Optional[List[str]] = None
     kickoff_min_minutes_ahead: Optional[int] = Field(default=None, ge=0, le=240)
     kickoff_max_hours_ahead: Optional[int] = Field(default=None, ge=1, le=48)
     only_betway_eligible_leagues: Optional[bool] = None
     exclude_high_risk: Optional[bool] = None
+    # 2026-12 — previously accepted via raw dict fallback but never
+    # mapped by Pydantic → silent drop on save.  Explicit fields now.
+    include_live_fixtures: Optional[bool] = None
+    live_min_minute: Optional[int] = Field(default=None, ge=0, le=120)
+    live_max_minute: Optional[int] = Field(default=None, ge=0, le=120)
     # Iter 242 — Parlay mode (OFF by default)
     parlay_mode_enabled: Optional[bool] = None
     parlay_legs: Optional[int] = Field(default=None, ge=2, le=4)
     parlay_stake: Optional[float] = Field(default=None, gt=0, le=10000)
+    # 2026-11 (grow-till-target parlay) — target / cap on running
+    # combined odds.  Previously accepted via raw dict fallback;
+    # explicit fields now so the client always sees validation.
+    parlay_target_odds: Optional[float] = Field(default=None, ge=1.01, le=10000.0)
+    parlay_max_odds: Optional[float] = Field(default=None, ge=1.01, le=10000.0)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1511,14 +1577,62 @@ def build_autopilot_router(db) -> APIRouter:
     async def update_config(payload: AutopilotConfigIn, user=Depends(get_current_user)):
         cur = await _load_config(db, user["id"])
         d = cur.to_dict()
-        for k, v in payload.model_dump(exclude_unset=True).items():
+        body = payload.model_dump(exclude_unset=True)
+        # 2026-12 — reject typo'd market labels so a bad save never
+        # silently disables nothing (or everything).
+        if "disabled_market_labels" in body:
+            from autopilot_engine import AUTOPILOT_MARKET_LABELS
+            incoming = [str(x) for x in (body["disabled_market_labels"] or [])]
+            bad = [x for x in incoming if x not in AUTOPILOT_MARKET_LABELS]
+            if bad:
+                raise HTTPException(
+                    400,
+                    f"unknown market labels: {bad!r} (expected one of "
+                    f"{sorted(AUTOPILOT_MARKET_LABELS)})",
+                )
+            # Guardrail: the UI must refuse to save "no market enabled",
+            # but defence-in-depth here too.
+            if set(incoming) >= AUTOPILOT_MARKET_LABELS:
+                raise HTTPException(
+                    400, "at least one market must be enabled",
+                )
+        for k, v in body.items():
             if v is not None:
                 d[k] = v
         if d["min_stake"] > d["max_stake"]:
             raise HTTPException(400, "min_stake must be ≤ max_stake")
         cfg = AutopilotConfig.from_dict(d)
         await _save_config(db, user["id"], cfg)
+        # 2026-12 — union any newly-enabled canonical keys into the
+        # user's auto-bet allowed_markets so evaluate_risk_gates
+        # (auto_bet_engine.py:345) and parlay_engine don't reject
+        # the same market.  We ONLY add keys — never remove — so
+        # the auto-bet fallback configuration keeps its existing
+        # breadth even after a user toggles something off here.
+        try:
+            await _sync_autobet_allowed_markets(db, user["id"], cfg)
+        except Exception as e:
+            logger.warning(
+                f"[autopilot-config] autobet sync failed uid={user['id']}: {e}"
+            )
         return cfg.to_dict()
+
+    @router.get("/market-options")
+    async def market_options(user=Depends(get_current_user)):
+        """Return the catalogue of market labels the UI renders as
+        checkboxes, plus the current enabled/disabled state for
+        this user.
+        """
+        from autopilot_engine import AUTOPILOT_MARKET_OPTIONS
+        cfg = await _load_config(db, user["id"])
+        disabled = set(cfg.disabled_market_labels or [])
+        return {
+            "options": [
+                {**opt, "enabled": opt["label"] not in disabled}
+                for opt in AUTOPILOT_MARKET_OPTIONS
+            ],
+            "disabled_market_labels": sorted(disabled),
+        }
 
     @router.post("/config/enable")
     async def enable_config(payload: Dict[str, bool] = Body(...), user=Depends(get_current_user)):

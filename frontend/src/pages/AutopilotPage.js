@@ -4,7 +4,7 @@
 // Every data-testid, every handler, every API call and the 30-second
 // background refresh (`load(true)`) stay exactly as they were — the settings
 // draft is kept in the parent so switching tabs preserves unsaved edits.
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import axios from "axios";
 import { useSearchParams } from "react-router-dom";
 import { API } from "../App";
@@ -64,6 +64,145 @@ const _PLACED_STATES = new Set([
   "placed", "settled", "won", "lost", "pushed", "void",
   "cashed_out", "awaiting_settlement",
 ]);
+
+
+// ────────────────── Markets checklist (2026-12) ───────────────
+
+const GROUP_LABELS = {
+  full_time: "Full-time result markets",
+  goals: "Goal lines",
+  half_time: "Half-time markets",
+};
+
+function MarketsCard({ options, draft, setDraft, testid }) {
+  const disabledSet = useMemo(
+    () => new Set((draft?.disabled_market_labels) || []),
+    [draft?.disabled_market_labels]
+  );
+  const anyEnabled = useMemo(
+    () => (options || []).some((o) => !disabledSet.has(o.label)),
+    [options, disabledSet]
+  );
+
+  if (!options || options.length === 0) {
+    return null;   // route not reachable yet; don't render an empty card.
+  }
+
+  const grouped = {};
+  options.forEach((o) => {
+    (grouped[o.group] = grouped[o.group] || []).push(o);
+  });
+
+  const toggle = (label, enable) => {
+    const next = new Set(disabledSet);
+    if (enable) next.delete(label);
+    else next.add(label);
+    setDraft({ ...draft, disabled_market_labels: Array.from(next).sort() });
+  };
+
+  const selectAll = () => {
+    setDraft({ ...draft, disabled_market_labels: [] });
+  };
+
+  const selectNone = () => {
+    setDraft({
+      ...draft,
+      disabled_market_labels: options.map((o) => o.label).sort(),
+    });
+  };
+
+  return (
+    <Card
+      data-testid={testid}
+      className="bg-slate-900 border-slate-800"
+    >
+      <CardHeader className="flex-row items-center justify-between flex-wrap gap-3">
+        <div>
+          <CardTitle className="text-white text-lg flex items-center gap-2">
+            Markets
+            {!anyEnabled && (
+              <span
+                data-testid="markets-all-disabled-warning"
+                className="text-[11px] font-normal text-rose-300 bg-rose-500/10 border border-rose-500/50 rounded px-2 py-0.5"
+              >
+                all disabled — Save blocked
+              </span>
+            )}
+          </CardTitle>
+          <div className="text-xs text-slate-500 mt-1 max-w-xl">
+            Toggle individual market lines. Over/Under 1.5, 2.5, and 3.5
+            are listed separately even though they share one canonical
+            key — check only the lines you want Autopilot to touch.
+            <span className="text-slate-400"> Learning may still
+              auto-exclude some (league / market) pairs on top.</span>
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            data-testid="markets-select-all"
+            onClick={selectAll}
+            className="px-2.5 py-1 text-xs rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+          >
+            Select all
+          </button>
+          <button
+            type="button"
+            data-testid="markets-select-none"
+            onClick={selectNone}
+            className="px-2.5 py-1 text-xs rounded border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+          >
+            Select none
+          </button>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {["full_time", "goals", "half_time"].map((grp) => {
+          const items = grouped[grp] || [];
+          if (items.length === 0) return null;
+          return (
+            <div key={grp} data-testid={`markets-group-${grp}`}>
+              <div className="text-xs uppercase tracking-wide text-slate-500 mb-2">
+                {GROUP_LABELS[grp] || grp}
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+                {items.map((opt) => {
+                  const enabled = !disabledSet.has(opt.label);
+                  const tid = `market-checkbox-${opt.label
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, "-")
+                    .replace(/^-|-$/g, "")}`;
+                  return (
+                    <label
+                      key={opt.label}
+                      data-testid={tid}
+                      className={`flex items-center gap-2 px-2.5 py-2 rounded border cursor-pointer transition-colors text-xs ${
+                        enabled
+                          ? "border-indigo-500/40 bg-indigo-500/10 text-slate-100"
+                          : "border-slate-800 bg-slate-950 text-slate-400"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="accent-indigo-500"
+                        checked={enabled}
+                        onChange={(e) => toggle(opt.label, e.target.checked)}
+                        data-testid={`${tid}-input`}
+                      />
+                      <span className="truncate" title={opt.canonical_key}>
+                        {opt.label}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </CardContent>
+    </Card>
+  );
+}
 
 
 // ────────────────── Autopilot Learning panel (2026-11) ─────────
@@ -476,6 +615,9 @@ export default function AutopilotPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [ticking, setTicking] = useState(false);
+  // 2026-12 — Market checklist (Daily tab).  Fetched once; state
+  // lives in ``draft.disabled_market_labels``.
+  const [marketOptions, setMarketOptions] = useState([]);
 
   const auth = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -485,7 +627,7 @@ export default function AutopilotPage() {
   const load = useCallback(async (background = false) => {
     if (!background) setLoading(true);
     try {
-      const [cfg, st, cands, bts, pnl, bal, x5, hist] = await Promise.all([
+      const [cfg, st, cands, bts, pnl, bal, x5, hist, mkts] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth, timeout: 30000 }),
         axios.get(`${API}/autopilot/status`, { headers: auth, timeout: 30000 }),
         axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth, timeout: 30000 }),
@@ -494,6 +636,7 @@ export default function AutopilotPage() {
         axios.get(`${API}/autopilot/balance`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
         axios.get(`${API}/x5-rollover/status`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
         axios.get(`${API}/autopilot/history?days=90`, { headers: auth, timeout: 30000 }).catch(() => ({ data: { days: [] } })),
+        axios.get(`${API}/autopilot/market-options`, { headers: auth, timeout: 30000 }).catch(() => ({ data: { options: [] } })),
       ]);
       setConfig(cfg.data);
       setDraft((d) => (background && d ? d : cfg.data));
@@ -505,6 +648,7 @@ export default function AutopilotPage() {
       setBalance(bal.data);
       setX5Status(x5.data);
       setHistoryDays(hist.data?.days || []);
+      setMarketOptions(mkts?.data?.options || []);
     } catch (e) {
       if (!background) toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
       else console.warn("[autopilot] background refresh failed:", e?.message);
@@ -566,6 +710,15 @@ export default function AutopilotPage() {
 
   const saveConfig = async () => {
     if (!draft) return;
+    // 2026-12 — defence-in-depth: refuse to save when every market
+    // is disabled (backend also rejects this, but failing fast in
+    // the UI is friendlier).
+    const disabledSet = new Set(draft.disabled_market_labels || []);
+    const anyEnabled = marketOptions.some((o) => !disabledSet.has(o.label));
+    if (marketOptions.length > 0 && !anyEnabled) {
+      toast.error("Enable at least one market before saving.");
+      return;
+    }
     setSaving(true);
     try {
       const { data } = await axios.post(`${API}/autopilot/config`, draft, { headers: auth });
@@ -1202,6 +1355,16 @@ export default function AutopilotPage() {
                 </div>
               </CardContent>
             </Card>
+
+            {/* 2026-12 — Markets checklist.  One checkbox per market
+                label, grouped Full-time / Goals lines / Half-time.
+                Saves through the existing Save button. */}
+            <MarketsCard
+              options={marketOptions}
+              draft={draft}
+              setDraft={setDraft}
+              testid="autopilot-markets-card"
+            />
 
             {/* Parlay mode — its own clearly separated section below Config */}
             <Card className="bg-slate-900 border-slate-800" data-testid="autopilot-parlay-card">
