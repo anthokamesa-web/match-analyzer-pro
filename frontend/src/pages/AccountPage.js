@@ -34,17 +34,18 @@ import {
   KeyRound, Trash2, LogOut, CheckCircle2, AlertCircle, Clock, ShieldCheck,
   Activity, BarChart3, Wallet, Sparkles, Bell, Wrench, UserCircle,
   ChevronRight, Crown, Atom, HeartPulse, FlaskConical, Award, Database,
-  Flame, Users,
+  Flame, Users, Bot,
 } from "lucide-react";
 
 // Iter 145be — Admin panel links surfaced inside /account when user.is_admin is true.
 const ADMIN_PANEL_LINKS = [
-  { to: "/admin/users",      label: "User Management",         sub: "View / search / disable / reset / delete users",           icon: Users,       accent: "cyan" },
-  { to: "/admin/engines",    label: "Engine Control Center",  sub: "Toggle Classic / Quantum, per-market routing, performance", icon: Atom,        accent: "cyan" },
-  { to: "/admin/health",     label: "System Health",           sub: "Cron jobs, queue depths, API rate-limit dashboards",       icon: HeartPulse,  accent: "emerald" },
-  { to: "/admin/data-gaps",  label: "Data Gaps",               sub: "Settlement / fixture-sync gap supervisor",                 icon: Database,    accent: "amber" },
-  { to: "/admin/nudge-ab",   label: "Nudge A/B Tests",         sub: "Tier upgrade nudge experiments",                           icon: FlaskConical, accent: "violet" },
-  { to: "/admin/sponsors",   label: "Sponsors",                sub: "Manage advertiser slots + creatives",                      icon: Award,       accent: "rose" },
+  { to: "/admin/users",            label: "User Management",         sub: "View / search / disable / reset / delete users",           icon: Users,       accent: "cyan" },
+  { to: "/admin/engines",          label: "Engine Control Center",  sub: "Toggle Classic / Quantum, per-market routing, performance", icon: Atom,        accent: "cyan" },
+  { to: "/admin/autopilot-slips",  label: "Autopilot Slips",         sub: "Cross-user Autopilot parlay explorer (read-only)",         icon: Bot,         accent: "cyan" },
+  { to: "/admin/health",           label: "System Health",           sub: "Cron jobs, queue depths, API rate-limit dashboards",       icon: HeartPulse,  accent: "emerald" },
+  { to: "/admin/data-gaps",        label: "Data Gaps",               sub: "Settlement / fixture-sync gap supervisor",                 icon: Database,    accent: "amber" },
+  { to: "/admin/nudge-ab",         label: "Nudge A/B Tests",         sub: "Tier upgrade nudge experiments",                           icon: FlaskConical, accent: "violet" },
+  { to: "/admin/sponsors",         label: "Sponsors",                sub: "Manage advertiser slots + creatives",                      icon: Award,       accent: "rose" },
 ];
 
 const STATUS_TONE = {

@@ -35,6 +35,7 @@ import AdminUsersPage from "./pages/AdminUsersPage";
 import AdminNudgeABPage from "./pages/AdminNudgeABPage";
 import AdminSponsorsPage from "./pages/AdminSponsorsPage";
 import AdminDataGapsPage from "./pages/AdminDataGapsPage";
+import AdminAutopilotSlipsPage from "./pages/AdminAutopilotSlipsPage";
 import AnalyticsConfidenceTrendPage from "./pages/AnalyticsConfidenceTrendPage";
 import SearchPage from "./pages/SearchPage";
 import TeamPage from "./pages/TeamPage";
@@ -165,6 +166,7 @@ function App() {
                   <Route path="/admin/nudge-ab" element={<RequireAuth><AdminNudgeABPage /></RequireAuth>} />
                   <Route path="/admin/sponsors" element={<RequireAuth><AdminSponsorsPage /></RequireAuth>} />
                   <Route path="/admin/data-gaps" element={<RequireAuth><AdminDataGapsPage /></RequireAuth>} />
+                  <Route path="/admin/autopilot-slips" element={<RequireAuth><AdminAutopilotSlipsPage /></RequireAuth>} />
                   <Route path="/analytics/confidence-trend" element={<RequireAuth><AnalyticsConfidenceTrendPage /></RequireAuth>} />
                   <Route path="/search" element={<RequireAuth><SearchPage /></RequireAuth>} />
                   <Route path="/team/:slug" element={<RequireAuth><TeamPage /></RequireAuth>} />

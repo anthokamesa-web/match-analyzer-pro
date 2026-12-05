@@ -8037,6 +8037,22 @@ except Exception as _admin_users_err:
     logger.exception("[admin-users] failed to mount routes: %s", _admin_users_err)
 
 
+# 2026-12-II — Admin-only cross-user Autopilot slip explorer.
+try:
+    from routes.admin_autopilot_slips_routes import (
+        build_admin_autopilot_slips_router,
+    )
+    app.include_router(build_admin_autopilot_slips_router(db), prefix="/api")
+    logger.info(
+        "[admin-autopilot-slips] mounted at /api/admin/autopilot/slips"
+    )
+except Exception as _admin_ap_slips_err:
+    logger.exception(
+        "[admin-autopilot-slips] failed to mount routes: %s",
+        _admin_ap_slips_err,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Iter 249 — Adaptive Ensemble Engine (Phase A + B foundations)
 #   * Dynamic team Elo (persisted in `team_ratings`)

@@ -8305,3 +8305,94 @@ New data-testids: `slip-history-filters`, `status-chip-{val}`,
 `slip-row-expand-{source}-{id}`, `slip-row-readd-{source}-{id}`,
 `slip-row-legs-{source}-{id}`, `slip-history-load-older`,
 `account-view-slip-history`, `autopilot-history-view-slip-history`.
+
+────────────────────────────────────────────────────────────
+2026-12-II · Admin Autopilot Slip Explorer (/admin/autopilot-slips)
+────────────────────────────────────────────────────────────
+
+### Why
+Support needed a cross-user, read-only view of today's Autopilot
+parlays so an admin can answer "why didn't my parlay place?"
+without SSH'ing into Mongo.
+
+### Backend — new file `routes/admin_autopilot_slips_routes.py`
+Gated by `Depends(build_admin_dep(db))`; non-admins get **403**.
+
+* **`GET /api/admin/autopilot/slips`** (max limit 200).  Filters:
+  `date` (UTC YYYY-MM-DD, defaults to today), `user` (email
+  substring OR exact user_id), `state` (with `placed` / `failed`
+  / `needs_review` buckets), `stage`, `min_legs`, `cursor` (the
+  previous page's last `created_at`).  Joins `auto_parlay_slips`
+  to `users` for email/name in a single `$in`.  Returns per-state
+  AND per-user summary counts via a Mongo aggregation.  Excludes
+  `screenshot_b64`, `timeline`, `attempts`, and
+  `slip_failure_artifacts` from the list payload.
+* **`GET /api/admin/autopilot/slips/{slip_id}`** — full slip with
+  legs enriched by `kickoff_utc` + `started` from `db.matches`,
+  owner user joined, full timeline and skipped_selections
+  surfaced for ops drilldown.  Read-only.
+
+### Frontend — new page `pages/AdminAutopilotSlipsPage.js`
+Linked from `/account` admin panel ("Autopilot Slips") and
+registered at `/admin/autopilot-slips`.  Non-admins bounce to
+`/` via `is_admin` guard.
+
+* UTC date picker (defaults to today).
+* User search (email substring or user_id).
+* State dropdown (All / Placed / Failed / Needs review /
+  Draft / Queued / Placing / Validated / Rejected).
+* Stage free-text filter + min_legs.
+* Summary tiles: Total / Placed / Failed / Needs review.
+* "By user" chips row surfaces per-user totals with placed /
+  failed / needs-review breakdowns, each clickable to re-filter.
+* Card list of slips with stage, state badge, time, leg count,
+  stake, combined odds, trigger, placed_bet_id, failure
+  message, and expand-to-leg drill-down fetched on demand.
+* Timeline + Skipped candidates sections inside each
+  expanded row for support diagnostics.
+* "Load older" pagination using `next_cursor`.
+* Read-only — never places, reruns, or mutates a slip.
+
+### Mount
+`server.py` includes `build_admin_autopilot_slips_router(db)` in
+the same try/except pattern as admin_users_routes; a failed
+import is logged but doesn't block app startup.
+
+### Tests — `backend/tests/test_admin_autopilot_slips.py`
+* `test_non_admin_receives_403` — non-admin dep → HTTP 403;
+  admin dep passes.
+* `test_admin_sees_slips_from_two_users` — seeds Alice (3 slips,
+  one being the 16-leg failure) + Bob (1 slip) + a yesterday
+  slip that MUST be excluded.  Asserts total/placed/failed
+  summary counts, both users visible in `by_user`, email join
+  on every row, no `screenshot_b64` leak, filter-by-user
+  substring works, `state=failed` returns only the 16-leg row,
+  `min_legs=10` filters correctly, detail endpoint returns 16
+  enriched legs + joined owner + no `screenshot_b64`, `start`
+  flag false for future kickoffs, unknown slip_id → 404.
+
+### Live preview verification (admin token on preview host)
+* `GET /api/admin/autopilot/slips` with non-admin JWT → **403**
+* `GET /api/admin/autopilot/slips?limit=2` with admin JWT → **200**,
+  returns `{date,slips,summary,next_cursor}`, no screenshot_b64.
+* `GET /api/admin/autopilot/slips/nope-does-not-exist` → **404**
+* `GET /api/admin/autopilot/slips?date=not-a-date` → **400** with
+  explicit "bad date" detail.
+
+### Boundaries respected
+* `calibration.py`, `autopilot_learning.py`, blacklists untouched.
+* `auto_bet_engine.py` + `autopilot_engine.py` untouched.
+* Existing `/api/autopilot/*` user routes unchanged — this is a
+  new siblings namespace under `/api/admin/autopilot/*`.
+* Page is strictly READ-ONLY (GET only); no rerun button, no
+  state mutation, no delete.
+
+New data-testids: `admin-autopilot-slips-page`,
+`admin-ap-slips-refresh`, `admin-ap-slips-stat-{total|placed|
+failed|needs-review}`, `admin-ap-slips-{date|user|state|
+stage|min-legs}`, `admin-ap-slips-by-user`,
+`admin-ap-slips-by-user-{user_id}`, `admin-ap-slips-list`,
+`admin-ap-slips-row-{slip_id}` (+ `-email`, `-msg`, `-toggle`),
+`admin-ap-slips-legs-{slip_id}`,
+`admin-ap-slips-leg-{slip_id}-{idx}`, `admin-ap-slips-empty`,
+`admin-ap-slips-load-older`.
