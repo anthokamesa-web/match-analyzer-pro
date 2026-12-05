@@ -8231,3 +8231,77 @@ unreadable"* on every high-digit parlay.
 - Case-insensitive match for the `parlay odds` anchor.
 
 **96/96** across betway + autopilot + target-payout regression suites.
+
+
+────────────────────────────────────────────────────────────
+## 2026-12-05 — Slip History page (/account/slip-history)
+
+### What shipped
+Unified history view for both Betway slips (`betway_bets`) and
+Autopilot parlays (`auto_parlay_slips`) for the logged-in user,
+with filter chips, expandable legs, "Load older" paging, and a
+"Re-add to Bet Slip" button that funnels legs into the existing
+`BetSlipContext.bulkAddPicks` pipeline — identical to how
+`TargetPayoutPage` does it. **Never places a bet automatically.**
+
+### Backend
+- `GET /api/betway/parlays` extended with `status`, `stage`,
+  `before`-cursor, and `limit` (capped at 100).  Still
+  user-scoped; still excludes `screenshot_b64`.  `status=failed`
+  is an alias that covers failed / error / slip_verify_failed /
+  slip_build_failed.
+- New `GET /api/betway/parlays/{bet_id}/legs` — returns the
+  user's slip legs enriched with `kickoff_utc` + `started` from
+  `db.matches` (single `$in` batch so 18-leg slips stay snappy).
+  Returns 404 for cross-user access.
+- New `GET /api/autopilot/parlay/{slip_id}/legs` — same shape for
+  `auto_parlay_slips`. `confidence` falls back to
+  `quantum_confidence`. `market_label` falls back to
+  `market_type`.
+
+### Frontend
+- New page `frontend/src/pages/SlipHistoryPage.js` at
+  `/account/slip-history`:
+  - **Status chips**: All / Placed / Failed
+  - **Source chips**: Both / Bet Slip / Autopilot
+  - Rows expand to show every leg with kickoff / market / pick /
+    odds + failure_reason / miss_reason when present.
+  - **Re-add to Bet Slip** maps every non-started leg to the
+    BetSlipContext pick shape (`fixture_id = match_id`,
+    `market_type = market_label`, `prediction = pick`, plus
+    teams/league/country/odds/confidence/line/kickoff),
+    calls `bulkAddPicks` + `setDrawerOpen(true)`, and toasts
+    how many were added + how many were skipped (both kickoff-
+    gated and duplicate-gated counts).
+  - **Load older** uses the last row's `created_at` as `before`
+    cursor.
+- **Account page** — "Recent parlays" card header now carries a
+  **View full history →** link to `/account/slip-history`.
+- **Autopilot > History** tab — top-right link with same target.
+
+### Tests
+- `tests/test_slip_history_api.py` — 2 new (covers the failed
+  16-leg slip scenario):
+  * ``test_list_parlays_user_scoped_and_filtered`` — seeds a failed
+    16-leg slip for user-A + a placed slip for user-B.  Asserts
+    status/stage/before/limit filters, `screenshot_b64` never
+    leaks, cross-user 404 on the legs endpoint.
+  * ``test_autopilot_parlay_legs_endpoint`` — asserts kickoff +
+    started enrichment, confidence ← quantum_confidence fallback,
+    cross-user 404.
+- **98/98** pass across slip-history + betway slip-reader +
+  autopilot checklist + learning + target-payout + odds-merge.
+
+### Boundaries respected
+- `calibration.py`, `autopilot_learning.py`, blacklists all
+  untouched.
+- `/api/betway/parlay` (placement endpoint) unchanged.
+- `BetSlipContext.bulkAddPicks` unchanged — the new page simply
+  calls the existing signature.
+
+New data-testids: `slip-history-filters`, `status-chip-{val}`,
+`source-chip-{val}`, `slip-history-rows`, `slip-history-loading`,
+`slip-history-empty`, `slip-row-{source}-{id}`,
+`slip-row-expand-{source}-{id}`, `slip-row-readd-{source}-{id}`,
+`slip-row-legs-{source}-{id}`, `slip-history-load-older`,
+`account-view-slip-history`, `autopilot-history-view-slip-history`.

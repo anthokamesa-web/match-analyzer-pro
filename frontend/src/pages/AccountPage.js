@@ -686,14 +686,23 @@ const ParlayHistoryCard = ({ parlays, onRefresh }) => (
   <section className="rounded-2xl border border-border bg-card p-5" data-testid="parlay-history-card">
     <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
       <h2 className="font-display text-lg font-semibold">Recent parlays</h2>
-      <Button
-        onClick={onRefresh}
-        variant="outline"
-        data-testid="parlays-refresh-btn"
-        className="h-8 rounded-full px-3.5 text-xs border-border bg-card hover:bg-muted text-foreground"
-      >
-        <Clock className="w-3.5 h-3.5 mr-1" /> Refresh
-      </Button>
+      <div className="flex gap-2">
+        <a
+          href="/account/slip-history"
+          data-testid="account-view-slip-history"
+          className="text-xs rounded-full px-3.5 h-8 inline-flex items-center border border-border bg-card hover:bg-muted text-foreground"
+        >
+          View full history →
+        </a>
+        <Button
+          onClick={onRefresh}
+          variant="outline"
+          data-testid="parlays-refresh-btn"
+          className="h-8 rounded-full px-3.5 text-xs border-border bg-card hover:bg-muted text-foreground"
+        >
+          <Clock className="w-3.5 h-3.5 mr-1" /> Refresh
+        </Button>
+      </div>
     </div>
 
     {parlays.length === 0 ? (

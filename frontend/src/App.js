@@ -39,6 +39,7 @@ import AnalyticsConfidenceTrendPage from "./pages/AnalyticsConfidenceTrendPage";
 import SearchPage from "./pages/SearchPage";
 import TeamPage from "./pages/TeamPage";
 import DailyBetslipsPage from "./pages/DailyBetslipsPage";
+import SlipHistoryPage from "./pages/SlipHistoryPage";
 import WeekendPage from "./pages/WeekendPage";
 import TournamentHubPage from "./pages/TournamentHubPage";
 import MyTeamsPage from "./pages/MyTeamsPage";
@@ -158,6 +159,7 @@ function App() {
                   <Route path="/autopilot" element={<RequireAuth><AutopilotPage /></RequireAuth>} />
                   <Route path="/account/betslips" element={<RequireAuth><DailyBetslipsPage /></RequireAuth>} />
                   <Route path="/account/earnings" element={<RequireAuth><EarningsPage /></RequireAuth>} />
+                  <Route path="/account/slip-history" element={<RequireAuth><SlipHistoryPage /></RequireAuth>} />
                   <Route path="/admin/health" element={<RequireAuth><AdminHealthPage /></RequireAuth>} />
                   <Route path="/admin/users" element={<RequireAuth><AdminUsersPage /></RequireAuth>} />
                   <Route path="/admin/nudge-ab" element={<RequireAuth><AdminNudgeABPage /></RequireAuth>} />

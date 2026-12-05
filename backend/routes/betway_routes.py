@@ -939,13 +939,113 @@ def build_betway_router(db) -> APIRouter:
         )
 
     @router.get("/parlays")
-    async def list_parlays(user=Depends(get_current_user), limit: int = 20):
+    async def list_parlays(
+        user=Depends(get_current_user),
+        limit: int = 20,
+        status: Optional[str] = None,
+        stage: Optional[str] = None,
+        before: Optional[str] = None,
+    ):
+        """2026-12-II — Slip History page uses this endpoint.  Added
+        ``status`` / ``stage`` / ``before``-cursor filters and capped
+        limit at 100.  Still user-scoped and still excludes
+        ``screenshot_b64`` (heavy).
+        """
         limit = max(1, min(limit, 100))
+        q: Dict[str, Any] = {"user_id": user["id"]}
+        if status:
+            # Accept "failed" as an alias for every non-"placed" terminal
+            # state the worker records.  Keeps the UI chip simple.
+            if status == "failed":
+                q["status"] = {"$in": ["failed", "error",
+                                        "slip_verify_failed",
+                                        "slip_build_failed"]}
+            else:
+                q["status"] = status
+        if stage:
+            q["stage"] = stage
+        if before:
+            q["created_at"] = {"$lt": before}
         cursor = db.betway_bets.find(
-            {"user_id": user["id"]},
-            {"_id": 0, "screenshot_b64": 0},  # strip heavy field for list
+            q, {"_id": 0, "screenshot_b64": 0},
         ).sort("created_at", -1).limit(limit)
         return {"bets": await cursor.to_list(None)}
+
+    @router.get("/parlays/{bet_id}/legs")
+    async def get_parlay_legs(bet_id: str, user=Depends(get_current_user)):
+        """2026-12-II — Return the legs of a Betway slip the LOGGED-IN
+        user placed.  Each leg carries ``kickoff_utc`` and a
+        ``started`` boolean looked up by ``match_id`` so the
+        Re-add flow can skip legs whose match has already kicked
+        off.  Never exposes slips belonging to other users.
+        """
+        doc = await db.betway_bets.find_one(
+            {"id": bet_id, "user_id": user["id"]},
+            {"_id": 0, "screenshot_b64": 0},
+        )
+        if not doc:
+            raise HTTPException(404, "slip not found")
+        raw_legs = (doc.get("placed_selections") or []) \
+                   or (doc.get("selections") or [])
+        # Collect match_ids so we can look up kickoff + status in ONE
+        # round-trip (batches of ≤20 keep Mongo snappy on 18-leg slips).
+        match_ids = [lg.get("match_id") for lg in raw_legs if lg.get("match_id")]
+        match_rows: Dict[str, Dict[str, Any]] = {}
+        if match_ids:
+            async for m in db.matches.find(
+                {"id": {"$in": match_ids}},
+                {"_id": 0, "id": 1, "kickoff_utc": 1, "date": 1,
+                 "status": 1, "fixture_id": 1},
+            ):
+                match_rows[m["id"]] = m
+        now = _iso_now()
+        legs_out: List[Dict[str, Any]] = []
+        for lg in raw_legs:
+            mid = lg.get("match_id")
+            m = match_rows.get(mid) or {}
+            ko = (m.get("kickoff_utc") or m.get("date")
+                   or lg.get("kickoff_utc"))
+            started = False
+            if ko:
+                try:
+                    started = (str(ko) <= now) or bool(
+                        m.get("status") and m["status"] != "NS"
+                    )
+                except Exception:
+                    started = False
+            legs_out.append({
+                "match_id": mid,
+                "fixture_id": lg.get("fixture_id") or m.get("fixture_id"),
+                "home_team": lg.get("home_team"),
+                "away_team": lg.get("away_team"),
+                "league": lg.get("league"),
+                "country": lg.get("country"),
+                "market_label": lg.get("market_label"),
+                "pick": lg.get("pick"),
+                "line": lg.get("line"),
+                "odds": lg.get("odds") or lg.get("clicked_button_odds"),
+                "confidence": lg.get("confidence"),
+                "kickoff_utc": ko,
+                "started": bool(started),
+                "match_status": m.get("status"),
+                "failure_reason": lg.get("failure_reason"),
+                "outcome": lg.get("outcome"),
+            })
+        return {
+            "id": doc["id"],
+            "source": "slip",
+            "status": doc.get("status"),
+            "stage": doc.get("stage"),
+            "message": doc.get("message"),
+            "created_at": doc.get("created_at"),
+            "placed_at": doc.get("placed_at"),
+            "stake": doc.get("stake"),
+            "combined_odds": (
+                (doc.get("slip_odds") or {}).get("combined_decimal")
+                if isinstance(doc.get("slip_odds"), dict) else None
+            ),
+            "legs": legs_out,
+        }
 
     @router.post("/diagnostic")
     async def run_diagnostic(bg: BackgroundTasks, user=Depends(get_current_user)):

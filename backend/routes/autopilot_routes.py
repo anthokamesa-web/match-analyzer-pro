@@ -3102,6 +3102,84 @@ def build_autopilot_router(db) -> APIRouter:
             "availability_dropped": availability_dropped,
         }
 
+    @router.get("/parlay/{slip_id}/legs")
+    async def get_autopilot_parlay_legs(
+        slip_id: str, user=Depends(get_current_user),
+    ):
+        """2026-12-II — Slip History page.  Return the legs of the
+        logged-in user's Autopilot parlay slip, each enriched with
+        ``kickoff_utc`` and a ``started`` boolean looked up by
+        ``match_id`` so the Re-add flow can skip already-kicked-off
+        legs.
+        """
+        doc = await db.auto_parlay_slips.find_one(
+            {"id": slip_id, "user_id": user["id"]},
+            {"_id": 0},
+        )
+        if not doc:
+            raise HTTPException(404, "slip not found")
+        raw_legs = doc.get("legs") or []
+        match_ids = [lg.get("match_id") for lg in raw_legs if lg.get("match_id")]
+        match_rows: Dict[str, Dict[str, Any]] = {}
+        if match_ids:
+            async for m in db.matches.find(
+                {"id": {"$in": match_ids}},
+                {"_id": 0, "id": 1, "kickoff_utc": 1, "date": 1,
+                 "status": 1, "fixture_id": 1},
+            ):
+                match_rows[m["id"]] = m
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        legs_out: List[Dict[str, Any]] = []
+        for lg in raw_legs:
+            mid = lg.get("match_id")
+            m = match_rows.get(mid) or {}
+            ko = (lg.get("kickoff_utc") or m.get("kickoff_utc")
+                   or m.get("date"))
+            started = False
+            if ko:
+                try:
+                    started = (str(ko) <= now) or bool(
+                        m.get("status") and m["status"] != "NS"
+                    )
+                except Exception:
+                    started = False
+            legs_out.append({
+                "match_id": mid,
+                "fixture_id": lg.get("fixture_id") or m.get("fixture_id"),
+                "home_team": lg.get("home_team"),
+                "away_team": lg.get("away_team"),
+                "league": lg.get("league"),
+                "country": lg.get("country"),
+                "market_label": lg.get("market_label")
+                    or lg.get("market_type"),
+                "pick": lg.get("pick"),
+                "line": lg.get("line"),
+                "odds": lg.get("placed_odds") or lg.get("odds"),
+                "confidence": (lg.get("confidence")
+                                if lg.get("confidence") is not None
+                                else lg.get("quantum_confidence")),
+                "kickoff_utc": ko,
+                "started": bool(started),
+                "match_status": m.get("status"),
+                "failure_reason": lg.get("failure_reason"),
+                "outcome": lg.get("outcome"),
+                "miss_reason": lg.get("miss_reason"),
+            })
+        return {
+            "id": doc["id"],
+            "source": "autopilot",
+            "status": doc.get("state"),
+            "stage": doc.get("stage"),
+            "message": doc.get("message"),
+            "created_at": doc.get("created_at"),
+            "placed_at": doc.get("placed_at"),
+            "stake": doc.get("stake"),
+            "combined_odds": doc.get("combined_decimal")
+                or doc.get("combined_odds"),
+            "legs": legs_out,
+        }
+
     @router.post("/parlay/{slip_id}/rerun-preview")
     async def rerun_preview(slip_id: str, user=Depends(get_current_user)):
         """Verify-only preview — returns the proposed rebuilt slip

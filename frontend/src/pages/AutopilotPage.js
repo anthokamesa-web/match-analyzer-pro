@@ -1502,6 +1502,15 @@ export default function AutopilotPage() {
 
           {/* ─────────────────────── HISTORY ─────────────────────── */}
           <TabsContent value="history" className="space-y-4 mt-4">
+            <div className="flex justify-end">
+              <a
+                href="/account/slip-history"
+                data-testid="autopilot-history-view-slip-history"
+                className="text-xs text-indigo-300 hover:text-indigo-200 underline"
+              >
+                View full slip history →
+              </a>
+            </div>
             <HistoryByDate
               days={historyDays}
               todayBets={bets}
