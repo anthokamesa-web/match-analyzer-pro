@@ -8162,3 +8162,72 @@ New data-testids: `autopilot-markets-card`, `markets-select-all`,
 `markets-select-none`, `markets-group-<group>`,
 `market-checkbox-<slugified-label>`,
 `market-checkbox-<slug>-input`, `markets-all-disabled-warning`.
+
+
+────────────────────────────────────────────────────────────
+## 2026-12-05 — Betway slip reader: high-digit parlay prices + retry
+
+### Problem
+Production ``slip_failure_artifacts`` for 16-18 leg parlays carried:
+```
+raw_text="@\n+58158"    combined_american=null
+raw_text="@\n+92235"    combined_american=null
+raw_text="@\n+154357"   combined_american=null
+raw_text="17\nBet Slip\nParlay Odds +61457"   (no '@')
+```
+All three readers in ``betway_automation.py`` capped at ``[+-]\d{2,4}``
+and the "Parlay Odds ±N" layout had no '@' anchor, so
+``combined_american`` stayed null and the pre-place verifier aborted
+with *"cannot verify parlay price: live Betway combined odds
+unreadable"* on every high-digit parlay.
+
+### Fix (`backend/betway_automation.py`)
+1. **JS collapsed-slip regex (≈L2417)** widened to:
+   ```js
+   /(?:@|parlay\s*odds)\s*([+\-\u2212\u2013\u2014]?\d{1,3}(?:,\d{3})+
+                            |[+\-\u2212\u2013\u2014]?\d{2,7})
+     (?=$|\s|[^0-9,])/i
+   ```
+   Matches `@ +58158`, `@ \u2212142`, `Parlay Odds +61457`,
+   `@ +1,234`, and all pre-existing 2-4 digit shapes.
+2. **Outer-quote fallback regexes (≈L2749 + L2766)** widened the same
+   way (thousands commas + 2-7 digit magnitudes).
+3. **Per-leg `_priceFromRaw` (≈L3115)** widened to accept the same
+   magnitudes + thousands commas + unicode minus normalisation up
+   front.
+4. **Python converters** (`_american_to_decimal`,
+   `_american_to_decimal_str`, and the verifier-local
+   `_american_to_decimal`) all now strip commas + unicode minus
+   (`\u2212`/`\u2013`/`\u2014`) before parsing.  `+58158 → 582.58`,
+   `+1,234 → 13.34`, `−142 → 1.7042`.
+5. **Pre-place retry loop** — when `live_combined` comes back None
+   AND `slip_count == planned_leg_count` AND the raw text contains
+   `@` or `Parlay Odds`, re-read the slip up to 3× at 750ms
+   intervals before giving up.  Keeps the 2% tolerance check and
+   logs `diff_pct` on every attempt.
+6. **Clear abort message** — when still unreadable, the fail reason
+   now includes the first 500 chars of the raw slip text so the
+   next operator sees exactly what Betway rendered.
+
+### Boundaries respected
+- `calibration.py` untouched.
+- `autopilot_learning.py` untouched.
+- `COMBINED_ODDS_TOLERANCE_PCT = 2%` unchanged.
+- The 17-leg `diff_pct` still logs via the same `pre_place_odds`
+  dict.
+
+### Tests
+`tests/test_betway_collapsed_slip_combined_parse.py` — 10 new:
+- Python converters decode `+58158`, `+154357`, `+1,234`, `−142`,
+  `@ +58158`, `Parlay Odds +61457`.
+- `_american_to_decimal(str)` tolerates commas + unicode minus.
+- Regression guard: `+200` / `-223` / `1.57` / `""` / `None`
+  still behave as today.
+- Mirrored JS regex matches `@\n+58158`, `@\n+92235`, `@\n+154357`,
+  `17\nBet Slip\nParlay Odds +61457`, `3 Pick Parlay\n@\n+169`,
+  `@ +1,234`, `@ \u2212142`.
+- Regex rejects non-odds text (`+5 Pick Parlay`, `17 Legs`,
+  match-clock noise, draft-mode strings without the anchor).
+- Case-insensitive match for the `parlay odds` anchor.
+
+**96/96** across betway + autopilot + target-payout regression suites.

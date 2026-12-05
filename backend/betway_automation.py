@@ -2189,9 +2189,18 @@ async def _expand_collapsed_slip(page) -> bool:
 
 
 def _american_to_decimal_str(s: Any) -> Optional[float]:
-    """'+200' -> 3.0, '-223' -> 1.4484, '1.57' -> 1.57.  None if unparsable."""
+    """'+200' -> 3.0, '-223' -> 1.4484, '1.57' -> 1.57.  None if unparsable.
+
+    2026-12-II — accept comma thousands separators, unicode minus,
+    and 5-7 digit magnitudes.  Betway renders 17+ leg parlays as
+    "+58158" / "+154357" / "+1,234" / "−142".
+    """
     try:
-        t = str(s or "").replace(",", "").replace("−", "-").strip()
+        t = str(s or "")
+        # Strip commas and normalise unicode minus / en-dash / em-dash.
+        t = (t.replace(",", "")
+               .replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+               .strip())
         if not t:
             return None
         t = t.split()[-1]
@@ -2407,14 +2416,19 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                 // Iter 313 — combined-price readout from the
                 // collapsed slip header.  Betway renders the
                 // parlay / double / treble quote as "@ ±NNN" on
-                // the top strip (e.g. "3 Legs @ +604").  Scan
-                // the first 1200 chars of raw text for that
-                // pattern so the pre-place verifier has a
-                // combined price without needing to expand the
-                // slip.  Fall back to None (verifier logs it).
+                // the top strip (e.g. "3 Legs @ +604").
+                //
+                // 2026-12-II — a 17+ leg parlay produces +58158 /
+                // +92235 / +154357 (any number of digits, sometimes
+                // thousands-comma formatted), and on some layouts
+                // the header is "Parlay Odds +61457" with NO '@'.
+                // Accept both anchors, unicode minus, comma
+                // thousands, and 2-7 digit magnitudes.  Scan the
+                // first 1200 chars of raw text so we never need to
+                // expand the slip for the combined price.
                 let combinedAmer = null;
                 const combMatch = txt.match(
-                    /@\s*([+-]\d{2,4})(?=$|\s|[^0-9])/
+                    /(?:@|parlay\s*odds)\s*([+\-\u2212\u2013\u2014]?\d{1,3}(?:,\d{3})+|[+\-\u2212\u2013\u2014]?\d{2,7})(?=$|\s|[^0-9,])/i
                 );
                 if (combMatch) {
                     combinedAmer = combMatch[1];
@@ -2744,9 +2758,12 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                         "[data-testid='betslip-odds']"
                     );
                     if (!oddsEl) continue;
-                    const t = (oddsEl.innerText || '').replace('−', '-');
+                    const t = (oddsEl.innerText || '')
+                        .replace(/[\u2212\u2013\u2014]/g, '-');
+                    // 2026-12-II — widen to accept thousands-comma
+                    // and 2-7 digit magnitudes (17+ leg parlays).
                     const mm = t.match(
-                        /(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/
+                        /(^|[\s·|·])([+\-]\d{1,3}(?:,\d{3})+|[+\-]\d{2,7})(?=$|[\s·|·])/
                     );
                     if (mm) {
                         outerAmer = mm[2];
@@ -2758,12 +2775,14 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                 if (!outerAmer) {
                     for (const el of outerCandidates) {
                         if (_descendsFromAnyIn(el, excluded)) continue;
-                        const t = (el.innerText || '').replace('−', '-');
-                        // Accept only a well-formed signed integer
-                        // (``+350`` / ``-110``).  Decimal outer prices
-                        // are accepted too but must be ≥ 1.01 and
-                        // formatted as a lone float token.
-                        const mm = t.match(/(^|[\s·|·])([+-]\d{2,4})(?=$|[\s·|·])/);
+                        const t = (el.innerText || '')
+                            .replace(/[\u2212\u2013\u2014]/g, '-');
+                        // Accept a signed integer with optional
+                        // thousands commas and 2-7 digit magnitudes
+                        // (``+350`` / ``-110`` / ``+58,158`` / ``+154357``).
+                        const mm = t.match(
+                            /(^|[\s·|·])([+\-]\d{1,3}(?:,\d{3})+|[+\-]\d{2,7})(?=$|[\s·|·])/
+                        );
                         if (mm) {
                             outerAmer = mm[2];
                             outerSource = el.getAttribute('data-testid') || 'outer';
@@ -3106,16 +3125,23 @@ async def _read_slip_state(page, expand: bool = True) -> Dict[str, Any]:
                 // decimal, rejects nonfinite and ≤ 1.0 values, and
                 // surfaces suspended / unreadable statuses.
                 function _priceFromRaw(raw) {
-                    const trimmed = (raw || '').trim();
+                    const trimmed = (raw || '')
+                        .replace(/[\u2212\u2013\u2014]/g, '-')
+                        .trim();
                     if (!trimmed) return { odds_decimal: null, status: 'unreadable' };
                     if (/susp/i.test(trimmed)) {
                         return { odds_decimal: null, status: 'suspended' };
                     }
-                    // Strict American pattern: a sign then digits.
-                    const am = trimmed.match(/^([+-])(\d{2,4})\s*$/);
+                    // 2026-12-II — accept 2-7 digit magnitudes +
+                    // optional thousands-comma formatting
+                    // ("+58,158" / "+154357") so 17+ leg SGPs and
+                    // high-odds single legs parse.
+                    const am = trimmed.match(
+                        /^([+\-])(\d{1,3}(?:,\d{3})+|\d{2,7})\s*$/
+                    );
                     if (am) {
                         const sign = am[1];
-                        const n = parseInt(am[2], 10);
+                        const n = parseInt(am[2].replace(/,/g, ''), 10);
                         if (!isFinite(n) || n <= 0) {
                             return { odds_decimal: null, status: 'unreadable' };
                         }
@@ -3896,13 +3922,21 @@ async def _read_account_balance(page) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _american_to_decimal(american: float) -> float:
+def _american_to_decimal(american: Any) -> float:
     """Convert American moneyline odds to decimal odds.
 
-    Returns the decimal form.  Caller is responsible for validating the
-    input is a non-zero number.
+    Returns the decimal form.  2026-12-II — tolerates string input
+    with comma thousands separators and unicode minus
+    ("+58,158", "−142") so the caller doesn't have to pre-clean.
     """
-    a = float(american)
+    if isinstance(american, str):
+        t = (american.replace(",", "")
+                       .replace("\u2212", "-")
+                       .replace("\u2013", "-")
+                       .replace("\u2014", "-").strip())
+        a = float(t)
+    else:
+        a = float(american)
     if a > 0:
         return round(1.0 + (a / 100.0), 4)
     return round(1.0 + (100.0 / abs(a)), 4)
@@ -9513,8 +9547,15 @@ async def _run(
             kind_drift = list(_match_report.get("mismatched_components") or [])
             # 2. Combined-odds check from the clicked buttons.
             def _american_to_decimal(s: str) -> Optional[float]:
+                """2026-12-II — accept comma thousands, unicode minus,
+                and 5-7 digit magnitudes (17+ leg parlays like
+                '+58158' / '+154357')."""
                 try:
-                    s = (s or "").replace(",", "").strip()
+                    s = (str(s or "")
+                           .replace(",", "")
+                           .replace("\u2212", "-")
+                           .replace("\u2013", "-")
+                           .replace("\u2014", "-").strip())
                     if not s:
                         return None
                     if s.startswith("+"):
@@ -9574,6 +9615,62 @@ async def _run(
             if _slip_dec:
                 live_combined = _slip_dec
                 live_combined_source = "slip_card_header"
+
+            # 2026-12-II — retry when the combined price came back
+            # empty but Betway's text clearly carries one.  The old
+            # regex missed +58158 / +154357 / "Parlay Odds +N", and
+            # even with the new regex a slow render can leave the
+            # header blank on the first read.  Retry up to 3× at
+            # 750ms as long as:
+            #   * no outer price yet AND
+            #   * slip count matches planned leg count AND
+            #   * raw text already contains a combined-price anchor
+            #     ('@' or 'Parlay Odds') so we know a price is on
+            #     its way.
+            if (
+                live_combined is None
+                and slip_count is not None
+                and slip_count == planned_leg_count
+                and slip_count > 0
+            ):
+                _raw = (slip_state.get("raw_text") or "")[:4000]
+                _has_anchor = ("@" in _raw) or bool(re.search(
+                    r"parlay\s*odds", _raw, re.I,
+                ))
+                if _has_anchor:
+                    for _attempt in range(3):
+                        try:
+                            await asyncio.sleep(0.75)
+                            slip_state = await _read_slip_state(page) or slip_state
+                            _slip_dec_r = _american_to_decimal(
+                                slip_state.get("combined_american") or ""
+                            )
+                            if _slip_dec_r:
+                                live_combined = _slip_dec_r
+                                live_combined_source = (
+                                    "slip_card_header_retry"
+                                )
+                                logger.info(
+                                    "[parlay-verify] combined odds recovered "
+                                    f"on retry #{_attempt + 1}: "
+                                    f"{slip_state.get('combined_american')!r} "
+                                    f"-> {_slip_dec_r}"
+                                )
+                                # refresh slip_count / status
+                                slip_count = (
+                                    slip_state.get("selection_count")
+                                    if slip_state.get("selection_count") is not None
+                                    else slip_state.get("count")
+                                )
+                                slip_status = slip_state.get("status")
+                                break
+                        except Exception as _re:
+                            logger.warning(
+                                "[parlay-verify] combined-odds retry "
+                                f"#{_attempt + 1} failed: {_re}"
+                            )
+                            continue
+
             # Record provenance on the result dict so operators can
             # see which DOM container the outer quote came from.
             result["pre_place_outer_quote_source"] = live_combined_source
@@ -9789,10 +9886,15 @@ async def _run(
                         "selections (require_all_legs=True)"
                     )
                 elif not _valid_price(live_combined):
+                    # 2026-12-II — surface the raw slip text on the
+                    # abort so the next operator can see exactly what
+                    # Betway rendered (and why the readers missed it).
+                    _raw_snippet = (slip_state.get("raw_text") or "")[:500]
                     fail_reasons.append(
                         "cannot verify parlay price: live Betway combined "
-                        "odds unreadable / invalid from the slip "
-                        "(require_all_legs=True)"
+                        "odds unreadable / invalid from the slip after "
+                        "retries (require_all_legs=True). "
+                        f"raw_slip_text={_raw_snippet!r}"
                     )
                 elif (
                     odds_diff_pct is not None
