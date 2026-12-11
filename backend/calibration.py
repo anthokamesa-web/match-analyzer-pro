@@ -65,6 +65,15 @@ _DIRECTION_AWARE_MARKETS = {
     "Both Teams to Score (BTTS)",
     "BTTS",
     "HT BTTS",
+    # 2026-12-III — split Over/Under markets so Over and Under
+    # calibrate independently.  Pooling them let an Under bucket
+    # that hit 70% mask an Over bucket that hit 42% (or vice versa).
+    "Over/Under 1.5",
+    "Over/Under 2.5",
+    "Over/Under 3.5",
+    "HT O/U 0.5",
+    "HT Over/Under 0.5",
+    "HT O/U 1.5",
 }
 
 
@@ -73,8 +82,9 @@ def calibration_key(market_type: Optional[str], prediction: Optional[str]) -> st
 
     For BTTS-family markets this returns e.g. ``"Both Teams to Score
     (BTTS) - Yes"`` / ``" - No"`` so Yes and No calibrate independently.
-    For every other market the original ``market_type`` is returned
-    unchanged so we don't regress any existing bucket.
+    For Over/Under-family markets returns ``" - Over"`` / ``" - Under"``
+    (2026-12-III).  For every other market the original ``market_type``
+    is returned unchanged so we don't regress any existing bucket.
 
     Both ``market_type`` and ``prediction`` are accepted as ``None``
     and just fall through to the unchanged key — callers can always
@@ -84,11 +94,14 @@ def calibration_key(market_type: Optional[str], prediction: Optional[str]) -> st
         return market_type or ""
     if market_type in _DIRECTION_AWARE_MARKETS and prediction:
         pick = str(prediction).strip()
-        # Normalise: only the literal "Yes" / "No" tail matters for
-        # splitting; anything else (e.g. "Yes - both score") still
-        # collapses to the prefix it starts with.
+        # Normalise: only the literal "Yes" / "No" / "Over" / "Under"
+        # tail matters for splitting; anything else (e.g. "Yes - both
+        # score", "Over 2.5 goals") still collapses to the first word.
         head = pick.split()[0].rstrip(",").rstrip("-") if pick else ""
-        if head.lower() in ("yes", "no"):
+        h = head.lower()
+        if h in ("yes", "no"):
+            return f"{market_type} - {head.capitalize()}"
+        if h in ("over", "under"):
             return f"{market_type} - {head.capitalize()}"
     return market_type
 

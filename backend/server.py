@@ -7080,6 +7080,116 @@ async def startup_schedule_indexes():
 
 
 @app.on_event("startup")
+async def startup_rebuild_autopilot_allowed_markets():
+    """2026-12-III — Fix "Autopilot never shows HT picks".
+
+    Historical ``autopilot_config`` + ``auto_bet_config`` rows were
+    persisted with ``allowed_markets`` locked to the old FT-only
+    default, so even after a user toggles HT BTTS / HT O/U 0.5 on
+    via the checklist, ``rank_candidates`` would still drop every
+    HT candidate at the canonical-key gate.
+
+    On each boot we now:
+      1) Rebuild every autopilot row's ``allowed_markets`` from its
+         saved ``disabled_market_labels`` (the checklist is now the
+         source of truth).  Also normalise legacy label spellings:
+         "HT BTTS" → "HT BTTS Yes" + "HT BTTS No"; collapsed
+         "Over/Under 2.5" → "Over 2.5 Goals" + "Under 2.5 Goals".
+      2) Union those canonical keys into the matching
+         ``auto_bet_config.allowed_markets`` so ``evaluate_risk_gates``
+         doesn't reject the same market the autopilot is trying to
+         bet.  Keys are never REMOVED from auto_bet_config — only
+         added.
+
+    Idempotent; no-ops when a row already matches the derived set.
+    """
+    async def _run():
+        from autopilot_engine import (
+            recompute_allowed_markets,
+            AUTOPILOT_MARKET_LABELS,
+            _SIDE_SPLIT_MARKETS,
+        )
+        from datetime import datetime as _dt, timezone as _tz
+        _now_iso = lambda: _dt.now(_tz.utc).isoformat()
+        # Build the legacy-label → canonical-label expansion map
+        # once so the DB sweep is cheap.
+        legacy_to_new = {
+            "HT BTTS": ["HT BTTS Yes", "HT BTTS No"],
+            "Over/Under 2.5": ["Over 2.5 Goals", "Under 2.5 Goals"],
+            "Both Teams to Score (BTTS)": ["BTTS Yes", "BTTS No"],
+            "BTTS": ["BTTS Yes", "BTTS No"],
+            "HT O/U 0.5": ["HT Over 0.5", "HT Under 0.5"],
+            "HT Over/Under 0.5": ["HT Over 0.5", "HT Under 0.5"],
+        }
+        patched = 0
+        autobet_patched = 0
+        async for doc in db.autopilot_config.find({}, {"_id": 0}):
+            user_id = doc.get("user_id")
+            if not user_id:
+                continue
+            raw_labels = list(doc.get("disabled_market_labels") or [])
+            # Expand legacy labels so they stay honoured; drop
+            # anything no longer in the catalogue so the save
+            # validator won't choke on the next POST.
+            expanded: List[str] = []
+            for lbl in raw_labels:
+                mapped = legacy_to_new.get(lbl)
+                if mapped:
+                    expanded.extend(mapped)
+                elif lbl in AUTOPILOT_MARKET_LABELS:
+                    expanded.append(lbl)
+            expanded = sorted(set(expanded))
+            derived = recompute_allowed_markets(expanded)
+            old_allowed = list(doc.get("allowed_markets") or [])
+            old_disabled = list(doc.get("disabled_market_labels") or [])
+            if (sorted(derived) == sorted(old_allowed)
+                    and expanded == sorted(old_disabled)):
+                continue   # already consistent
+            await db.autopilot_config.update_one(
+                {"user_id": user_id},
+                {"$set": {
+                    "allowed_markets": derived,
+                    "disabled_market_labels": expanded,
+                    "allowed_markets_rebuilt_at": _now_iso(),
+                }},
+            )
+            patched += 1
+            # Union into auto_bet_config so the auto-bet engine
+            # doesn't reject the same markets.
+            try:
+                ab = await db.auto_bet_config.find_one(
+                    {"user_id": user_id},
+                    {"_id": 0, "allowed_markets": 1},
+                )
+                existing = set((ab or {}).get("allowed_markets") or [])
+                needed = set(derived)
+                to_add = needed - existing
+                if to_add:
+                    merged = sorted(existing | to_add)
+                    await db.auto_bet_config.update_one(
+                        {"user_id": user_id},
+                        {"$set": {
+                            "allowed_markets": merged,
+                            "updated_at": _now_iso(),
+                        }},
+                        upsert=True,
+                    )
+                    autobet_patched += 1
+            except Exception as ab_err:
+                logger.warning(
+                    f"[startup-autopilot-markets] autobet union failed "
+                    f"user={user_id}: {ab_err}"
+                )
+        if patched or autobet_patched:
+            logger.info(
+                f"[startup-autopilot-markets] rebuilt allowed_markets on "
+                f"{patched} autopilot_config row(s); unioned into "
+                f"{autobet_patched} auto_bet_config row(s)"
+            )
+    _bg(_run, "rebuild_autopilot_allowed_markets")
+
+
+@app.on_event("startup")
 async def startup_seed_betway_leagues():
     """Ticket 288530 â€” seed the Betway supported-leagues whitelist when the
     collection is empty (fresh production DB), so Single / X5 / Top-20

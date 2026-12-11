@@ -51,17 +51,20 @@ def test_provider_market_map_includes_ht_btts_and_ht_ou():
     assert PROVIDER_MARKET_MAP["HT O/U 0.5"] == "HT_OU_GOALS"
 
 
-def test_ht_markets_available_but_off_by_default():
-    # Available (user can enable in settings)
+def test_ht_markets_available_and_allowed_by_default():
+    # 2026-12-III — HT canonical keys are now in BOTH the available
+    # menu AND the default allow-list.  Opt-out of specific HT
+    # directions now happens at the LABEL level via
+    # ``disabled_market_labels`` (HT BTTS Yes + HT Under 0.5
+    # default to OFF — see test_autopilot_market_checklist.py).
     assert "HT_BTTS" in AVAILABLE_AUTOPILOT_MARKETS
     assert "HT_OU_GOALS" in AVAILABLE_AUTOPILOT_MARKETS
     assert "HT_BTTS" in AB_AVAILABLE_MARKETS
     assert "HT_OU_GOALS" in AB_AVAILABLE_MARKETS
-    # Off by default (fresh users shouldn't accidentally bet HT markets)
-    assert "HT_BTTS" not in DEFAULT_ALLOWED_MARKETS
-    assert "HT_OU_GOALS" not in DEFAULT_ALLOWED_MARKETS
-    assert "HT_BTTS" not in AB_DEFAULT_ALLOWED
-    assert "HT_OU_GOALS" not in AB_DEFAULT_ALLOWED
+    assert "HT_BTTS" in DEFAULT_ALLOWED_MARKETS
+    assert "HT_OU_GOALS" in DEFAULT_ALLOWED_MARKETS
+    assert "HT_BTTS" in AB_DEFAULT_ALLOWED
+    assert "HT_OU_GOALS" in AB_DEFAULT_ALLOWED
 
 
 # ─────────────────────────────────────────────────────────────
@@ -127,22 +130,30 @@ def _run_gates(req, cfg):
     )
 
 
-def test_validator_rejects_ht_btts_when_not_enabled():
-    cfg = AutoBetConfig(enabled=True, allowed_markets=list(AB_DEFAULT_ALLOWED))
+def test_validator_rejects_ht_btts_when_not_in_allowed_list():
+    # 2026-12-III — HT is now in AB_DEFAULT_ALLOWED; a user has to
+    # explicitly REMOVE it from their saved allowed_markets to get
+    # a market-taxonomy rejection.  Rejection still fires when
+    # that key really is absent.
+    cfg = AutoBetConfig(
+        enabled=True,
+        allowed_markets=[k for k in AB_DEFAULT_ALLOWED if k != "HT_BTTS"],
+    )
     v = _run_gates(_mk_req("HT BTTS"), cfg)
     assert any("HT_BTTS" in r and "not allowed" in r for r in v.reasons)
 
 
-def test_validator_accepts_ht_btts_when_enabled():
+def test_validator_accepts_ht_btts_by_default():
+    # 2026-12-III — default allowed list now covers HT_BTTS so the
+    # risk gate no longer rejects it on fresh configs.
     cfg = AutoBetConfig(
         enabled=True,
-        allowed_markets=list(AB_DEFAULT_ALLOWED) + ["HT_BTTS"],
+        allowed_markets=list(AB_DEFAULT_ALLOWED),
         min_odds=1.01, max_odds=10.0,
     )
     v = _run_gates(_mk_req("HT BTTS", pick="Yes"), cfg)
     assert v.canonical_market_key == "HT_BTTS"
     assert v.canonical_side == "yes"
-    # No market-taxonomy rejection
     for r in v.reasons:
         assert "not allowed" not in r or "HT_BTTS" not in r
 

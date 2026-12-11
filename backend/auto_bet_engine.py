@@ -161,12 +161,19 @@ def bet_may_have_been_placed(result: Dict[str, Any]) -> bool:
 # ─────────────────────────────────────────────────────────────
 # Config (per-user, persisted; defaults enforced server-side)
 # ─────────────────────────────────────────────────────────────
+# 2026-12-III — HT markets are now allowed by default.  The user's
+# Autopilot market checklist (with HT BTTS Yes + HT Under 0.5
+# turned OFF by default) controls which sides actually get picked;
+# the auto-bet risk gate just needs the canonical key allow-listed
+# or every HT bet gets rejected with "market_not_allowed".
 DEFAULT_ALLOWED_MARKETS: List[str] = [
     "FT_1X2",
     "FT_OU_GOALS",
     "FT_BTTS",
     "FT_DNB",
     "FT_DOUBLE_CHANCE",
+    "HT_BTTS",
+    "HT_OU_GOALS",
 ]
 
 # All canonical market keys the auto-bet engine is willing to accept in a

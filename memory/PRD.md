@@ -8396,3 +8396,121 @@ stage|min-legs}`, `admin-ap-slips-by-user`,
 `admin-ap-slips-legs-{slip_id}`,
 `admin-ap-slips-leg-{slip_id}-{idx}`, `admin-ap-slips-empty`,
 `admin-ap-slips-load-older`.
+
+────────────────────────────────────────────────────────────
+2026-12-III · Autopilot HT markets fix + side-aware checklist
+────────────────────────────────────────────────────────────
+
+### Problem
+`rank_candidates` filtered candidates by `config.allowed_markets`.
+`DEFAULT_ALLOWED_MARKETS` only had FT keys, and the checklist
+only saved `disabled_market_labels` — so HT BTTS + HT O/U 0.5
+candidates were silently dropped at the canonical-key gate no
+matter what the user ticked.  Over and Under (and Yes / No) also
+shared a single toggle, so a user couldn't disable only the
+unprofitable side of a market.
+
+### Backend
+* **`autopilot_engine.py`**
+  * New `_SIDE_SPLIT_MARKETS` — OU 2.5, BTTS, HT BTTS, HT O/U 0.5
+    each contribute two per-side labels (e.g. "HT BTTS Yes",
+    "HT BTTS No", "Over 2.5 Goals", "Under 2.5 Goals").  Non-split
+    markets keep their single label.
+  * `AUTOPILOT_MARKET_OPTIONS` entries now carry `canonical_side`;
+    `side_label_for(market_type, canonical_side)` resolves the UI
+    label used for filter checks.
+  * `DEFAULT_DISABLED_MARKET_LABELS = ["HT BTTS Yes", "HT Under 0.5"]`.
+  * `DEFAULT_ALLOWED_MARKETS` now includes `HT_BTTS` + `HT_OU_GOALS`.
+  * `recompute_allowed_markets(disabled_labels)` derives the
+    canonical allow-list from the labels list — a canonical key is
+    included unless EVERY label mapping to it is disabled.
+  * `rank_candidates` now takes `history_stats: Dict[(market_type,
+    side), {hit_rate_pct, sample_size}]`:
+    * label filter uses `side_label_for` so OU 2.5 Over and Under
+      toggle independently,
+    * edge_bonus only applied when odds came from the provider
+      (estimated odds → no bonus),
+    * score blends `base * (1-w) + hit_rate * w` with `w = min(1,
+      n/50) * 0.30`,
+    * `evaluation_record` fills `historical_hit_rate_pct` +
+      `historical_sample_size`.
+* **`auto_bet_engine.py`** — `DEFAULT_ALLOWED_MARKETS` now
+  includes HT keys so fresh auto-bet configs don't reject them.
+* **`calibration.py`** — `_DIRECTION_AWARE_MARKETS` now covers
+  OU 1.5 / 2.5 / 3.5 and HT O/U variants; `calibration_key`
+  splits Over / Under the same way it splits Yes / No.
+* **`routes/autopilot_routes.py`**
+  * `_load_history_stats(db)` — 10-min-cached aggregation over
+    `prediction_results.results[]` grouped by `(market_type,
+    direction)`.  Fed into `rank_candidates` from both the live
+    tick AND the preview endpoint so they can never diverge.
+  * `/autopilot/config` POST now derives `allowed_markets` from
+    `disabled_market_labels` on every save and returns 400 if the
+    result is empty.
+  * `_sync_autobet_allowed_markets` simplified — it unions the
+    freshly-derived `allowed_markets` into `auto_bet_config` (adds
+    only, never removes).
+* **`server.py`** — new `startup_rebuild_autopilot_allowed_markets`
+  background task patches every existing `autopilot_config` row:
+    * expands legacy labels ("HT BTTS" → "HT BTTS Yes" + "HT BTTS No",
+      "Over/Under 2.5" → "Over 2.5 Goals" + "Under 2.5 Goals",
+      "Both Teams to Score (BTTS)" → "BTTS Yes" + "BTTS No",
+      "HT Over/Under 0.5" → "HT Over 0.5" + "HT Under 0.5"),
+    * rebuilds `allowed_markets` from the resulting label set,
+    * unions the HT canonical keys into matching
+      `auto_bet_config.allowed_markets`.
+  Idempotent — a boot with nothing to fix is a no-op.
+
+### Frontend
+* **`AutopilotPage.js`**
+  * "Next picks preview" table now has a **Hit %** column —
+    shows `hit_rate% (n)` from `evaluation_record`, or "—" when
+    no history is available.
+  * Odds column tags **est** on rows where odds are estimated
+    (so it's obvious no edge bonus was applied).
+  * MarketsCard description updated to explain per-direction
+    toggles for BTTS / OU 2.5 / HT markets.
+  * Save-blocked guard unchanged (every-label-disabled still
+    rejected by the UI and defence-in-depth by the backend).
+
+### Tests
+* **`test_autopilot_market_checklist.py`** (rewritten):
+  13 cases — catalogue shape, groupings, `side_label_for`
+  resolution, fresh-default OFF list, round-trip, recompute,
+  OU 1.5 vs OU 2.5 orthogonality, side-level toggling,
+  estimated-odds no-bonus guard, history-stats score blend.
+* **`test_autopilot_ht_market_fix.py`** (new, 3 cases):
+  * `test_rank_candidates_surfaces_ht_btts_no_and_ht_over_05_with_defaults`
+    — the spec fix at its purest: with fresh defaults, HT BTTS No
+    and HT Over 0.5 appear in the ranker's output.
+  * `test_config_save_derives_allowed_markets_and_unblocks_ht_picks`
+    — end-to-end at the DB layer: a legacy FT-only record resaved
+    with the checklist fully ticked now surfaces ALL 4 HT sides.
+  * `test_estimated_odds_never_contribute_edge_bonus` — regression.
+* **`test_iter237_ht_markets_and_slip_odds.py`** updated:
+  HT defaults assertions flipped (now ON by default on both sides);
+  legacy "HT_BTTS rejected" validator test rewritten as "HT_BTTS
+  removed from allowed_markets → still rejected".
+
+### Live preview verification
+```
+GET /api/autopilot/market-options
+ → 13 labels, 4 side-split (BTTS Yes/No, HT BTTS Yes/No,
+   HT Over 0.5, HT Under 0.5, Over/Under 2.5 → Over/Under 2.5 Goals)
+
+GET /api/autopilot/config
+ → allowed_markets includes HT_BTTS + HT_OU_GOALS after migration
+
+GET /api/autopilot/candidates?limit=200
+ → 406 ranked today; 55 HT BTTS + 55 HT O/U 0.5 picks surface;
+   HT sides observed: {('HT BTTS','no'), ('HT O/U 0.5','over')}
+   ← exactly the ones the schedule produced today.
+```
+Boot log: `[startup-autopilot-markets] rebuilt allowed_markets on
+4 autopilot_config row(s); unioned into 4 auto_bet_config row(s)`.
+
+### Boundaries kept
+`calibration.py` (only _DIRECTION_AWARE_MARKETS + `calibration_key`
+split touched — no bucket logic or shrink math changes),
+`autopilot_learning.py`, blacklists, bet placement code all
+untouched.  `/api/betway/parlay` (placement) unchanged.

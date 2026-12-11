@@ -19,7 +19,7 @@ import logging
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -102,6 +102,97 @@ async def _load_autobet_config(db, user_id: str) -> AutoBetConfig:
     return AutoBetConfig.from_dict(doc)
 
 
+# 2026-12-III — historical hit-rate cache per (market_type, side).
+# Seeded from ``db.prediction_results.results[]``; refreshed at most
+# once every 10 minutes.  Shape::
+#     {("Over/Under 2.5", "over"): {"hit_rate_pct": 58.2,
+#                                     "sample_size": 412}, ...}
+_HISTORY_STATS_CACHE: Dict[str, Any] = {"stats": {}, "fetched_at": 0.0}
+_HISTORY_STATS_TTL_SEC = 10 * 60
+
+
+def _history_side_from_prediction(market_type: str,
+                                   prediction: Optional[str]) -> Optional[str]:
+    """Turn a stored ``prediction`` string into the canonical_side the
+    ranker uses (``yes/no/over/under/home/away/draw/1x/x2/12``).
+    Pure.  Returns ``None`` when the prediction isn't recognisable —
+    the bucket falls back to the ``market_type``-only aggregate.
+    """
+    if not prediction:
+        return None
+    p = str(prediction).strip().lower()
+    head = p.split()[0].rstrip(",").rstrip("-") if p else ""
+    if head in ("yes", "no", "over", "under", "home", "away", "draw"):
+        return head
+    if head in ("1x", "x2"):
+        return head
+    if "home or draw" in p:
+        return "1x"
+    if "draw or away" in p:
+        return "x2"
+    if "home or away" in p or p == "12":
+        return "12"
+    return None
+
+
+async def _load_history_stats(
+    db, window_days: int = 90,
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Aggregate per-(market_type, side) hit rate from settled
+    ``prediction_results``.  Cached for 10 minutes so every tick +
+    preview call doesn't re-scan the collection.
+
+    Returns ``{(market_type, canonical_side): {"hit_rate_pct": x,
+                                                 "sample_size": n}}``.
+    Missing pairs mean "no history" — the ranker falls back to
+    confidence-only scoring for those.
+    """
+    now_ts = time.time()
+    if (_HISTORY_STATS_CACHE["stats"]
+            and (now_ts - _HISTORY_STATS_CACHE["fetched_at"])
+                < _HISTORY_STATS_TTL_SEC):
+        return _HISTORY_STATS_CACHE["stats"]
+    cutoff_iso = (
+        datetime.now(timezone.utc) - timedelta(days=window_days)
+    ).isoformat()
+    tally: Dict[Tuple[str, str], Dict[str, int]] = {}
+    try:
+        async for doc in db.prediction_results.find(
+            {"settled_at": {"$gte": cutoff_iso}},
+            {"_id": 0, "results": 1},
+        ):
+            for r in (doc.get("results") or []):
+                mt = r.get("market_type") or ""
+                if not mt:
+                    continue
+                outcome = r.get("outcome")
+                if outcome is None:
+                    continue
+                side = _history_side_from_prediction(mt, r.get("prediction"))
+                if not side:
+                    continue
+                key = (mt, side)
+                bucket = tally.setdefault(key, {"hits": 0, "n": 0})
+                bucket["n"] += 1
+                if outcome is True:
+                    bucket["hits"] += 1
+    except Exception as e:
+        logger.warning(f"[autopilot-history] load failed: {e}")
+        # Soft-fail: keep whatever cache we had.
+        return _HISTORY_STATS_CACHE["stats"]
+    stats: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for key, b in tally.items():
+        if b["n"] <= 0:
+            continue
+        stats[key] = {
+            "hit_rate_pct": round(100.0 * b["hits"] / b["n"], 2),
+            "sample_size": b["n"],
+        }
+    _HISTORY_STATS_CACHE["stats"] = stats
+    _HISTORY_STATS_CACHE["fetched_at"] = now_ts
+    return stats
+
+
 async def _sync_autobet_allowed_markets(
     db, user_id: str, autopilot_cfg: AutopilotConfig,
 ) -> None:
@@ -118,28 +209,12 @@ async def _sync_autobet_allowed_markets(
     Rules:
       * ONLY add keys — never remove.  Autobet keeps its existing
         breadth (so power users with a broader list aren't clipped).
-      * Compute the "needed" set from the autopilot canonical keys
-        MINUS any labels the user disabled.
+      * The needed set is the autopilot's own ``allowed_markets``,
+        which is already the "at-least-one-label-enabled" canonical
+        set thanks to ``recompute_allowed_markets``.
       * Short-circuit when nothing new is needed.
     """
-    from autopilot_engine import (
-        PROVIDER_MARKET_MAP, AUTOPILOT_MARKET_LABELS,
-    )
-    disabled = set(autopilot_cfg.disabled_market_labels or [])
-    # If all labels for a canonical key are disabled, we DO NOT need
-    # that canonical key on the auto-bet side — but we also don't
-    # strip it (the rule is "never remove").  Just compute the
-    # positive need.
-    needed: Set[str] = set()
-    for label, canon in PROVIDER_MARKET_MAP.items():
-        if label not in AUTOPILOT_MARKET_LABELS:
-            # alias label (e.g. "1X2") — skip, we'll see its canonical
-            # display label in the loop too.
-            continue
-        if label in disabled:
-            continue
-        if canon in autopilot_cfg.allowed_markets:
-            needed.add(canon)
+    needed: Set[str] = set(autopilot_cfg.allowed_markets or [])
     ab = await _load_autobet_config(db, user_id)
     existing = set(ab.allowed_markets or [])
     to_add = needed - existing
@@ -1352,15 +1427,28 @@ async def run_tick(db, user_id: str, trigger: str = "scheduler") -> Dict[str, An
         logger.warning(f"[autopilot] learning_state load failed: {e}")
         learning_state = None
 
+    # 2026-12-III — historical hit-rate stats per (market_type, side)
+    # so ranker blends the user's confidence with real settled
+    # outcomes.  Cache-backed (10 min) so this is cheap on every
+    # tick / preview call.
+    try:
+        history_stats = await _load_history_stats(db)
+    except Exception as e:
+        logger.warning(f"[autopilot] history_stats load failed: {e}")
+        history_stats = {}
+
     # Only pass the kwarg when we have a state — and fall back if
     # the callee is a test stub that predates this parameter.
     _rc_kwargs = {"live_fixture_ids": live_ids}
     if learning_state is not None:
         _rc_kwargs["learning_state"] = learning_state
+    if history_stats:
+        _rc_kwargs["history_stats"] = history_stats
     try:
         ranked = rank_candidates(payload, cfg, **_rc_kwargs)
     except TypeError:
         _rc_kwargs.pop("learning_state", None)
+        _rc_kwargs.pop("history_stats", None)
         ranked = rank_candidates(payload, cfg, **_rc_kwargs)
 
     # 2026-02 — Shared eligibility filter (blacklist + conditional
@@ -1601,6 +1689,22 @@ def build_autopilot_router(db) -> APIRouter:
                 d[k] = v
         if d["min_stake"] > d["max_stake"]:
             raise HTTPException(400, "min_stake must be ≤ max_stake")
+        # 2026-12-III — the checklist is now the SOURCE OF TRUTH for
+        # which canonical markets are allowed.  Rebuild
+        # ``allowed_markets`` from ``AVAILABLE_AUTOPILOT_MARKETS``
+        # minus any canonical key whose every label is disabled.
+        # This fixes "Autopilot never shows HT picks": a user ticking
+        # HT BTTS No / HT Over 0.5 now carries HT_* into
+        # ``allowed_markets`` automatically, so ``rank_candidates``
+        # doesn't drop them at the canonical-key gate.
+        from autopilot_engine import recompute_allowed_markets
+        d["allowed_markets"] = recompute_allowed_markets(
+            d.get("disabled_market_labels"),
+        )
+        if not d["allowed_markets"]:
+            raise HTTPException(
+                400, "at least one market must be enabled",
+            )
         cfg = AutopilotConfig.from_dict(d)
         await _save_config(db, user["id"], cfg)
         # 2026-12 — union any newly-enabled canonical keys into the
@@ -1668,7 +1772,17 @@ def build_autopilot_router(db) -> APIRouter:
             _ls = await _get_ls(db)
         except Exception:
             _ls = None
-        ranked = rank_candidates(payload, preview_cfg, learning_state=_ls)
+        # 2026-12-III — historical hit-rate blend so preview and
+        # live tick never diverge on scores.
+        try:
+            _hs = await _load_history_stats(db)
+        except Exception:
+            _hs = {}
+        ranked = rank_candidates(
+            payload, preview_cfg,
+            learning_state=_ls,
+            history_stats=_hs,
+        )
         # Iter 90b — filter blacklisted leagues from preview too
         bl = set()
         try:
@@ -1691,8 +1805,11 @@ def build_autopilot_router(db) -> APIRouter:
                     if hasattr(next_schedule, "model_dump")
                     else next_schedule.dict()
                 )
-                next_ranked = rank_candidates(next_payload, preview_cfg,
-                                               learning_state=_ls)
+                next_ranked = rank_candidates(
+                    next_payload, preview_cfg,
+                    learning_state=_ls,
+                    history_stats=_hs,
+                )
                 if bl:
                     next_ranked = [
                         c for c in next_ranked if (c.league or "").strip().lower() not in bl

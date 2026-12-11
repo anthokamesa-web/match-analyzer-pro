@@ -45,6 +45,78 @@ PROVIDER_MARKET_MAP: Dict[str, str] = {
     "HT Over/Under 0.5": "HT_OU_GOALS",
 }
 
+# 2026-12-III — Side-aware UI label catalogue.
+#
+# BEFORE: the Autopilot market checklist stored one toggle per
+# ``market_type`` (e.g. "HT BTTS" covered both Yes AND No).  That
+# collapsed two directions with wildly different hit rates (HT BTTS
+# Yes ~40% vs HT BTTS No ~64%) into a single toggle, so the user
+# couldn't say "run HT BTTS No only".
+#
+# NOW: four markets split per-direction — the user can enable each
+# side independently.  All other markets keep their single label.
+#
+# The split labels live in ``AUTOPILOT_MARKET_OPTIONS`` AND in the
+# user's ``disabled_market_labels``.  ``rank_candidates`` resolves
+# the (market_type, canonical_side) of each candidate back to its
+# label via ``side_label_for`` before checking the disable set.
+#
+# Defaults (for a fresh user via ``DEFAULT_DISABLED_MARKET_LABELS``):
+# HT BTTS Yes and HT Under 0.5 are OFF by default — historical hit
+# rates for those two directions were below 50% on our data, so we
+# don't want them on until the user opts in.
+_SIDE_SPLIT_MARKETS: Dict[str, Dict[str, str]] = {
+    # provider market_type → { canonical_side → split label }
+    "Over/Under 2.5": {
+        "over":  "Over 2.5 Goals",
+        "under": "Under 2.5 Goals",
+    },
+    "Both Teams to Score (BTTS)": {
+        "yes": "BTTS Yes",
+        "no":  "BTTS No",
+    },
+    "BTTS": {
+        "yes": "BTTS Yes",
+        "no":  "BTTS No",
+    },
+    "HT BTTS": {
+        "yes": "HT BTTS Yes",
+        "no":  "HT BTTS No",
+    },
+    "HT O/U 0.5": {
+        "over":  "HT Over 0.5",
+        "under": "HT Under 0.5",
+    },
+    "HT Over/Under 0.5": {
+        "over":  "HT Over 0.5",
+        "under": "HT Under 0.5",
+    },
+}
+
+# Fresh-user defaults: HT BTTS Yes and HT Under 0.5 start OFF.
+DEFAULT_DISABLED_MARKET_LABELS: List[str] = ["HT BTTS Yes", "HT Under 0.5"]
+
+
+def side_label_for(market_type: str, canonical_side: str) -> str:
+    """Resolve the UI label that controls whether a candidate with
+    (market_type, canonical_side) is allowed.
+
+    For side-split markets returns the direction-specific label
+    (e.g. "HT BTTS Yes").  For every other market returns the
+    canonical display label (aliases collapsed).  Pure helper —
+    safe to call from ``rank_candidates``.
+    """
+    split = _SIDE_SPLIT_MARKETS.get(market_type)
+    if split:
+        lbl = split.get((canonical_side or "").lower())
+        if lbl:
+            return lbl
+    # Fall back to the canonical label (collapses "1X2" → "1X2
+    # Match Result", "BTTS" → "Both Teams to Score (BTTS)",
+    # "HT O/U 0.5" → "HT Over/Under 0.5" for non-split markets
+    # that still carry those aliases).
+    return _CANONICAL_LABEL_ALIASES.get(market_type, market_type)
+
 # 2026-12 — Public market-options catalogue for the Autopilot UI.
 # Built FROM ``PROVIDER_MARKET_MAP`` so the two never drift.
 #
@@ -82,6 +154,20 @@ def _market_group(canonical_key: str, label: str) -> str:
 def _build_market_options() -> List[Dict[str, str]]:
     seen: Dict[str, Dict[str, str]] = {}
     for provider_label, canon in PROVIDER_MARKET_MAP.items():
+        # 2026-12-III — side-split markets contribute TWO labels each.
+        # The original provider label never appears in the catalogue
+        # for these; the user toggles the per-direction labels instead.
+        if provider_label in _SIDE_SPLIT_MARKETS:
+            for canonical_side, split_label in _SIDE_SPLIT_MARKETS[provider_label].items():
+                if split_label in seen:
+                    continue
+                seen[split_label] = {
+                    "label": split_label,
+                    "canonical_key": canon,
+                    "canonical_side": canonical_side,
+                    "group": _market_group(canon, split_label),
+                }
+            continue
         display_label = _CANONICAL_LABEL_ALIASES.get(
             provider_label, provider_label,
         )
@@ -90,6 +176,7 @@ def _build_market_options() -> List[Dict[str, str]]:
         seen[display_label] = {
             "label": display_label,
             "canonical_key": canon,
+            "canonical_side": None,
             "group": _market_group(canon, display_label),
         }
     # Stable deterministic order: Full-time → Goals → HT; then alpha.
@@ -178,11 +265,20 @@ def estimate_odds(canonical_key: str, canonical_side: str) -> float:
 # ─────────────────────────────────────────────────────────────
 # Config dataclass
 # ─────────────────────────────────────────────────────────────
-# DEFAULT = flipped ON for a fresh user.  AVAILABLE = full menu the UI /
-# API exposes as toggleable choices.  Half-time markets are AVAILABLE
-# (so users can enable them) but NOT in DEFAULT (off by default per
-# product spec — they're new and users need to opt in).
-DEFAULT_ALLOWED_MARKETS = ["FT_1X2", "FT_OU_GOALS", "FT_BTTS", "FT_DNB", "FT_DOUBLE_CHANCE"]
+# AVAILABLE = full menu the UI / API exposes as toggleable choices.
+# Fresh-user defaults: ALL canonical keys start allowed, and the
+# user-facing label checklist controls which specific labels run
+# (DEFAULT_DISABLED_MARKET_LABELS turns off HT BTTS Yes + HT
+# Under 0.5 only).  DEFAULT_ALLOWED_MARKETS is kept only as a
+# last-ditch fallback when ``allowed_markets`` is explicitly
+# cleared by a legacy caller — never on a fresh install.
+DEFAULT_ALLOWED_MARKETS = [
+    "FT_1X2", "FT_OU_GOALS", "FT_BTTS", "FT_DNB", "FT_DOUBLE_CHANCE",
+    # 2026-12-III — HT markets now on by default; opt-out via
+    # ``disabled_market_labels`` instead of the canonical allow-list
+    # so the "Autopilot never shows HT picks" regression stays fixed.
+    "HT_BTTS", "HT_OU_GOALS",
+]
 AVAILABLE_AUTOPILOT_MARKETS = [
     "FT_1X2",
     "FT_OU_GOALS",
@@ -192,6 +288,39 @@ AVAILABLE_AUTOPILOT_MARKETS = [
     "HT_BTTS",
     "HT_OU_GOALS",
 ]
+
+
+def recompute_allowed_markets(disabled_labels: Optional[List[str]]) -> List[str]:
+    """Derive the canonical ``allowed_markets`` list from
+    ``disabled_market_labels``.
+
+    Rule: a canonical key is INCLUDED unless EVERY label mapping to
+    it is in ``disabled_labels``.  Two labels sharing a canonical
+    key (e.g. "Over/Under 1.5" + "Over 2.5 Goals" both → FT_OU_GOALS)
+    cannot be removed by disabling only one of them — the canonical
+    key stays live, label-filtering in ``rank_candidates`` handles
+    the per-label skip.
+
+    Pure.  Used by the ``/autopilot/config`` save path AND by the
+    startup migration that patches existing records.
+    """
+    disabled = set(disabled_labels or [])
+    # Build canonical_key → set of labels that point at it.
+    canon_to_labels: Dict[str, Set[str]] = {}
+    for opt in AUTOPILOT_MARKET_OPTIONS:
+        canon_to_labels.setdefault(opt["canonical_key"], set()).add(opt["label"])
+    out: List[str] = []
+    for canon in AVAILABLE_AUTOPILOT_MARKETS:
+        lbls = canon_to_labels.get(canon, set())
+        if not lbls:
+            # Canonical key with no label representation (shouldn't
+            # happen with the current catalogue, but be forgiving).
+            out.append(canon)
+            continue
+        if lbls - disabled:
+            # At least one label for this canonical key is enabled.
+            out.append(canon)
+    return out
 
 @dataclass
 class AutopilotConfig:
@@ -211,8 +340,11 @@ class AutopilotConfig:
     # "Over/Under 1.5" without affecting "Over/Under 2.5").  Filtered
     # in ``rank_candidates`` AFTER the canonical allowed_markets check,
     # so disabling a label never widens eligibility, only narrows it.
-    # Empty list = behave exactly as today (no label-level filter).
-    disabled_market_labels: List[str] = field(default_factory=list)
+    # 2026-12-III — HT BTTS Yes and HT Under 0.5 default to OFF (see
+    # ``DEFAULT_DISABLED_MARKET_LABELS``); users opt in explicitly.
+    disabled_market_labels: List[str] = field(
+        default_factory=lambda: list(DEFAULT_DISABLED_MARKET_LABELS)
+    )
     kickoff_min_minutes_ahead: int = 15     # don't bet matches that already kicked off
     kickoff_max_hours_ahead: int = 20       # same-day only
     only_betway_eligible_leagues: bool = True
@@ -254,7 +386,11 @@ class AutopilotConfig:
             max_bets_per_day=int(d.get("max_bets_per_day", 50)),
             scan_interval_minutes=int(d.get("scan_interval_minutes", 15)),
             allowed_markets=list(d.get("allowed_markets") or DEFAULT_ALLOWED_MARKETS),
-            disabled_market_labels=list(d.get("disabled_market_labels") or []),
+            disabled_market_labels=list(
+                d.get("disabled_market_labels")
+                if d.get("disabled_market_labels") is not None
+                else DEFAULT_DISABLED_MARKET_LABELS
+            ),
             kickoff_min_minutes_ahead=int(d.get("kickoff_min_minutes_ahead", 15)),
             kickoff_max_hours_ahead=int(d.get("kickoff_max_hours_ahead", 20)),
             only_betway_eligible_leagues=bool(d.get("only_betway_eligible_leagues", True)),
@@ -445,6 +581,7 @@ def rank_candidates(
     now: Optional[datetime] = None,
     live_fixture_ids: Optional[set] = None,
     learning_state: Optional[Any] = None,
+    history_stats: Optional[Dict[Tuple[str, str], Dict[str, Any]]] = None,
 ) -> List[Candidate]:
     """Walk a /api/schedule/day response and emit a RANKED list of
     Candidates that pass the autopilot filters. Highest score first.
@@ -460,10 +597,24 @@ def rank_candidates(
     auto-exclusion threshold, and enforces bucket-floor min_confidence.
     Pass ``None`` (default) to opt out — pure base-score behaviour.
 
+    ``history_stats`` (2026-12-III): optional per-(market_type,
+    canonical_side) historical performance preloaded from
+    ``db.prediction_results.results[]``.  Shape::
+
+        {("Over/Under 2.5", "over"): {"hit_rate_pct": 58.2,
+                                        "sample_size": 412}, ...}
+
+    When present, each candidate's ``evaluation_record`` is filled
+    with ``historical_hit_rate_pct`` + ``historical_sample_size``
+    and the ranker score is blended 70%/30% between confidence and
+    historical hit rate.  Missing keys fall back to raw score.
+
     Pure — no I/O.
     """
     now = now or datetime.now(timezone.utc)
     live_fixture_ids = live_fixture_ids or set()
+    disabled_labels = set(config.disabled_market_labels or [])
+    history_stats = history_stats or {}
     out: List[Candidate] = []
     leagues = (schedule_payload or {}).get("leagues") or []
     for lg in leagues:
@@ -496,30 +647,36 @@ def rank_candidates(
                 canonical_key = PROVIDER_MARKET_MAP.get(mt)
                 if not canonical_key or canonical_key not in config.allowed_markets:
                     continue
-                # 2026-12 — label-level toggle.  Lets the user disable
-                # "Over/Under 1.5" without affecting "Over/Under 2.5"
-                # even though both map to FT_OU_GOALS.  Runs AFTER
-                # ``allowed_markets`` so the label filter can only
-                # narrow eligibility, never widen it.  Learning
-                # exclusions still apply on top (unchanged).
-                if config.disabled_market_labels and mt in config.disabled_market_labels:
-                    logger.debug(
-                        "[autopilot-rank] market_disabled_by_user match=%s label=%s",
-                        match_id, mt,
-                    )
-                    continue
                 prediction = m.get("prediction") or ""
                 tup = normalize_pick(canonical_key, prediction)
                 if not tup:
                     continue
                 pick_label, canonical_side = tup
+                # 2026-12-III — side-aware label filter.  For OU 2.5,
+                # BTTS and HT markets the toggle is per-direction
+                # ("HT BTTS Yes" ≠ "HT BTTS No"); for all other
+                # markets the label is the canonical display label.
+                effective_label = side_label_for(mt, canonical_side)
+                if effective_label in disabled_labels:
+                    logger.debug(
+                        "[autopilot-rank] market_disabled_by_user "
+                        "match=%s label=%s side=%s",
+                        match_id, effective_label, canonical_side,
+                    )
+                    continue
                 conf = float(m.get("confidence") or 0.0)
                 if conf < config.min_confidence:
                     continue
                 risk = (m.get("risk_level") or "").strip()
                 if config.exclude_high_risk and risk.lower() == "high":
                     continue
-                odds = float(m.get("odds") or 0.0) or estimate_odds(canonical_key, canonical_side)
+                raw_odds = m.get("odds")
+                odds_from_provider = raw_odds is not None and float(raw_odds or 0.0) > 1.0
+                odds = (
+                    float(raw_odds)
+                    if odds_from_provider
+                    else estimate_odds(canonical_key, canonical_side)
+                )
                 stake = kelly_stake(
                     conf, odds, config.bankroll, config.kelly_fraction,
                     config.min_stake, config.max_stake,
@@ -536,14 +693,37 @@ def rank_candidates(
                 # builders, UI, reports) can filter/rank by true EV
                 # rather than by raw confidence alone.
                 expected_value_per_unit = (b * p) - (1.0 - p)
-                edge_bonus = max(0.0, expected_value_per_unit) * 10.0
+                # 2026-12-III — only apply the EV-based edge bonus when
+                # the odds came from the provider.  If we only have an
+                # estimate, we have no basis for a bonus — a bonus
+                # driven by an estimate is model-circular and
+                # artificially inflates imaginary edges.
+                edge_bonus = (
+                    max(0.0, expected_value_per_unit) * 10.0
+                    if odds_from_provider else 0.0
+                )
+                # 2026-12-III — historical-hit-rate blend.  Look up
+                # the user's settled-prediction stats for this
+                # (market_type, canonical_side) and blend the base
+                # score with it (70% confidence / 30% hit rate),
+                # weighted by sample size up to 50 legs.  With no
+                # history for the pair this is a no-op.
+                hist = history_stats.get((mt, canonical_side)) or {}
+                hist_hit = hist.get("hit_rate_pct")
+                hist_n = int(hist.get("sample_size") or 0)
                 # Phase B6 — live-match status does NOT get an arbitrary
                 # ranking boost.  Liveness is an eligibility signal,
                 # never a quality signal.  If backtesting later proves
                 # a live-specific adjustment improves out-of-sample
                 # performance, this is the hook to re-enable it; until
                 # then, no unsupported constant goes on the scoreline.
-                score = conf * (1.0 + risk_bonus) + edge_bonus
+                base_score = conf * (1.0 + risk_bonus) + edge_bonus
+                if hist_hit is not None and hist_n > 0:
+                    # Weight: ramps from 0 to 0.30 as sample grows to 50.
+                    weight = min(1.0, hist_n / 50.0) * 0.30
+                    score = base_score * (1.0 - weight) + float(hist_hit) * weight
+                else:
+                    score = base_score
                 dedup = f"{match_id}|{canonical_key}|{canonical_side}"
                 cand = Candidate(
                     match_id=match_id,
@@ -582,11 +762,18 @@ def rank_candidates(
                         "probability_source": m.get("probability_source") or "raw_model",
                         "bookmaker_odds": odds,
                         "bookmaker_odds_source": (
-                            "provider" if m.get("odds") else "estimated"
+                            "provider" if odds_from_provider else "estimated"
                         ),
                         "expected_value": round(expected_value_per_unit, 4),
-                        "historical_sample_size": int(m.get("historical_sample_size") or 0),
-                        "historical_hit_rate_pct": m.get("historical_hit_rate_pct"),
+                        "historical_sample_size": (
+                            hist_n if hist_n > 0
+                            else int(m.get("historical_sample_size") or 0)
+                        ),
+                        "historical_hit_rate_pct": (
+                            round(float(hist_hit), 2)
+                            if hist_hit is not None
+                            else m.get("historical_hit_rate_pct")
+                        ),
                         "eligibility_status": "ACCEPTED",
                         "rejection_reasons": [],
                         "selection_score": round(score, 4),

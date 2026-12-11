@@ -130,9 +130,10 @@ function MarketsCard({ options, draft, setDraft, testid }) {
             )}
           </CardTitle>
           <div className="text-xs text-slate-500 mt-1 max-w-xl">
-            Toggle individual market lines. Over/Under 1.5, 2.5, and 3.5
-            are listed separately even though they share one canonical
-            key — check only the lines you want Autopilot to touch.
+            Toggle each market line independently. BTTS, OU 2.5 and
+            every HT market have one checkbox per direction — the
+            Over, Under, Yes and No sides are ranked from their own
+            settled-outcome history.
             <span className="text-slate-400"> Learning may still
               auto-exclude some (league / market) pairs on top.</span>
           </div>
@@ -1426,18 +1427,36 @@ export default function AutopilotPage() {
                   <thead className="text-slate-400 text-left">
                     <tr className="border-b border-slate-800">
                       <th className="p-2">#</th><th>Match</th><th>League</th><th>Pick</th>
-                      <th>Conf</th><th>Odds</th><th>Stake</th><th>Score</th><th>Status</th>
+                      <th>Conf</th><th>Hit %</th><th>Odds</th><th>Stake</th><th>Score</th><th>Status</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {candidates.map((c, i) => (
-                      <tr key={c.dedup_key} className="border-b border-slate-800/50 hover:bg-slate-800/40">
+                    {candidates.map((c, i) => {
+                      const ev = c.evaluation_record || {};
+                      const hr = ev.historical_hit_rate_pct;
+                      const hn = ev.historical_sample_size || 0;
+                      return (
+                      <tr key={c.dedup_key} className="border-b border-slate-800/50 hover:bg-slate-800/40"
+                          data-testid={`autopilot-candidate-${i}`}>
                         <td className="p-2 text-slate-500">{i + 1}</td>
                         <td className="p-2 text-white">{c.home_team} <span className="text-slate-500">vs</span> {c.away_team}</td>
                         <td className="p-2 text-slate-400">{c.league}</td>
                         <td className="p-2 text-emerald-300">{c.market_type} / {c.pick_label}</td>
                         <td className="p-2 text-white">{c.confidence?.toFixed(1)}%</td>
-                        <td className="p-2 text-slate-300">{c.estimated_odds?.toFixed(2)}</td>
+                        <td className="p-2 text-cyan-200 font-tabular"
+                            title={hn > 0 ? `${hn} settled legs` : "no history yet"}
+                            data-testid={`autopilot-candidate-${i}-hit-rate`}>
+                          {(hr != null && hn > 0)
+                            ? `${Number(hr).toFixed(1)}% (${hn})`
+                            : <span className="text-slate-600">—</span>}
+                        </td>
+                        <td className="p-2 text-slate-300">
+                          {c.estimated_odds?.toFixed(2)}
+                          {ev.bookmaker_odds_source === "estimated" && (
+                            <span className="ml-1 text-[9px] text-amber-300/80"
+                                  title="Estimated odds — no bonus applied">est</span>
+                          )}
+                        </td>
                         <td className="p-2 text-amber-300">${c.stake?.toFixed(2)}</td>
                         <td className="p-2 text-slate-400">{c.score?.toFixed(1)}</td>
                         <td className="p-2">
@@ -1446,9 +1465,10 @@ export default function AutopilotPage() {
                             : <Badge className="bg-indigo-500/20 text-indigo-300">eligible</Badge>}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                     {!candidates.length && (
-                      <tr><td colSpan={9} className="p-6 text-center text-slate-500">
+                      <tr><td colSpan={10} className="p-6 text-center text-slate-500">
                         {candidatesEmptyReason
                           ? candidatesEmptyReason
                           : "No eligible candidates — lower min_confidence or widen allowed markets."}
