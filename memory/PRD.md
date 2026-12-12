@@ -8514,3 +8514,124 @@ Boot log: `[startup-autopilot-markets] rebuilt allowed_markets on
 split touched — no bucket logic or shrink math changes),
 `autopilot_learning.py`, blacklists, bet placement code all
 untouched.  `/api/betway/parlay` (placement) unchanged.
+
+────────────────────────────────────────────────────────────
+2026-12-IV · Betway Cloudflare Turnstile + MongoDB session store
+────────────────────────────────────────────────────────────
+
+### Problem
+Betway added a Cloudflare Turnstile widget to the login modal.
+The submit button stays `disabled` until Turnstile issues a
+`cf-turnstile-response` token, but:
+  * `SELECTORS["captcha_iframe"]` didn't match the Turnstile
+    rail, so the pre-submit CAPTCHA probe never fired.
+  * The Enter-key submit path blindly pressed Enter on the
+    password field — the form's own submit button was still
+    disabled, so no login request ever fired.  Betway treated
+    the repeated phantom-submits as bot signals and silently
+    re-rendered Turnstile, which the post-submit code then
+    mis-reported as `invalid_credentials`.
+  * The post-submit "did we log in?" probe compared raw DOM
+    presence of header buttons, even when they were hidden for
+    mobile breakpoints — false failures on every run.
+  * Betway's session cookies lived in `/app/backend/.cache/betway`,
+    which the deploy wipes every republish; every release burned
+    a fresh-login attempt (5/day/account).
+  * After a failure the bot instantly re-attempted on the next
+    tick, quickly exhausting the daily fresh-login quota.
+
+### Backend fix
+
+**`betway_automation.py`**
+1. `SELECTORS["captcha_iframe"]` gains the three Turnstile forms:
+   `iframe[src*='challenges.cloudflare.com']`, `div.cf-turnstile`,
+   `input[name='cf-turnstile-response']`.
+2. New `_probe_login_modal_state(page)` — single DOM round-trip
+   returning everything the gate depends on: Turnstile presence /
+   token length, submit button visibility + disabled flag, modal
+   visibility, VISIBLE header login/sign-up buttons, auth widgets
+   (balance / logout / my_account).
+3. New `_wait_for_turnstile_and_button(page, timeout_sec=20)` —
+   polls the probe every 500 ms waiting for either a token + an
+   enabled button OR an enabled button with no Turnstile in the
+   DOM (regions without the widget).  Returns the final probe so
+   the caller can report the exact failure reason.
+4. After filling credentials the automation:
+   * calls `_wait_for_turnstile_and_button`;
+   * if the gate never clears, emits stage **`turnstile_challenge`**
+     with the token length + disabled state + screenshot +
+     dom_probe, and **does NOT clear the saved session** (a
+     Turnstile wall is not evidence that cookies are bad);
+   * otherwise replaces the Enter-key submit with a direct click
+     on the enabled login button, then waits up to 4 s for a
+     login-like network request OR the modal to close — only
+     then is `submitted = True`.  Logs which path ran
+     (`safe_click` / `attached_force`) and whether the login
+     request was observed.
+5. Post-submit the "did we log in?" probe now reads
+   `modal_open` + VISIBLE header login/signup + any auth widget,
+   so hidden mobile copies of header buttons no longer cause
+   false failures.
+6. Every failed slip path (`turnstile_challenge`,
+   `captcha_after_submit`, `invalid_credentials`,
+   `login_submit_failed`) now records: `screenshot_b64`,
+   `dom_probe`, and a `turnstile_state` object including
+   `token_length`, `button_disabled`, `modal_open` AND the
+   corresponding post-submit values.
+7. A fresh-login cool-down is set on every non-success exit via
+   `betway_session.block_fresh_logins_until(..., hours=4, …)`.
+   The next tick checks `is_fresh_login_blocked()` BEFORE
+   touching the login form and short-circuits with stage
+   **`fresh_login_cooldown`** (includes `fresh_login_cooldown_until`
+   ISO timestamp).  `booking_code` + `session_reused` paths skip
+   the cool-down check entirely.
+
+**`betway_session.py`** (rewritten)
+* Storage moved from `/app/backend/.cache/betway/<hash>.enc` to
+  MongoDB collection `betway_sessions`, keyed by
+  `sha256(username)` — Betway usernames never appear in the doc.
+* Document shape: `{ user_hash, state_enc, updated_at,
+  block_until?, last_fail_reason? }`.
+* All APIs are now `async`: `init(db)`, `load_state`,
+  `save_state`, `clear_state`, `is_state_fresh`, `is_logged_in`,
+  `block_fresh_logins_until`, `is_fresh_login_blocked`.
+* `clear_state` + `is_fresh_login_blocked` use narrow `$unset` on
+  specific fields; the document itself is retained.  No
+  collection drops; no raw `delete_many`.
+* Cooldown markers self-clear on expiry and on every successful
+  `save_state`.
+* Falls back to a per-process in-memory `_MEM_STORE` dict when
+  `init(db)` was never called, so unit tests and local scripts
+  still work.
+
+**`server.py`** — new `startup_init_betway_session` lifespan hook
+wires the Motor client into `betway_session` at boot.
+
+### Tests — `tests/test_betway_turnstile_and_session.py` (8 pass)
+* `test_captcha_iframe_selectors_cover_turnstile`
+* `test_wait_for_turnstile_returns_when_token_arrives_and_button_enables`
+* `test_wait_for_turnstile_times_out_when_button_stays_disabled`
+* `test_wait_for_turnstile_passes_when_no_challenge_rendered`
+* `test_session_round_trip_mongo_backed` — save → load → encrypted
+  blob written, plaintext username absent.
+* `test_fresh_login_cooldown_lifecycle` — set 2 h cooldown,
+  confirm active, successful save clears it.
+* `test_fresh_login_cooldown_expiry_self_clears` — expired
+  `block_until` is cleaned up on the next read.
+* `test_session_in_memory_fallback_when_db_not_initialised` —
+  works without Mongo.
+
+Related regressions (autopilot market checklist, HT-markets fix,
+learning, slip history, admin slips) all still pass: 67/67.
+
+### Live preview verification
+```
+[betway-session] Mongo-backed session store initialised
+```
+
+### Boundaries kept
+`betway_automation.py` bet-placement code (slip build, add
+selections, place button, confirm dialog, receipt parsing) is
+untouched.  Only the LOGIN preamble changed.  `betway_slip_plan.py`,
+`BetSlipDrawer.js`, slip-availability code, the betway_automation
+collapsed-slip reader + all parlay routes also untouched.

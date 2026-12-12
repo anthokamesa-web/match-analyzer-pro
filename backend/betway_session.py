@@ -1,35 +1,53 @@
-"""
-Iter 230 — Playwright `storageState` session persistence for Betway.
+"""Iter 230 → 2026-12-IV — Playwright ``storageState`` session
+persistence for Betway, backed by MongoDB.
 
 Why this exists
 ---------------
-Betway's anti-bot caps fresh logins to roughly 5 sessions/day per account
-before throwing the slip rail into a hydration-loop / OneTrust overlay
-trap.  Once we trip that, every subsequent `run_betway_parlay()` call
-either times out at the wager-field stage or silently logs the user
-back out mid-flow.
+Betway's anti-bot caps fresh logins to roughly 5 sessions/day per
+account before throwing the slip rail into a hydration-loop /
+OneTrust overlay trap.  Once we trip that, every subsequent
+``run_betway_parlay()`` call either times out at the wager-field
+stage or silently logs the user back out mid-flow.
 
 Solution: capture the authenticated browser context (cookies +
-localStorage) after the FIRST successful login, encrypt it with the
-existing FERNET_KEY, and reuse it on subsequent runs.  The bot only
-performs a fresh login if the saved state is stale (>12h old) or
-fails the post-navigate "still logged in?" probe.
+localStorage) after the FIRST successful login, encrypt it with
+the existing ``FERNET_KEY``, and reuse it on subsequent runs.  The
+bot only performs a fresh login if the saved state is stale
+(>12h old), the ``is_logged_in`` probe fails, OR a cooldown is in
+effect after a recent failed login.
 
 Storage
 -------
-Encrypted state lives at `$STATE_DIR/<sha256(username)>.enc` (so the
-filename never leaks the Betway username).  We deliberately do NOT
-push this to Mongo — it's a short-lived, per-process artefact whose
-loss is harmless (worst case: one extra fresh-login round-trip).
+2026-12-IV — moved from on-disk encrypted files to MongoDB so a
+working Betway session survives republishing (pods and ``/app``
+disk are wiped between deploys; the file was lost every release).
+Collection: ``betway_sessions``, keyed by the SHA-256 of the
+Betway username (no plaintext usernames on disk OR in Mongo).
 
-Public API
-----------
-    state_path_for(username)        -> Path
-    load_state(username)            -> Optional[dict]
-    save_state(context, username)   -> bool
+Document shape::
+
+    {
+      "user_hash":      "<sha256-hex>",
+      "state_enc":      "<fernet-cipher of JSON storage_state>",
+      "updated_at":     "<iso>",
+      "block_until":    "<iso>"    # optional cooldown marker
+      "last_fail_reason": "<str>"  # why the cooldown was set
+    }
+
+An in-memory dict is used as a fallback when ``init(db)`` was
+never called — only hit by unit tests that don't boot the full
+FastAPI app.
+
+Public API (all async)
+----------------------
+    init(db)
+    load_state(username)                 -> Optional[dict]
+    save_state(context, username)        -> bool
     clear_state(username)
-    is_state_fresh(username, ...)   -> bool
-    is_logged_in(page)              -> awaitable bool
+    is_state_fresh(username, ...)        -> bool
+    is_logged_in(page)                   -> bool
+    block_fresh_logins_until(username, hours=4, reason="")
+    is_fresh_login_blocked(username)     -> Optional[datetime]
 """
 
 from __future__ import annotations
@@ -38,110 +56,237 @@ import hashlib
 import json
 import logging
 import os
-import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from security_utils import encrypt_str, decrypt_str
 
 logger = logging.getLogger(__name__)
 
-# Default location — overridable via env var for tests.
-_DEFAULT_STATE_DIR = Path(os.environ.get("BETWAY_STATE_DIR", "/app/backend/.cache/betway"))
-_DEFAULT_STATE_DIR.mkdir(parents=True, exist_ok=True)
+# 2026-12-IV — on-disk fallback kept ONLY for tests / local scripts
+# that haven't called ``init(db)``.  The production path is Mongo.
+_DEFAULT_STATE_DIR = Path(os.environ.get(
+    "BETWAY_STATE_DIR", "/app/backend/.cache/betway"
+))
+try:
+    _DEFAULT_STATE_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass  # read-only test env is fine — in-memory fallback will absorb it
 
 # How long a saved session is considered "fresh" before we force a
-# fresh login.  Betway cookies typically last ~24h; we go shorter to
-# stay well clear of silent expiry mid-parlay.
+# fresh login.  Betway cookies typically last ~24h; we go shorter
+# to stay well clear of silent expiry mid-parlay.
 DEFAULT_MAX_AGE_HOURS = 12
+DEFAULT_FAILED_LOGIN_BLOCK_HOURS = 4
+
+_COLL_NAME = "betway_sessions"
+
+# Module-level Motor client set by ``init(db)``.  When None, every
+# call uses the in-memory ``_MEM_STORE`` fallback (unit tests).
+_db = None
+_MEM_STORE: Dict[str, Dict[str, Any]] = {}
+
+
+def init(db) -> None:
+    """Wire the Motor database into this module.  Idempotent — the
+    FastAPI app calls this once at startup."""
+    global _db
+    _db = db
+
+
+def _user_hash(username: str) -> str:
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()[:32]
+
+
+def _now_utc() -> datetime:
+    return datetime.now(tz=timezone.utc)
 
 
 def state_path_for(username: str) -> Path:
-    """Return the per-user encrypted-state filename.
+    """Kept for backwards compat: the on-disk fallback path.
+    Never used when ``init(db)`` was called."""
+    return _DEFAULT_STATE_DIR / f"{_user_hash(username)}.enc"
 
-    Uses SHA-256 of the username so the filename never leaks the
-    real Betway username on disk.
+
+async def _fetch(username: str) -> Dict[str, Any]:
+    """Fetch the raw Mongo row (or in-memory equivalent).  Returns
+    an empty dict when nothing is stored."""
+    key = _user_hash(username)
+    if _db is not None:
+        try:
+            doc = await _db[_COLL_NAME].find_one({"user_hash": key}, {"_id": 0})
+            return doc or {}
+        except Exception as e:
+            logger.warning(f"betway_session: mongo fetch failed — {e}")
+            # Fall through to the in-memory store.
+    return _MEM_STORE.get(key, {}).copy()
+
+
+async def _upsert(username: str, patch: Dict[str, Any]) -> None:
+    """Merge ``patch`` into the user's session row.  Writes to
+    Mongo when configured, falls back to the in-memory store."""
+    key = _user_hash(username)
+    patch = {**patch, "user_hash": key, "updated_at": _now_utc().isoformat()}
+    if _db is not None:
+        try:
+            await _db[_COLL_NAME].update_one(
+                {"user_hash": key}, {"$set": patch}, upsert=True,
+            )
+            return
+        except Exception as e:
+            logger.warning(f"betway_session: mongo upsert failed — {e}")
+    # In-memory fallback.
+    _MEM_STORE.setdefault(key, {}).update(patch)
+
+
+async def _delete_fields(username: str, fields: list[str]) -> None:
+    """Narrow ``$unset`` of specific fields.  Used for clearing
+    the session token and the cooldown marker — the document
+    itself is kept so admin lookups by ``user_hash`` still work.
     """
-    h = hashlib.sha256(username.encode("utf-8")).hexdigest()[:32]
-    return _DEFAULT_STATE_DIR / f"{h}.enc"
+    key = _user_hash(username)
+    if _db is not None:
+        try:
+            await _db[_COLL_NAME].update_one(
+                {"user_hash": key}, {"$unset": {f: "" for f in fields}},
+            )
+            return
+        except Exception as e:
+            logger.warning(f"betway_session: mongo unset failed — {e}")
+    row = _MEM_STORE.get(key)
+    if row:
+        for f in fields:
+            row.pop(f, None)
 
 
-def is_state_fresh(username: str, max_age_hours: int = DEFAULT_MAX_AGE_HOURS) -> bool:
-    """True iff a saved-state file exists AND its mtime is within
-    `max_age_hours` of now.  Older files are treated as stale and
-    skipped (caller does a fresh login)."""
-    p = state_path_for(username)
-    if not p.exists():
+async def is_state_fresh(
+    username: str, max_age_hours: int = DEFAULT_MAX_AGE_HOURS,
+) -> bool:
+    """True iff a saved state exists AND its ``updated_at`` is
+    within ``max_age_hours`` of now.  Older rows are treated as
+    stale and skipped (caller does a fresh login)."""
+    doc = await _fetch(username)
+    if not doc or not doc.get("state_enc"):
+        return False
+    updated = doc.get("updated_at")
+    if not updated:
         return False
     try:
-        mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
-        age_hours = (datetime.now(tz=timezone.utc) - mtime).total_seconds() / 3600.0
+        dt = datetime.fromisoformat(updated)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_hours = (_now_utc() - dt).total_seconds() / 3600.0
         return age_hours <= max_age_hours
     except Exception:
         return False
 
 
-def load_state(username: str) -> Optional[dict]:
+async def load_state(username: str) -> Optional[dict]:
     """Decrypt + return the saved storage-state dict, or None if
     missing / unreadable / corrupted."""
-    p = state_path_for(username)
-    if not p.exists():
+    doc = await _fetch(username)
+    token = (doc or {}).get("state_enc")
+    if not token:
         return None
     try:
-        token = p.read_text(encoding="utf-8").strip()
-        if not token:
-            return None
         decrypted = decrypt_str(token)
         return json.loads(decrypted)
     except Exception as e:
-        logger.warning(f"betway_session: failed to load state for user — {e}")
+        logger.warning(f"betway_session: failed to load state — {e}")
         return None
 
 
 async def save_state(context, username: str) -> bool:
-    """Capture the BrowserContext's cookies + localStorage and write
-    an encrypted snapshot to disk.  Returns True on success."""
+    """Capture the BrowserContext's cookies + localStorage and
+    persist an encrypted snapshot to Mongo (or the in-memory
+    fallback).  Returns True on success."""
     try:
         state = await context.storage_state()
         encrypted = encrypt_str(json.dumps(state))
-        # Atomic write: temp file + rename so a crash mid-write
-        # can't leave a half-encrypted file that breaks subsequent
-        # decrypts.
-        p = state_path_for(username)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", delete=False, dir=str(p.parent), suffix=".tmp"
-        ) as tmp:
-            tmp.write(encrypted)
-            tmp_path = tmp.name
-        os.replace(tmp_path, p)
-        logger.info(f"betway_session: saved storage_state ({len(state.get('cookies', []))} cookies)")
+        await _upsert(username, {"state_enc": encrypted})
+        logger.info(
+            f"betway_session: saved storage_state "
+            f"({len(state.get('cookies', []))} cookies)"
+        )
+        # 2026-12-IV — successful login clears any prior cooldown.
+        await _delete_fields(username, ["block_until", "last_fail_reason"])
         return True
     except Exception as e:
         logger.warning(f"betway_session: failed to save state — {e}")
         return False
 
 
-def clear_state(username: str) -> None:
-    """Delete the saved-state file (e.g. after a login probe shows the
-    cookies are stale or Betway rejected them)."""
-    p = state_path_for(username)
+async def clear_state(username: str) -> None:
+    """Delete the saved-state record (e.g. after a login probe
+    shows the cookies are stale or Betway rejected them).
+
+    2026-12-IV — only the session token is cleared.  Any active
+    cooldown marker survives so we don't accidentally re-enable
+    fresh logins right after they just failed.
+    """
     try:
-        if p.exists():
-            p.unlink()
-            logger.info("betway_session: cleared stale storage_state")
+        await _delete_fields(username, ["state_enc"])
+        logger.info("betway_session: cleared stale storage_state")
     except Exception as e:
         logger.warning(f"betway_session: failed to clear state — {e}")
+
+
+async def block_fresh_logins_until(
+    username: str,
+    hours: float = DEFAULT_FAILED_LOGIN_BLOCK_HOURS,
+    reason: str = "",
+) -> datetime:
+    """Record a cooldown window during which ``run_betway_parlay``
+    must NOT attempt another fresh login for this account.
+
+    Returns the UTC datetime at which fresh logins become allowed
+    again (so the caller can log it).
+    """
+    until = _now_utc() + timedelta(hours=hours)
+    await _upsert(username, {
+        "block_until": until.isoformat(),
+        "last_fail_reason": (reason or "")[:300],
+    })
+    logger.info(
+        f"betway_session: fresh-login block set until {until.isoformat()} "
+        f"(reason: {reason[:80]!r})"
+    )
+    return until
+
+
+async def is_fresh_login_blocked(username: str) -> Optional[datetime]:
+    """Return the UTC datetime at which the cooldown ends, or
+    ``None`` if there is no active cooldown.  An expired marker
+    is treated as no block."""
+    doc = await _fetch(username)
+    until_str = (doc or {}).get("block_until")
+    if not until_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(until_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+    if dt <= _now_utc():
+        # Expired — opportunistically clear so later reads are cheap.
+        try:
+            await _delete_fields(username, ["block_until", "last_fail_reason"])
+        except Exception:
+            pass
+        return None
+    return dt
 
 
 async def is_logged_in(page) -> bool:
     """Probe the current page for definitive logged-in indicators.
 
     Mirrors the post-login verification block in
-    `betway_automation.run_betway_parlay`: a real authenticated session
-    has the Login + Sign Up buttons removed from the header AND at
-    least one of {balance widget, logout link, my-account menu}
-    present.
+    ``betway_automation.run_betway_parlay``: a real authenticated
+    session has the Login + Sign Up buttons removed from the
+    header AND at least one of {balance widget, logout link,
+    my-account menu} present.
 
     Returns False on any evaluation error (safe default — caller
     falls back to a fresh login)."""

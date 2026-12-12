@@ -7080,6 +7080,20 @@ async def startup_schedule_indexes():
 
 
 @app.on_event("startup")
+async def startup_init_betway_session():
+    """2026-12-IV — point ``betway_session`` at the live Mongo
+    client so Betway auth cookies + fresh-login cool-downs
+    persist across redeploys (the old on-disk cache lived under
+    ``/app/backend/.cache`` which is wiped every republish)."""
+    try:
+        import betway_session as _bs
+        _bs.init(db)
+        logger.info("[betway-session] Mongo-backed session store initialised")
+    except Exception as e:
+        logger.warning(f"[betway-session] init failed, falling back to in-mem: {e}")
+
+
+@app.on_event("startup")
 async def startup_rebuild_autopilot_allowed_markets():
     """2026-12-III — Fix "Autopilot never shows HT picks".
 

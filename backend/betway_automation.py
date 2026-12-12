@@ -20,6 +20,7 @@ Called from background tasks in betway_routes.
 from __future__ import annotations
 
 import asyncio
+import time
 import base64
 import logging
 import os
@@ -1701,6 +1702,16 @@ SELECTORS = {
         "input[name*='code' i]",
     ],
     "captcha_iframe": [
+        # 2026-12-IV — Cloudflare Turnstile is now the primary
+        # challenge rail on Betway's login modal.  The widget may
+        # render as an iframe hosted on challenges.cloudflare.com,
+        # as a <div class="cf-turnstile"> placeholder, or (once a
+        # token has been issued) as a hidden <input> named
+        # cf-turnstile-response.  Any of them means "a challenge
+        # is in play" so the parent selector list must detect it.
+        "iframe[src*='challenges.cloudflare.com']",
+        "div.cf-turnstile",
+        "input[name='cf-turnstile-response']",
         "iframe[src*='hcaptcha']",
         "iframe[src*='recaptcha']",
         "iframe[title*='captcha' i]",
@@ -5460,6 +5471,125 @@ async def _dismiss_session_expired(page) -> bool:
     return bool(clicked)
 
 
+async def _probe_login_modal_state(page) -> Dict[str, Any]:
+    """2026-12-IV — single DOM round-trip returning every signal
+    the Turnstile / submit-button gate depends on:
+      * ``turnstile_present``: Cloudflare widget in DOM at all
+      * ``turnstile_token``:   non-empty cf-turnstile-response value
+      * ``submit_button_visible``: form's login submit rendered
+      * ``submit_button_disabled``: still disabled (true = blocked)
+      * ``modal_open``:        visible login modal still showing
+      * ``header_login_visible`` + ``header_signup_visible``:
+                                 the unauth-state nav
+      * ``balance`` / ``logout`` / ``my_account``: auth widgets
+
+    Every value is safe to read without touching Playwright
+    selectors; callers can OR the three auth widgets to confirm
+    a real login (not just a URL change)."""
+    try:
+        return await page.evaluate(r"""() => {
+            const q = (sel) => document.querySelector(sel);
+            const cf_iframe = q("iframe[src*='challenges.cloudflare.com']");
+            const cf_wrap   = q("div.cf-turnstile");
+            const cf_input  = q("input[name='cf-turnstile-response']");
+            const cf_value  = cf_input ? (cf_input.value || '').trim() : '';
+            // Prefer the submit button INSIDE the login modal/form so we
+            // don't pick up a stray header button with the same testid.
+            // Fall back to any matching button.
+            const modal = (
+                q("[data-testid='login-modal']")
+                || q("form [data-testid='login-button']")?.closest('form')
+                || q("[role='dialog']")
+            );
+            const form_btn =
+                (modal && modal.querySelector("[data-testid='login-button']"))
+                || q("form [data-testid='login-button']")
+                || q("[data-testid='login-button']");
+            const modal_visible = (() => {
+                if (!modal) return false;
+                const r = modal.getBoundingClientRect();
+                const s = getComputedStyle(modal);
+                return r.width > 0 && r.height > 0
+                    && s.visibility !== 'hidden' && s.display !== 'none';
+            })();
+            const header_login = q(
+                "header [data-testid='login-button'], "
+                + "[data-testid='header-login-button']"
+            );
+            const header_signup = q("[data-testid='sign-up-button']");
+            const disabled = !!(form_btn && (
+                form_btn.disabled
+                || form_btn.getAttribute('aria-disabled') === 'true'
+                || form_btn.getAttribute('disabled') !== null
+            ));
+            const visible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const s = getComputedStyle(el);
+                return r.width > 0 && r.height > 0
+                    && s.visibility !== 'hidden' && s.display !== 'none';
+            };
+            return {
+                turnstile_present: !!(cf_iframe || cf_wrap || cf_input),
+                turnstile_token:   cf_value,
+                turnstile_token_length: cf_value.length,
+                submit_button_visible: !!form_btn,
+                submit_button_disabled: disabled,
+                modal_open:            modal_visible,
+                header_login_visible:  visible(header_login),
+                header_signup_visible: visible(header_signup),
+                balance:   !!q("[data-testid*='balance' i], [data-testid*='deposit' i]"),
+                logout:    !!q("[data-testid*='logout' i], [aria-label*='log out' i], [aria-label*='logout' i]"),
+                my_account:!!q("[data-testid='my-account-button'], [data-testid='account-menu'], [aria-label*='my account' i]"),
+            };
+        }""")
+    except Exception as e:
+        logger.debug(f"Betway: login_modal probe failed — {e}")
+        return {
+            "turnstile_present": False, "turnstile_token": "",
+            "turnstile_token_length": 0,
+            "submit_button_visible": False, "submit_button_disabled": True,
+            "modal_open": False,
+            "header_login_visible": False, "header_signup_visible": False,
+            "balance": False, "logout": False, "my_account": False,
+        }
+
+
+async def _wait_for_turnstile_and_button(
+    page, timeout_sec: int = 20,
+) -> Dict[str, Any]:
+    """2026-12-IV — poll ``_probe_login_modal_state`` for up to
+    ``timeout_sec`` seconds waiting for EITHER:
+
+      a) the submit button to become enabled with a non-empty
+         ``cf-turnstile-response`` token (OK path), OR
+      b) the submit button to become enabled with NO Turnstile in
+         the DOM at all (this region doesn't use Turnstile today).
+
+    Returns the final probe state.  Caller checks
+    ``submit_button_disabled`` + ``turnstile_token_length`` to
+    decide whether to click or bail with ``turnstile_challenge``.
+
+    Polls every 500 ms so a user who solves the challenge quickly
+    doesn't sit through the full timeout.
+    """
+    deadline = time.monotonic() + max(1, timeout_sec)
+    state: Dict[str, Any] = {}
+    while True:
+        state = await _probe_login_modal_state(page)
+        has_token = state.get("turnstile_token_length", 0) > 0
+        no_challenge = not state.get("turnstile_present")
+        enabled = (
+            state.get("submit_button_visible")
+            and not state.get("submit_button_disabled")
+        )
+        if enabled and (has_token or no_challenge):
+            return state
+        if time.monotonic() >= deadline:
+            return state
+        await asyncio.sleep(0.5)
+
+
 # 2026-11 (redirect-detection) — URLs/page markers that indicate Betway
 # bounced us off the requested league page onto an unrelated surface
 # (ParlayClub promotional page, a generic promo rail, or the regional
@@ -5936,8 +6066,8 @@ async def _run(
         loaded_state = None
         if action != "booking_code":
             try:
-                if betway_session.is_state_fresh(username):
-                    loaded_state = betway_session.load_state(username)
+                if await betway_session.is_state_fresh(username):
+                    loaded_state = await betway_session.load_state(username)
                     if loaded_state:
                         logger.info(
                             f"Betway: reusing saved storage_state "
@@ -6011,7 +6141,7 @@ async def _run(
                     "contaminated browser and relaunching clean"
                 )
                 try:
-                    betway_session.clear_state(username)
+                    await betway_session.clear_state(username)
                 except Exception as _clr_err:
                     logger.warning(
                         f"Betway: clear_state failed — {_clr_err}"
@@ -6062,6 +6192,35 @@ async def _run(
             # Skip the entire login flow and head straight to selections.
             logger.info("Betway: login flow skipped (session_reused=true)")
         else:
+            # 2026-12-IV — if a previous fresh login hit Turnstile /
+            # invalid-credentials / submit failure recently, the
+            # cooldown marker tells us to skip the attempt entirely.
+            # Hammering the account from this IP just gets us
+            # rate-limited further.  booking_code + session_reuse
+            # paths never hit this branch, so the cool-down never
+            # blocks guest-code flows.
+            try:
+                blocked_until = await betway_session.is_fresh_login_blocked(username)
+            except Exception as _blk_err:
+                logger.warning(
+                    f"Betway: fresh-login cooldown probe failed — {_blk_err}"
+                )
+                blocked_until = None
+            if blocked_until is not None:
+                result["stage"] = "fresh_login_cooldown"
+                result["message"] = (
+                    f"Betway login was recently blocked by a Turnstile / "
+                    f"rejection; fresh logins are paused until "
+                    f"{blocked_until.isoformat()}.  Log in manually once "
+                    f"from this IP to lift the cooldown, or use "
+                    f"action='booking_code' which stays as a guest."
+                )
+                result["fresh_login_cooldown_until"] = (
+                    blocked_until.isoformat()
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+
             await _dismiss_session_expired(page)
             result["stage"] = "open_login"
             await _emit_stage("opening login form")
@@ -6127,63 +6286,201 @@ async def _run(
                 result["dom_probe"] = await _dom_probe(page)
                 return result
 
-            # Primary submit strategy: press Enter on the password field — most
-            # reliable across Betway regional variants. Fallback: click submit.
-            submitted = False
-            try:
-                pw_sel = await _find_first(page, SELECTORS["password_input"], timeout=2000)
-                if pw_sel:
-                    await page.locator(pw_sel).first.press("Enter", timeout=3000)
-                    submitted = True
-            except Exception:
-                pass
-            if not submitted:
-                submitted = await _safe_click(page, SELECTORS["submit_login"], timeout=5000)
-            if not submitted:
-                attached = await _find_first_attached(page, SELECTORS["submit_login"], timeout=3000)
-                if attached:
-                    try:
-                        await page.locator(attached).first.click(timeout=4000, force=True)
-                        submitted = True
-                    except Exception:
-                        pass
-            if not submitted:
-                result["message"] = "Could not submit the Betway login form (no submit button or Enter handler)."
+            # 2026-12-IV — Betway's login modal now sits behind a
+            # Cloudflare Turnstile widget that must be solved
+            # BEFORE the form's submit button enables.  Wait up to
+            # 20 s for either a token to appear + the button to
+            # enable, OR (regions without Turnstile) the button to
+            # enable on its own.  If neither happens, return the
+            # explicit ``turnstile_challenge`` stage so the caller
+            # knows the automation stopped on a human-gate, not
+            # on bad credentials.  Also — unlike the invalid-creds
+            # path — we leave the saved session alone, because a
+            # Turnstile wall is NOT evidence that the cookies are
+            # bad.
+            gate = await _wait_for_turnstile_and_button(
+                page, timeout_sec=20,
+            )
+            if (gate.get("submit_button_disabled")
+                    or not gate.get("submit_button_visible")):
+                result["stage"] = "turnstile_challenge"
+                token_len = int(gate.get("turnstile_token_length") or 0)
+                if gate.get("turnstile_present"):
+                    result["message"] = (
+                        f"Betway's login modal is behind a Cloudflare "
+                        f"Turnstile challenge that didn't solve within 20 s "
+                        f"(token length = {token_len}, submit button still "
+                        f"disabled).  Log in manually once from this IP to "
+                        f"clear the challenge, or switch to "
+                        f"action='booking_code' which stays as a guest and "
+                        f"does not need to pass the challenge."
+                    )
+                else:
+                    result["message"] = (
+                        "Betway's login submit button stayed disabled for "
+                        "20 s with no Turnstile widget detected.  The form "
+                        "may have an undiscovered field or Betway changed "
+                        "the login layout; log in manually once and retry, "
+                        "or switch to action='booking_code'."
+                    )
+                result["captcha_detected"] = bool(gate.get("turnstile_present"))
+                result["turnstile_state"] = {
+                    "present": gate.get("turnstile_present"),
+                    "token_length": token_len,
+                    "button_disabled": gate.get("submit_button_disabled"),
+                    "modal_open": gate.get("modal_open"),
+                }
                 result["screenshot_b64"] = await _screenshot_b64(page)
                 result["dom_probe"] = await _dom_probe(page)
+                return result
+
+            # Capture a post-gate state for diagnostics on later failures.
+            turnstile_state_at_submit = {
+                "present":       gate.get("turnstile_present"),
+                "token_length":  int(gate.get("turnstile_token_length") or 0),
+                "button_disabled": gate.get("submit_button_disabled"),
+                "modal_open":    gate.get("modal_open"),
+            }
+
+            # 2026-12-IV — replace the Enter-key press with a direct
+            # click on the enabled in-form login button.  Only mark
+            # ``submitted`` after confirming the button was enabled
+            # AND (a) a login request fired OR (b) the modal closed.
+            # Previously we pressed Enter blindly which Betway now
+            # treats as a bot signal and silently re-renders the
+            # Turnstile without ever flagging ``disabled`` — the
+            # Enter-key path never fired the login POST.
+            submitted = False
+            submit_path = None
+            try:
+                async def _poll_login_request():
+                    """Returns True once a login-like network
+                    request is observed (wait_for_request can't
+                    pattern-match across providers, so a simple
+                    page.on handler is used inline)."""
+                    nonlocal _login_request_fired
+                    try:
+                        async with page.expect_request(
+                            lambda r: ("login" in r.url.lower()
+                                        or "authenticat" in r.url.lower())
+                                       and r.method in ("POST", "PUT"),
+                            timeout=6000,
+                        ):
+                            pass
+                        _login_request_fired = True
+                    except Exception:
+                        _login_request_fired = False
+
+                _login_request_fired = False
+                login_request_task = asyncio.create_task(
+                    _poll_login_request()
+                )
+
+                clicked = await _safe_click(
+                    page, SELECTORS["submit_login"], timeout=4000,
+                )
+                if clicked:
+                    submit_path = "safe_click"
+                else:
+                    attached = await _find_first_attached(
+                        page, SELECTORS["submit_login"], timeout=3000,
+                    )
+                    if attached:
+                        try:
+                            await (page.locator(attached).first
+                                   .click(timeout=4000, force=True))
+                            clicked = True
+                            submit_path = "attached_force"
+                        except Exception:
+                            pass
+
+                if clicked:
+                    # Wait up to 4 s for the login request OR the modal
+                    # to close — either means the form actually submitted.
+                    for _ in range(8):
+                        await asyncio.sleep(0.5)
+                        if _login_request_fired:
+                            submitted = True
+                            break
+                        probe = await _probe_login_modal_state(page)
+                        if not probe.get("modal_open"):
+                            submitted = True
+                            break
+                    # Cancel the request-watcher if still pending.
+                    if not login_request_task.done():
+                        login_request_task.cancel()
+                        try:
+                            await login_request_task
+                        except Exception:
+                            pass
+            except Exception as click_err:
+                logger.warning(
+                    f"Betway: login submit click failed — {click_err}"
+                )
+                submitted = False
+            logger.info(
+                f"Betway: login submit path={submit_path!r} "
+                f"request_fired={_login_request_fired} "
+                f"submitted={submitted}"
+            )
+
+            if not submitted:
+                result["stage"] = "login_submit_failed"
+                result["message"] = (
+                    "Betway's login submit button was enabled but the click "
+                    "did not close the modal and no login request fired.  "
+                    "Retry in a few minutes."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                result["dom_probe"] = await _dom_probe(page)
+                result["turnstile_state"] = turnstile_state_at_submit
+                # Cool down fresh logins so we don't hammer the account.
+                try:
+                    await betway_session.block_fresh_logins_until(
+                        username,
+                        hours=betway_session.DEFAULT_FAILED_LOGIN_BLOCK_HOURS,
+                        reason=result["message"],
+                    )
+                except Exception:
+                    pass
                 return result
 
             # Smart wait for post-login state change — break out the
             # moment Betway either logs us in or errors (instead of a
             # blind 4-second pause on every run).
+            #
+            # 2026-12-IV — the probe now looks at VISIBLE header
+            # buttons AND whether the login modal is still open,
+            # not just whether their DOM nodes exist.  Betway often
+            # keeps hidden copies of the Login/Sign-Up buttons for
+            # mobile breakpoints; the old "login_visible = exists"
+            # check reported a false failure every time.
             pre_url = page.url
             login_succeeded = False
+            final_probe: Dict[str, Any] = {}
             for _ in range(20):  # up to 10s
                 await asyncio.sleep(0.5)
                 try:
                     if page.url != pre_url:
                         login_succeeded = True
+                        final_probe = await _probe_login_modal_state(page)
                         break
-                    # Strict logged-in detection — must satisfy ALL of:
-                    #  • login-button removed from header
-                    #  • a balance/logout/my-account widget rendered
-                    state = await page.evaluate(
-                        """() => ({
-                            login_visible:  !!document.querySelector("[data-testid='login-button']"),
-                            signup_visible: !!document.querySelector("[data-testid='sign-up-button']"),
-                            balance:        !!document.querySelector("[data-testid*='balance' i], [data-testid*='deposit' i]"),
-                            logout:         !!document.querySelector("[data-testid*='logout' i], [aria-label*='log out' i], [aria-label*='logout' i]"),
-                            my_account:     !!document.querySelector("[data-testid='my-account-button'], [data-testid='account-menu'], [aria-label*='my account' i]"),
-                            error_banner:   !!Array.from(document.querySelectorAll("[role='alert'], [class*='error' i], [class*='banner' i]")).find(el => /unexpected error|invalid|incorrect|wrong|locked/i.test(el.innerText || '')),
-                        })"""
+                    final_probe = await _probe_login_modal_state(page)
+                    # Definitive success: the modal is gone AND at
+                    # least one auth widget is rendered.  The header
+                    # Login / Sign-Up buttons also must not be
+                    # visible (DOM presence without visibility is
+                    # fine — Betway keeps hidden mobile copies).
+                    auth_widget = (
+                        final_probe.get("balance")
+                        or final_probe.get("logout")
+                        or final_probe.get("my_account")
                     )
-                    # Definitive success: login & signup gone AND a real auth widget present
-                    if (not state["login_visible"]) and (not state["signup_visible"]) and \
-                       (state["balance"] or state["logout"] or state["my_account"]):
+                    if (not final_probe.get("modal_open")
+                            and not final_probe.get("header_login_visible")
+                            and not final_probe.get("header_signup_visible")
+                            and auth_widget):
                         login_succeeded = True
-                        break
-                    # Definitive failure: error banner shown
-                    if state["error_banner"]:
                         break
                 except Exception:
                     pass
@@ -6196,6 +6493,7 @@ async def _run(
                 )
                 result["screenshot_b64"] = await _screenshot_b64(page)
                 result["dom_probe"] = await _dom_probe(page)
+                result["turnstile_state"] = turnstile_state_at_submit
                 return result
 
             # --- Verify login actually succeeded ---------------------------
@@ -6205,94 +6503,133 @@ async def _run(
             # looked at page.url, which falsely reported success because the
             # URL doesn't change when the modal stays open.
             try:
-                login_state = await page.evaluate(
+                banner_text = await page.evaluate(
                     """() => {
-                        const signup = !!document.querySelector("[data-testid='sign-up-button']");
-                        const login  = !!document.querySelector("[data-testid='login-button']");
-                        // Look for visible error text inside a banner / alert
                         const keywords = [
                             'unexpected error', 'invalid', 'incorrect', 'wrong',
                             "doesn't match", 'not registered', 'locked',
                             'suspended', 'verify', 'unable to log',
                         ];
-                        let banner = null;
                         for (const el of document.querySelectorAll(
                             "[role='alert'], [class*='error' i], [class*='banner' i], [class*='notice' i]"
                         )) {
                             const t = (el.innerText || '').trim().toLowerCase();
                             if (!t || t.length > 300) continue;
                             if (keywords.some(k => t.includes(k))) {
-                                banner = el.innerText.trim().slice(0, 200);
-                                break;
+                                return el.innerText.trim().slice(0, 200);
                             }
                         }
-                        return { signup, login, banner };
+                        return null;
                     }"""
                 )
             except Exception:
-                login_state = {"signup": False, "login": False, "banner": None}
+                banner_text = None
+            # Re-read the probe state so we judge against the latest DOM.
+            if not final_probe:
+                final_probe = await _probe_login_modal_state(page)
 
-            if login_state.get("banner"):
-                result["stage"] = "login_rejected"
-                result["message"] = (
-                    f"Betway returned: '{login_state['banner']}'. "
-                    "This commonly indicates (a) wrong username/password, "
-                    "(b) the account's region doesn't match this IP "
-                    "(Betway geo-fences — a Canadian account cannot be logged "
-                    "in from a non-Canadian IP), or (c) the account is locked. "
-                    "Tip: use action='booking_code' instead — the bot will "
-                    "build the bet slip as a guest and return a shareable "
-                    "code you can enter on Betway yourself."
-                )
+            # Helper that captures everything a failed slip should
+            # have: screenshot, dom_probe, Turnstile state + button
+            # disabled-ness, then stamps a fresh-login cooldown
+            # unless the caller opts out (success / mfa paths).
+            async def _record_failure(
+                stage: str, message: str,
+                clear_session: bool = True,
+                cooldown_hours: Optional[float] = (
+                    betway_session.DEFAULT_FAILED_LOGIN_BLOCK_HOURS
+                ),
+            ):
+                result["stage"] = stage
+                result["message"] = message
                 result["screenshot_b64"] = await _screenshot_b64(page)
                 result["dom_probe"] = await _dom_probe(page)
-                # Iter 230 — bad cookies / banned IP / wrong creds: drop
-                # any cached state so the next call retries from scratch.
-                betway_session.clear_state(username)
+                result["turnstile_state"] = {
+                    **turnstile_state_at_submit,
+                    "post_submit_token_length":
+                        final_probe.get("turnstile_token_length", 0),
+                    "post_submit_button_disabled":
+                        final_probe.get("submit_button_disabled"),
+                    "post_submit_modal_open":
+                        final_probe.get("modal_open"),
+                }
+                if clear_session:
+                    try:
+                        await betway_session.clear_state(username)
+                    except Exception:
+                        pass
+                if cooldown_hours and cooldown_hours > 0:
+                    try:
+                        await betway_session.block_fresh_logins_until(
+                            username,
+                            hours=cooldown_hours,
+                            reason=f"{stage}: {message[:200]}",
+                        )
+                    except Exception:
+                        pass
+
+            if banner_text:
+                await _record_failure(
+                    stage="login_rejected",
+                    message=(
+                        f"Betway returned: '{banner_text}'. "
+                        "This commonly indicates (a) wrong username/password, "
+                        "(b) the account's region doesn't match this IP "
+                        "(Betway geo-fences — a Canadian account cannot be logged "
+                        "in from a non-Canadian IP), or (c) the account is locked. "
+                        "Tip: use action='booking_code' instead — the bot will "
+                        "build the bet slip as a guest and return a shareable "
+                        "code you can enter on Betway yourself."
+                    ),
+                )
                 return result
 
-            # Fallback: if both Sign Up and Log In buttons are still in the
-            # header AND no authenticated widget is visible, login didn't
-            # take effect even though Betway didn't explicitly error.
-            if login_state.get("signup") and login_state.get("login"):
-                # Ticket 303340 — before blaming a regional redirect,
-                # check whether Betway served a CAPTCHA mid-flow.
-                # Cloudflare / hCaptcha / reCAPTCHA iframes commonly
-                # appear AFTER submit when the login flow is throttled,
-                # and misdiagnosing them as a geo-block is misleading.
+            # Fallback: if the login modal is still visibly open AND no
+            # authenticated widget is visible, login didn't take effect
+            # even though Betway didn't explicitly error.
+            auth_widget = (
+                final_probe.get("balance")
+                or final_probe.get("logout")
+                or final_probe.get("my_account")
+            )
+            header_unauth = (
+                final_probe.get("header_login_visible")
+                or final_probe.get("header_signup_visible")
+            )
+            if (final_probe.get("modal_open") or header_unauth) and not auth_widget:
+                # Ticket 303340 — before blaming credentials, check
+                # whether Betway served a CAPTCHA mid-flow.  2026-12-IV
+                # extends this to Cloudflare Turnstile re-renders that
+                # typically happen after the first submit.
                 captcha_hit = await _find_first(
                     page, SELECTORS["captcha_iframe"], timeout=1500
                 )
-                if captcha_hit:
-                    result["stage"] = "captcha_after_submit"
-                    result["message"] = (
-                        "CAPTCHA detected after submit — Betway served a "
-                        "Cloudflare / hCaptcha / reCAPTCHA challenge and the "
-                        "automated login cannot clear it.  Log in manually "
-                        "once from this IP (the challenge then whitelists "
-                        "the session for a window) and retry, or switch to "
-                        "action='booking_code' which stays as a guest and "
-                        "does not need to pass a login CAPTCHA."
+                if captcha_hit or final_probe.get("turnstile_present"):
+                    await _record_failure(
+                        stage="captcha_after_submit",
+                        message=(
+                            "CAPTCHA detected after submit — Betway re-served a "
+                            "Cloudflare Turnstile / hCaptcha / reCAPTCHA challenge "
+                            "and the automated login cannot clear it.  Log in "
+                            "manually once from this IP (the challenge then "
+                            "whitelists the session for a window) and retry, or "
+                            "switch to action='booking_code' which stays as a "
+                            "guest and does not need to pass a login CAPTCHA."
+                        ),
                     )
                     result["captcha_detected"] = True
-                    result["screenshot_b64"] = await _screenshot_b64(page)
-                    result["dom_probe"] = await _dom_probe(page)
-                    betway_session.clear_state(username)
                     return result
-                result["stage"] = "invalid_credentials"
-                result["message"] = (
-                    "Betway still shows Sign Up / Log In in the header after "
-                    "submit — login did not succeed.  Re-check the saved "
-                    "username/password on /account.  No CAPTCHA was detected, "
-                    "so this is most likely wrong credentials or a locked "
-                    "account.  Tip: switch to action='booking_code' — the bot "
-                    "builds the slip as a guest and returns a shareable code "
-                    "you enter on Betway from your own device."
+                await _record_failure(
+                    stage="invalid_credentials",
+                    message=(
+                        "Betway's login modal is still open after submit — login "
+                        "did not succeed.  Re-check the saved username/password "
+                        "on /account.  No CAPTCHA was detected, so this is most "
+                        "likely wrong credentials or a locked account.  Tip: "
+                        "switch to action='booking_code' — the bot builds the "
+                        "slip as a guest and returns a shareable code you enter "
+                        "on Betway from your own device."
+                    ),
                 )
-                result["screenshot_b64"] = await _screenshot_b64(page)
-                result["dom_probe"] = await _dom_probe(page)
-                # Iter 230 — silent rejection: clear any cached state.
-                betway_session.clear_state(username)
                 return result
 
             # Legacy URL-based fallback check (kept for providers that DO
