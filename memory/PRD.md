@@ -8872,3 +8872,66 @@ unchanged.  ``betway_automation`` run-tick login logic
 short-circuit) untouched.  The iframe on
 ``ConnectBetwayCard.js`` continues to proxy only real user
 clicks/keystrokes — nothing auto-solves the human check.
+
+────────────────────────────────────────────────────────────
+2026-12-VII · Connect Betway: mobile full-screen + no overlay
+────────────────────────────────────────────────────────────
+
+### What changed
+* **Frontend ``ConnectBetwayCard.js``**:
+  * New **"Open in new tab"** button in the live-view action row
+    (`data-testid="connect-betway-open-tab-btn"`) — fires
+    ``window.open(session.live_url, '_blank', 'noopener,noreferrer')``.
+    The backend session stays owned by its replica; this is a
+    pure view affordance.
+  * **Mobile (< 768px) renders the live view full-screen** as
+    ``fixed inset-0 z-50`` with ``height: 100dvh``, the iframe
+    fills the viewport, and the Cancel button is a floating
+    pill in the top-right (`data-testid="connect-betway-cancel-fullscreen-btn"`)
+    that sits BESIDE the iframe — never ON TOP of the
+    "Verify you are human" area.  A top-left countdown pill
+    shows the remaining 5 min.
+  * Desktop ≥ 768px keeps the inline-card iframe.
+  * Media query is re-evaluated on orientation changes.
+* **Backend ``routes/betway_connect_routes.py``**:
+  * Remote browser viewport is now explicitly set to
+    **390×844** via ``page.set_viewport_size`` before the live
+    URL is requested, matching an iPhone-14-portrait and
+    guaranteeing the Turnstile widget (300×65) is never clipped.
+  * The ``Browserless.liveURL`` CDP call no longer includes
+    the ``instructions``/``layout:'panel'`` block.  The panel
+    was floating on top of the page and could occlude the
+    Cloudflare challenge.  All textual guidance now lives on
+    OUR card (desktop) or outside the iframe (mobile
+    full-screen).  **Nothing of ours overlays Betway's
+    human-check.**  The live view itself remains fully
+    interactive (clicks + keystrokes from the user only — no
+    auto-click, no auto-solve).
+
+### Tests — ``tests/test_betway_connect_viewport_and_no_panel.py``
+Monkey-patches ``async_playwright`` to intercept CDP calls and
+asserts:
+  * ``page.set_viewport_size`` called with ``{width:390, height:844}``
+    BEFORE the ``Browserless.liveURL`` send,
+  * the ``liveURL`` payload contains neither ``instructions``
+    nor any ``layout`` key, has ``interactable:true``,
+  * the Mongo session row carries the correct ``owner_pod`` +
+    ``state=waiting_for_login``.
+
+Full related suite (connect multi-replica + live-view +
+Turnstile/session) — **25/25 pass**.
+
+### Live preview verification
+```
+POST /api/betway/connect/start
+ → live_url: https://production-sfo.browserless.io/e/.../live/
+   index.html (no &layout=panel in the query string)
+POST /api/betway/connect/cancel/<sid>
+ → {closed:true, owner:true}
+```
+
+### Boundaries kept
+No bet placement code, no autopilot ticker, no Browserless
+chrome overlay.  No collection drops.  No automated
+interaction with the Cloudflare challenge (iframe just proxies
+real user input).

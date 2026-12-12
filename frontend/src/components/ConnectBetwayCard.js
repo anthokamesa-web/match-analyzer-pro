@@ -19,7 +19,7 @@ import { API } from "../App";
 import { Button } from "@/components/ui/button";
 import {
   Globe, Link2, Loader2, CheckCircle2, AlertTriangle,
-  X as XIcon, RefreshCcw,
+  X as XIcon, RefreshCcw, ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -63,6 +63,23 @@ export default function ConnectBetwayCard({ linked }) {
   const [remainingSec, setRemainingSec] = useState(null);
   const pollerRef = useRef(null);
   const countdownRef = useRef(null);
+
+  // 2026-12-VII — On mobile (< 768px) the Browserless live view
+  // is rendered full-screen with a floating Cancel button; on
+  // desktop it stays as an inline card.  The media query is
+  // re-evaluated on resize so orientation changes work.
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(max-width: 767px)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mql = window.matchMedia("(max-width: 767px)");
+    const onChange = (e) => setIsMobile(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
 
   const loadState = useCallback(async () => {
     try {
@@ -253,14 +270,34 @@ export default function ConnectBetwayCard({ linked }) {
           </Button>
         )}
         {phase === "live" && (
-          <Button
-            variant="outline"
-            onClick={cancel}
-            data-testid="connect-betway-cancel-btn"
-          >
-            <XIcon className="w-4 h-4 mr-1.5" />
-            Cancel
-          </Button>
+          <>
+            <Button
+              variant="outline"
+              onClick={() => {
+                // 2026-12-VII — open the Browserless live view in a
+                // new tab for users who prefer it standalone (bigger
+                // window, no iframe sandbox).  The session keeps
+                // running on the backend either way; this is purely a
+                // view affordance.
+                if (session?.live_url) {
+                  window.open(session.live_url, "_blank",
+                              "noopener,noreferrer");
+                }
+              }}
+              data-testid="connect-betway-open-tab-btn"
+            >
+              <ExternalLink className="w-4 h-4 mr-1.5" />
+              Open in new tab
+            </Button>
+            <Button
+              variant="outline"
+              onClick={cancel}
+              data-testid="connect-betway-cancel-btn"
+            >
+              <XIcon className="w-4 h-4 mr-1.5" />
+              Cancel
+            </Button>
+          </>
         )}
         <Button
           variant="ghost"
@@ -287,8 +324,12 @@ export default function ConnectBetwayCard({ linked }) {
         </div>
       )}
 
-      {/* Live-view iframe */}
-      {phase === "live" && session?.live_url && (
+      {/* Live-view iframe.
+          - Mobile (< 768px): rendered OUTSIDE this card as a full-screen
+            fixed overlay (see below) so the 'Verify you are human'
+            widget has room to breathe.
+          - Desktop: inline card with a tall iframe. */}
+      {phase === "live" && session?.live_url && !isMobile && (
         <div className="mt-4 rounded-xl overflow-hidden border border-cyan-500/30 bg-slate-950"
              data-testid="connect-betway-live-wrap">
           <iframe
@@ -308,6 +349,55 @@ export default function ConnectBetwayCard({ linked }) {
             this window. We'll close it automatically the moment Betway
             logs you in.
           </div>
+        </div>
+      )}
+
+      {/* 2026-12-VII — Mobile-only full-screen live view.
+          Rendered as a portal-free fixed overlay so the Turnstile
+          widget has room to render AND the keyboard doesn't push
+          anything off-screen.  There is NO overlay ON TOP of the
+          live view — the Cancel button is a floating pill in the
+          top-right that sits BESIDE (z-index-wise) the iframe,
+          never obscuring the challenge area. */}
+      {phase === "live" && session?.live_url && isMobile && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950 flex flex-col"
+          style={{ height: "100dvh" }}
+          data-testid="connect-betway-live-fullscreen"
+        >
+          <iframe
+            title="Betway live login"
+            src={session.live_url}
+            data-testid="connect-betway-iframe"
+            className="flex-1 w-full"
+            style={{ border: "0", minHeight: 0 }}
+            sandbox="allow-same-origin allow-scripts allow-forms"
+            allow="clipboard-read; clipboard-write"
+          />
+          <button
+            type="button"
+            onClick={cancel}
+            data-testid="connect-betway-cancel-fullscreen-btn"
+            aria-label="Cancel live view"
+            className="fixed top-3 right-3 h-10 px-4 rounded-full
+                        bg-slate-900/90 text-white text-sm font-semibold
+                        border border-white/20 shadow-lg
+                        active:scale-[0.98]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <XIcon className="w-4 h-4" />
+              Cancel
+            </span>
+          </button>
+          {remainingSec != null && (
+            <div className="fixed top-3 left-3 h-10 px-3 rounded-full
+                            bg-slate-900/90 text-xs font-mono text-slate-200
+                            border border-white/20 flex items-center"
+                 data-testid="connect-betway-mobile-countdown">
+              {Math.floor(remainingSec / 60)}:
+              {String(remainingSec % 60).padStart(2, "0")}
+            </div>
+          )}
         </div>
       )}
     </div>

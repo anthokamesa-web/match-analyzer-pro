@@ -394,6 +394,20 @@ def build_betway_connect_router(db) -> APIRouter:
                 context.pages[0] if context.pages
                 else await context.new_page()
             )
+            # 2026-12-VII — widen the remote browser viewport so
+            # the Cloudflare Turnstile widget (which is a 300x65
+            # box with a ≥40px tap target) always has room to
+            # render fully.  390×844 matches an iPhone 14-ish
+            # portrait and is wider than every known Turnstile
+            # rendering mode, so the challenge is never clipped
+            # even on small embeds.  We set via CDP too so the
+            # change survives a context swap mid-session.
+            try:
+                await page.set_viewport_size({"width": 390, "height": 844})
+            except Exception as vp_err:
+                logger.debug(
+                    f"[betway-connect] set_viewport_size failed: {vp_err}"
+                )
             betway_url = (
                 (acct or {}).get("betway_url") or "https://www.betway.com/"
             )
@@ -415,20 +429,20 @@ def build_betway_connect_router(db) -> APIRouter:
                 pass
 
             cdp = await page.context.new_cdp_session(page)
+            # 2026-12-VII — no ``instructions`` / ``layout:'panel'``
+            # here.  The old panel sat on top of the page, which
+            # could occlude the Cloudflare challenge box on
+            # smaller embeds.  All on-screen guidance now lives in
+            # the Account card (desktop) or outside the iframe
+            # entirely (mobile full-screen).  The live view itself
+            # stays fully unobstructed — nothing of ours ever
+            # overlays Betway's "Verify you are human" widget.
             live_resp = await cdp.send(
                 "Browserless.liveURL",
                 {
                     "interactable": True,
                     "quality": 70,
                     "timeout": SESSION_TTL_SECONDS * 1000,
-                    "instructions": {
-                        "summary": (
-                            "Sign in with your Betway details and complete "
-                            "the 'Verify you are human' challenge. We'll "
-                            "save the session automatically once you're in."
-                        ),
-                        "layout": "panel",
-                    },
                 },
             )
             live_url = live_resp.get("liveURL")
