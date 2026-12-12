@@ -25,6 +25,7 @@ import SanityFlags from "../components/SanityFlags";
 import StreamManager from "../components/StreamManager";
 import GoalAlertSettings from "../components/GoalAlertSettings";
 import BetwayPlacedHistory from "../components/BetwayPlacedHistory";
+import ConnectBetwayCard from "../components/ConnectBetwayCard";
 import EmailSubscriptions from "../components/EmailSubscriptions";
 import TVCountryPicker from "../components/TVCountryPicker";
 import TopNav from "../components/TopNav";
@@ -388,6 +389,12 @@ const AccountPage = () => {
               onSave={saveBetway}
               onUnlink={unlinkBetway}
             />
+
+            {/* 2026-12-V — Live-view Connect Betway flow.  Reuses
+                the same encrypted session store the automation
+                uses, so once you're in Autopilot picks up where
+                you left off. */}
+            <ConnectBetwayCard linked={linked} />
 
             {/* Tested regions has its own titled card — render directly. */}
             <TestedRegions

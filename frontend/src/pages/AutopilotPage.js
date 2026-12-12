@@ -619,6 +619,10 @@ export default function AutopilotPage() {
   // 2026-12 — Market checklist (Daily tab).  Fetched once; state
   // lives in ``draft.disabled_market_labels``.
   const [marketOptions, setMarketOptions] = useState([]);
+  // 2026-12-V — status of the live-view Connect Betway flow;
+  // when ``needs_reconnect`` is true the page surfaces a banner
+  // linking the user to /account to re-authenticate.
+  const [betwayConnect, setBetwayConnect] = useState(null);
 
   const auth = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -628,7 +632,7 @@ export default function AutopilotPage() {
   const load = useCallback(async (background = false) => {
     if (!background) setLoading(true);
     try {
-      const [cfg, st, cands, bts, pnl, bal, x5, hist, mkts] = await Promise.all([
+      const [cfg, st, cands, bts, pnl, bal, x5, hist, mkts, cn] = await Promise.all([
         axios.get(`${API}/autopilot/config`, { headers: auth, timeout: 30000 }),
         axios.get(`${API}/autopilot/status`, { headers: auth, timeout: 30000 }),
         axios.get(`${API}/autopilot/candidates?limit=100`, { headers: auth, timeout: 30000 }),
@@ -638,6 +642,7 @@ export default function AutopilotPage() {
         axios.get(`${API}/x5-rollover/status`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
         axios.get(`${API}/autopilot/history?days=90`, { headers: auth, timeout: 30000 }).catch(() => ({ data: { days: [] } })),
         axios.get(`${API}/autopilot/market-options`, { headers: auth, timeout: 30000 }).catch(() => ({ data: { options: [] } })),
+        axios.get(`${API}/betway/connect/state`, { headers: auth, timeout: 30000 }).catch(() => ({ data: null })),
       ]);
       setConfig(cfg.data);
       setDraft((d) => (background && d ? d : cfg.data));
@@ -650,6 +655,7 @@ export default function AutopilotPage() {
       setX5Status(x5.data);
       setHistoryDays(hist.data?.days || []);
       setMarketOptions(mkts?.data?.options || []);
+      setBetwayConnect(cn?.data || null);
     } catch (e) {
       if (!background) toast.error("Failed to load autopilot: " + (e?.response?.data?.detail || e.message));
       else console.warn("[autopilot] background refresh failed:", e?.message);
@@ -1063,6 +1069,41 @@ export default function AutopilotPage() {
     <div className="min-h-screen bg-background text-foreground">
       <TopNav />
       <div className="max-w-5xl mx-auto px-5 md:px-8 pt-10 md:pt-14 pb-24 space-y-10">
+        {/* 2026-12-V — Reconnect-Betway banner.  Autopilot has been
+            paused because Betway signed the saved session out; the
+            user must open /account → Betway and pass the human-check
+            again before any further tick runs. */}
+        {betwayConnect?.needs_reconnect && (
+          <div
+            className="rounded-2xl border border-amber-500/40 bg-amber-500/[0.06] p-4 flex items-start gap-3"
+            data-testid="autopilot-needs-reconnect-banner"
+          >
+            <AlertTriangle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+            <div className="flex-1 min-w-0 text-sm">
+              <div className="font-semibold text-amber-200">
+                Autopilot paused — Betway signed you out
+              </div>
+              <p className="text-[12px] text-amber-100/80 mt-1 leading-relaxed">
+                We're not retrying automatic logins. Open Account → Betway
+                and click <span className="font-semibold">Reconnect Betway</span>
+                 to sign back in via the live view (you'll complete the
+                "Verify you are human" check yourself).
+              </p>
+              {betwayConnect.last_failure_at && (
+                <p className="text-[11px] text-amber-100/60 mt-1 font-mono">
+                  Signed out: {new Date(betwayConnect.last_failure_at).toLocaleString()}
+                </p>
+              )}
+            </div>
+            <a href="/account?tab=betway"
+               className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full
+                          bg-amber-500 hover:bg-amber-500/90 text-slate-900 text-xs font-semibold"
+               data-testid="autopilot-reconnect-cta">
+              Reconnect Betway
+            </a>
+          </div>
+        )}
+
         {/* ── Page header — v3 Linear-clean, master switch to the right ── */}
         <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
           <div>

@@ -8177,6 +8177,15 @@ except Exception as _admin_ap_slips_err:
     )
 
 
+# 2026-12-V — "Connect Betway" live-view login flow.
+try:
+    from routes.betway_connect_routes import build_betway_connect_router
+    app.include_router(build_betway_connect_router(db), prefix="/api")
+    logger.info("[betway-connect] live-view routes mounted at /api/betway/connect/*")
+except Exception as _bc_err:
+    logger.exception("[betway-connect] failed to mount routes: %s", _bc_err)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Iter 249 — Adaptive Ensemble Engine (Phase A + B foundations)
 #   * Dynamic team Elo (persisted in `team_ratings`)

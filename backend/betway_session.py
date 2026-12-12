@@ -279,6 +279,51 @@ async def is_fresh_login_blocked(username: str) -> Optional[datetime]:
     return dt
 
 
+# ───────────────────────────────────────────────────────────────
+# 2026-12-V — "Connect Betway" bookkeeping
+# ───────────────────────────────────────────────────────────────
+# ``connect_status`` captures whether the user has ever used the
+# live-view Connect Betway flow:
+#   * ``never``            — no manual connect yet (legacy path).
+#   * ``active``           — Connect Betway succeeded; state is good.
+#   * ``needs_reconnect``  — the saved session was revoked / expired
+#                            and Autopilot must short-circuit until
+#                            the user clicks Reconnect.
+# Used by ``/api/betway/connect/state`` on the Account page and by
+# ``run_betway_parlay`` to pause the tick safely.
+
+
+async def mark_connect_status(
+    username: str, status: str, source: str = "",
+) -> None:
+    """Set / update ``connect_status`` for the user.  ``source``
+    is a short free-text label logged for debugging
+    (e.g. ``"connect_betway"``, ``"autopilot_tick_login_fail"``)."""
+    valid = ("never", "active", "needs_reconnect")
+    if status not in valid:
+        raise ValueError(f"status must be one of {valid}, got {status!r}")
+    patch: Dict[str, Any] = {
+        "connect_status": status,
+        "connect_status_source": source[:80],
+    }
+    if status == "active":
+        patch["last_connected_at"] = _now_utc().isoformat()
+    elif status == "needs_reconnect":
+        patch["last_failure_at"] = _now_utc().isoformat()
+    await _upsert(username, patch)
+
+
+async def get_meta(username: str) -> Dict[str, Any]:
+    """Return the raw stored metadata (minus the state blob) for
+    display on the Account page.  Returns {} when nothing stored."""
+    doc = await _fetch(username)
+    if not doc:
+        return {}
+    # Strip the heavy encrypted blob — callers only need metadata.
+    out = {k: v for k, v in doc.items() if k != "state_enc"}
+    return out
+
+
 async def is_logged_in(page) -> bool:
     """Probe the current page for definitive logged-in indicators.
 

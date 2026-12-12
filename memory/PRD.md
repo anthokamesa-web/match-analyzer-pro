@@ -8635,3 +8635,136 @@ selections, place button, confirm dialog, receipt parsing) is
 untouched.  Only the LOGIN preamble changed.  `betway_slip_plan.py`,
 `BetSlipDrawer.js`, slip-availability code, the betway_automation
 collapsed-slip reader + all parlay routes also untouched.
+
+────────────────────────────────────────────────────────────
+2026-12-V · Connect Betway live-view login
+────────────────────────────────────────────────────────────
+
+### What you asked for
+A "Connect Betway" button on `/account` that opens Betway's
+login in the same remote browser the app uses, in a live view
+you can see and interact with — so you can type your details
+and complete Cloudflare Turnstile "Verify you are human"
+yourself.  Once logged in, save the session (encrypted in
+Mongo) and let Autopilot reuse it until Betway logs it out.
+When it expires, pause Autopilot and surface a
+"Reconnect Betway" button instead of auto-retrying.
+
+### Feasibility check (before building)
+The app's remote browser is **Browserless.io**
+(`production-sfo.browserless.io`).  Browserless supports a
+`Browserless.liveURL` CDP method that returns a short-lived
+interactable URL the user can embed and control.  Confirmed on
+their current docs; built the feature.
+
+### Backend — `routes/betway_connect_routes.py` (new)
+Four read-only / explicit-action endpoints, all gated by
+`build_auth_deps(db)`:
+
+* **`POST /api/betway/connect/start`** — opens a Browserless
+  session, navigates to the user's saved `betway_url`, clicks
+  the header login button, requests
+  `Browserless.liveURL(interactable=true, timeout=5min,
+  instructions={summary, layout:'panel'})` and returns
+  `{session_id, live_url, expires_at, state, reused}`.
+  Guards: 400 if no `betway_accounts` row exists; 503 if
+  `BROWSER_WS_ENDPOINT` env var is missing; returns the
+  existing session if the user already has one in flight.
+  Watchdog auto-closes after 5 min (user's choice).
+* **`GET /api/betway/connect/status/{session_id}`** —
+  polls (frontend hits it every 2 s) and runs
+  `_probe_login_modal_state` on the remote page.  When the
+  modal is closed + no visible header login/signup buttons +
+  at least one auth widget renders → calls
+  `betway_session.save_state(context, username)`, flips
+  `connect_status = "active"`, tears the session down, returns
+  state `"connected"`.
+* **`POST /api/betway/connect/cancel/{session_id}`** — user-
+  initiated teardown (stops the watchdog, closes Playwright,
+  calls `Browserless.closeLiveURL`).
+* **`GET /api/betway/connect/state`** — one-shot summary for
+  `/account` AND `/autopilot` to decide whether the UI shows
+  "Connect Betway" / "Reconnect Betway" / "Connected"
+  (`has_credentials`, `connect_status`, `needs_reconnect`,
+  `has_saved_session`, `last_connected_at`, `last_failure_at`,
+  `last_failure_reason`, `message`).
+
+### `betway_session.py` — new fields
+* `connect_status: 'never' | 'active' | 'needs_reconnect'`
+* `connect_status_source` (short label for diagnostics)
+* `last_connected_at`, `last_failure_at`
+* Helpers: `mark_connect_status(username, status, source)`,
+  `get_meta(username)` (returns everything except the
+  encrypted state blob).
+
+### `betway_automation.py` — hard-pause on reconnect flag
+* Before any fresh-login attempt, `get_meta(username)` is
+  read; if `connect_status == "needs_reconnect"` the tick
+  short-circuits with stage **`needs_reconnect`** and a clear
+  message telling the user to click Reconnect Betway.  No
+  cookies are cleared, no fresh login is attempted, no
+  cooldown is stamped.
+* When a saved session is loaded but the post-navigation probe
+  reveals Betway signed us out, AND the user ever used Connect
+  Betway (`connect_status == "active"`), the tick now flips to
+  `needs_reconnect` and returns the same short-circuit instead
+  of silently falling through to a fresh credential login.
+* Every post-submit failure path (`turnstile_challenge`,
+  `captcha_after_submit`, `login_rejected`, `invalid_credentials`,
+  `login_submit_failed`) also flips `connect_status` to
+  `needs_reconnect` IF the user previously connected via the
+  live-view flow — so the 4-hour fresh-login cooldown is
+  replaced by a hard pause requiring the user's action.
+* `booking_code` + `session_reused` paths skip the
+  `needs_reconnect` short-circuit entirely.
+
+### Frontend
+* **`ConnectBetwayCard.js`** (new, under Account → Betway tab):
+  status badge, countdown, "Connect Betway" / "Reconnect Betway"
+  button, iframe embed with `sandbox="allow-same-origin
+  allow-scripts allow-forms"` (required by Browserless to proxy
+  your clicks), 2 s status poll, clean cancel flow, "last
+  connected / signed out" metadata strip.
+* **`AutopilotPage.js`**:
+  * `/api/betway/connect/state` added to the Autopilot
+    30 s background poll.
+  * New amber banner `data-testid="autopilot-needs-reconnect-banner"`
+    rendered when `needs_reconnect` is true, with a
+    "Reconnect Betway" link to `/account?tab=betway`.
+* All the regular bet-slip / autopilot UI remains untouched.
+
+### Tests
+* **`tests/test_betway_connect_live_view.py`** (new, 7 pass):
+  `mark_connect_status` round-trip and invalid-status rejection;
+  `/connect/state` under no-creds / creds-only / active /
+  needs_reconnect cases; `/connect/start` 400 without creds;
+  `/connect/start` 503 without `BROWSER_WS_ENDPOINT`;
+  `needs_reconnect` persists + clears via `save_state`.
+* **`tests/test_betway_turnstile_and_session.py`** — 8 prior
+  tests still pass (session store, Turnstile selectors,
+  cooldown).
+* Regression suite (autopilot checklist, HT-markets fix,
+  slip history, admin slips) — 35/35 pass.
+
+### Live preview verification
+```
+GET /api/betway/connect/state
+ → has_credentials: true, connect_status: "never"
+
+POST /api/betway/connect/start
+ → session_id, live_url =
+   https://production-sfo.browserless.io/e/53616c…
+   state: waiting_for_login, expires_at: +5 min
+
+POST /api/betway/connect/cancel/<session_id>
+ → {closed: true}
+```
+Browserless really returned an interactable live URL against
+the production endpoint; iframe embeds and polls correctly.
+
+### Boundaries kept
+`calibration.py`, `autopilot_learning.py`, blacklists, bet
+placement code untouched.  Browserless session for Connect
+Betway runs in its own process map — no coupling to the
+autopilot worker.  No collection drops, no hard deletes
+(cooldown + session-state cleanup is narrow `$unset` only).

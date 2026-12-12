@@ -6146,6 +6146,37 @@ async def _run(
                     logger.warning(
                         f"Betway: clear_state failed — {_clr_err}"
                     )
+                # 2026-12-V — if the user had connected via the
+                # live-view flow, a stale session means Betway
+                # revoked the cookies.  Flip to ``needs_reconnect``
+                # so the next tick (after we fall through below)
+                # short-circuits cleanly and the UI surfaces the
+                # Reconnect Betway button instead of hammering a
+                # fresh-credential login.
+                try:
+                    _meta = await betway_session.get_meta(username)
+                    if _meta.get("connect_status") == "active":
+                        await betway_session.mark_connect_status(
+                            username, "needs_reconnect",
+                            source="session_stale",
+                        )
+                        # Short-circuit: don't attempt a silent
+                        # fresh login behind the user's back.
+                        try:
+                            await _tear_down(pw, browser)
+                        except Exception:
+                            pass
+                        result["stage"] = "needs_reconnect"
+                        result["message"] = (
+                            "Your saved Betway session was signed out by "
+                            "Betway.  Open Account → Betway → Reconnect "
+                            "Betway, sign in in the live view, then "
+                            "re-enable Autopilot."
+                        )
+                        result["needs_reconnect"] = True
+                        return result
+                except Exception:
+                    pass
                 try:
                     await _tear_down(pw, browser)
                 except Exception as _td_err:
@@ -6192,6 +6223,31 @@ async def _run(
             # Skip the entire login flow and head straight to selections.
             logger.info("Betway: login flow skipped (session_reused=true)")
         else:
+            # 2026-12-V — if the user previously ran "Connect Betway"
+            # (live-view login), we NEVER re-attempt a fresh
+            # credential-based login behind their back.  When the
+            # saved session expires or Betway signs them out, the
+            # connect_status is flipped to ``needs_reconnect`` and
+            # every tick short-circuits here — the user has to
+            # open /account and click Reconnect Betway.  This is
+            # strictly safer than hammering fresh logins (which
+            # trips Betway's 5/day quota in a few hours).
+            try:
+                meta = await betway_session.get_meta(username)
+            except Exception:
+                meta = {}
+            if meta.get("connect_status") == "needs_reconnect":
+                result["stage"] = "needs_reconnect"
+                result["message"] = (
+                    "Your saved Betway session was signed out.  Open "
+                    "Account → Betway → Reconnect Betway, sign in in "
+                    "the live view, then re-enable Autopilot.  "
+                    "Autopilot is paused until then."
+                )
+                result["needs_reconnect"] = True
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+
             # 2026-12-IV — if a previous fresh login hit Turnstile /
             # invalid-credentials / submit failure recently, the
             # cooldown marker tells us to skip the attempt entirely.
@@ -6557,6 +6613,24 @@ async def _run(
                         await betway_session.clear_state(username)
                     except Exception:
                         pass
+                # 2026-12-V — if the user ever ran "Connect Betway",
+                # flip their status to ``needs_reconnect`` so the
+                # next tick refuses to attempt a fresh login.  This
+                # is a hard pause — no more silent retries, no more
+                # 4-hour cooldown, just "wait for the human".
+                try:
+                    meta = await betway_session.get_meta(username)
+                    if meta.get("connect_status") in ("active",):
+                        await betway_session.mark_connect_status(
+                            username, "needs_reconnect",
+                            source=f"login_fail:{stage}",
+                        )
+                        result["needs_reconnect"] = True
+                        # Skip the short-cooldown — the pause is
+                        # now driven by connect_status.
+                        cooldown_hours = 0
+                except Exception:
+                    pass
                 if cooldown_hours and cooldown_hours > 0:
                     try:
                         await betway_session.block_fresh_logins_until(
