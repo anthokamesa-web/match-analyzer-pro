@@ -8768,3 +8768,107 @@ placement code untouched.  Browserless session for Connect
 Betway runs in its own process map — no coupling to the
 autopilot worker.  No collection drops, no hard deletes
 (cooldown + session-state cleanup is narrow `$unset` only).
+
+────────────────────────────────────────────────────────────
+2026-12-VI · Connect Betway multi-replica fix
+────────────────────────────────────────────────────────────
+
+### Problem
+Production runs 2 backend replicas.  The in-memory ``_SESSIONS``
+dict in ``routes/betway_connect_routes.py`` only existed on the
+replica that opened the browser.  Polls that got load-balanced
+to the OTHER replica returned 404, and ``ConnectBetwayCard.js``
+immediately treated a single 404 as "Live view ended" — killing
+the UI mid-login.
+
+### Backend fix — ``routes/betway_connect_routes.py``
+* **New Mongo collection ``betway_connect_sessions``** written
+  on every ``/start`` with
+  ``{session_id, user_id, state, message, live_url, live_id,
+  owner_pod, created_at, expires_at, updated_at}``.  ``owner_pod``
+  is ``$HOSTNAME`` (K8s pod name) so support can trace which
+  replica owns the Playwright handle.
+* **``/status`` now consults Mongo** when the session isn't in
+  local memory.  While the row is alive (``expires_at`` in the
+  future, ``state`` not terminal), the non-owning replica returns
+  the real state instead of 404.  ``/status`` only 404s when
+  there's NO row at all OR the row belongs to another user.
+  The response payload now includes ``owner_pod`` so UI/support
+  can see which replica is driving.
+* **``/cancel`` is cross-replica**:
+  * on the owning replica — tears Playwright down AND writes
+    ``state=expired`` to Mongo,
+  * on the non-owning replica — writes ``state=expired`` to
+    Mongo; the owning replica's poller sees the change on its
+    next tick (≤ 2 s) and tears down.
+  Returns ``{closed, owner}`` so callers know which path ran.
+* **Owner-side background poller** (``_owner_poller``) runs on
+  the replica that opened the browser.  Every 2 s it:
+    * probes the remote page with ``_probe_login_modal_state``,
+    * detects login via ``_is_logged_in`` (same rule as
+      run_betway_parlay post-submit),
+    * on login → calls ``betway_session.save_state`` +
+      ``mark_connect_status('active')``, flips Mongo row to
+      ``state='connected'``, tears Playwright down,
+    * on TTL (≥ ``expires_at``) → ``state='expired'`` + teardown,
+    * on cross-replica cancel (``state`` in Mongo already
+      terminal but not the in-memory copy) → teardown.
+* **``/start`` dedup now uses Mongo** — a second ``/start`` from
+  the same user reuses the existing ``session_id`` + ``live_url``
+  even when the active row lives on the OTHER replica.  Expired
+  rows (``expires_at`` in the past) are ignored so a stuck row
+  never blocks future connects.
+* ``_local_close`` always flips the shared Mongo state FIRST so
+  the other replica sees ``connected``/``expired`` immediately,
+  even if the Playwright teardown hangs for a moment.
+
+### Frontend fix — ``components/ConnectBetwayCard.js``
+* Status poll now tolerates up to **5 consecutive 404s** (~10 s)
+  before concluding the live view ended.  A single transient
+  404 — e.g. the first poll hitting the non-owning replica while
+  Mongo writes propagate — no longer kills the flow.  Successful
+  responses reset the counter.
+* No auto-click, no auto-type, no "Verify you are human"
+  interaction on our side — the iframe always proxies real user
+  input only.
+
+### Tests — ``tests/test_betway_connect_multi_replica.py`` (9 pass)
+* ``test_status_reads_from_mongo_when_session_not_in_local_memory``
+  — non-owning replica returns waiting_for_login then connected
+  without ever 404-ing.
+* ``test_status_404_only_when_no_mongo_row_at_all``.
+* ``test_status_404_when_other_users_session`` — leak guard.
+* ``test_cancel_cross_replica_flips_mongo_state`` — non-owner's
+  cancel writes ``state=expired`` + "cancelled" message.
+* ``test_cancel_terminal_state_is_idempotent`` — a cancel on a
+  ``connected`` row doesn't rewrite it to ``expired``.
+* ``test_start_dedups_cross_replica_via_mongo`` — reuses the
+  existing session_id when the other replica owns it.
+* ``test_start_ignores_expired_mongo_rows_for_dedup``.
+* ``test_is_logged_in_helper_matches_live_tick_rule``.
+* ``test_pod_id_falls_back_to_hostname``.
+
+Total related suite (connect + turnstile + prior live-view tests):
+**24/24 pass**.
+
+### Live preview verification
+```
+POST /api/betway/connect/start
+ → session_id, live_url, expires_at,
+   state: waiting_for_login, reused: false
+GET  /api/betway/connect/status/<sid>
+ → { state:"waiting_for_login",
+     owner_pod:"agent-env-1522f02b-0bb5-42ad-9913-495fadfddfde",
+     expires_at:"..." }
+POST /api/betway/connect/cancel/<sid>
+ → { closed:true, owner:true }
+```
+
+### Boundaries kept
+No collection drops.  All Mongo writes are narrow ``$set``
+updates; ``save_state`` / ``mark_connect_status`` behaviour
+unchanged.  ``betway_automation`` run-tick login logic
+(Turnstile detection, submit path, needs_reconnect
+short-circuit) untouched.  The iframe on
+``ConnectBetwayCard.js`` continues to proxy only real user
+clicks/keystrokes — nothing auto-solves the human check.

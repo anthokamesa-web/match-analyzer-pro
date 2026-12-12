@@ -1,4 +1,5 @@
-"""2026-12-V — "Connect Betway" live-view login flow.
+"""2026-12-V/VI — "Connect Betway" live-view login flow
+(multi-replica safe).
 
 Opens a Browserless remote-browser session, returns a short-lived
 ``liveURL`` for the frontend to iframe, and waits for the user to
@@ -10,27 +11,41 @@ reuses the saved cookies until Betway logs them out — at which
 point it short-circuits with ``stage="needs_reconnect"`` and the
 Account page surfaces the "Reconnect Betway" button.
 
+Multi-replica design (2026-12-VI)
+---------------------------------
+Production runs more than one backend replica, so the in-process
+Playwright/CDP handles in ``_SESSIONS`` only exist on the replica
+that opened the session.  Every ``/start`` ALSO writes a row to
+``betway_connect_sessions`` (Mongo) keyed by ``session_id``,
+carrying ``owner_pod=HOSTNAME`` + the current ``state``.  The
+owner replica runs a background task that:
+
+  * polls ``_probe_login_modal_state`` every 2 s,
+  * on login, calls ``betway_session.save_state`` and flips the
+    DB state to ``connected``,
+  * on TTL expiry OR a cross-replica cancel (``state=expired``
+    written by the other replica) tears everything down.
+
+``/status`` and ``/cancel`` on any replica consult Mongo when the
+session isn't in local memory — they MUST NOT 404 while the row
+is alive (expires_at in the future, state not terminal).
+
 Endpoints
 ---------
 * ``POST  /api/betway/connect/start``        → open session + live URL
-* ``GET   /api/betway/connect/status/{id}``  → poll (connecting /
-                                                 waiting_for_login /
+* ``GET   /api/betway/connect/status/{id}``  → poll (waiting_for_login /
                                                  connected / expired /
                                                  error)
 * ``POST  /api/betway/connect/cancel/{id}``  → user bailed; close it
 * ``GET   /api/betway/connect/state``        → high-level "do I need
                                                  to reconnect?"
-
-The remote-browser handle, CDP session and Playwright objects
-live in an in-process dict ``_SESSIONS`` keyed by a fresh UUID
-(``session_id``).  Autopilot never touches this map — it reads
-cookies + the ``connect_status`` field via ``betway_session``.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -50,13 +65,31 @@ SESSION_TTL_SECONDS = 5 * 60
 # header login button; we wait a bit longer to be safe.
 LOGIN_MODAL_OPEN_TIMEOUT_MS = 10_000
 
+# How often the owner replica probes the remote page for login.
+# 2 s matches what ConnectBetwayCard.js polls from the frontend
+# so there's no useful win in going faster.
+POLL_INTERVAL_SEC = 2.0
+
+CONNECT_COL = "betway_connect_sessions"
+
+# Stable pod identifier — used to answer "do I own this session?"
+# across replicas.  ``HOSTNAME`` is set per-pod by Kubernetes.
+POD_ID = (
+    os.environ.get("HOSTNAME")
+    or socket.gethostname()
+    or "unknown"
+)
+
+TERMINAL_STATES = {"connected", "expired", "error"}
+
 # ───────────────────────────────────────────────────────────────
-# In-process registry (one entry per active Connect-Betway session)
+# In-process registry (one entry per active Connect-Betway session
+# OWNED by this replica; other replicas may have their own rows).
 # ───────────────────────────────────────────────────────────────
 #   session_id → {
 #       "user_id":   str,
 #       "username":  str,          # the Betway username (for save_state)
-#       "pw":        AsyncContext, # playwright context manager
+#       "pw":        Playwright,
 #       "browser":   Browser,
 #       "context":   BrowserContext,
 #       "page":      Page,
@@ -65,28 +98,95 @@ LOGIN_MODAL_OPEN_TIMEOUT_MS = 10_000
 #       "live_id":   str,
 #       "created_at": iso str,
 #       "expires_at": iso str,
-#       "state":     "connecting" | "waiting_for_login"
-#                     | "connected" | "expired" | "error",
-#       "message":   str,
-#       "watchdog":  asyncio.Task, # TTL cancel task
+#       "state":     one of {waiting_for_login, connected, expired, error},
+#       "poller":    asyncio.Task,  # owner-side login-detection loop
 #   }
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SESSIONS_LOCK = asyncio.Lock()
 
 
+def _now_utc() -> datetime:
+    return datetime.now(tz=timezone.utc)
+
+
 def _now_iso() -> str:
-    return datetime.now(tz=timezone.utc).isoformat()
+    return _now_utc().isoformat()
 
 
-async def _close_session(session_id: str, final_state: str = "expired",
-                         message: str = "") -> None:
-    """Tear down one session's Playwright objects.  Idempotent."""
-    s = _SESSIONS.get(session_id)
+def _parse_iso(iso: Optional[str]) -> Optional[datetime]:
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+# ───────────────────────────────────────────────────────────────
+# Mongo helpers (shared cross-replica state)
+# ───────────────────────────────────────────────────────────────
+
+
+async def _db_upsert(db, session_id: str, patch: Dict[str, Any]) -> None:
+    """Narrow ``$set`` on the connect-session row.  Never deletes."""
+    try:
+        await db[CONNECT_COL].update_one(
+            {"session_id": session_id},
+            {"$set": {**patch, "updated_at": _now_iso()}},
+            upsert=True,
+        )
+    except Exception as e:
+        logger.warning(f"[betway-connect] mongo upsert failed sid={session_id}: {e}")
+
+
+async def _db_fetch(db, session_id: str) -> Dict[str, Any]:
+    try:
+        return (
+            await db[CONNECT_COL].find_one(
+                {"session_id": session_id}, {"_id": 0},
+            )
+            or {}
+        )
+    except Exception as e:
+        logger.warning(f"[betway-connect] mongo fetch failed sid={session_id}: {e}")
+        return {}
+
+
+async def _db_set_state(
+    db, session_id: str, state: str, message: str = "",
+) -> None:
+    """Flip the shared state field.  No-op if the session isn't in
+    Mongo (defensive — callers may invoke after teardown)."""
+    patch: Dict[str, Any] = {"state": state}
+    if message:
+        patch["message"] = message[:400]
+    if state in TERMINAL_STATES:
+        patch["closed_at"] = _now_iso()
+    await _db_upsert(db, session_id, patch)
+
+
+async def _local_close(
+    db, session_id: str, final_state: str = "expired", message: str = "",
+) -> None:
+    """Tear down one session's Playwright objects AND mirror the
+    terminal state to Mongo.  Idempotent — callable from the
+    poller, from ``/cancel`` and from the TTL watchdog.
+
+    Flips the shared row FIRST so a second replica polling at the
+    same instant sees the terminal state immediately."""
+    await _db_set_state(db, session_id, final_state, message=message)
+    s = _SESSIONS.pop(session_id, None)
     if not s:
         return
     s["state"] = final_state
     if message:
         s["message"] = message
+    poller = s.get("poller")
+    if poller and not poller.done():
+        poller.cancel()
     for closer in ("cdp", "context", "browser", "pw"):
         obj = s.get(closer)
         if not obj:
@@ -94,8 +194,10 @@ async def _close_session(session_id: str, final_state: str = "expired",
         try:
             if closer == "cdp":
                 try:
-                    await obj.send("Browserless.closeLiveURL",
-                                    {"liveURLId": s.get("live_id")})
+                    await obj.send(
+                        "Browserless.closeLiveURL",
+                        {"liveURLId": s.get("live_id")},
+                    )
                 except Exception:
                     pass
                 try:
@@ -111,36 +213,120 @@ async def _close_session(session_id: str, final_state: str = "expired",
         s[closer] = None
 
 
-def build_betway_connect_router(db) -> APIRouter:
-    router = APIRouter(prefix="/betway/connect", tags=["betway-connect"])
-    get_current_user = build_auth_deps(db)
+# ───────────────────────────────────────────────────────────────
+# Owner-side login-detection + TTL loop
+# ───────────────────────────────────────────────────────────────
 
-    async def _schedule_ttl_cancel(session_id: str) -> None:
-        """Watchdog: auto-close after SESSION_TTL_SECONDS."""
+
+def _is_logged_in(probe: Dict[str, Any]) -> bool:
+    """Same rule as ``/status`` + ``run_betway_parlay`` post-submit:
+    modal closed AND no visible header login/sign-up AND at least
+    one auth widget (balance / logout / my_account) rendered."""
+    auth_widget = (
+        probe.get("balance")
+        or probe.get("logout")
+        or probe.get("my_account")
+    )
+    header_unauth = (
+        probe.get("header_login_visible")
+        or probe.get("header_signup_visible")
+    )
+    return (
+        not probe.get("modal_open")
+        and not header_unauth
+        and bool(auth_widget)
+    )
+
+
+async def _owner_poller(
+    db, session_id: str, username: str, expires_at_iso: str,
+) -> None:
+    """Runs on the replica that opened the Browserless session.
+    Probes the remote page every ``POLL_INTERVAL_SEC`` seconds.
+    Exits by calling ``_local_close`` on any terminal condition
+    (success / TTL / cross-replica cancel / browser crash)."""
+    from betway_automation import _probe_login_modal_state
+    expires_at = _parse_iso(expires_at_iso) or (_now_utc() + timedelta(
+        seconds=SESSION_TTL_SECONDS
+    ))
+    while True:
         try:
-            await asyncio.sleep(SESSION_TTL_SECONDS)
+            await asyncio.sleep(POLL_INTERVAL_SEC)
         except asyncio.CancelledError:
             return
         s = _SESSIONS.get(session_id)
-        if s and s["state"] not in ("connected", "expired", "error"):
-            logger.info(
-                f"[betway-connect] TTL fired — closing session {session_id}"
+        if not s:
+            return   # already torn down from another path
+        # 1) TTL check.
+        if _now_utc() >= expires_at:
+            await _local_close(
+                db, session_id, final_state="expired",
+                message="Session timed out after 5 minutes.",
             )
-            await _close_session(session_id, final_state="expired",
-                                  message="Session timed out after 5 minutes.")
+            return
+        # 2) Cross-replica cancel — the OTHER server marked the row
+        # expired/error.  Tear down locally.
+        row = await _db_fetch(db, session_id)
+        row_state = row.get("state") if row else None
+        if row_state in TERMINAL_STATES and row_state != s.get("state"):
+            await _local_close(
+                db, session_id,
+                final_state=row_state,
+                message=row.get("message") or "Session closed by another request.",
+            )
+            return
+        # 3) Probe the remote page for a logged-in state.
+        try:
+            probe = await _probe_login_modal_state(s["page"])
+        except Exception as e:
+            # Browser / connection hiccup — tolerate once; a
+            # persistent failure crashes the task which asyncio
+            # swallows, and the TTL eventually catches up.
+            logger.debug(
+                f"[betway-connect] probe transient error "
+                f"sid={session_id}: {e}"
+            )
+            continue
+        if not _is_logged_in(probe):
+            continue
+        # 4) Success — save the session and mark connected.
+        saved = False
+        try:
+            saved = await betway_session.save_state(s["context"], username)
+            if saved:
+                await betway_session.mark_connect_status(
+                    username, "active", source="connect_betway",
+                )
+        except Exception as e:
+            logger.exception(
+                f"[betway-connect] save_state failed sid={session_id}: {e}"
+            )
+        if saved:
+            await _local_close(
+                db, session_id, final_state="connected",
+                message="Logged in — session saved.",
+            )
+        else:
+            await _local_close(
+                db, session_id, final_state="error",
+                message="Logged in, but we couldn't save the session.",
+            )
+        return
+
+
+# ───────────────────────────────────────────────────────────────
+# Router factory
+# ───────────────────────────────────────────────────────────────
+
+
+def build_betway_connect_router(db) -> APIRouter:
+    router = APIRouter(prefix="/betway/connect", tags=["betway-connect"])
+    get_current_user = build_auth_deps(db)
 
     @router.post("/start")
     async def start_connect(user=Depends(get_current_user)) -> Dict[str, Any]:
         """Open a Browserless remote browser, navigate to Betway's
         login modal, return an interactable live-view URL."""
-        # The user's own Betway credentials aren't required to drive
-        # Connect Betway — they type them in manually inside the
-        # live-view — but we DO need the stored username to key the
-        # saved session.  Fall back to the user's Mongo id if no
-        # betway_accounts row exists (this just means the saved
-        # session will later be keyed under the account id rather
-        # than the Betway username — either way, autopilot resolves
-        # via the same account row).
         acct = await db.betway_accounts.find_one(
             {"user_id": user["id"]}, {"_id": 0},
         )
@@ -160,17 +346,24 @@ def build_betway_connect_router(db) -> APIRouter:
             )
 
         # Reject if a live session is already running for this user.
-        async with _SESSIONS_LOCK:
-            for sid, s in list(_SESSIONS.items()):
-                if s.get("user_id") == user["id"] and s["state"] not in (
-                        "connected", "expired", "error"):
-                    return {
-                        "session_id": sid,
-                        "live_url": s["live_url"],
-                        "expires_at": s["expires_at"],
-                        "state": s["state"],
-                        "reused": True,
-                    }
+        # Checks Mongo (not just local memory) so the other replica's
+        # active session also deduplicates correctly.
+        try:
+            row = await db[CONNECT_COL].find_one({
+                "user_id": user["id"],
+                "state": {"$nin": list(TERMINAL_STATES)},
+                "expires_at": {"$gt": _now_iso()},
+            }, {"_id": 0})
+        except Exception:
+            row = None
+        if row:
+            return {
+                "session_id": row["session_id"],
+                "live_url":   row.get("live_url"),
+                "expires_at": row.get("expires_at"),
+                "state":      row.get("state"),
+                "reused":     True,
+            }
 
         remote_ws = os.environ.get("BROWSER_WS_ENDPOINT")
         if not remote_ws:
@@ -180,8 +373,6 @@ def build_betway_connect_router(db) -> APIRouter:
                 "Connect Betway needs BROWSER_WS_ENDPOINT to be set.",
             )
 
-        # Stamp a timeout big enough for the full TTL + buffer so
-        # Browserless doesn't drop us mid-login.
         try:
             from betway_automation import _with_browserless_timeout
             remote_ws = _with_browserless_timeout(
@@ -203,12 +394,10 @@ def build_betway_connect_router(db) -> APIRouter:
                 context.pages[0] if context.pages
                 else await context.new_page()
             )
-            # Betway landing + open the login modal so the user
-            # lands on the exact form.
+            betway_url = (
+                (acct or {}).get("betway_url") or "https://www.betway.com/"
+            )
             try:
-                betway_url = (
-                    (acct or {}).get("betway_url") or "https://www.betway.com/"
-                )
                 await page.goto(betway_url, wait_until="domcontentloaded",
                                  timeout=30_000)
             except Exception as nav_err:
@@ -216,10 +405,6 @@ def build_betway_connect_router(db) -> APIRouter:
                     f"[betway-connect] initial navigation failed: {nav_err}"
                 )
             try:
-                # Click the header login button if present (it
-                # stays rendered on the landing page); swallow any
-                # error — the user can click it themselves in the
-                # live view if the button moved.
                 btn = await page.wait_for_selector(
                     "[data-testid='login-button'], [data-testid='header-login-button']",
                     timeout=LOGIN_MODAL_OPEN_TIMEOUT_MS, state="visible",
@@ -251,7 +436,6 @@ def build_betway_connect_router(db) -> APIRouter:
             if not live_url:
                 raise RuntimeError("Browserless did not return a liveURL")
         except Exception as e:
-            # Hard fail — close whatever we opened and surface the error.
             try:
                 await pw.stop()
             except Exception:
@@ -264,7 +448,10 @@ def build_betway_connect_router(db) -> APIRouter:
                 f"flow instead of 'Connect Betway'.",
             )
 
-        now = datetime.now(tz=timezone.utc)
+        now = _now_utc()
+        expires_at_iso = (
+            now + timedelta(seconds=SESSION_TTL_SECONDS)
+        ).isoformat()
         session = {
             "user_id":   user["id"],
             "username":  username_for_save,
@@ -276,23 +463,41 @@ def build_betway_connect_router(db) -> APIRouter:
             "live_url":  live_url,
             "live_id":   live_id,
             "created_at": now.isoformat(),
-            "expires_at": (now + timedelta(seconds=SESSION_TTL_SECONDS)).isoformat(),
+            "expires_at": expires_at_iso,
             "state":      "waiting_for_login",
             "message":    "Awaiting your login in the live view.",
         }
         _SESSIONS[session_id] = session
-        session["watchdog"] = asyncio.create_task(
-            _schedule_ttl_cancel(session_id)
+
+        # 2026-12-VI — mirror the session to Mongo so the OTHER
+        # replica's ``/status`` and ``/cancel`` calls can see it.
+        # ``owner_pod`` is the HOSTNAME env var (set per pod by K8s)
+        # so support can tell which replica actually owns the
+        # Playwright handle.
+        await _db_upsert(db, session_id, {
+            "session_id": session_id,
+            "user_id":    user["id"],
+            "state":      "waiting_for_login",
+            "message":    session["message"],
+            "live_url":   live_url,
+            "live_id":    live_id,
+            "owner_pod":  POD_ID,
+            "created_at": session["created_at"],
+            "expires_at": expires_at_iso,
+        })
+
+        session["poller"] = asyncio.create_task(
+            _owner_poller(db, session_id, username_for_save, expires_at_iso)
         )
         logger.info(
             f"[betway-connect] opened session={session_id} user={user['id']} "
-            f"live_id={live_id}"
+            f"live_id={live_id} owner_pod={POD_ID}"
         )
         return {
             "session_id": session_id,
             "live_url":   live_url,
-            "expires_at": session["expires_at"],
-            "state":      session["state"],
+            "expires_at": expires_at_iso,
+            "state":      "waiting_for_login",
             "reused":     False,
         }
 
@@ -300,117 +505,74 @@ def build_betway_connect_router(db) -> APIRouter:
     async def status(
         session_id: str, user=Depends(get_current_user),
     ) -> Dict[str, Any]:
-        s = _SESSIONS.get(session_id)
-        if not s:
-            raise HTTPException(404, "session not found or already closed")
-        if s["user_id"] != user["id"]:
-            raise HTTPException(404, "session not found")
+        """Return the session's current state.
 
-        # Terminal states — just report; never probe again.
-        if s["state"] in ("connected", "expired", "error"):
+        2026-12-VI — ALWAYS consults Mongo as the source of truth
+        so a poll routed to the non-owning replica returns the
+        real state rather than a bogus 404.  The 404 case is now
+        restricted to: no local entry AND no Mongo row at all
+        (i.e. the session really never existed, or it was
+        completed + garbage-collected by a background job).
+        """
+        s = _SESSIONS.get(session_id)
+        if s and s["user_id"] != user["id"]:
+            # Same replica, wrong user — behave as if it doesn't exist.
+            s = None
+        if s:
+            # Owning replica — the in-memory state reflects the
+            # poller's view AND is mirrored to Mongo on every
+            # transition.  Return it directly.
             return {
                 "state":       s["state"],
                 "message":     s.get("message") or "",
                 "expires_at":  s["expires_at"],
+                "owner_pod":   POD_ID,
             }
-
-        # Probe the remote page.  ``_probe_login_modal_state`` is a
-        # single DOM round-trip; we check: has the modal closed +
-        # an auth widget appeared?  Those are the same signals the
-        # live-tick post-submit check uses, so there's one truth.
-        try:
-            from betway_automation import _probe_login_modal_state
-            probe = await _probe_login_modal_state(s["page"])
-        except Exception as e:
-            logger.warning(
-                f"[betway-connect] probe failed session={session_id}: {e}"
-            )
-            return {
-                "state":      s["state"],
-                "message":    "Live view still open; waiting for login.",
-                "expires_at": s["expires_at"],
-            }
-
-        auth_widget = (
-            probe.get("balance")
-            or probe.get("logout")
-            or probe.get("my_account")
-        )
-        header_unauth = (
-            probe.get("header_login_visible")
-            or probe.get("header_signup_visible")
-        )
-        logged_in = (
-            not probe.get("modal_open")
-            and not header_unauth
-            and auth_widget
-        )
-
-        if not logged_in:
-            return {
-                "state":      "waiting_for_login",
-                "message":    "Awaiting login — sign in and pass the challenge.",
-                "expires_at": s["expires_at"],
-            }
-
-        # SUCCESS — persist the remote context's storage_state and
-        # tear everything down.  ``betway_session.save_state`` also
-        # clears any old fresh-login cooldown.
-        try:
-            saved = await betway_session.save_state(
-                s["context"], s["username"],
-            )
-        except Exception as save_err:
-            logger.exception(
-                f"[betway-connect] save_state failed session={session_id}: "
-                f"{save_err}"
-            )
-            saved = False
-
-        if saved:
-            # Flip the user's connect status to active so autopilot
-            # knows a fresh human-connected session exists.
-            try:
-                await betway_session.mark_connect_status(
-                    s["username"], "active", source="connect_betway",
-                )
-            except Exception:
-                pass
-            await _close_session(
-                session_id, final_state="connected",
-                message="Logged in — session saved.",
-            )
-            return {
-                "state":      "connected",
-                "message":    "Logged in — session saved.",
-                "expires_at": s["expires_at"],
-            }
-
-        await _close_session(
-            session_id, final_state="error",
-            message="Logged in, but we couldn't save the session. Try again.",
-        )
+        # Not-owning replica: fall back to Mongo.
+        row = await _db_fetch(db, session_id)
+        if not row:
+            raise HTTPException(404, "session not found")
+        if row.get("user_id") != user["id"]:
+            raise HTTPException(404, "session not found")
+        # A row with a future ``expires_at`` must NEVER 404 — it
+        # MIGHT still be running on the other replica.  Only 404s
+        # kick in when the row itself is absent (handled above).
         return {
-            "state":      "error",
-            "message":    "Logged in, but we couldn't save the session. Try again.",
-            "expires_at": s["expires_at"],
+            "state":       row.get("state") or "waiting_for_login",
+            "message":     row.get("message") or "",
+            "expires_at":  row.get("expires_at"),
+            "owner_pod":   row.get("owner_pod"),
         }
 
     @router.post("/cancel/{session_id}")
     async def cancel(
         session_id: str, user=Depends(get_current_user),
     ) -> Dict[str, Any]:
+        """User-initiated teardown.  On the owning replica it tears
+        down the Playwright handles directly; on the non-owning
+        replica it sets ``state=expired`` in Mongo and the owning
+        replica's poller tears down on its next tick (≤ 2 s)."""
         s = _SESSIONS.get(session_id)
-        if not s or s["user_id"] != user["id"]:
+        if s and s["user_id"] == user["id"]:
+            await _local_close(
+                db, session_id, final_state="expired",
+                message="You cancelled the connection.",
+            )
+            return {"closed": True, "owner": True}
+        row = await _db_fetch(db, session_id)
+        if not row or row.get("user_id") != user["id"]:
             return {"closed": False}
-        w = s.get("watchdog")
-        if w and not w.done():
-            w.cancel()
-        await _close_session(
-            session_id, final_state="expired",
+        if row.get("state") in TERMINAL_STATES:
+            return {"closed": True, "owner": False}
+        await _db_set_state(
+            db, session_id, "expired",
             message="You cancelled the connection.",
         )
-        return {"closed": True}
+        logger.info(
+            f"[betway-connect] cross-replica cancel sid={session_id} "
+            f"on pod={POD_ID}; owner={row.get('owner_pod')} will tear down"
+        )
+        return {"closed": True, "owner": False}
 
     @router.get("/state")
     async def connect_state(user=Depends(get_current_user)) -> Dict[str, Any]:

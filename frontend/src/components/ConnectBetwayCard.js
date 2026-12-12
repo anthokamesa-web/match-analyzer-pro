@@ -102,11 +102,15 @@ export default function ConnectBetwayCard({ linked }) {
     countdownRef.current = setInterval(tick, 1000);
   }, []);
 
+  const notFoundCountRef = useRef(0);
+
   const startPolling = useCallback((sid) => {
     if (pollerRef.current) clearInterval(pollerRef.current);
+    notFoundCountRef.current = 0;
     pollerRef.current = setInterval(async () => {
       try {
         const r = await axios.get(`${API}/betway/connect/status/${sid}`);
+        notFoundCountRef.current = 0;
         const st = r.data.state;
         if (st === "connected") {
           stopPollers();
@@ -122,13 +126,19 @@ export default function ConnectBetwayCard({ linked }) {
           await loadState();
         }
       } catch (e) {
-        // 404 = session was torn down upstream; stop polling.
+        // 2026-12-VI — production runs 2 backend replicas and
+        // the poll may transiently hit the non-owning replica
+        // before Mongo replication catches up.  A single 404
+        // is NOT fatal; only give up after 5 in a row (~10 s).
         if (e?.response?.status === 404) {
-          stopPollers();
-          setPhase("error");
-          setErrMsg("Live view ended.");
-          setSession(null);
-          await loadState();
+          notFoundCountRef.current += 1;
+          if (notFoundCountRef.current >= 5) {
+            stopPollers();
+            setPhase("error");
+            setErrMsg("Live view ended.");
+            setSession(null);
+            await loadState();
+          }
         }
       }
     }, POLL_INTERVAL_MS);
