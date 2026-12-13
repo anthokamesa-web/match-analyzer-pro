@@ -164,6 +164,166 @@ def test_start_sets_mobile_viewport_and_omits_panel_instructions():
             "wss://production-sfo.browserless.io?token=TEST"
         )
 
+        import playwright.async_api as pw_api
+        orig = pw_api.async_playwright
+
+        fake_cls = _build_fake_playwright(captured)
+        pw_api.async_playwright = fake_cls
+        try:
+            router = bcr.build_betway_connect_router(db)
+            route = _find_route(router, "/start")
+            out = await route.endpoint(user={"id": uid})
+        finally:
+            pw_api.async_playwright = orig
+            s = bcr._SESSIONS.pop(out["session_id"], None)
+            if s and s.get("poller"):
+                s["poller"].cancel()
+
+        # Viewport was set to at least 390x844 BEFORE the live URL
+        # was requested.
+        assert captured.get("viewport_size") == {"width": 390, "height": 844}
+
+        # The Browserless.liveURL payload has NO instructions /
+        # layout block anywhere.  Nothing of ours overlays Betway's
+        # human-check.
+        live_call = next(
+            c for c in captured["cdp_sends"]
+            if c["method"] == "Browserless.liveURL"
+        )
+        payload = live_call["payload"]
+        assert "instructions" not in payload, (
+            f"liveURL payload must not include instructions "
+            f"(found: {payload.get('instructions')!r})"
+        )
+        assert "layout" not in payload
+        assert payload.get("interactable") is True
+        assert payload.get("timeout") == bcr.SESSION_TTL_SECONDS * 1000
+
+        # Session was persisted to Mongo with the owner pod.
+        row = await db[bcr.CONNECT_COL].find_one(
+            {"session_id": out["session_id"]}, {"_id": 0},
+        )
+        assert row is not None
+        assert row["user_id"] == uid
+        assert row["owner_pod"] == bcr.POD_ID
+        assert row["state"] == "waiting_for_login"
+    _run(_main())
+
+
+@_skip_no_mock
+def test_start_tolerates_viewport_error_and_still_returns_live_url():
+    """A flaky remote browser that rejects ``set_viewport_size``
+    must NOT crash /start — the live URL is still returned, just
+    at the browser's default viewport (the user can resize)."""
+    async def _main():
+        from routes import betway_connect_routes as bcr
+        db = AsyncMongoMockClient().test_db
+        uid, _ = await _seed_user_and_creds(db)
+
+        captured = {}
+        os.environ["BROWSER_WS_ENDPOINT"] = (
+            "wss://production-sfo.browserless.io?token=TEST"
+        )
+        import playwright.async_api as pw_api
+        orig = pw_api.async_playwright
+
+        fake_cls = _build_fake_playwright(captured)
+
+        async def _boom(size):
+            captured["viewport_error_raised"] = True
+            raise RuntimeError("remote refused")
+
+        # Mutate the fake to raise on set_viewport_size for the
+        # pre-seeded page AND any future page.
+        _orig_build = fake_cls
+
+        class _PatchedAsyncPW(_orig_build):
+            async def start(self):
+                inst = await super().start()
+                browser = await inst.chromium.connect_over_cdp("x")
+                for ctx in browser.contexts:
+                    for pg in ctx.pages:
+                        pg.set_viewport_size = _boom
+                    # also patch future new_page
+                    _orig_new_page = ctx.new_page
+                    async def _new_page():
+                        p = await _orig_new_page()
+                        p.set_viewport_size = _boom
+                        return p
+                    ctx.new_page = _new_page
+                return inst
+
+        pw_api.async_playwright = _PatchedAsyncPW
+        try:
+            router = bcr.build_betway_connect_router(db)
+            route = _find_route(router, "/start")
+            out = await route.endpoint(user={"id": uid})
+        finally:
+            pw_api.async_playwright = orig
+            s = bcr._SESSIONS.pop(out["session_id"], None)
+            if s and s.get("poller"):
+                s["poller"].cancel()
+
+        assert captured.get("viewport_error_raised") is True
+        assert out["state"] == "waiting_for_login"
+        assert out["live_url"]
+        # The liveURL request still fired AND had no overlay block.
+        live_call = next(
+            c for c in captured["cdp_sends"]
+            if c["method"] == "Browserless.liveURL"
+        )
+        assert "instructions" not in live_call["payload"]
+    _run(_main())
+
+
+@_skip_no_mock
+def test_start_viewport_dimensions_meet_minimum_of_390x844():
+    """Regression guard: the viewport width and height must meet
+    or exceed the iPhone-14-portrait minimum we promised in the
+    spec, even if someone later bumps the constants.  The widths
+    (300x65 Turnstile) are the real blocker."""
+    async def _main():
+        from routes import betway_connect_routes as bcr
+        db = AsyncMongoMockClient().test_db
+        uid, _ = await _seed_user_and_creds(db)
+
+        captured = {}
+        os.environ["BROWSER_WS_ENDPOINT"] = (
+            "wss://production-sfo.browserless.io?token=TEST"
+        )
+        import playwright.async_api as pw_api
+        orig = pw_api.async_playwright
+        pw_api.async_playwright = _build_fake_playwright(captured)
+        try:
+            router = bcr.build_betway_connect_router(db)
+            route = _find_route(router, "/start")
+            out = await route.endpoint(user={"id": uid})
+        finally:
+            pw_api.async_playwright = orig
+            s = bcr._SESSIONS.pop(out["session_id"], None)
+            if s and s.get("poller"):
+                s["poller"].cancel()
+
+        vp = captured.get("viewport_size") or {}
+        assert vp.get("width", 0) >= 390, (
+            f"viewport width must be ≥ 390 (iPhone portrait) — got {vp}"
+        )
+        assert vp.get("height", 0) >= 844, (
+            f"viewport height must be ≥ 844 — got {vp}"
+        )
+    _run(_main())
+    async def _main():
+        from routes import betway_connect_routes as bcr
+        db = AsyncMongoMockClient().test_db
+        uid, _ = await _seed_user_and_creds(db)
+
+        captured = {}
+
+        # Ensure the env is set so the route reaches the Playwright path.
+        os.environ["BROWSER_WS_ENDPOINT"] = (
+            "wss://production-sfo.browserless.io?token=TEST"
+        )
+
         # Patch async_playwright AT IMPORT SITE (route imports it
         # lazily inside the function, so the module namespace is
         # the playwright.async_api module itself).

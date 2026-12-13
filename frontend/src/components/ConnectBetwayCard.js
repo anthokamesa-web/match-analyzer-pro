@@ -22,8 +22,35 @@ import {
   X as XIcon, RefreshCcw, ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  MOBILE_BREAKPOINT_QUERY,
+  openLiveInNewTab,
+} from "./connectBetwayHelpers";
 
 const POLL_INTERVAL_MS = 2000;
+
+// 2026-12-VII — Re-export the pure helpers so any consumer that
+// imports from ``ConnectBetwayCard.js`` keeps working.  The unit
+// tests target ``connectBetwayHelpers.js`` directly so they don't
+// have to drag in the component's React + axios + sonner deps.
+export { MOBILE_BREAKPOINT_QUERY, openLiveInNewTab };
+
+/** React hook: live-updating ``window.innerWidth < 768`` flag. */
+export function useIsMobile() {
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mql = window.matchMedia(MOBILE_BREAKPOINT_QUERY);
+    const onChange = (e) => setIsMobile(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+  return isMobile;
+}
 
 const StateBadge = ({ status, needsReconnect }) => {
   if (needsReconnect) {
@@ -66,20 +93,9 @@ export default function ConnectBetwayCard({ linked }) {
 
   // 2026-12-VII — On mobile (< 768px) the Browserless live view
   // is rendered full-screen with a floating Cancel button; on
-  // desktop it stays as an inline card.  The media query is
-  // re-evaluated on resize so orientation changes work.
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined"
-      ? window.matchMedia("(max-width: 767px)").matches
-      : false,
-  );
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mql = window.matchMedia("(max-width: 767px)");
-    const onChange = (e) => setIsMobile(e.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, []);
+  // desktop it stays as an inline card.  See ``useIsMobile``
+  // helper above for the media query.
+  const isMobile = useIsMobile();
 
   const loadState = useCallback(async () => {
     try {
@@ -277,12 +293,10 @@ export default function ConnectBetwayCard({ linked }) {
                 // 2026-12-VII — open the Browserless live view in a
                 // new tab for users who prefer it standalone (bigger
                 // window, no iframe sandbox).  The session keeps
-                // running on the backend either way; this is purely a
-                // view affordance.
-                if (session?.live_url) {
-                  window.open(session.live_url, "_blank",
-                              "noopener,noreferrer");
-                }
+                // running on the backend either way; this is purely
+                // a view affordance.  See ``openLiveInNewTab`` for
+                // the actual window.open call (easier to unit-test).
+                openLiveInNewTab(session?.live_url);
               }}
               data-testid="connect-betway-open-tab-btn"
             >
