@@ -66,6 +66,7 @@ class AutoBetConfigIn(BaseModel):
     allowed_markets: Optional[List[str]] = None
     duplicate_window_hours: Optional[int] = Field(default=None, ge=1, le=168)
     dry_run_first_n: Optional[int] = Field(default=None, ge=0, le=100)
+    placement_mode: Optional[str] = Field(default=None, pattern="^(auto|booking_code)$")
 
 
 class SingleBetIn(BaseModel):
@@ -491,6 +492,11 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
         _transition(doc, AutoBetState.PLACING, note="launching Betway automation")
         await db.auto_bet_tickets.update_one({"id": bet_id}, {"$set": doc})
 
+        # Support #335223 - Booking code only mode: never log in / place.
+        _pm_doc = await db.auto_bet_config.find_one({"user_id": user_id}) or {}
+        if AutoBetConfig.from_dict(_pm_doc).placement_mode == "booking_code":
+            doc["dry_run"] = True
+            doc["placement_mode"] = "booking_code"
         action = "booking_code" if doc.get("dry_run") else "place"
         req = doc["request"]
         selections = [{

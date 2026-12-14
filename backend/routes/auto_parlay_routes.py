@@ -338,6 +338,12 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         _parlay_cfg_doc = await db.auto_parlay_config.find_one({"user_id": user_id}) or {}
         from parlay_engine import ParlayConfig as _ParlayConfig
         _parlay_cfg = _ParlayConfig.from_dict(_parlay_cfg_doc)
+        # Support #335223 - Booking code only mode: guest slip + code, no login.
+        _ab_doc = await db.auto_bet_config.find_one({"user_id": user_id}) or {}
+        _parlay_action = "booking_code" if AutoBetConfig.from_dict(_ab_doc).placement_mode == "booking_code" else "place"
+        if _parlay_action == "booking_code":
+            doc["dry_run"] = True
+            doc["placement_mode"] = "booking_code"
         # 2026-11 reliability — the 240 s placement budget starts AFTER
         # we hold the Mongo lock, not before: waiting on the lock does
         # not consume the slip's Betway budget, so a long queue on a
@@ -358,7 +364,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                             stake=float(doc["stake"]),
                             selections=selections,
                             betway_url=account.get("betway_url"),
-                            action="place",
+                            action=_parlay_action,
                             require_all_legs=require_all_legs,
                             # Phase A6 — enforce the parlay-config
                             # combined-odds band at Betway placement.

@@ -59,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 # How long each live-view session stays open before auto-cancel.
 # User picked 5 min in the ask_human flow.
-SESSION_TTL_SECONDS = 5 * 60
+SESSION_TTL_SECONDS = 10 * 60
 
 # Betway's login modal takes 1-3 s to mount after clicking the
 # header login button; we wait a bit longer to be safe.
@@ -259,9 +259,23 @@ async def _owner_poller(
             return   # already torn down from another path
         # 1) TTL check.
         if _now_utc() >= expires_at:
+            _msg = "Session timed out after 10 minutes."
+            try:
+                _tok = await s["page"].evaluate(
+                    "() => { const i = document.querySelector("
+                    "\"input[name='cf-turnstile-response']\"); "
+                    "return i ? (i.value || '').length : -1; }"
+                )
+                if _tok == 0:
+                    _msg = (
+                        "Betway did not accept the verification from this "
+                        "connection (token stayed empty). Use booking code "
+                        "placement instead."
+                    )
+            except Exception:
+                pass
             await _local_close(
-                db, session_id, final_state="expired",
-                message="Session timed out after 5 minutes.",
+                db, session_id, final_state="expired", message=_msg,
             )
             return
         # 2) Cross-replica cancel — the OTHER server marked the row
@@ -386,28 +400,39 @@ def build_betway_connect_router(db) -> APIRouter:
         pw = await async_playwright().start()
         try:
             browser = await pw.chromium.connect_over_cdp(remote_ws)
-            context = (
-                browser.contexts[0] if browser.contexts
-                else await browser.new_context()
+            # 2026-12-XIII (#335223) - open the live view in its OWN
+            # context configured like the placement flow
+            # (betway_automation.py): Canadian proxy, en-CA locale,
+            # Toronto timezone/geolocation, desktop-size viewport.
+            # Before, Connect Betway used Browserless' default context
+            # = a bare US data-centre browser, so Betway's Cloudflare
+            # check never cleared even after a human tick.
+            # Nothing here clicks or solves the verification.
+            import betway_automation as _ba
+            ctx_kwargs: Dict[str, Any] = dict(
+                viewport={"width": 1280, "height": 800},
+                locale="en-CA",
+                timezone_id="America/Toronto",
+                geolocation={"latitude": 43.6532, "longitude": -79.3832},
+                permissions=["geolocation"],
+                extra_http_headers={"accept-language": "en-CA,en;q=0.9,en-US;q=0.8"},
             )
-            page = (
-                context.pages[0] if context.pages
-                else await context.new_page()
-            )
-            # 2026-12-VII — widen the remote browser viewport so
-            # the Cloudflare Turnstile widget (which is a 300x65
-            # box with a ≥40px tap target) always has room to
-            # render fully.  390×844 matches an iPhone 14-ish
-            # portrait and is wider than every known Turnstile
-            # rendering mode, so the challenge is never clipped
-            # even on small embeds.  We set via CDP too so the
-            # change survives a context swap mid-session.
-            try:
-                await page.set_viewport_size({"width": 390, "height": 844})
-            except Exception as vp_err:
-                logger.debug(
-                    f"[betway-connect] set_viewport_size failed: {vp_err}"
+            if _ba.BETWAY_PROXY_SERVER:
+                _pu, _pp = _ba._build_proxy_credentials()
+                _proxy = {"server": _ba.BETWAY_PROXY_SERVER}
+                if _pu:
+                    _proxy["username"] = _pu
+                if _pp:
+                    _proxy["password"] = _pp
+                ctx_kwargs["proxy"] = _proxy
+                logger.info("[betway-connect] using Canadian proxy for live view")
+            else:
+                logger.warning(
+                    "[betway-connect] BETWAY_PROXY_SERVER not set - live view "
+                    "runs without the Canadian proxy; Betway's check may not clear"
                 )
+            context = await browser.new_context(**ctx_kwargs)
+            page = await context.new_page()
             betway_url = (
                 (acct or {}).get("betway_url") or "https://www.betway.com/"
             )
@@ -420,7 +445,8 @@ def build_betway_connect_router(db) -> APIRouter:
                 )
             try:
                 btn = await page.wait_for_selector(
-                    "[data-testid='login-button'], [data-testid='header-login-button']",
+                    "[data-testid='login-button'], [data-testid='header-login-button'], "
+                    "a:text-is('Login'), button:text-is('Login')",
                     timeout=LOGIN_MODAL_OPEN_TIMEOUT_MS, state="visible",
                 )
                 if btn:

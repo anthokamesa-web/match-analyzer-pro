@@ -187,6 +187,18 @@ export default function AutoBetPage() {
             <NumField draft={draft} setDraft={setDraft} field="min_quantum_confidence" label="Min Quantum conf" step="1" />
             <NumField draft={draft} setDraft={setDraft} field="min_event_match_confidence" label="Min match conf (0-1)" step="0.01" />
             <NumField draft={draft} setDraft={setDraft} field="dry_run_first_n" label="Dry-run first N" step="1" />
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-slate-400">Placement mode</label>
+              <select
+                data-testid="auto-bet-placement-mode"
+                value={draft?.placement_mode || "auto"}
+                onChange={(e) => setDraft({ ...draft, placement_mode: e.target.value })}
+                className="bg-slate-950 border border-slate-700 rounded-md px-2 py-2 text-sm text-slate-100"
+              >
+                <option value="auto">Automatic placement</option>
+                <option value="booking_code">Booking code only</option>
+              </select>
+            </div>
           </CardContent>
           <div className="px-6 pb-4 text-xs text-slate-500">
             Allowed markets:{" "}

@@ -209,6 +209,9 @@ class AutoBetConfig:
     allowed_markets: List[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_MARKETS))
     duplicate_window_hours: int = 24
     dry_run_first_n: int = 3                        # first N bets use booking_code
+    # Support #335223 - "auto" = place real bets (default), "booking_code" =
+    # Autopilot only builds the Betway slip as a guest and returns a booking code.
+    placement_mode: str = "auto"
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutoBetConfig":
@@ -226,6 +229,7 @@ class AutoBetConfig:
             allowed_markets=list(d.get("allowed_markets") or DEFAULT_ALLOWED_MARKETS),
             duplicate_window_hours=int(d.get("duplicate_window_hours", 24)),
             dry_run_first_n=int(d.get("dry_run_first_n", 3)),
+            placement_mode=("booking_code" if d.get("placement_mode") == "booking_code" else "auto"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -241,6 +245,7 @@ class AutoBetConfig:
             "allowed_markets": list(self.allowed_markets),
             "duplicate_window_hours": self.duplicate_window_hours,
             "dry_run_first_n": self.dry_run_first_n,
+            "placement_mode": self.placement_mode,
         }
 
 
