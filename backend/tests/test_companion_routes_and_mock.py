@@ -119,8 +119,9 @@ def test_pair_issues_code_and_status_reports_lifecycle():
         assert row["status"] == "unpaired"
         assert "enc_token" not in row and "token_hash" not in row
         s = await status.endpoint(user={"id": "u1"})
-        # The row stays, so paired=True but status="unpaired".
-        assert s["status"] == "unpaired"
+        # The row stays for audit, but the card treats it as not paired
+        # so the normal "Create pairing code" button shows (ticket 335223).
+        assert s["status"] == "not_paired" and s["paired"] is False
         assert s["online"] is False
     _run(_main())
 

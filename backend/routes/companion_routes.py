@@ -3,33 +3,53 @@
 Three concerns:
   1. HTTP endpoints for pairing + status + unpair (/api/companion/*).
   2. Companion WebSocket ``/api/companion/ws`` — the outbound link
-     from the user's computer.  Authenticated by a one-time pairing
-     code or (after first success) a long-lived token stored
-     encrypted in Mongo.
+     from the user's computer.  The companion authenticates in its
+     FIRST message (``{"__companion": "auth", "pair_code"|"token"}``),
+     never in the URL, so codes and tokens stay out of access logs.
   3. CDP tunnel endpoint ``/api/companion/cdp/{user_id}?pod_secret=…``
      — INTERNAL.  Playwright on this backend connects to it via
      ``connect_over_cdp``; frames are then relayed to the companion
-     WebSocket that this same pod owns.
+     WebSocket that this same pod owns.  Each tunnel tells the
+     companion to open a FRESH Chrome CDP connection (``cdp_open``)
+     and to close it when the task ends (``cdp_close``), so nothing
+     from one task leaks into the next.
+
+Multi-server (2026-12-15 support fix, ticket 335223)
+---------------------------------------------------
+Production runs more than one backend pod.  The companion's
+WebSocket lives on exactly one of them (``owner_pod``).  Every Betway
+task for a companion user goes through ``companion_route``:
+  * ``local``   — this pod owns the link, run here;
+  * ``remote``  — another pod owns it, hand the task over through the
+                  ``betway_companion_tasks`` collection and wait;
+  * ``offline`` — paired but not connected (or heartbeat stale):
+                  return ``needs_reconnect``, NEVER fall back to the
+                  shared remote browser or a password login.
 
 Mongo collections
 -----------------
 ``betway_companions``  (one doc per user)::
     {
       user_id, enc_token, token_hash,
-      status            : 'offline' | 'online' | 'signed_in' | 'signed_out',
+      status            : 'offline' | 'online' | 'signed_in' | 'signed_out' | 'unpaired',
       owner_pod         : str | null,   # pod currently holding the ws
-      last_seen_at      : iso str,
+      last_seen_at      : iso str,      # refreshed by every pong
       signed_in_at      : iso str | null,
       signed_out_at     : iso str | null,
     }
 
 ``betway_companion_pairs``  (ephemeral, TTL 5 min)::
-    { code, user_id, created_at, expires_at }
+    { code_hash, user_id, created_at, expires_at, consumed_at? }
+
+``betway_companion_tasks``  (cross-pod hand-over)::
+    { task_id, user_id, owner_pod, state, kwargs, stages[], result,
+      created_at }   state: queued|running|done|error|cancel_requested|cancelled
 
 Boundaries
 ----------
 * No Betway cookies ever leave the companion.  ``storage_state`` is
-  never serialised into Mongo or any log line here.
+  never serialised into Mongo or any log line here, and the Betway
+  password is never put into a hand-over task.
 * Pairing codes + tokens are hashed with ``sha256`` before storing
   (only the companion holds the plaintext); the token is written to
   Mongo encrypted with ``security_utils`` as a defence-in-depth.
@@ -39,29 +59,47 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
+import json
 import logging
 import os
 import secrets
 import socket
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import (
-    APIRouter, Depends, HTTPException, Query, WebSocket,
+    APIRouter, Depends, Query, WebSocket,
     WebSocketDisconnect,
 )
 from starlette.websockets import WebSocketState
 
 from auth import build_auth_deps
-from security_utils import encrypt_str, decrypt_str
+from security_utils import encrypt_str
 
 logger = logging.getLogger(__name__)
 
 COMPANIONS_COL = "betway_companions"
 PAIRS_COL      = "betway_companion_pairs"
+TASKS_COL      = "betway_companion_tasks"
 
 PAIRING_TTL_SEC = 5 * 60
 HEARTBEAT_SEC   = 30
+# A companion whose last pong is older than this is treated as
+# offline, even if a pod died before it could write status=offline.
+STALE_SEC       = 90
+AUTH_TIMEOUT_SEC = 15
+# Hand-over tasks that nobody picked up within this window are dropped.
+TASK_PICKUP_SEC = 20
+TASK_MAX_AGE_SEC = 120
+DISPATCH_TIMEOUT_SEC = 300
+
+# shortcut: per-pod, in-memory failed-pairing counter; upgrade to a
+# Mongo/Redis counter if brute-force attempts ever span many pods.
+MAX_FAILED_AUTH = 10
+FAILED_AUTH_WINDOW_SEC = 10 * 60
+_FAILED_AUTH: Dict[str, list] = {}
 
 POD_ID = (
     os.environ.get("HOSTNAME")
@@ -75,11 +113,12 @@ _POD_SECRET = os.environ.get(
     "COMPANION_POD_SECRET"
 ) or secrets.token_urlsafe(32)
 
-# ``user_id → asyncio.Queue`` fanout for CDP tunneling between
-# Playwright (server side) and the companion WebSocket on this pod.
-# The Playwright side reads from one queue, writes to the other.
+# user_id -> {"ws", "recv_queue", "tunnel_active", "attached_at"}
 _LIVE_COMPANIONS: Dict[str, Dict[str, Any]] = {}
 _LIVE_LOCK = asyncio.Lock()
+_USER_LOCKS: Dict[str, asyncio.Lock] = {}
+_DB = None
+_POLLER_TASK: Optional[asyncio.Task] = None
 
 
 def _now() -> datetime:
@@ -104,7 +143,276 @@ def _rand_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _client_ip(websocket: WebSocket) -> str:
+    fwd = websocket.headers.get("x-forwarded-for") or ""
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return getattr(websocket.client, "host", None) or "unknown"
+
+
+def _auth_blocked(ip: str) -> bool:
+    cutoff = time.monotonic() - FAILED_AUTH_WINDOW_SEC
+    hits = [t for t in _FAILED_AUTH.get(ip, []) if t > cutoff]
+    _FAILED_AUTH[ip] = hits
+    return len(hits) >= MAX_FAILED_AUTH
+
+
+def _note_failed_auth(ip: str) -> None:
+    _FAILED_AUTH.setdefault(ip, []).append(time.monotonic())
+
+
+def _is_stale(row: Dict[str, Any]) -> bool:
+    ts = row.get("last_seen_at")
+    if not ts:
+        return True
+    try:
+        dt = datetime.fromisoformat(ts)
+    except Exception:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (_now() - dt).total_seconds() > STALE_SEC
+
+
+def effective_status(row: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Status the rest of the app should act on.  ``None`` = no
+    companion (never paired or unpaired).  A connected status with a
+    stale heartbeat is reported as ``offline``."""
+    if not row:
+        return None
+    status_val = row.get("status") or "offline"
+    if status_val == "unpaired":
+        return None
+    if status_val in ("online", "signed_in", "signed_out") and _is_stale(row):
+        return "offline"
+    return status_val
+
+
+def reconnect_result(status_val: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "success": False,
+        "stage": "needs_reconnect",
+        "needs_reconnect": True,
+        "message": (
+            f"Local Companion is {status_val or 'offline'}. Autopilot is "
+            "paused. Start the companion on your computer, sign in to "
+            "Betway in its window, then try again."
+        ),
+    }
+
+
+async def companion_route(user_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Decide where a Betway task for ``user_id`` must run.
+
+    Returns ``(route, owner_pod)`` with route one of ``None`` (user has
+    no companion: use the normal browser path), ``"local"``,
+    ``"remote"`` or ``"offline"``."""
+    if not user_id or _DB is None:
+        return None, None
+    row = await _DB[COMPANIONS_COL].find_one(
+        {"user_id": user_id},
+        {"_id": 0, "status": 1, "owner_pod": 1, "last_seen_at": 1},
+    )
+    st = effective_status(row)
+    if st is None:
+        return None, None
+    if user_id in _LIVE_COMPANIONS:
+        return "local", POD_ID
+    owner = (row or {}).get("owner_pod")
+    if st in ("online", "signed_in", "signed_out") and owner and owner != POD_ID:
+        return "remote", owner
+    return "offline", owner
+
+
+def user_lock(user_id: str) -> asyncio.Lock:
+    """One Betway task at a time per companion (one CDP tunnel)."""
+    lk = _USER_LOCKS.get(user_id)
+    if lk is None:
+        lk = _USER_LOCKS[user_id] = asyncio.Lock()
+    return lk
+
+
+async def _call_on_stage(on_stage: Any, stage: Any) -> None:
+    if on_stage is None:
+        return
+    try:
+        r = on_stage(stage)
+        if inspect.isawaitable(r):
+            await r
+    except Exception as e:  # never let UI progress break a bet
+        logger.warning(f"[companion-dispatch] on_stage raised: {e}")
+
+
+async def dispatch_to_owner(
+    user_id: str, owner_pod: str, run_kwargs: Dict[str, Any],
+    on_stage: Any = None, timeout_s: float = DISPATCH_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    """Hand a Betway task to the pod that holds the user's companion
+    link and wait for its result.  Stage updates are forwarded to
+    ``on_stage``.  If the caller is cancelled (e.g. ``wait_for``
+    timeout) the owner pod is told to cancel too, so a bet is never
+    placed after the caller gave up."""
+    col = _DB[TASKS_COL]
+    task_id = secrets.token_hex(12)
+    created = time.monotonic()
+    try:
+        await col.insert_one({
+            "task_id":   task_id,
+            "user_id":   user_id,
+            "owner_pod": owner_pod,
+            "state":     "queued",
+            "kwargs":    run_kwargs,
+            "stages":    [],
+            "created_at": _now_iso(),
+        })
+    except Exception as e:
+        logger.warning(f"[companion-dispatch] enqueue failed: {e}")
+        return {
+            "success": False, "stage": "companion_dispatch_failed",
+            "message": f"Could not hand the task to the companion server: {e}",
+        }
+    seen = 0
+    last_route_check = created
+    try:
+        while True:
+            row = await col.find_one(
+                {"task_id": task_id},
+                {"_id": 0, "state": 1, "stages": 1, "result": 1},
+            ) or {}
+            stages = row.get("stages") or []
+            for s in stages[seen:]:
+                await _call_on_stage(on_stage, s)
+            seen = len(stages)
+            state = row.get("state")
+            if state in ("done", "error", "cancelled"):
+                await col.delete_one({"task_id": task_id})
+                return row.get("result") or {
+                    "success": False, "stage": state or "error",
+                    "message": "Companion task ended without a result.",
+                }
+            now = time.monotonic()
+            if state == "queued" and now - last_route_check > 5:
+                last_route_check = now
+                route, owner = await companion_route(user_id)
+                if (route != "remote" or owner != owner_pod
+                        or now - created > TASK_PICKUP_SEC):
+                    res = await col.find_one_and_update(
+                        {"task_id": task_id, "state": "queued"},
+                        {"$set": {"state": "cancelled"}},
+                    )
+                    if res is not None:
+                        await col.delete_one({"task_id": task_id})
+                        return reconnect_result("unreachable")
+            if now - created > timeout_s:
+                await col.update_one(
+                    {"task_id": task_id, "state": {"$in": ["queued", "running"]}},
+                    {"$set": {"state": "cancel_requested"}},
+                )
+                return {
+                    "success": False, "stage": "companion_timeout",
+                    "message": "The companion did not finish in time; the task was cancelled.",
+                }
+            await asyncio.sleep(0.5)
+    except asyncio.CancelledError:
+        try:
+            await col.update_one(
+                {"task_id": task_id, "state": {"$in": ["queued", "running"]}},
+                {"$set": {"state": "cancel_requested"}},
+            )
+        except Exception:
+            pass
+        raise
+
+
+def _bson_safe(obj: Any) -> Any:
+    return json.loads(json.dumps(obj, default=str))
+
+
+async def _handle_task(doc: Dict[str, Any]) -> None:
+    col = _DB[TASKS_COL]
+    task_id = doc["task_id"]
+    user_id = doc["user_id"]
+
+    async def stage_writer(stage: Any) -> None:
+        await col.update_one(
+            {"task_id": task_id}, {"$push": {"stages": str(stage)[:300]}},
+        )
+
+    try:
+        created = datetime.fromisoformat(doc.get("created_at"))
+        too_old = (_now() - created).total_seconds() > TASK_MAX_AGE_SEC
+    except Exception:
+        too_old = True
+    if too_old:
+        await col.update_one({"task_id": task_id}, {"$set": {
+            "state": "error",
+            "result": {"success": False, "stage": "companion_task_expired",
+                       "message": "Companion task expired before it started."},
+        }})
+        return
+
+    import betway_automation as _ba  # late import: avoids a cycle
+
+    async def work() -> Dict[str, Any]:
+        async with user_lock(user_id):
+            return await _ba._run(
+                **doc["kwargs"], on_stage=stage_writer,
+                app_user_id=user_id, companion=True,
+            )
+
+    t = asyncio.create_task(work())
+    while not t.done():
+        await asyncio.wait({t}, timeout=1.0)
+        if not t.done():
+            cur = await col.find_one({"task_id": task_id}, {"_id": 0, "state": 1})
+            if (cur or {}).get("state") == "cancel_requested":
+                t.cancel()
+    try:
+        result, state = t.result(), "done"
+    except asyncio.CancelledError:
+        result, state = {"success": False, "stage": "cancelled",
+                         "message": "Cancelled by the requesting server."}, "cancelled"
+    except Exception as e:
+        logger.exception(f"[companion-task] {task_id} failed")
+        result, state = {"success": False, "stage": "error",
+                         "message": str(e)[:300]}, "error"
+    await col.update_one({"task_id": task_id}, {"$set": {
+        "state": state, "result": _bson_safe(result), "finished_at": _now_iso(),
+    }})
+
+
+async def _task_poller_loop(pod_id: Optional[str] = None) -> None:
+    """Runs on a pod while it holds at least one companion link and
+    executes hand-over tasks addressed to it."""
+    pod = pod_id or POD_ID
+    col = _DB[TASKS_COL]
+    while _LIVE_COMPANIONS or pod_id is not None:
+        try:
+            doc = await col.find_one_and_update(
+                {"owner_pod": pod, "state": "queued"},
+                {"$set": {"state": "running", "started_at": _now_iso()}},
+                sort=[("created_at", 1)],
+                projection={"_id": 0},
+            )
+            if doc:
+                asyncio.create_task(_handle_task(doc))
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[companion-poller] {e}")
+        await asyncio.sleep(0.5)
+
+
+def _ensure_task_poller() -> None:
+    global _POLLER_TASK
+    if _POLLER_TASK is None or _POLLER_TASK.done():
+        _POLLER_TASK = asyncio.create_task(_task_poller_loop())
+
+
 def build_companion_router(db) -> APIRouter:
+    global _DB
+    _DB = db
     router = APIRouter(prefix="/companion", tags=["companion"])
     get_current_user = build_auth_deps(db)
 
@@ -124,7 +432,7 @@ def build_companion_router(db) -> APIRouter:
                 "user_id":   user["id"],
                 "created_at": now.isoformat(),
                 "expires_at": expires.isoformat(),
-            }},
+            }, "$unset": {"consumed_at": ""}},
             upsert=True,
         )
         return {
@@ -143,18 +451,18 @@ def build_companion_router(db) -> APIRouter:
             {"user_id": user["id"]},
             {"_id": 0, "enc_token": 0, "token_hash": 0},
         )
-        if not row:
+        status_val = effective_status(row)
+        if status_val is None:
             return {
                 "paired":    False,
                 "status":    "not_paired",
                 "online":    False,
                 "signed_in": False,
             }
-        status_val = row.get("status") or "offline"
         return {
             "paired":    True,
             "status":    status_val,
-            "online":    status_val in ("online", "signed_in"),
+            "online":    status_val in ("online", "signed_in", "signed_out"),
             "signed_in": status_val == "signed_in",
             "owner_pod": row.get("owner_pod"),
             "last_seen_at":   row.get("last_seen_at"),
@@ -187,93 +495,115 @@ def build_companion_router(db) -> APIRouter:
 
     # ─── WebSocket: companion link ───────────────────────────
 
-    @router.websocket("/ws")
-    async def companion_ws(
-        websocket: WebSocket,
-        pair_code: Optional[str] = Query(default=None),
-        token: Optional[str] = Query(default=None),
-    ) -> None:
-        """Companion's outbound link.  Authenticated by either a
-        one-time pair code (first connect) or a long-lived token.
+    async def _authenticate(websocket: WebSocket) -> Optional[str]:
+        """Read the first frame and return the user_id, or None after
+        telling the companion why."""
+        ip = _client_ip(websocket)
+        if _auth_blocked(ip):
+            await websocket.send_json({"ok": False, "error": "too many failed attempts, wait 10 minutes"})
+            await websocket.close(code=4429)
+            return None
+        try:
+            first = await asyncio.wait_for(websocket.receive_text(), AUTH_TIMEOUT_SEC)
+            hello = json.loads(first)
+        except Exception:
+            await websocket.send_json({"ok": False, "error": "auth message required"})
+            await websocket.close(code=4400)
+            return None
+        if not isinstance(hello, dict) or hello.get("__companion") != "auth":
+            await websocket.send_json({"ok": False, "error": "auth message required"})
+            await websocket.close(code=4400)
+            return None
+        pair_code = (hello.get("pair_code") or "").strip().upper()
+        token = (hello.get("token") or "").strip()
+        if pair_code:
+            now_iso = _now_iso()
+            # Atomic consume: a code works exactly once, before expiry.
+            pair_row = await db[PAIRS_COL].find_one_and_update(
+                {"code_hash": _hash(pair_code),
+                 "expires_at": {"$gt": now_iso},
+                 "consumed_at": {"$exists": False}},
+                {"$set": {"consumed_at": now_iso, "expires_at": now_iso}},
+            )
+            if not pair_row:
+                _note_failed_auth(ip)
+                await websocket.send_json({"ok": False, "error": "invalid or expired pairing code"})
+                await websocket.close(code=4401)
+                return None
+            user_id = pair_row["user_id"]
+            new_token = _rand_token()
+            await db[COMPANIONS_COL].update_one(
+                {"user_id": user_id},
+                {"$set": {
+                    "user_id":    user_id,
+                    "enc_token":  encrypt_str(new_token),
+                    "token_hash": _hash(new_token),
+                    "status":     "online",
+                    "owner_pod":  POD_ID,
+                    "last_seen_at": _now_iso(),
+                    "paired_at":  _now_iso(),
+                }, "$unset": {"unpaired_at": ""}},
+                upsert=True,
+            )
+            await websocket.send_json({"ok": True, "token": new_token, "pod": POD_ID})
+            return user_id
+        if token:
+            row = await db[COMPANIONS_COL].find_one({
+                "token_hash": _hash(token),
+                "status":     {"$ne": "unpaired"},
+            }, {"_id": 0})
+            if not row:
+                _note_failed_auth(ip)
+                await websocket.send_json({"ok": False, "error": "invalid token"})
+                await websocket.close(code=4401)
+                return None
+            user_id = row["user_id"]
+            await db[COMPANIONS_COL].update_one(
+                {"user_id": user_id},
+                {"$set": {
+                    "status":       "online",
+                    "owner_pod":    POD_ID,
+                    "last_seen_at": _now_iso(),
+                }},
+            )
+            await websocket.send_json({"ok": True, "pod": POD_ID})
+            return user_id
+        await websocket.send_json({"ok": False, "error": "pair_code or token required"})
+        await websocket.close(code=4400)
+        return None
 
-        Frames received over this WS that start with the
-        ``__companion`` envelope are CONTROL messages (ping / pong /
-        status).  All other frames are CDP payload bound to/from
-        the server-side CDP tunnel endpoint."""
+    @router.websocket("/ws")
+    async def companion_ws(websocket: WebSocket) -> None:
+        """Companion's outbound link.  First frame authenticates.
+
+        Frames that start with the ``__companion`` envelope are
+        CONTROL messages (ping / pong).  All other frames are CDP
+        payload for the server-side CDP tunnel, accepted only while a
+        tunnel is attached."""
         await websocket.accept()
         user_id: Optional[str] = None
+        live: Optional[Dict[str, Any]] = None
         try:
-            if pair_code:
-                pair_row = await db[PAIRS_COL].find_one({
-                    "code_hash": _hash(pair_code.upper()),
-                }, {"_id": 0})
-                if not pair_row or pair_row.get("expires_at", "") < _now_iso():
-                    await websocket.send_json({
-                        "ok": False, "error": "invalid or expired pairing code",
-                    })
-                    await websocket.close(code=4401)
-                    return
-                user_id = pair_row["user_id"]
-                new_token = _rand_token()
-                await db[COMPANIONS_COL].update_one(
-                    {"user_id": user_id},
-                    {"$set": {
-                        "user_id":    user_id,
-                        "enc_token":  encrypt_str(new_token),
-                        "token_hash": _hash(new_token),
-                        "status":     "online",
-                        "owner_pod":  POD_ID,
-                        "last_seen_at": _now_iso(),
-                        "paired_at":  _now_iso(),
-                    }, "$unset": {
-                        "unpaired_at": "",
-                    }},
-                    upsert=True,
-                )
-                # One-time code: consume it now.
-                await db[PAIRS_COL].update_one(
-                    {"user_id": user_id},
-                    {"$set": {"expires_at": _now_iso(), "consumed_at": _now_iso()}},
-                )
-                await websocket.send_json({
-                    "ok": True, "token": new_token, "pod": POD_ID,
-                })
-            elif token:
-                row = await db[COMPANIONS_COL].find_one({
-                    "token_hash": _hash(token),
-                    "status":     {"$ne": "unpaired"},
-                }, {"_id": 0})
-                if not row:
-                    await websocket.send_json({
-                        "ok": False, "error": "invalid token",
-                    })
-                    await websocket.close(code=4401)
-                    return
-                user_id = row["user_id"]
-                await db[COMPANIONS_COL].update_one(
-                    {"user_id": user_id},
-                    {"$set": {
-                        "status":       "online",
-                        "owner_pod":    POD_ID,
-                        "last_seen_at": _now_iso(),
-                    }},
-                )
-                await websocket.send_json({"ok": True, "pod": POD_ID})
-            else:
-                await websocket.send_json({
-                    "ok": False, "error": "pair_code or token required",
-                })
-                await websocket.close(code=4400)
+            user_id = await _authenticate(websocket)
+            if not user_id:
                 return
 
             # Register as live on this pod so the CDP tunnel can find it.
-            cdp_from_companion: asyncio.Queue = asyncio.Queue()
+            live = {
+                "ws":   websocket,
+                "recv_queue": asyncio.Queue(maxsize=10000),
+                "tunnel_active": False,
+                "attached_at": _now_iso(),
+            }
             async with _LIVE_LOCK:
-                _LIVE_COMPANIONS[user_id] = {
-                    "ws":   websocket,
-                    "recv_queue": cdp_from_companion,
-                    "attached_at": _now_iso(),
-                }
+                old = _LIVE_COMPANIONS.get(user_id)
+                _LIVE_COMPANIONS[user_id] = live
+            if old and old.get("ws") is not websocket:
+                try:
+                    await old["ws"].close(code=4409, reason="replaced by a newer connection")
+                except Exception:
+                    pass
+            _ensure_task_poller()
 
             async def heartbeat() -> None:
                 try:
@@ -288,9 +618,6 @@ def build_companion_router(db) -> APIRouter:
 
             hb_task = asyncio.create_task(heartbeat())
 
-            # Relay loop: every frame received from the companion
-            # goes onto cdp_from_companion.  The CDP tunnel endpoint
-            # drains that queue.
             try:
                 while True:
                     try:
@@ -303,30 +630,40 @@ def build_companion_router(db) -> APIRouter:
                     if payload is None:
                         continue
                     # Control envelope?
-                    if isinstance(payload, str) and payload.startswith(
-                            '{"__companion"'):
+                    if isinstance(payload, str) and payload.startswith('{"__companion"'):
+                        if '"pong"' in payload:
+                            await db[COMPANIONS_COL].update_one(
+                                {"user_id": user_id, "owner_pod": POD_ID},
+                                {"$set": {"last_seen_at": _now_iso()}},
+                            )
                         continue
-                    await cdp_from_companion.put(payload)
+                    if not live["tunnel_active"]:
+                        continue  # late frames from a finished task: drop
+                    try:
+                        live["recv_queue"].put_nowait(payload)
+                    except asyncio.QueueFull:
+                        logger.warning(f"[companion-ws] queue full for {user_id}; dropping frame")
             finally:
                 hb_task.cancel()
         except Exception as e:
             logger.exception(f"[companion-ws] fatal: {e}")
         finally:
-            if user_id:
+            if user_id and live is not None:
+                still_mine = False
                 async with _LIVE_LOCK:
-                    _LIVE_COMPANIONS.pop(user_id, None)
-                try:
-                    await db[COMPANIONS_COL].update_one(
-                        {"user_id": user_id},
-                        {"$set": {
-                            "status":       "offline",
-                            "signed_out_at": _now_iso(),
-                        }, "$unset": {
-                            "owner_pod": "",
-                        }},
-                    )
-                except Exception:
-                    pass
+                    if _LIVE_COMPANIONS.get(user_id) is live:
+                        _LIVE_COMPANIONS.pop(user_id, None)
+                        still_mine = True
+                if still_mine:
+                    try:
+                        await db[COMPANIONS_COL].update_one(
+                            {"user_id": user_id, "owner_pod": POD_ID,
+                             "status": {"$ne": "unpaired"}},
+                            {"$set": {"status": "offline"},
+                             "$unset": {"owner_pod": ""}},
+                        )
+                    except Exception:
+                        pass
             try:
                 await websocket.close()
             except Exception:
@@ -341,28 +678,29 @@ def build_companion_router(db) -> APIRouter:
     ) -> None:
         """Playwright connects here with ``connect_over_cdp``.
         Frames are bridged to the user's companion WebSocket
-        registered on THIS pod.
-
-        Not user-facing.  Guarded by ``pod_secret`` so an attacker
-        who discovers the URL can't dial it.  The server's own
-        Playwright code reads the secret from
-        ``COMPANION_POD_SECRET`` / module default.
-        """
-        if pod_secret != _POD_SECRET:
+        registered on THIS pod.  Guarded by ``pod_secret``."""
+        if not pod_secret or not secrets.compare_digest(pod_secret, _POD_SECRET):
             await websocket.close(code=4401)
             return
         await websocket.accept()
         async with _LIVE_LOCK:
             live = _LIVE_COMPANIONS.get(user_id)
-        if not live:
+            busy = bool(live and live.get("tunnel_active"))
+            if live and not busy:
+                live["tunnel_active"] = True
+        if not live or busy:
             await websocket.send_json({
-                "error": "companion not connected on this pod",
+                "error": "companion busy" if busy else "companion not connected on this pod",
             })
-            await websocket.close(code=4404)
+            await websocket.close(code=4409 if busy else 4404)
             return
         companion_ws: WebSocket = live["ws"]
         q: asyncio.Queue = live["recv_queue"]
+        while not q.empty():
+            q.get_nowait()
         stop = asyncio.Event()
+        # Fresh Chrome CDP connection for this task only.
+        await companion_ws.send_json({"__companion": "cdp_open"})
 
         async def playwright_to_companion():
             try:
@@ -385,7 +723,10 @@ def build_companion_router(db) -> APIRouter:
         async def companion_to_playwright():
             try:
                 while not stop.is_set():
-                    payload = await q.get()
+                    try:
+                        payload = await asyncio.wait_for(q.get(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
                     if isinstance(payload, bytes):
                         await websocket.send_bytes(payload)
                     else:
@@ -401,6 +742,13 @@ def build_companion_router(db) -> APIRouter:
                 companion_to_playwright(),
             )
         finally:
+            live["tunnel_active"] = False
+            while not q.empty():
+                q.get_nowait()
+            try:
+                await companion_ws.send_json({"__companion": "cdp_close"})
+            except Exception:
+                pass
             try:
                 await websocket.close()
             except Exception:
@@ -421,12 +769,7 @@ def companion_live_on_this_pod(user_id: str) -> bool:
 def build_cdp_url_for(user_id: str, request_host: str) -> Optional[str]:
     """Return the pod-local ``ws://`` URL Playwright should use to
     connect to this user's companion, or None when no companion is
-    registered on this pod.
-
-    ``request_host`` is passed by the caller (e.g. ``127.0.0.1:8001``)
-    so the URL is always same-pod loopback — the tunnel endpoint
-    MUST NOT be reachable from outside the pod.
-    """
+    registered on this pod.  Always same-pod loopback."""
     if user_id not in _LIVE_COMPANIONS:
         return None
     return (
@@ -437,22 +780,33 @@ def build_cdp_url_for(user_id: str, request_host: str) -> Optional[str]:
 
 async def companion_mark_signed_in(db, user_id: str) -> None:
     await db[COMPANIONS_COL].update_one(
-        {"user_id": user_id},
+        {"user_id": user_id, "status": {"$nin": ["unpaired", "offline"]}},
         {"$set": {
             "status":       "signed_in",
             "signed_in_at": _now_iso(),
         }, "$unset": {
             "signed_out_at": "",
+            "last_fail_reason": "",
         }},
     )
 
 
 async def companion_mark_signed_out(db, user_id: str, reason: str = "") -> None:
     await db[COMPANIONS_COL].update_one(
-        {"user_id": user_id},
+        {"user_id": user_id, "status": {"$nin": ["unpaired", "offline"]}},
         {"$set": {
             "status":        "signed_out",
             "signed_out_at": _now_iso(),
             "last_fail_reason": (reason or "")[:300],
         }},
     )
+
+
+async def mark_signed_in(user_id: str) -> None:
+    if _DB is not None:
+        await companion_mark_signed_in(_DB, user_id)
+
+
+async def mark_signed_out(user_id: str, reason: str = "") -> None:
+    if _DB is not None:
+        await companion_mark_signed_out(_DB, user_id, reason)

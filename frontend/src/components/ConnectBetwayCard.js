@@ -24,6 +24,7 @@ import {
 import { toast } from "sonner";
 import {
   MOBILE_BREAKPOINT_QUERY,
+  isMobileViewport,
   openLiveInNewTab,
 } from "./connectBetwayHelpers";
 
@@ -181,7 +182,9 @@ export default function ConnectBetwayCard({ linked }) {
     setErrMsg(null);
     setPhase("starting");
     try {
-      const r = await axios.post(`${API}/betway/connect/start`);
+      const r = await axios.post(`${API}/betway/connect/start`, null, {
+        params: { mobile: isMobileViewport() },
+      });
       setSession(r.data);
       setPhase("live");
       startCountdown(r.data.expires_at);

@@ -178,12 +178,15 @@ def test_start_sets_mobile_viewport_and_omits_panel_instructions():
         try:
             router = bcr.build_betway_connect_router(db)
             route = _find_route(router, "/start")
-            out = await route.endpoint(user={"id": uid})
+            out = await route.endpoint(user={"id": uid}, mobile=True)
         finally:
             pw_api.async_playwright = orig
             s = bcr._SESSIONS.pop(out["session_id"], None)
             if s and s.get("poller"):
                 s["poller"].cancel()
+                # Let the cancel finish here, so the task cannot run its cleanup
+                # later against another test's database.
+                await asyncio.gather(s["poller"], return_exceptions=True)
 
         # Viewport was set to at least 390x844 BEFORE the live URL
         # was requested.
@@ -263,12 +266,15 @@ def test_start_tolerates_viewport_error_and_still_returns_live_url():
         try:
             router = bcr.build_betway_connect_router(db)
             route = _find_route(router, "/start")
-            out = await route.endpoint(user={"id": uid})
+            out = await route.endpoint(user={"id": uid}, mobile=True)
         finally:
             pw_api.async_playwright = orig
             s = bcr._SESSIONS.pop(out["session_id"], None)
             if s and s.get("poller"):
                 s["poller"].cancel()
+                # Let the cancel finish here, so the task cannot run its cleanup
+                # later against another test's database.
+                await asyncio.gather(s["poller"], return_exceptions=True)
 
         assert captured.get("viewport_error_raised") is True
         assert out["state"] == "waiting_for_login"
@@ -303,12 +309,15 @@ def test_start_viewport_dimensions_meet_minimum_of_390x844():
         try:
             router = bcr.build_betway_connect_router(db)
             route = _find_route(router, "/start")
-            out = await route.endpoint(user={"id": uid})
+            out = await route.endpoint(user={"id": uid}, mobile=True)
         finally:
             pw_api.async_playwright = orig
             s = bcr._SESSIONS.pop(out["session_id"], None)
             if s and s.get("poller"):
                 s["poller"].cancel()
+                # Let the cancel finish here, so the task cannot run its cleanup
+                # later against another test's database.
+                await asyncio.gather(s["poller"], return_exceptions=True)
 
         vp = captured.get("viewport_size") or {}
         assert vp.get("width", 0) >= 390, (
@@ -341,7 +350,7 @@ def test_start_viewport_dimensions_meet_minimum_of_390x844():
         try:
             router = bcr.build_betway_connect_router(db)
             route = _find_route(router, "/start")
-            out = await route.endpoint(user={"id": uid})
+            out = await route.endpoint(user={"id": uid}, mobile=True)
         finally:
             pw_api.async_playwright = orig
             # Clean up the in-memory session to free Playwright
@@ -350,6 +359,9 @@ def test_start_viewport_dimensions_meet_minimum_of_390x844():
             s = bcr._SESSIONS.pop(out["session_id"], None)
             if s and s.get("poller"):
                 s["poller"].cancel()
+                # Let the cancel finish here, so the task cannot run its cleanup
+                # later against another test's database.
+                await asyncio.gather(s["poller"], return_exceptions=True)
 
         # Viewport was set to at least 390x844 BEFORE the live URL
         # was requested.  (Both dimensions explicitly, not later.)
@@ -379,4 +391,33 @@ def test_start_viewport_dimensions_meet_minimum_of_390x844():
         assert row["owner_pod"] == bcr.POD_ID
         assert row["state"] == "waiting_for_login"
 
+    _run(_main())
+
+
+def test_start_uses_desktop_viewport_when_not_mobile():
+    """Ticket 335223: desktop users get a desktop-size window again."""
+    async def _main():
+        from routes import betway_connect_routes as bcr
+        db = AsyncMongoMockClient().test_db
+        uid, _ = await _seed_user_and_creds(db)
+        captured = {}
+        os.environ["BROWSER_WS_ENDPOINT"] = (
+            "wss://production-sfo.browserless.io?token=TEST"
+        )
+        import playwright.async_api as pw_api
+        orig = pw_api.async_playwright
+        pw_api.async_playwright = _build_fake_playwright(captured)
+        try:
+            router = bcr.build_betway_connect_router(db)
+            route = _find_route(router, "/start")
+            out = await route.endpoint(user={"id": uid}, mobile=False)
+        finally:
+            pw_api.async_playwright = orig
+            s = bcr._SESSIONS.pop(out["session_id"], None)
+            if s and s.get("poller"):
+                s["poller"].cancel()
+                # Let the cancel finish here, so the task cannot run its cleanup
+                # later against another test's database.
+                await asyncio.gather(s["poller"], return_exceptions=True)
+        assert captured.get("viewport_size") == {"width": 1280, "height": 900}
     _run(_main())

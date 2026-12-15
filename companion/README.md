@@ -67,8 +67,10 @@ code prompt. To revoke, click **"Unpair"** on the Account page.
 
 * Chrome's remote-debugging port binds to `127.0.0.1` with a random
   port picked by Chrome itself. The outside world cannot reach it.
-* The outbound `wss://` is signed per message with the pairing-issued
-  token; the server never asks your Betway password.
+* The outbound `wss://` connection is authenticated once, in its first
+  message, with the pairing-issued token (never in the URL); the
+  server never asks your Betway password. Entering a new pairing code
+  replaces the saved token.
 * Cookies live in `.chrome_profile/` and are never uploaded.
 * To wipe everything: close this terminal, delete `.chrome_profile/`
   and `.companion_token`.

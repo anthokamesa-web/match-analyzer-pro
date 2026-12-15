@@ -5003,21 +5003,16 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     use_companion = False
     companion_cdp_url: Optional[str] = None
     if companion_user_id:
-        try:
-            from routes.companion_routes import (
-                companion_live_on_this_pod, build_cdp_url_for,
-            )
-            if companion_live_on_this_pod(companion_user_id):
-                companion_cdp_url = build_cdp_url_for(
-                    companion_user_id,
-                    f"127.0.0.1:{os.environ.get('PORT', '8001')}",
-                )
-                use_companion = bool(companion_cdp_url)
-        except Exception as _c_err:
-            logger.warning(
-                f"Betway: companion lookup failed for "
-                f"user={companion_user_id}: {_c_err}"
-            )
+        # Companion users NEVER fall back to the shared remote browser,
+        # the Canadian proxy or a saved storage_state (ticket 335223).
+        from routes.companion_routes import build_cdp_url_for
+        companion_cdp_url = build_cdp_url_for(
+            companion_user_id,
+            f"127.0.0.1:{os.environ.get('PORT', '8001')}",
+        )
+        if not companion_cdp_url:
+            raise RuntimeError("companion_unavailable")
+        use_companion = True
 
     remote_ws = _with_browserless_timeout(
         os.environ.get("BROWSER_WS_ENDPOINT"), session_timeout_ms
@@ -5127,10 +5122,9 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
             browser.contexts[0] if browser.contexts
             else await browser.new_context()
         )
-        page = (
-            ctx.pages[0] if ctx.pages
-            else await ctx.new_page()
-        )
+        # Own tab per task (closed by _run), so the user's open tabs
+        # are never navigated away.
+        page = await ctx.new_page()
         return pw, browser, page
 
     ctx_kwargs = dict(
@@ -5985,6 +5979,7 @@ async def _run(
     require_all_legs: bool = False,
     on_stage: Optional[Any] = None,
     app_user_id: Optional[str] = None,
+    companion: bool = False,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -6119,6 +6114,16 @@ async def _run(
     # here so `target_url` is always the TLD base.
     if target_url.endswith("/sports"):
         target_url = target_url[: -len("/sports")]
+    # Ticket 335223 — companion mode: drive the user's own Chrome and
+    # never the shared browser, the stored password or saved cookies.
+    companion_mode = bool(companion and app_user_id)
+    if companion_mode:
+        from routes.companion_routes import (
+            companion_live_on_this_pod, reconnect_result,
+        )
+        if not companion_live_on_this_pod(app_user_id):
+            result.update(reconnect_result("offline"))
+            return result
     pw = browser = page = None
     try:
         # Iter 230 — load any previously-captured authenticated state for
@@ -6127,7 +6132,7 @@ async def _run(
         # state is automatically ignored; load_state returns None when
         # nothing is saved yet so the legacy fresh-login path runs.
         loaded_state = None
-        if action != "booking_code":
+        if action != "booking_code" and not companion_mode:
             try:
                 if await betway_session.is_state_fresh(username):
                     loaded_state = await betway_session.load_state(username)
@@ -6143,7 +6148,7 @@ async def _run(
         pw, browser, page = await _launch(
             headless, slowmo_ms,
             storage_state=loaded_state,
-            companion_user_id=app_user_id,
+            companion_user_id=app_user_id if companion_mode else None,
         )
         _tmark("connect_ms", _run_t0)
 
@@ -6177,7 +6182,36 @@ async def _run(
         # contaminated browser down (its cookies + localStorage still
         # carry the rejected session) and relaunch a CLEAN browser
         # before the fresh login attempt below.
-        session_reused = False
+        if companion_mode and action != "booking_code":
+            # The companion's Chrome must already be signed in by the
+            # user.  We never type credentials into it: if Betway is
+            # signed out, mark it and pause (needs_reconnect).
+            from routes.companion_routes import (
+                mark_signed_in, mark_signed_out,
+            )
+            _comp_signed = False
+            for _ in range(5):
+                try:
+                    _comp_signed = await betway_session.is_logged_in(page)
+                except Exception:
+                    _comp_signed = False
+                if _comp_signed:
+                    break
+                await asyncio.sleep(1.0)
+            if not _comp_signed:
+                await mark_signed_out(
+                    app_user_id, "Betway is not signed in in the companion window"
+                )
+                result["stage"] = "needs_reconnect"
+                result["needs_reconnect"] = True
+                result["message"] = (
+                    "Betway is signed out in your Local Companion window. "
+                    "Sign in there, then Autopilot will continue."
+                )
+                result["screenshot_b64"] = await _screenshot_b64(page)
+                return result
+            await mark_signed_in(app_user_id)
+        session_reused = bool(companion_mode and action != "booking_code")
         if loaded_state is not None and action != "booking_code":
             _sess_t0 = _time_mod.monotonic()
             # Wait up to ~5s for user-authenticated widgets (deposit CTA /
@@ -11227,6 +11261,11 @@ async def _run(
             )
         except Exception as _tsum_err:
             logger.warning(f"[timing] summary failed: {_tsum_err}")
+        if companion_mode and page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
         await _tear_down(pw, browser)
 
 
@@ -11254,6 +11293,42 @@ async def run_betway_parlay(
     # ``verify_only`` runs now also hold the lock (they still open a
     # browser session and clobber a parallel placement).  ``probe_only``
     # — pure HTTP, no browser — stays lock-free.
+    # Ticket 335223 — Local Companion routing.  A paired user's task
+    # runs on the pod that holds their companion link ("local"), is
+    # handed to that pod ("remote"), or pauses ("offline").  It never
+    # falls back to the shared remote browser or a password login.
+    if app_user_id and not probe_only:
+        _route = _owner = None
+        _cr = None
+        try:
+            import routes.companion_routes as _cr
+            _route, _owner = await _cr.companion_route(app_user_id)
+        except Exception as _cr_err:
+            logger.warning(f"Betway: companion route lookup failed — {_cr_err}")
+        if _route == "offline":
+            return _cr.reconnect_result()
+        if _route in ("local", "remote"):
+            # No password (companion mode never logs in) and no global
+            # Browserless placement lock (companion runs don't use it).
+            _ckw = dict(
+                username=username, password="", stake=stake,
+                selections=selections,
+                headless=DEFAULT_HEADLESS if headless is None else headless,
+                slowmo_ms=DEFAULT_SLOWMO_MS if slowmo_ms is None else slowmo_ms,
+                betway_url=betway_url, action=action,
+                min_odds=min_odds, max_odds=max_odds, probe_only=False,
+                expected_event_url=expected_event_url,
+                require_all_legs=require_all_legs,
+            )
+            if _route == "remote":
+                return await _cr.dispatch_to_owner(
+                    app_user_id, _owner, _ckw, on_stage,
+                )
+            async with _cr.user_lock(app_user_id):
+                return await _run(
+                    **_ckw, on_stage=on_stage,
+                    app_user_id=app_user_id, companion=True,
+                )
     from placement_lock import placement_lock
     hold_lock = not probe_only
     if hold_lock:

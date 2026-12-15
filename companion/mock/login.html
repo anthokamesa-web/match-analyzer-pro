@@ -29,7 +29,7 @@
 
 <div class="header">
   <strong>Mock Bookmaker</strong>
-  <button data-testid="login-button" onclick="openModal()">Log in</button>
+  <button id="hdrLogin" data-testid="login-button" onclick="openModal()">Log in</button>
 </div>
 
 <div id="auth" class="auth" style="display:none"
@@ -58,7 +58,7 @@
     <input type="hidden" name="cf-turnstile-response"
            id="cfToken" value="">
   </div>
-  <button type="submit" data-testid="login-button"
+  <button type="submit" id="formLogin" data-testid="login-button"
           disabled onclick="submitLogin(event)">Log in</button>
 </form>
 
@@ -91,7 +91,13 @@
     const u = localStorage.getItem('mb_user');
     const auth = document.getElementById('auth');
     const form = document.getElementById('loginForm');
-    const header = document.querySelector("[data-testid='login-button']");
+    const header = document.getElementById('hdrLogin');
+    // Like the real site, signed-in pages carry no login-button at all
+    // (the sign-in probe checks presence, not visibility).
+    for (const id of ['hdrLogin', 'formLogin']) {
+      const b = document.getElementById(id);
+      if (u) b.removeAttribute('data-testid'); else b.setAttribute('data-testid', 'login-button');
+    }
     if (u) {
       auth.style.display = 'block';
       document.getElementById('who').textContent = u;

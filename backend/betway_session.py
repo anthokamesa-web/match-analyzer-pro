@@ -163,13 +163,18 @@ async def _delete_fields(username: str, fields: list[str]) -> None:
 async def is_state_fresh(
     username: str, max_age_hours: int = DEFAULT_MAX_AGE_HOURS,
 ) -> bool:
-    """True iff a saved state exists AND its ``updated_at`` is
-    within ``max_age_hours`` of now.  Older rows are treated as
-    stale and skipped (caller does a fresh login)."""
+    """True iff a saved state exists AND it was saved within
+    ``max_age_hours`` of now.  Older rows are treated as stale and
+    skipped (caller does a fresh login).
+
+    Ticket 335223: age comes from ``state_saved_at``, not the row's
+    ``updated_at``, because cooldown / connect-status writes bump
+    ``updated_at`` and made an expired session look fresh again.
+    Rows saved before that field existed fall back to ``updated_at``."""
     doc = await _fetch(username)
     if not doc or not doc.get("state_enc"):
         return False
-    updated = doc.get("updated_at")
+    updated = doc.get("state_saved_at") or doc.get("updated_at")
     if not updated:
         return False
     try:
@@ -204,7 +209,10 @@ async def save_state(context, username: str) -> bool:
     try:
         state = await context.storage_state()
         encrypted = encrypt_str(json.dumps(state))
-        await _upsert(username, {"state_enc": encrypted})
+        await _upsert(username, {
+            "state_enc": encrypted,
+            "state_saved_at": _now_utc().isoformat(),
+        })
         logger.info(
             f"betway_session: saved storage_state "
             f"({len(state.get('cookies', []))} cookies)"
@@ -226,7 +234,7 @@ async def clear_state(username: str) -> None:
     fresh logins right after they just failed.
     """
     try:
-        await _delete_fields(username, ["state_enc"])
+        await _delete_fields(username, ["state_enc", "state_saved_at"])
         logger.info("betway_session: cleared stale storage_state")
     except Exception as e:
         logger.warning(f"betway_session: failed to clear state — {e}")

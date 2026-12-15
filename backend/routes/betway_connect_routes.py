@@ -338,7 +338,10 @@ def build_betway_connect_router(db) -> APIRouter:
     get_current_user = build_auth_deps(db)
 
     @router.post("/start")
-    async def start_connect(user=Depends(get_current_user)) -> Dict[str, Any]:
+    async def start_connect(
+        user=Depends(get_current_user),
+        mobile: bool = False,
+    ) -> Dict[str, Any]:
         """Open a Browserless remote browser, navigate to Betway's
         login modal, return an interactable live-view URL."""
         acct = await db.betway_accounts.find_one(
@@ -410,7 +413,13 @@ def build_betway_connect_router(db) -> APIRouter:
             # Nothing here clicks or solves the verification.
             import betway_automation as _ba
             ctx_kwargs: Dict[str, Any] = dict(
-                viewport={"width": 390, "height": 844},
+                # Ticket 335223 — phone-size only on phones; computers
+                # keep the desktop window (both >= 390x844 so the
+                # Turnstile widget is never clipped).
+                viewport=(
+                    {"width": 390, "height": 844} if mobile
+                    else {"width": 1280, "height": 900}
+                ),
                 locale="en-CA",
                 timezone_id="America/Toronto",
                 geolocation={"latitude": 43.6532, "longitude": -79.3832},
@@ -440,7 +449,7 @@ def build_betway_connect_router(db) -> APIRouter:
             # ``test_start_tolerates_viewport_error_and_still_returns_live_url``)
             # — we swallow the error and keep the live URL flowing.
             try:
-                await page.set_viewport_size({"width": 390, "height": 844})
+                await page.set_viewport_size(ctx_kwargs["viewport"])
             except Exception as vp_err:
                 logger.warning(
                     f"[betway-connect] set_viewport_size rejected: {vp_err}"

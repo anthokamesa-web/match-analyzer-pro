@@ -19,29 +19,39 @@ on the session-persistence code paths only.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from dotenv import load_dotenv
 
+# Throwaway test key (same one the other backend tests use).
+os.environ.setdefault("FERNET_KEY", "hcLrvIvJjGJNpbO9fRfu9mda-PtxsduDBpHWedmYhTQ=")
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-load_dotenv(ROOT / ".env")
+
+mongomock_motor = pytest.importorskip("mongomock_motor")
 
 
 @pytest.fixture
-def isolated_state_dir(monkeypatch, tmp_path):
-    monkeypatch.setenv("BETWAY_STATE_DIR", str(tmp_path))
-    # Force re-import so the new env var takes effect for both modules.
-    for mod in ("betway_session", "betway_automation"):
-        if mod in sys.modules:
-            del sys.modules[mod]
+def isolated_state_dir(monkeypatch):
+    """Sessions live in Mongo now: give betway_session a fresh mock DB
+    for this test.  (Ticket 335223: the old fixture deleted the modules
+    from sys.modules and re-imported them, which left other modules
+    holding stale copies and leaked state into later tests.)"""
     import betway_session as bs  # noqa: WPS433
     import betway_automation as ba  # noqa: WPS433
-    return bs, ba, tmp_path
+    monkeypatch.setattr(bs, "_db", mongomock_motor.AsyncMongoMockClient().test_db)
+    assert ba.betway_session is bs
+    return bs, ba, None
+
+
+# _run rejects an empty slip before it launches a browser, so every
+# test sends one simple leg (the selection steps themselves are mocked).
+ONE_LEG = {"match_id": "m1", "market_label": "1X2", "pick": "Home",
+           "home_team": "A", "away_team": "B"}
 
 
 def _make_fake_page(logged_in_state=True):
@@ -59,30 +69,28 @@ def _make_fake_page(logged_in_state=True):
         }
     )
 
-    # Alternating evaluate results: state-watch loop expects login_visible/etc keys,
-    # banner-verification loop expects signup/login/banner keys.
-    call_count = [0]
-    async def fake_eval(*a, **kw):
-        call_count[0] += 1
-        if call_count[0] % 2 == 1:
-            # state-watch shape
-            return {
-                "login_visible": False,
-                "signup_visible": False,
-                "balance": True,
-                "logout": False,
-                "my_account": False,
-                "error_banner": False,
-            } if logged_in_state else {
-                "login_visible": True,
-                "signup_visible": True,
-                "balance": False,
-                "logout": False,
-                "my_account": False,
-                "error_banner": False,
-            }
-        # banner-verify shape
-        return {"signup": False, "login": False, "banner": None}
+    # Answer by WHICH probe is asking (not by call order, which changed
+    # as the login flow grew): the error-banner scan returns text or
+    # None; every other probe gets one dict holding all the keys the
+    # login-state / modal / Turnstile probes read.
+    signed_in = {
+        "login_visible": False, "signup_visible": False,
+        "header_login_visible": False, "header_signup_visible": False,
+        "modal_open": False, "balance": True, "logout": False,
+        "my_account": False, "error_banner": False,
+        "signup": False, "login": False, "banner": None,
+        "submit_button_visible": True, "submit_button_disabled": False,
+        "turnstile_present": False, "turnstile_token_length": 0,
+    }
+    signed_out = {**signed_in, "login_visible": True, "signup_visible": True,
+                  "header_login_visible": True, "header_signup_visible": True,
+                  "modal_open": True, "balance": False, "signup": True,
+                  "login": True}
+
+    async def fake_eval(script=None, *a, **kw):
+        if "unexpected error" in str(script or ""):
+            return None  # no error banner on the page
+        return dict(signed_in if logged_in_state else signed_out)
     page.evaluate = fake_eval
 
     # Locator chain for password.press("Enter")
@@ -109,7 +117,7 @@ def _make_fake_pw():
 
 def _patch_playwright_primitives(ba, fake_page, launch_kwargs_sink, fill_mock):
     """Apply all monkeypatches needed to drive _run() in-process."""
-    async def fake_launch(headless, slowmo_ms, storage_state=None):
+    async def fake_launch(headless, slowmo_ms, storage_state=None, **_kw):
         launch_kwargs_sink.append({"storage_state": storage_state})
         return _make_fake_pw(), _make_fake_browser(), fake_page
 
@@ -138,6 +146,12 @@ def _patch_playwright_primitives(ba, fake_page, launch_kwargs_sink, fill_mock):
         patch.object(ba, "_dismiss_promo_dialogs", AsyncMock()),
         patch.object(ba, "_screenshot_b64", AsyncMock(return_value="")),
         patch.object(ba, "_dom_probe", AsyncMock(return_value={})),
+        # The Turnstile gate has its own tests (test_betway_turnstile_and_
+        # session.py); here it is simply open so the login can submit.
+        patch.object(ba, "_wait_for_turnstile_and_button", AsyncMock(return_value={
+            "submit_button_visible": True, "submit_button_disabled": False,
+            "turnstile_present": False, "turnstile_token_length": 0,
+        })),
     ]
 
 
@@ -154,7 +168,7 @@ async def test_session_reused_skips_login(isolated_state_dir):
         return_value={"cookies": [{"name": "auth", "value": "OLD"}], "origins": []}
     )
     await bs.save_state(seed_ctx, "testuser")
-    assert bs.is_state_fresh("testuser")
+    assert await bs.is_state_fresh("testuser")
 
     fake_page = _make_fake_page(logged_in_state=True)
     launch_calls: list = []
@@ -173,7 +187,7 @@ async def test_session_reused_skips_login(isolated_state_dir):
             username="testuser",
             password="anything",
             stake=5.0,
-            selections=[],  # No legs — skips selections loop entirely
+            selections=[ONE_LEG],
         )
     finally:
         for p in reversed(patches):
@@ -197,7 +211,7 @@ async def test_session_reused_skips_login(isolated_state_dir):
 @pytest.mark.asyncio
 async def test_fresh_login_persists_state(isolated_state_dir):
     bs, ba, _ = isolated_state_dir
-    assert not bs.is_state_fresh("newuser")
+    assert not await bs.is_state_fresh("newuser")
 
     fake_page = _make_fake_page(logged_in_state=True)
     launch_calls: list = []
@@ -211,7 +225,7 @@ async def test_fresh_login_persists_state(isolated_state_dir):
             username="newuser",
             password="freshpass",
             stake=5.0,
-            selections=[],
+            selections=[ONE_LEG],
         )
     finally:
         for p in reversed(patches):
@@ -224,8 +238,8 @@ async def test_fresh_login_persists_state(isolated_state_dir):
     assert fill_mock.await_count >= 2
 
     # And state was saved post-login
-    assert bs.is_state_fresh("newuser"), "expected newuser state to be saved"
-    loaded = bs.load_state("newuser")
+    assert await bs.is_state_fresh("newuser"), "expected newuser state to be saved"
+    loaded = await bs.load_state("newuser")
     assert loaded["cookies"][0]["value"] == "fresh"
 
 
@@ -242,8 +256,7 @@ async def test_stale_session_cleared_and_fresh_login(isolated_state_dir):
         return_value={"cookies": [{"name": "stale", "value": "OLD"}], "origins": []}
     )
     await bs.save_state(seed_ctx, "staleuser")
-    state_file = bs.state_path_for("staleuser")
-    assert state_file.exists()
+    assert await bs.load_state("staleuser") is not None
 
     fake_page = _make_fake_page(logged_in_state=True)
     launch_calls: list = []
@@ -262,7 +275,7 @@ async def test_stale_session_cleared_and_fresh_login(isolated_state_dir):
             username="staleuser",
             password="freshpass",
             stake=5.0,
-            selections=[],
+            selections=[ONE_LEG],
         )
     finally:
         for p in reversed(patches):
@@ -274,6 +287,6 @@ async def test_stale_session_cleared_and_fresh_login(isolated_state_dir):
     assert fill_mock.await_count >= 2
 
     # New state overwrote the stale one (cookie value changed from OLD → fresh)
-    new_state = bs.load_state("staleuser")
+    new_state = await bs.load_state("staleuser")
     assert new_state["cookies"][0]["value"] == "fresh"
     assert new_state["cookies"][0]["name"] == "auth"

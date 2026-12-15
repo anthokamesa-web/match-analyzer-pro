@@ -356,72 +356,61 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                 wait=True,
                 wait_timeout_s=600.0,   # queue up to 10 min for the slot
             ):
-            # 2026-12-VIII — Local Companion is the ONLY authorised
-            # browser path for users who have paired one.  If the
-            # companion is offline or signed out, PAUSE instead of
-            # falling back to the shared remote browser.
-            try:
-                _comp_row = await db.betway_companions.find_one(
-                    {"user_id": doc.get("user_id")},
-                    {"_id": 0, "status": 1},
-                )
-            except Exception:
-                _comp_row = None
-            if _comp_row:
-                _comp_status = (_comp_row or {}).get("status")
-                if _comp_status not in ("online", "signed_in"):
+                # Ticket 335223: a paired user whose companion is offline
+                # (or has a stale heartbeat) pauses here; it never falls
+                # back to the shared remote browser or a password login.
+                try:
+                    from routes.companion_routes import companion_route as _comp_route_fn
+                    _comp_route, _ = await _comp_route_fn(doc.get("user_id"))
+                except Exception:
+                    _comp_route = None  # run_betway_parlay re-checks and fails closed
+                _skip_comp = _comp_route == "offline"
+                if _skip_comp:
+                    timed_out = False
                     result = {
                         "success": False,
                         "stage":   "needs_reconnect",
                         "message": (
-                            f"Local Companion is {_comp_status or 'offline'} — "
-                            "Autopilot paused.  Open the companion on your "
-                            "computer and click Reconnect Betway."
+                            "Local Companion is offline. Autopilot paused. "
+                            "Open the companion on your computer and click "
+                            "Reconnect Betway."
                         ),
                         "needs_reconnect": True,
                     }
-                    # Short-circuit: NEVER fall back to the remote
-                    # browser or a password login for companion users.
-                    timed_out = False
-                    skipped_for_companion = True
-                else:
-                    skipped_for_companion = False
-            else:
-                skipped_for_companion = False
-            if not locals().get("skipped_for_companion"):
-                try:
-                    result = await asyncio.wait_for(
-                        run_betway_parlay(
-                            username=username,
-                            password=password,
-                            stake=float(doc["stake"]),
-                            selections=selections,
-                            betway_url=account.get("betway_url"),
-                            action=_parlay_action,
-                            require_all_legs=require_all_legs,
-                            # Phase A6 — enforce the parlay-config
-                            # combined-odds band at Betway placement.
-                            min_odds=_parlay_cfg.min_combined_odds,
-                            max_odds=_parlay_cfg.max_combined_odds,
-                            on_stage=_on_stage,
-                            app_user_id=doc.get("user_id"),
-                        ),
-                        timeout=240,
-                    )
-                except asyncio.TimeoutError:
-                    timed_out = True
-                    result = {
-                        "success": False,
-                        "stage": "timeout",
-                        "message": "Betway automation timed out after 4 minutes",
-                    }
-                except Exception as e:
-                    crashed_exc = e
-                    result = {
-                        "success": False,
-                        "stage": "crash",
-                        "message": str(e),
-                    }
+                if not _skip_comp:
+                    try:
+                        result = await asyncio.wait_for(
+                            run_betway_parlay(
+                                username=username,
+                                password=password,
+                                stake=float(doc["stake"]),
+                                selections=selections,
+                                betway_url=account.get("betway_url"),
+                                action=_parlay_action,
+                                require_all_legs=require_all_legs,
+                                # Phase A6 — enforce the parlay-config
+                                # combined-odds band at Betway placement.
+                                min_odds=_parlay_cfg.min_combined_odds,
+                                max_odds=_parlay_cfg.max_combined_odds,
+                                on_stage=_on_stage,
+                                app_user_id=doc.get("user_id"),
+                            ),
+                            timeout=240,
+                        )
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                        result = {
+                            "success": False,
+                            "stage": "timeout",
+                            "message": "Betway automation timed out after 4 minutes",
+                        }
+                    except Exception as e:
+                        crashed_exc = e
+                        result = {
+                            "success": False,
+                            "stage": "crash",
+                            "message": str(e),
+                        }
         except Exception as lock_err:
             # Lock queue timed out or Mongo error — plain FAILED, no
             # chance a bet was placed because we never got the slot.
