@@ -5,9 +5,12 @@ own internet connection so NdakuBet's Autopilot can place Betway slips
 through the session **you** signed in to — no data-center IPs, no
 automated solving of "Verify you are human".
 
-The companion is 100% optional. If you don't run it, the app keeps
-using its shared remote browser (where Betway often blocks the
-Cloudflare challenge).
+The companion is optional. If you never pair it, the app keeps using
+its shared remote browser (where Betway often blocks the Cloudflare
+challenge). Once you pair it, Betway tasks only run through your
+companion: while it is closed or signed out, Autopilot and Bet Slip
+pause and ask you to reconnect instead of using the shared browser.
+Click **"Unpair"** on the Account page to go back to the shared browser.
 
 ## What it does
 

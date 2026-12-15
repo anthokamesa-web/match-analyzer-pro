@@ -146,6 +146,9 @@ def _patch_playwright_primitives(ba, fake_page, launch_kwargs_sink, fill_mock):
         patch.object(ba, "_dismiss_promo_dialogs", AsyncMock()),
         patch.object(ba, "_screenshot_b64", AsyncMock(return_value="")),
         patch.object(ba, "_dom_probe", AsyncMock(return_value={})),
+        # Slip clearing is out of scope here; on a fake page it would
+        # loop 30 x 1 s "removing" a pick that never goes away.
+        patch.object(ba, "_clear_betslip", AsyncMock(return_value=0)),
         # The Turnstile gate has its own tests (test_betway_turnstile_and_
         # session.py); here it is simply open so the login can submit.
         patch.object(ba, "_wait_for_turnstile_and_button", AsyncMock(return_value={
