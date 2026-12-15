@@ -537,6 +537,7 @@ async def _place_worker(db, bet_id: str, user_id: str, dry_run_first_n: int) -> 
                     action=action,
                     min_odds=_cfg.min_odds,
                     max_odds=_cfg.max_odds,
+                    app_user_id=user_id,
                 ),
                 timeout=180,
             )

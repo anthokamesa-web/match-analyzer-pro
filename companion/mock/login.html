@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<!--
+  Mock bookmaker — login page.
+  Zero real credentials, zero network. Used only by the companion
+  regression tests in backend/tests/test_companion_e2e_mock.py.
+-->
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Mock Bookmaker — Login</title>
+<style>
+  body { font-family: system-ui; background: #0b1120; color: #e2e8f0;
+          padding: 2rem; max-width: 420px; margin: 0 auto; }
+  input, button { display: block; width: 100%; margin: .5rem 0;
+                  padding: .6rem; border-radius: 6px;
+                  border: 1px solid #334155; background: #0f172a;
+                  color: #e2e8f0; }
+  button[type=submit] { background: #06b6d4; color: #0b1120;
+                        font-weight: 600; cursor: pointer; }
+  button[type=submit][disabled] { opacity: .5; cursor: not-allowed; }
+  .cf { padding: .8rem; border: 1px dashed #64748b; margin: .6rem 0;
+        border-radius: 6px; font-size: .85rem; }
+  .auth { padding: 1rem; background: #064e3b; border-radius: 6px;
+          font-weight: 600; }
+  .header { display: flex; justify-content: space-between;
+            align-items: center; margin-bottom: 1rem; }
+  [data-testid='login-button'] { cursor: pointer; }
+</style>
+</head><body>
+
+<div class="header">
+  <strong>Mock Bookmaker</strong>
+  <button data-testid="login-button" onclick="openModal()">Log in</button>
+</div>
+
+<div id="auth" class="auth" style="display:none"
+     data-testid="my-account-button">
+  Signed in as <span id="who"></span> — balance $42.00
+  <button data-testid="logout-button"
+          onclick="logout()">Log out</button>
+</div>
+
+<form id="loginForm" style="display:none"
+      data-testid="login-modal">
+  <h3>Sign in</h3>
+  <input id="u" placeholder="Username" data-testid="username">
+  <input id="p" type="password" placeholder="Password"
+         data-testid="password">
+  <!-- Fake Turnstile.  The box only enables the submit when the
+       user clicks the checkbox themselves — the companion never
+       clicks it on the user's behalf. -->
+  <div class="cf">
+    <label>
+      <input type="checkbox" id="cf"
+             name="cf-turnstile-response"
+             onchange="onCf(this)">
+      Verify you are human
+    </label>
+    <input type="hidden" name="cf-turnstile-response"
+           id="cfToken" value="">
+  </div>
+  <button type="submit" data-testid="login-button"
+          disabled onclick="submitLogin(event)">Log in</button>
+</form>
+
+<script>
+  function openModal() {
+    document.getElementById('loginForm').style.display = 'block';
+  }
+  function onCf(cb) {
+    document.getElementById('cfToken').value = cb.checked ? 'cf-ok' : '';
+    document.querySelector(
+      "#loginForm button[type=submit]"
+    ).disabled = !cb.checked;
+  }
+  function submitLogin(e) {
+    e.preventDefault();
+    const u = document.getElementById('u').value;
+    const p = document.getElementById('p').value;
+    const cf = document.getElementById('cfToken').value;
+    if (!u || !p || !cf) return;
+    // Pretend-success → persist in localStorage so the test can
+    // detect a logged-in state across reloads.
+    localStorage.setItem('mb_user', u);
+    render();
+  }
+  function logout() {
+    localStorage.removeItem('mb_user');
+    render();
+  }
+  function render() {
+    const u = localStorage.getItem('mb_user');
+    const auth = document.getElementById('auth');
+    const form = document.getElementById('loginForm');
+    const header = document.querySelector("[data-testid='login-button']");
+    if (u) {
+      auth.style.display = 'block';
+      document.getElementById('who').textContent = u;
+      form.style.display = 'none';
+      // Hide the header "Log in" button so the companion's logged-in
+      // probe (same shape as the real Betway probe) flips to true.
+      header.style.display = 'none';
+    } else {
+      auth.style.display = 'none';
+      header.style.display = '';
+    }
+  }
+  render();
+</script>
+</body></html>

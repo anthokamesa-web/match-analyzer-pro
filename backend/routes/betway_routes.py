@@ -715,6 +715,7 @@ def build_betway_router(db) -> APIRouter:
                                 action=_worker_action,
                                 require_all_legs=bool(payload_.require_all_legs),
                                 on_stage=_on_stage,
+                                app_user_id=user["id"],
                             ),
                             timeout=timeout_s,
                         )

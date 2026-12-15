@@ -8186,6 +8186,15 @@ except Exception as _bc_err:
     logger.exception("[betway-connect] failed to mount routes: %s", _bc_err)
 
 
+# 2026-12-VIII — Local Companion (pairing + CDP tunnel).
+try:
+    from routes.companion_routes import build_companion_router
+    app.include_router(build_companion_router(db), prefix="/api")
+    logger.info("[companion] routes mounted at /api/companion/*")
+except Exception as _comp_err:
+    logger.exception("[companion] failed to mount routes: %s", _comp_err)
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Iter 249 — Adaptive Ensemble Engine (Phase A + B foundations)
 #   * Dynamic team Elo (persisted in `team_ratings`)

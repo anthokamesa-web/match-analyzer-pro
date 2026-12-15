@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<!-- Mock bookmaker — slip builder.  Used by the E2E companion test
+     to verify the task flow places a slip through a real browser
+     without touching Betway. -->
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Mock Bookmaker — Slip</title>
+<style>
+  body { font-family: system-ui; background: #0b1120; color: #e2e8f0;
+          padding: 2rem; max-width: 520px; margin: 0 auto; }
+  .leg { padding: .6rem; margin: .5rem 0; border: 1px solid #334155;
+          border-radius: 6px; }
+  button { padding: .6rem 1rem; border-radius: 6px;
+            border: 1px solid #06b6d4; background: #06b6d4;
+            color: #0b1120; font-weight: 600; cursor: pointer; }
+</style>
+</head><body>
+<h2>Mock Slip Builder</h2>
+<div id="slip" data-testid="slip-container"></div>
+<button data-testid="place-slip" onclick="place()">Place slip</button>
+<div id="receipt" style="margin-top:1rem"
+     data-testid="receipt"></div>
+<script>
+  const legs = [
+    { id: 1, match: "Mock FC vs Test United", pick: "Over 2.5",
+      odds: 1.85 },
+    { id: 2, match: "Demo City vs Sample Rovers", pick: "Home",
+      odds: 2.10 },
+  ];
+  const $ = document.getElementById('slip');
+  legs.forEach(l => {
+    const d = document.createElement('div');
+    d.className = 'leg';
+    d.setAttribute('data-testid', 'leg-' + l.id);
+    d.textContent = l.match + " · " + l.pick + " @ " + l.odds;
+    $.appendChild(d);
+  });
+  function place() {
+    const combined = legs.reduce((a, l) => a * l.odds, 1);
+    document.getElementById('receipt').innerHTML =
+      "<strong>Placed</strong> — combined " + combined.toFixed(2) +
+      " · ref MOCK-" + Date.now();
+  }
+</script>
+</body></html>

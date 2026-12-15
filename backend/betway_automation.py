@@ -4963,7 +4963,8 @@ def _with_browserless_timeout(url: Optional[str], timeout_ms: Optional[int] = No
 
 
 async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] = None,
-                  session_timeout_ms: Optional[int] = None):
+                  session_timeout_ms: Optional[int] = None,
+                  companion_user_id: Optional[str] = None):
     """Launch Chromium + create the Betway browser context.
 
     `storage_state` (Iter 230) — optional dict-shaped Playwright
@@ -4981,12 +4982,46 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
     storage_state / fingerprint settings as the local path) is then
     created on the remote browser.  The lazy-install of Playwright
     binaries is skipped entirely because the remote host supplies them.
+
+    `companion_user_id` (2026-12-VIII) — when set AND a Local Companion
+    is live on THIS pod for that user, the function connects to the
+    companion's own Chrome via the pod-local CDP tunnel instead of
+    the shared remote browser.  In that mode we also:
+      * do NOT apply the Canadian proxy,
+      * do NOT override user-agent / timezone / locale / geolocation,
+      * do NOT inject the anti-automation fingerprint init script,
+      * do NOT hydrate ``storage_state`` (the companion's Chrome is
+        already signed in with the user's own profile),
+      * do NOT serialise the companion's cookies back to the app.
     """
     from playwright.async_api import async_playwright
 
+    # 2026-12-VIII — Local Companion branch.  Resolve BEFORE the
+    # Browserless env check so a user with a live companion on this
+    # pod never falls back to the shared remote browser.  Companion
+    # mode also skips every data-center fingerprint override below.
+    use_companion = False
+    companion_cdp_url: Optional[str] = None
+    if companion_user_id:
+        try:
+            from routes.companion_routes import (
+                companion_live_on_this_pod, build_cdp_url_for,
+            )
+            if companion_live_on_this_pod(companion_user_id):
+                companion_cdp_url = build_cdp_url_for(
+                    companion_user_id,
+                    f"127.0.0.1:{os.environ.get('PORT', '8001')}",
+                )
+                use_companion = bool(companion_cdp_url)
+        except Exception as _c_err:
+            logger.warning(
+                f"Betway: companion lookup failed for "
+                f"user={companion_user_id}: {_c_err}"
+            )
+
     remote_ws = _with_browserless_timeout(
         os.environ.get("BROWSER_WS_ENDPOINT"), session_timeout_ms
-    )
+    ) if not use_companion else None
 
     # Self-heal binaries before launching — pod recycles can wipe them.
     # First attempt is cheap (returns immediately if any chromium-* dir
@@ -5019,6 +5054,15 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
 
     async def _do_launch():
         pw_local = await async_playwright().start()
+        if use_companion and companion_cdp_url:
+            logger.info(
+                f"Betway: driving user's Local Companion via CDP "
+                f"(pod-local tunnel, user={companion_user_id})"
+            )
+            browser_local = await pw_local.chromium.connect_over_cdp(
+                companion_cdp_url
+            )
+            return pw_local, browser_local
         if remote_ws:
             logger.info(
                 f"Betway: connecting to remote browser via "
@@ -5070,6 +5114,24 @@ async def _launch(headless: bool, slowmo_ms: int, storage_state: Optional[Any] =
             pw, browser = await _do_launch()
         else:
             raise
+
+    # 2026-12-VIII — In companion mode we reuse the user's existing
+    # Chrome context AS-IS: it's already signed in, already on their
+    # own IP, already carrying their cookies.  Applying our data-
+    # center fingerprint overrides on top would defeat the whole
+    # purpose of running on the user's own computer.  We also skip
+    # storage_state hydration — the companion's local Chrome
+    # profile already has the cookies.
+    if use_companion:
+        ctx = (
+            browser.contexts[0] if browser.contexts
+            else await browser.new_context()
+        )
+        page = (
+            ctx.pages[0] if ctx.pages
+            else await ctx.new_page()
+        )
+        return pw, browser, page
 
     ctx_kwargs = dict(
         # Iter 224 — revert to desktop UA.  Mobile UA exposed a richer
@@ -5922,6 +5984,7 @@ async def _run(
     expected_event_url: Optional[str] = None,
     require_all_legs: bool = False,
     on_stage: Optional[Any] = None,
+    app_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "success": False,
@@ -6077,7 +6140,11 @@ async def _run(
                 logger.warning(f"Betway: storage_state load failed — {load_err}")
                 loaded_state = None
 
-        pw, browser, page = await _launch(headless, slowmo_ms, storage_state=loaded_state)
+        pw, browser, page = await _launch(
+            headless, slowmo_ms,
+            storage_state=loaded_state,
+            companion_user_id=app_user_id,
+        )
         _tmark("connect_ms", _run_t0)
 
         # 1) Navigate
@@ -11179,6 +11246,7 @@ async def run_betway_parlay(
     expected_event_url: Optional[str] = None,
     require_all_legs: bool = False,
     on_stage: Optional[Any] = None,
+    app_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     # 2026-11 reliability — serialise every Betway Playwright run
     # against the Mongo-backed placement lock so a 2-replica deployment
@@ -11201,6 +11269,7 @@ async def run_betway_parlay(
                 expected_event_url=expected_event_url,
                 require_all_legs=require_all_legs,
                 on_stage=on_stage,
+                app_user_id=app_user_id,
             )
     return await _run(
         username=username,
@@ -11217,6 +11286,7 @@ async def run_betway_parlay(
         expected_event_url=expected_event_url,
         require_all_legs=require_all_legs,
         on_stage=on_stage,
+        app_user_id=app_user_id,
     )
 
 

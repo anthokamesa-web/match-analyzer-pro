@@ -356,6 +356,39 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                 wait=True,
                 wait_timeout_s=600.0,   # queue up to 10 min for the slot
             ):
+            # 2026-12-VIII — Local Companion is the ONLY authorised
+            # browser path for users who have paired one.  If the
+            # companion is offline or signed out, PAUSE instead of
+            # falling back to the shared remote browser.
+            try:
+                _comp_row = await db.betway_companions.find_one(
+                    {"user_id": doc.get("user_id")},
+                    {"_id": 0, "status": 1},
+                )
+            except Exception:
+                _comp_row = None
+            if _comp_row:
+                _comp_status = (_comp_row or {}).get("status")
+                if _comp_status not in ("online", "signed_in"):
+                    result = {
+                        "success": False,
+                        "stage":   "needs_reconnect",
+                        "message": (
+                            f"Local Companion is {_comp_status or 'offline'} — "
+                            "Autopilot paused.  Open the companion on your "
+                            "computer and click Reconnect Betway."
+                        ),
+                        "needs_reconnect": True,
+                    }
+                    # Short-circuit: NEVER fall back to the remote
+                    # browser or a password login for companion users.
+                    timed_out = False
+                    skipped_for_companion = True
+                else:
+                    skipped_for_companion = False
+            else:
+                skipped_for_companion = False
+            if not locals().get("skipped_for_companion"):
                 try:
                     result = await asyncio.wait_for(
                         run_betway_parlay(
@@ -371,6 +404,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                             min_odds=_parlay_cfg.min_combined_odds,
                             max_odds=_parlay_cfg.max_combined_odds,
                             on_stage=_on_stage,
+                            app_user_id=doc.get("user_id"),
                         ),
                         timeout=240,
                     )

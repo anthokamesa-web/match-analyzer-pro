@@ -130,6 +130,12 @@ def _build_fake_playwright(captured):
 
     class _Browser:
         contexts = [ctx]
+        async def new_context(self, **kwargs):
+            # 2026-12-XIII added `browser.new_context(**ctx_kwargs)`
+            # to the live-view flow; tests just reuse the pre-seeded
+            # context so the CDP/liveURL path still runs.
+            captured["new_context_kwargs"] = dict(kwargs)
+            return ctx
         async def close(self):
             pass
 

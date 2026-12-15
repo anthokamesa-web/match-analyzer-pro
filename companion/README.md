@@ -1,0 +1,95 @@
+# NdakuBet Local Companion
+
+Runs a real, visible Chrome window on **your own computer** with your
+own internet connection so NdakuBet's Autopilot can place Betway slips
+through the session **you** signed in to — no data-center IPs, no
+automated solving of "Verify you are human".
+
+The companion is 100% optional. If you don't run it, the app keeps
+using its shared remote browser (where Betway often blocks the
+Cloudflare challenge).
+
+## What it does
+
+1. Opens Chrome locally with a dedicated profile (`.chrome_profile/`
+   next to this file).
+2. Enables Chrome's remote-debugging WebSocket on `127.0.0.1` ONLY.
+3. Connects **OUTBOUND** to NdakuBet over an authenticated `wss://`
+   link and tunnels the DevTools Protocol back over that one link.
+
+No inbound port is ever opened on your computer. Betway cookies stay
+in the local Chrome profile.
+
+## Install (one-off)
+
+### 1. Python 3.10+ and pip
+
+* **Windows**: install from https://python.org, tick "Add to PATH".
+* **Mac**: `brew install python` (or `python3 --version` if 3.10+ is
+  already there).
+
+### 2. Dependencies
+
+```
+cd /path/to/companion
+python3 -m pip install -r requirements.txt
+python3 -m playwright install chromium
+```
+
+Playwright downloads a Chrome binary just for this companion; your
+system Chrome is never touched.
+
+## Pair the companion (one-off)
+
+1. Log in at **https://ndakubet.emergent.host**.
+2. Open **Account → Betway → Local Companion** and click
+   **"Create pairing code"**. Copy the 6-character code.
+3. In the same terminal where you installed the deps, run:
+
+   ```
+   python3 ndakubet_companion.py
+   ```
+
+   Paste the pairing code when prompted.
+
+4. A normal Chrome window opens. **Sign in to Betway** inside it and
+   complete the "Verify you are human" check **yourself**. The
+   companion is a dumb pipe — it does not touch the challenge.
+
+5. Keep the terminal running while you want Autopilot to use your
+   browser. Press `Ctrl-C` to stop.
+
+After the first successful pairing a token is saved to
+`.companion_token` next to this file; subsequent launches skip the
+code prompt. To revoke, click **"Unpair"** on the Account page.
+
+## Security
+
+* Chrome's remote-debugging port binds to `127.0.0.1` with a random
+  port picked by Chrome itself. The outside world cannot reach it.
+* The outbound `wss://` is signed per message with the pairing-issued
+  token; the server never asks your Betway password.
+* Cookies live in `.chrome_profile/` and are never uploaded.
+* To wipe everything: close this terminal, delete `.chrome_profile/`
+  and `.companion_token`.
+
+## Troubleshooting
+
+* **"Chrome did not expose a remote-debugging port"**: another Chrome
+  with the same profile is already open — close it, then retry.
+* **"Pairing refused"**: the code expired (5-minute TTL). Create a
+  fresh one on the Account page.
+* **"Link down"**: the companion reconnects automatically every 5 s.
+
+## Running the mock bookmaker (for development)
+
+A tiny fake-bookmaker site is bundled in `mock/`. From this folder:
+
+```
+python3 -m http.server --directory mock 8787
+```
+
+Then point the companion at `http://127.0.0.1:8787/login.html` by
+loading that URL manually in the companion's Chrome. The server-side
+regression tests under `backend/tests/` drive the mock end-to-end
+without touching Betway.

@@ -1,5 +1,15 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-XIII — Local Companion + mobile viewport (IN PROGRESS → regression fixed 2026-12-15)
+- **Local Companion scaffolded**: `/app/companion/` ships `ndakubet_companion.py`, `README.md` (Windows + Mac install), `requirements.txt`, and `mock/login.html` + `mock/slip.html` for offline end-to-end testing. Companion opens a visible local Chrome with its own profile; user signs in to Betway and ticks "Verify you are human" themselves. No port opened on user's device and no Chrome debugging endpoint exposed publicly.
+- **Pairing + task routing**: `backend/routes/companion_routes.py` issues one-time pairing codes, accepts authenticated outbound WSS connections from the companion, and persists pair/session/task state in MongoDB so any backend replica (incl. scheduler leader) can route Betway tasks to the right companion.
+- **Automation integration**: `backend/betway_automation.py::run_betway_parlay(..., app_user_id=...)` plus `_run(..., app_user_id)` and `_launch(..., companion_user_id=...)` prefer the companion's existing signed-in context over `new_context(storage_state=...)`; skips Canadian proxy, UA, locale, timezone, geolocation and fingerprint init script when a companion is in use; never persists Betway cookies to `betway_session` for companion users. All callers in `auto_parlay_routes.py` / `auto_bet_routes.py` / `betway_routes.py` forward the user id.
+- **Frontend**: `CompanionCard.js` shows online / signed-in / offline status on the Account page; Autopilot pauses with "Reconnect Betway" instead of ever falling back to remote Browserless or password login for companion users.
+- **Viewport regression (2026-12-15)**: `/api/betway-connect/start` now creates the context with `viewport=390x844` AND calls `page.set_viewport_size({"width":390,"height":844})` (wrapped in try/except so a remote that rejects the call still returns the live URL). Test fake browsers (`test_betway_connect_viewport_and_no_panel.py`) now expose `new_context` on the stub so the live-view flow runs end-to-end. 25/25 Connect-Betway + Companion tests green; 72/72 autopilot/admin/engine tests green.
+- **Safety preserved**: no code clicks, caches, or bypasses Cloudflare Turnstile; existing bet-placement checks and Placement mode setting unchanged.
+
+
+
 ## 2026-02 — Target Payout Builder Phase 7 (SHIPPED)
 - **Honest analysis-pipeline progress**: `POST /api/target-payout/build` returns a 7-stage telemetry array (`discover_fixtures` → `retrieve_markets` → `apply_market_preferences` → `analyze_statistics` → `evaluate_probabilities` → `optimize_combinations` → `validate_target_payout`); each stage carries real `perf_counter` elapsed_ms + status (`pending` / `completed` / `failed` / `skipped`). UI's `AnalysisProgress` component mirrors the backend's record exactly — stages never mark `completed` from the UI alone.
 - **Error-path stages**: the 422 "all markets disabled" short-circuit emits `apply_market_preferences=failed` + every downstream stage `pending` (not `completed`); UI surfaces this via `buildState.errorStages`.

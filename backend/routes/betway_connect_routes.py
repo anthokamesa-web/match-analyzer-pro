@@ -410,7 +410,7 @@ def build_betway_connect_router(db) -> APIRouter:
             # Nothing here clicks or solves the verification.
             import betway_automation as _ba
             ctx_kwargs: Dict[str, Any] = dict(
-                viewport={"width": 1280, "height": 800},
+                viewport={"width": 390, "height": 844},
                 locale="en-CA",
                 timezone_id="America/Toronto",
                 geolocation={"latitude": 43.6532, "longitude": -79.3832},
@@ -433,6 +433,18 @@ def build_betway_connect_router(db) -> APIRouter:
                 )
             context = await browser.new_context(**ctx_kwargs)
             page = await context.new_page()
+            # 2026-12-VII — set the viewport explicitly on the page too,
+            # so the Cloudflare Turnstile widget (300x65) is never clipped
+            # even on remote browsers that ignore ``new_context(viewport=)``.
+            # A flaky remote may reject this call (test
+            # ``test_start_tolerates_viewport_error_and_still_returns_live_url``)
+            # — we swallow the error and keep the live URL flowing.
+            try:
+                await page.set_viewport_size({"width": 390, "height": 844})
+            except Exception as vp_err:
+                logger.warning(
+                    f"[betway-connect] set_viewport_size rejected: {vp_err}"
+                )
             betway_url = (
                 (acct or {}).get("betway_url") or "https://www.betway.com/"
             )

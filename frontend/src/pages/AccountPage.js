@@ -26,6 +26,7 @@ import StreamManager from "../components/StreamManager";
 import GoalAlertSettings from "../components/GoalAlertSettings";
 import BetwayPlacedHistory from "../components/BetwayPlacedHistory";
 import ConnectBetwayCard from "../components/ConnectBetwayCard";
+import CompanionCard from "../components/CompanionCard";
 import EmailSubscriptions from "../components/EmailSubscriptions";
 import TVCountryPicker from "../components/TVCountryPicker";
 import TopNav from "../components/TopNav";
@@ -395,6 +396,10 @@ const AccountPage = () => {
                 uses, so once you're in Autopilot picks up where
                 you left off. */}
             <ConnectBetwayCard linked={linked} />
+
+            {/* 2026-12-VIII — Local Companion (optional): drive Betway
+                from the user's own Chrome via an outbound wss tunnel. */}
+            <CompanionCard />
 
             {/* Tested regions has its own titled card — render directly. */}
             <TestedRegions
