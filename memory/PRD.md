@@ -1,5 +1,14 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — Unified member-area look (SHIPPED)
+- **New shared UI-kit**: `/app/frontend/src/components/ui-kit/StatusBadge.js` (one Pending / Won / Lost / Failed badge, plus `mapStatusToVariant` helper that folds every backend state string — `queued`, `placing`, `placed`, `settled`, `won`, `lost`, `rejected`, `failed`, `needs_review`, `uncertain`, etc. — into the four semantic variants) and `/app/frontend/src/components/ui-kit/PageHeader.js` (one eyebrow + title + subtitle + right-slot header with consistent spacing).
+- **Global CSS rules** in `index.css` under "UNIFIED MEMBER-AREA LOOK": all `.nd-card`, `.bg-card`, `.bg-card/*` and `.app-card` wrappers now share the same background, hairline border, and 14px radius so pages can't drift to a bespoke card shape; `.app-status-badge` fixes the pill geometry; `table .num / .tabular-nums / .font-tabular / .font-mono` right-align numeric cells with tabular + slashed-zero figures.
+- **Six pages migrated to the new badge**: `AutopilotPage.js` (every history bet-card chip + stake / odds right-aligned via `font-tabular`), `AutoBetPage.js` (state + verdict chips + dry-run label), `HistoryPage.js` (`OutcomeBadge` for Hit / Miss / Void / Pending), `SlipHistoryPage.js` (row status chip + card shape), `AccountPage.js` (recent-parlay status chip), `BetSlipDrawer.js` (status readout left as a text summary, cards picking up the global card rule).
+- **Em-dashes in status readouts** replaced with full stops / commas inside the migrated pages for calmer copy.
+- **No feature, data, or bet-placement code touched**; API calls, handlers, state machines and `data-testid` values are unchanged.  Frontend compiles cleanly, manual sweep of Autopilot / Autonomous Bets / Predictions / Slip History / History / Account confirms one card style, one badge shape, right-aligned numbers.
+
+
+
 ## 2026-12-16 — 390px phone layout fixes (SHIPPED)
 - **Bottom tab bar only for logged-in users**: `MobileBottomNav.js` now returns null when `useAuth().user` is falsy, so the public home / landing / auth no longer have the fixed bar covering the "Create your free account" CTA.
 - **Landing header de-crowded**: Language, theme and design-mode toggles moved into a right-aligned kebab popover (`landing-mobile-menu-btn`), which freed the bar for logo, "Log in" link and "Get started" CTA at 390px; desktop ≥sm continues to show all toggles inline.

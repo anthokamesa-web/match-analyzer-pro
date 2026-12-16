@@ -12,26 +12,27 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Label } from "../components/ui/label";
 import { Badge } from "../components/ui/badge";
+import { StatusBadge, mapStatusToVariant } from "../components/ui-kit/StatusBadge";
 import { Switch } from "../components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { toast } from "sonner";
 import TopNav from "../components/TopNav";
 
 const STATE_BADGE = {
-  draft:     { label: "Draft",     cls: "bg-slate-500/20 text-slate-200" },
-  validated: { label: "Validated", cls: "bg-blue-500/20 text-blue-300" },
-  queued:    { label: "Queued",    cls: "bg-indigo-500/20 text-indigo-300" },
-  placing:   { label: "Placing",   cls: "bg-amber-500/20 text-amber-300" },
-  placed:    { label: "Placed",    cls: "bg-emerald-500/20 text-emerald-300" },
-  settled:   { label: "Settled",   cls: "bg-emerald-600/30 text-emerald-200" },
-  rejected:  { label: "Rejected",  cls: "bg-rose-500/20 text-rose-300" },
-  failed:    { label: "Failed",    cls: "bg-rose-600/30 text-rose-200" },
+  draft:     { label: "Draft" },
+  validated: { label: "Validated" },
+  queued:    { label: "Queued" },
+  placing:   { label: "Placing" },
+  placed:    { label: "Placed" },
+  settled:   { label: "Settled" },
+  rejected:  { label: "Rejected" },
+  failed:    { label: "Failed" },
 };
 
 const VERDICT_BADGE = {
-  won:  { label: "WON",  cls: "bg-emerald-600 text-white" },
-  lost: { label: "LOST", cls: "bg-rose-600 text-white" },
-  void: { label: "VOID", cls: "bg-slate-500 text-white" },
+  won:  { label: "Won" },
+  lost: { label: "Lost" },
+  void: { label: "Void" },
 };
 
 export default function AutoBetPage() {
@@ -220,33 +221,33 @@ export default function AutoBetPage() {
             )}
             {positions.map((p) => {
               const req = p.request || {};
-              const stateBadge = STATE_BADGE[p.state] || { label: p.state, cls: "bg-slate-500/20" };
+              const stateBadge = STATE_BADGE[p.state] || { label: p.state };
               const verdict = p?.settlement?.verdict;
               const vBadge = verdict ? VERDICT_BADGE[verdict] : null;
               return (
-                <div key={p.id} className="border border-slate-800 rounded-lg p-3 bg-slate-950/50"
+                <div key={p.id} className="app-card border border-border rounded-xl p-3 bg-card"
                      data-testid={`auto-bet-row-${p.id}`}>
                   <div className="flex items-start justify-between flex-wrap gap-2">
                     <div>
                       <div className="font-semibold">
-                        {req.home_team} <span className="text-slate-500">vs</span> {req.away_team}
+                        {req.home_team} <span className="text-muted-foreground">vs</span> {req.away_team}
                       </div>
-                      <div className="text-xs text-slate-400">{req.league}</div>
+                      <div className="text-xs text-muted-foreground">{req.league}</div>
                       <div className="text-sm mt-1">
-                        <span className="text-slate-500">{req.market_label} · </span>
-                        <span className="text-emerald-300">{req.pick}</span>
-                        <span className="text-slate-500"> @ </span>
-                        <span className="font-semibold">{req.odds}</span>
-                        <span className="text-slate-500"> · stake </span>
-                        <span className="font-semibold">{p.stake}</span>
+                        <span className="text-muted-foreground">{req.market_label} · </span>
+                        <span className="text-success">{req.pick}</span>
+                        <span className="text-muted-foreground"> @ </span>
+                        <span className="font-semibold font-tabular">{req.odds}</span>
+                        <span className="text-muted-foreground"> · stake </span>
+                        <span className="font-semibold font-tabular">{p.stake}</span>
                         {p.dry_run && (
-                          <Badge className="ml-2 bg-amber-500/20 text-amber-300">DRY-RUN</Badge>
+                          <Badge className="ml-2 bg-muted text-muted-foreground border border-border">Dry run</Badge>
                         )}
                       </div>
                     </div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <Badge className={stateBadge.cls}>{stateBadge.label}</Badge>
-                      {vBadge && <Badge className={vBadge.cls}>{vBadge.label}</Badge>}
+                      <StatusBadge status={mapStatusToVariant(p.state)} label={stateBadge.label} />
+                      {vBadge && <StatusBadge status={mapStatusToVariant(verdict)} label={vBadge.label} />}
                       {p.state === "placed" && !verdict && (
                         <>
                           <Button size="sm" variant="outline"

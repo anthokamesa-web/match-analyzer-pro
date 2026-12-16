@@ -18,6 +18,7 @@ import { Input } from "../components/ui/input";
 import { Button } from "../components/ui/button";
 import { Label } from "../components/ui/label";
 import { Badge } from "../components/ui/badge";
+import { StatusBadge, mapStatusToVariant } from "../components/ui-kit/StatusBadge";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "../components/ui/tabs";
 import { toast } from "sonner";
 import TestedRegions from "../components/TestedRegions";
@@ -729,20 +730,18 @@ const ParlayHistoryCard = ({ parlays, onRefresh }) => (
           <li key={p.id} className="px-1 py-3 flex items-start justify-between gap-4">
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1 flex-wrap">
-                <Badge className={`border ${STATUS_TONE[p.status] || "bg-muted text-muted-foreground border-border"}`}>
-                  {p.status}
-                </Badge>
+                <StatusBadge status={mapStatusToVariant(p.status)} label={p.status} size="sm" />
                 <span className="text-xs text-muted-foreground">{new Date(p.created_at).toLocaleString()}</span>
                 <span className="text-xs text-muted-foreground">
                   · {p.selections?.length || 0} leg{(p.selections?.length || 0) === 1 ? "" : "s"}
                 </span>
-                <span className="text-xs text-muted-foreground">· stake {p.stake}</span>
+                <span className="text-xs text-muted-foreground font-tabular">· stake {p.stake}</span>
                 {p.action === "booking_code" && (
                   <span className="text-xs text-success">· booking only</span>
                 )}
               </div>
               <p className="text-sm text-foreground truncate">
-                <span className="text-muted-foreground">stage:</span> {p.stage} — {p.message}
+                <span className="text-muted-foreground">stage:</span> {p.stage}. {p.message}
               </p>
               {p.booking_code && (
                 <p className="text-xs text-success mt-1">

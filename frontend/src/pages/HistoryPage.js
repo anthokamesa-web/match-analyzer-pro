@@ -3,6 +3,7 @@ import axios from "axios";
 import { API } from "../App";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "../components/ui-kit/StatusBadge";
 import { CheckCircle2, XCircle, Clock, MinusCircle, Archive, RefreshCw, Calendar, ChevronDown, Share2, AlertTriangle } from "lucide-react";
 import { countryToFlag } from "../lib/countryFlag";
 import { relativeDayLabel } from "../lib/dateFormat";
@@ -13,35 +14,17 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 const OutcomeBadge = ({ outcome, outcomeState }) => {
-  const common = "inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-[0.06em] border";
   // Iter 209f — `outcomeState` ("won"/"lost"/"void"/"pending") is the
   // explicit per-market label.  Fall back to the legacy boolean
   // `outcome` if older clients aren't sending it yet.
+  // 2026-12-16 — Routed through the unified <StatusBadge> so every
+  // member-area page uses the same shape, size and colour mapping.
   const state = outcomeState
     || (outcome === true ? "won" : outcome === false ? "lost" : "pending");
-  if (state === "won")
-    return (
-      <span className={`${common} bg-success/10 text-success border-success/40`} data-testid="outcome-hit">
-        <CheckCircle2 className="w-3 h-3" /> HIT
-      </span>
-    );
-  if (state === "lost")
-    return (
-      <span className={`${common} bg-destructive/10 text-destructive border-destructive/40`} data-testid="outcome-miss">
-        <XCircle className="w-3 h-3" /> MISS
-      </span>
-    );
-  if (state === "void")
-    return (
-      <span className={`${common} bg-muted/40 text-muted-foreground border-border`} data-testid="outcome-void">
-        <MinusCircle className="w-3 h-3" /> VOID
-      </span>
-    );
-  return (
-    <span className={`${common} bg-muted text-muted-foreground border-border`} data-testid="outcome-pending">
-      <Clock className="w-3 h-3" /> PENDING
-    </span>
-  );
+  if (state === "won")   return <StatusBadge status="won"     label="Hit"     size="sm" data-testid="outcome-hit" />;
+  if (state === "lost")  return <StatusBadge status="lost"    label="Miss"    size="sm" data-testid="outcome-miss" />;
+  if (state === "void")  return <StatusBadge status="pending" label="Void"    size="sm" icon={false} data-testid="outcome-void" />;
+  return                        <StatusBadge status="pending" label="Pending" size="sm" data-testid="outcome-pending" />;
 };
 
 const formatDay = (iso) => {

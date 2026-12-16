@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
+import { StatusBadge, mapStatusToVariant } from "../components/ui-kit/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 import { useBetSlip } from "../context/BetSlipContext";
 
@@ -349,32 +350,31 @@ export default function SlipHistoryPage() {
                 && expanded[key] !== "error";
               const detail = open ? expanded[key] : null;
               const Icon = row.source === "slip" ? Receipt : Bot;
-              const tone =
-                STATUS_TONE[row.status] ||
-                "bg-slate-800 text-slate-300 border-slate-700";
               return (
                 <li
                   key={key}
                   data-testid={`slip-row-${row.source}-${row.id}`}
-                  className="rounded-md border border-slate-800 bg-slate-900/60"
+                  className="app-card rounded-xl border border-border bg-card"
                 >
                   <div className="p-3 flex items-start justify-between gap-3 flex-wrap">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 mb-1 flex-wrap">
-                        <Icon className="w-4 h-4 text-slate-400 shrink-0" />
-                        <Badge className={`border ${tone} text-[10px] uppercase`}>
-                          {row.status || "unknown"}
-                        </Badge>
+                        <Icon className="w-4 h-4 text-muted-foreground shrink-0" />
+                        <StatusBadge
+                          status={mapStatusToVariant(row.status)}
+                          label={row.status || "unknown"}
+                          size="sm"
+                        />
                         {row.stage && (
-                          <span className="text-[10px] text-slate-500 font-mono">
+                          <span className="text-[10px] text-muted-foreground font-mono">
                             {row.stage}
                           </span>
                         )}
-                        <span className="text-[10px] text-slate-500">
+                        <span className="text-[10px] text-muted-foreground">
                           · {row.leg_count} leg{row.leg_count === 1 ? "" : "s"}
                         </span>
                         {row.combined_odds && (
-                          <span className="text-[10px] text-emerald-300 font-mono">
+                          <span className="text-[10px] text-success font-mono">
                             · @{Number(row.combined_odds).toFixed(2)}
                           </span>
                         )}

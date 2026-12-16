@@ -30,16 +30,17 @@ import X5RolloverPanel from "./X5RolloverPanel";
 import T20RolloverPanel from "./T20RolloverPanel";
 import HitTrackerBadge from "../components/HitTrackerBadge";
 import { LegRow } from "../components/ParlayLegRow";
+import { StatusBadge, mapStatusToVariant } from "../components/ui-kit/StatusBadge";
 
 const STATE_BADGE = {
-  queued: { label: "Queued", cls: "bg-indigo-500/20 text-indigo-300" },
-  placing: { label: "Placing", cls: "bg-amber-500/20 text-amber-300" },
-  placed: { label: "Placed", cls: "bg-emerald-500/20 text-emerald-300" },
-  settled: { label: "Settled", cls: "bg-emerald-600/30 text-emerald-200" },
-  rejected: { label: "Rejected", cls: "bg-rose-500/20 text-rose-300" },
-  failed: { label: "Failed", cls: "bg-rose-600/30 text-rose-200" },
-  needs_review: { label: "Needs review", cls: "bg-amber-600/30 text-amber-200" },
-  name_review: { label: "Name review", cls: "bg-sky-500/25 text-sky-200" },
+  queued:        { label: "Queued" },
+  placing:       { label: "Placing" },
+  placed:        { label: "Placed" },
+  settled:       { label: "Settled" },
+  rejected:      { label: "Rejected" },
+  failed:        { label: "Failed" },
+  needs_review:  { label: "Needs review" },
+  name_review:   { label: "Name review" },
 };
 
 const VALID_TABS = ["overview", "daily", "x5", "t20", "history", "learning"];
@@ -940,7 +941,8 @@ export default function AutopilotPage() {
   // (which live on the component) are in scope.
   const renderBetCard = (b) => {
     const req = b.request || {};
-    const sb = STATE_BADGE[b.state] || { label: b.state, cls: "bg-slate-700 text-slate-200" };
+    const sb = STATE_BADGE[b.state] || { label: b.state };
+    const stateVariant = mapStatusToVariant(b.state);
     const isReview = b.state === "needs_review";
     const isNameReview = b.state === "name_review";
     const hasRequest = !!(req && (req.home_team || req.market_label));
@@ -974,7 +976,7 @@ export default function AutopilotPage() {
       >
         <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-900/80 border-b border-slate-800 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
-            <Badge className={sb.cls}>{sb.label}</Badge>
+            <StatusBadge status={stateVariant} label={sb.label} />
             {isParlay ? (
               <>
                 <span className="text-slate-400 text-xs uppercase tracking-wider">
@@ -989,8 +991,8 @@ export default function AutopilotPage() {
             ) : null}
           </div>
           <div className="flex items-center gap-4 text-xs text-slate-400">
-            <div><span className="text-slate-500">Stake</span> <span className="text-amber-300 font-semibold">${b.stake}</span></div>
-            <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold">{oddsDisplay ?? "—"}</span></div>
+            <div><span className="text-slate-500">Stake</span> <span className="text-primary font-semibold font-tabular">${b.stake}</span></div>
+            <div><span className="text-slate-500">Odds</span> <span className="text-slate-200 font-semibold font-tabular">{oddsDisplay ?? "—"}</span></div>
             <div className="text-slate-500 font-mono">{createdTime} UTC</div>
             {(isReview || isNameReview || canRerun) && (
               <div className="inline-flex gap-1.5">

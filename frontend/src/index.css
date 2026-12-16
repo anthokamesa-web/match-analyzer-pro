@@ -499,6 +499,77 @@ html.terminal-mode [class*="bg-primary "] {
 }
 
 
+/* ───────── 2026-12-16 UNIFIED MEMBER-AREA LOOK ─────────
+   One card style, one heading spacing, one status-badge shape
+   and right-aligned numeric table cells for every member-area
+   page (Predictions, Autopilot, Autonomous Bets, Bet Slip,
+   History, Account).  See /app/design_guidelines.md. */
+
+/* Canonical card shape.  Every existing card wrapper on the member
+   pages (`.nd-card`, `.nd-section-card`, bare `.card`, Tailwind
+   `.rounded-xl` / `.rounded-2xl` / `.rounded-3xl` with
+   `.bg-card` / `.bg-card/*`) now shares the SAME border, radius
+   and background.  This flattens the "one bespoke card per page"
+   drift without touching any JSX. */
+[data-theme="dark"] .nd-card,
+[data-theme="dark"] .nd-section-card,
+[data-theme="dark"] .app-card,
+[data-theme="dark"] .bg-card,
+[data-theme="dark"] [class*=" bg-card/"],
+[data-theme="dark"] [class*="bg-card/"] {
+    background-color: hsl(var(--card)) !important;
+    border: 1px solid hsl(var(--border));
+    border-radius: 14px;
+}
+
+/* Standardised status badge.  The <StatusBadge> component already
+   emits these.  Every legacy inline chip the pages render — a
+   small pill with a semantic colour — picks up the same shape via
+   this rule: rounded-full, hairline border, consistent size. */
+.app-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 9999px;
+    border: 1px solid transparent;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.005em;
+    line-height: 1.4;
+    white-space: nowrap;
+}
+
+/* Right-align numbers in every member-area table.  Pages that
+   already mark a cell with `.num`, `.tabular-nums`, `.font-mono`,
+   or `.font-tabular` snap to right + tabular figures + slashed
+   zero so odds / stakes / P&L line up. */
+.app-table th.num,
+.app-table td.num,
+table .num,
+table .tabular-nums,
+table .font-tabular,
+table .font-mono {
+    text-align: right;
+    font-variant-numeric: tabular-nums slashed-zero;
+    font-feature-settings: 'tnum' 1, 'zero' 1;
+}
+
+/* Every member-area H1/H2/H3 inherits the same display-tight
+   look so pages don't drift into bespoke heading sizes. */
+.app-page-header h1,
+.app-page-header h2,
+.app-page-header h3 {
+    letter-spacing: -0.025em;
+}
+.app-page h1,
+.app-page h2,
+.app-page h3 {
+    letter-spacing: -0.02em;
+}
+.app-page section + section { margin-top: 1.5rem; }
+
+
 /* ------- Scrollbar ------- */
 ::-webkit-scrollbar {
     width: 10px;
