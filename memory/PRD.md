@@ -1,5 +1,13 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — Logo swap to the white wordmark (SHIPPED)
+- New white NDAKUBET wordmark (N-swoosh + football + "PREDICT · ANALYZE · WIN" tagline) saved at `/app/frontend/public/ndakubet-logo.png` (1922×433 after margin-trim, background made transparent so it reads cleanly on the dark canvas). Regenerated square-icon crop (256×256) at `/app/frontend/public/ndakubet-icon.png` from the new mark for favicon / apple-touch-icon / push / Shock Games badge.
+- No code edits needed: every call site already points to `/ndakubet-logo.png` and `/ndakubet-icon.png` from the previous rollout.
+- Updated `og:image:width` / `og:image:height` in `public/index.html` to the new 1922×433 so Facebook/WhatsApp previews render without black bars.
+- Frontend compiles cleanly; desktop + mobile smoke screenshots confirm the new white mark in the header and the square icon in the carousel footer badge.
+
+
+
 ## 2026-12-16 — New Ndakubet logo everywhere (SHIPPED)
 - **Asset**: new horizontal wordmark PNG (1774×887, transparent background, blue "NDAKUBET" + N-swoosh + football icon, tagline "PREDICT · ANALYZE · WIN") saved at `/app/frontend/public/ndakubet-logo.png`. Cropped square-icon variant (256×256) auto-generated at `/app/frontend/public/ndakubet-icon.png` for small square slots and push/favicon.
 - **Horizontal spots** now use `/ndakubet-logo.png` height-only, replacing the square-icon-plus-text combos: `TopNav.js`, `Footer.js`, `AuthPage.js`, `LandingPage.js`, `TerminalChrome.js`.
