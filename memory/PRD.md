@@ -1,5 +1,14 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — Unified sportsbook design system (SHIPPED)
+- **One look, one guide**: new `/app/design_guidelines.md` is the single source of truth — dark canvas, brand yellow (logo) as the only accent, green = win, red = loss, no other colour carries meaning.
+- **Two typefaces only**: Inter (all text) + IBM Plex Mono (odds, stakes, P/L, timestamps).  Removed the live imports of Barlow Condensed, Bricolage Grotesque, Geist, Geist Mono, IBM Plex Sans, Inter Tight and JetBrains Mono from `public/index.html`, `index.css`, and `tailwind.config.js`.
+- **Colour tokens**: `--primary` / `--accent` / `--ring` / `--chart-1` now `48 96% 53%` (`#FACC15`); `--success` green and `--destructive` red kept; `--warning` folded into brand yellow; tier chips remapped so stray blue/sky/violet variants render brand yellow or neutral.
+- **Legacy purple/blue/indigo/violet/fuchsia/pink badges remapped via CSS**: strong shades → brand yellow (near-black label); transparent tints → raised muted surface; text accents → brand yellow; borders/rings → neutral/brand.  Every `bg-gradient-to-*` utility is flattened to a solid raised background — no gradients render anywhere on the dark theme.
+- **No product code touched**: features, data flows, bet-placement, and Betway automation are unchanged.  Smoke screenshot of the home page shows the new look with no console errors; frontend compiles cleanly.
+
+
+
 ## 2026-12-XIII — Local Companion + mobile viewport (IN PROGRESS → regression fixed 2026-12-15)
 - **Local Companion scaffolded**: `/app/companion/` ships `ndakubet_companion.py`, `README.md` (Windows + Mac install), `requirements.txt`, and `mock/login.html` + `mock/slip.html` for offline end-to-end testing. Companion opens a visible local Chrome with its own profile; user signs in to Betway and ticks "Verify you are human" themselves. No port opened on user's device and no Chrome debugging endpoint exposed publicly.
 - **Pairing + task routing**: `backend/routes/companion_routes.py` issues one-time pairing codes, accepts authenticated outbound WSS connections from the companion, and persists pair/session/task state in MongoDB so any backend replica (incl. scheduler leader) can route Betway tasks to the right companion.

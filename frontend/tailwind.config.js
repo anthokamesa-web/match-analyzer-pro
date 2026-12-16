@@ -8,12 +8,12 @@ module.exports = {
     theme: {
         extend: {
             fontFamily: {
-                // Iter 132 — Display: Bricolage Grotesque (variable,
-                // editorial-strength).  Body: Geist Sans.  Mono: Geist Mono
-                // (tabular nums + slashed zero for odds/ROI figures).
-                display: ["'Bricolage Grotesque'", "'Geist'", "ui-sans-serif", "system-ui", "sans-serif"],
-                sans: ["'Geist'", "ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
-                mono: ["'Geist Mono'", "ui-monospace", "SFMono-Regular", "monospace"]
+                // 2026-12 — one sans (Inter) for all text, one mono
+                // (IBM Plex Mono) for odds and numbers only.  See
+                // /app/design_guidelines.md.
+                display: ["'Inter'", "ui-sans-serif", "system-ui", "sans-serif"],
+                sans: ["'Inter'", "ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+                mono: ["'IBM Plex Mono'", "ui-monospace", "SFMono-Regular", "monospace"]
             },
             borderRadius: {
                 lg: 'var(--radius)',

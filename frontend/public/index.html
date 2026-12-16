@@ -56,31 +56,30 @@
     -->
         <title>NDAKUBET — AI Football Predictions</title>
 
-        <!-- Iter 132 — Display: Bricolage Grotesque (variable, optical-size
-             grades for editorial-strength headlines).  Body: Geist Sans.
-             Mono: Geist Mono.  Pairing inspired by Stripe Press / Linear's
-             marketing site — gives the platform editorial gravitas without
-             sacrificing readability for body copy and tabular numbers. -->
+        <!-- 2026-12 unified design system — one sans (Inter) for all text,
+             one mono (IBM Plex Mono) for odds and numbers only.  All
+             previously loaded typefaces (Barlow Condensed, Bricolage
+             Grotesque, Geist, Geist Mono, IBM Plex Sans, Inter Tight,
+             JetBrains Mono) removed.  See /app/design_guidelines.md. -->
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
         <link
-            href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,300..800&family=Geist:wght@300;400;500;600;700;800;900&family=Geist+Mono:wght@400;500;600;700&display=swap"
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap"
             rel="stylesheet"
         />
         <style>
           html, body {
-            font-family: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
             font-feature-settings: 'ss01', 'cv11', 'tnum';
           }
           h1, h2, h3, .font-display {
-            font-family: 'Bricolage Grotesque', 'Geist', sans-serif;
-            font-variation-settings: "opsz" 48;
+            font-family: 'Inter', sans-serif;
+            letter-spacing: -0.025em;
+            font-weight: 600;
           }
-          /* Largest hero headlines crank the optical-size axis up so the
-             letterforms gain weight and tighter spacing automatically. */
           .font-display-xl {
-            font-variation-settings: "opsz" 96;
             letter-spacing: -0.035em;
+            font-weight: 700;
           }
         </style>
         <style>

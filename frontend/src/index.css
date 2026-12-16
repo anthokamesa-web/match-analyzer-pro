@@ -1,31 +1,25 @@
-/* ---- NDAKUBET Design System (Geist / Fintech-premium) ---- */
+/* ---- NDAKUBET Design System (2026-12 unified) ----
+   One dark canvas, one brand colour (yellow from the logo),
+   plus green (wins) and red (losses) only.  Two typefaces:
+   Inter for all text, IBM Plex Mono for odds and numbers.
+   Full guide: /app/design_guidelines.md */
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-/* ─────────────────────────────────────────────────────────────
-   Iter 204i — Terminal 2.0 design tokens, fonts, and overrides.
-   Activated by the `.terminal-mode` class on <html>.
-   ───────────────────────────────────────────────────────────── */
-
-@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-
-/* ─────────────────────────────────────────────────────────────
-   Design v3 — "Quiet Precision".  Loads Geist Sans + Geist Mono
-   and re-paints every surface in the obsidian/indigo palette
-   approved by the user on 2026-10-29.  Everything cascades from
-   this block → no page-level file needs to change for the base
-   look.  Component-level polish is iterated separately.
-   ───────────────────────────────────────────────────────────── */
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700;900&family=Geist+Mono:wght@400;500;600;700&family=Inter+Tight:wght@400;500;600;700&display=swap');
+/* 2026-12 — single typography import.  All previously loaded
+   families (Barlow Condensed, Bricolage Grotesque, Geist,
+   Geist Mono, IBM Plex Sans, Inter Tight, JetBrains Mono)
+   are no longer requested. */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
 
 :root {
-  --v3-font-sans: "Geist", "Inter Tight", "Inter", ui-sans-serif,
+  --v3-font-sans: "Inter", ui-sans-serif,
                   -apple-system, BlinkMacSystemFont, "Segoe UI",
                   system-ui, sans-serif;
-  --v3-font-mono: "Geist Mono", "JetBrains Mono", "SF Mono",
-                  ui-monospace, monospace;
+  --v3-font-mono: "IBM Plex Mono", ui-monospace, "SF Mono",
+                  monospace;
   --v3-canvas:    #09090b;
   --v3-surface:   #111113;
   --v3-raised:    #17171a;
@@ -35,11 +29,14 @@
   --v3-text-2:    #a1a1aa;
   --v3-text-3:    #71717a;
   --v3-text-4:    #52525b;
-  --v3-indigo:    #6366f1;
-  --v3-indigo-fg: #a5b4fc;
-  --v3-emerald:   #22c55e;
-  --v3-rose:      #f43f5e;
-  --v3-amber:     #eab308;
+  /* Brand yellow (from the logo) — the ONLY accent.  Green and
+     red live below as semantic win/loss signals only. */
+  --brand-yellow:    #FACC15;
+  --brand-yellow-fg: #FACC15;
+  --brand-yellow-hi: #FDE047;    /* hover / highlight */
+  --brand-yellow-lo: #CA8A04;    /* pressed / border */
+  --v3-emerald:   #22c55e;       /* win */
+  --v3-rose:      #f43f5e;       /* loss */
 }
 
 
@@ -101,7 +98,7 @@
 html.terminal-mode {
     background-color: var(--terminal-bg) !important;
     color: var(--terminal-fg);
-    font-family: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+    font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
     font-feature-settings: 'ss01' 1, 'cv02' 1, 'cv03' 1, 'cv04' 1;
 }
 html.terminal-mode body {
@@ -143,10 +140,10 @@ html.terminal-mode .nd-page {
 }
 
 html.terminal-mode .tabular-nums,
-html.terminal-mode .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-feature-settings: 'tnum' 1, 'zero' 1; }
+html.terminal-mode .font-mono { font-family: 'IBM Plex Mono', ui-monospace, monospace; font-feature-settings: 'tnum' 1, 'zero' 1; }
 html.terminal-mode .font-display,
 html.terminal-mode .font-heading {
-    font-family: 'IBM Plex Sans', ui-sans-serif, sans-serif;
+    font-family: 'Inter', ui-sans-serif, sans-serif;
     letter-spacing: -0.02em;
     font-weight: 600;
     text-transform: none;
@@ -175,12 +172,12 @@ html.terminal-mode .btn {
     font-weight: 500;
 }
 
-/* Primary buttons get a soft amber glow */
+/* Primary buttons — flat brand yellow, no gradients */
 html.terminal-mode .bg-primary,
 html.terminal-mode [class*="bg-primary "] {
-    background: linear-gradient(135deg, var(--terminal-accent-amber), #d97706) !important;
-    color: #000 !important;
-    box-shadow: 0 8px 24px -12px rgba(245, 165, 36, 0.6);
+    background: var(--brand-yellow) !important;
+    color: #0b0b0e !important;
+    box-shadow: 0 8px 24px -14px rgba(250, 204, 21, 0.55);
 }
 
 @media (max-width: 540px) {
@@ -205,48 +202,49 @@ html.terminal-mode [class*="bg-primary "] {
         --muted-foreground: 0 0% 38%;
         --subtle: 0 0% 94%;
 
-        /* brand accents (fintech premium + sports-betting lime) */
-        --primary: 84 80% 45%;                 /* electric lime */
-        --primary-foreground: 0 0% 8%;
+        /* brand accent — logo yellow */
+        --primary: 48 96% 53%;                 /* #FACC15 */
+        --primary-foreground: 240 6% 7%;       /* near-black text on yellow */
         --secondary: 0 0% 95%;
         --secondary-foreground: 0 0% 8%;
-        --accent: 84 80% 45%;
-        --accent-foreground: 0 0% 8%;
+        --accent: 48 96% 53%;
+        --accent-foreground: 240 6% 7%;
 
-        /* state */
-        --destructive: 0 72% 50%;
+        /* state — green = win, red = loss, nothing else carries meaning */
+        --destructive: 350 89% 60%;
         --destructive-foreground: 0 0% 100%;
-        --success: 145 70% 38%;
+        --success: 142 71% 40%;
         --success-foreground: 0 0% 100%;
-        --warning: 38 95% 50%;
+        --warning: 48 96% 48%;
         --warning-foreground: 0 0% 10%;
 
         /* lines, focus */
         --border: 0 0% 89%;
         --input: 0 0% 92%;
-        --ring: 0 0% 8%;
+        --ring: 48 96% 53%;
 
-        /* tiers */
-        --tier-diamond: 190 85% 45%;
-        --tier-platinum: 220 15% 55%;
-        --tier-gold: 40 92% 48%;
+        /* tiers — map every legacy "tier" colour to brand yellow or
+           neutral so no stray blue / purple leaks in. */
+        --tier-diamond: 48 96% 53%;
+        --tier-platinum: 0 0% 55%;
+        --tier-gold: 48 96% 53%;
         --tier-silver: 0 0% 55%;
         --tier-bronze: 26 62% 42%;
 
-        /* chart */
-        --chart-1: 84 80% 45%;
-        --chart-2: 190 85% 45%;
-        --chart-3: 40 92% 48%;
-        --chart-4: 0 72% 50%;
-        --chart-5: 220 15% 55%;
+        /* chart — yellow primary, green/red semantic, neutrals for the rest */
+        --chart-1: 48 96% 53%;
+        --chart-2: 142 71% 40%;
+        --chart-3: 0 0% 65%;
+        --chart-4: 350 89% 60%;
+        --chart-5: 0 0% 45%;
 
         --radius: 0.625rem;
     }
 
     [data-theme="dark"],
     .dark {
-        /* v3 — Quiet Precision palette (obsidian + indigo).
-           Values map to HSL for Tailwind compatibility.  */
+        /* 2026-12 unified — dark canvas, logo yellow accent,
+           semantic green/red only. */
         --background: 240 4% 5%;           /* #09090b */
         --foreground: 0 0% 98%;            /* #fafafa */
         --card: 240 5% 7%;                 /* #111113 */
@@ -257,35 +255,35 @@ html.terminal-mode [class*="bg-primary "] {
         --muted-foreground: 240 5% 55%;    /* #71717a */
         --subtle: 240 5% 11%;
 
-        --primary: 239 84% 67%;            /* indigo #6366f1 */
-        --primary-foreground: 0 0% 98%;
+        --primary: 48 96% 53%;             /* brand yellow #FACC15 */
+        --primary-foreground: 240 6% 7%;   /* near-black text on yellow */
         --secondary: 240 5% 11%;
         --secondary-foreground: 0 0% 98%;
-        --accent: 239 84% 67%;             /* indigo */
-        --accent-foreground: 0 0% 98%;
+        --accent: 48 96% 53%;              /* brand yellow */
+        --accent-foreground: 240 6% 7%;
 
-        --destructive: 350 89% 60%;        /* rose #f43f5e */
+        --destructive: 350 89% 60%;        /* loss red #f43f5e */
         --destructive-foreground: 0 0% 98%;
-        --success: 142 71% 45%;            /* emerald #22c55e */
+        --success: 142 71% 45%;            /* win green #22c55e */
         --success-foreground: 0 0% 98%;
-        --warning: 48 96% 48%;             /* amber #eab308 */
-        --warning-foreground: 0 0% 10%;
+        --warning: 48 96% 53%;             /* same brand yellow */
+        --warning-foreground: 240 6% 7%;
 
         --border: 240 6% 13%;              /* #1f1f23 */
         --input: 240 6% 15%;               /* #27272a */
-        --ring: 239 84% 67%;
+        --ring: 48 96% 53%;                /* brand yellow */
 
-        --tier-diamond: 199 89% 59%;
+        --tier-diamond: 48 96% 53%;
         --tier-platinum: 240 5% 65%;
-        --tier-gold: 48 96% 48%;
+        --tier-gold: 48 96% 53%;
         --tier-silver: 0 0% 85%;
         --tier-bronze: 28 55% 55%;
 
-        --chart-1: 239 84% 67%;
+        --chart-1: 48 96% 53%;
         --chart-2: 142 71% 45%;
-        --chart-3: 48 96% 48%;
+        --chart-3: 240 5% 65%;
         --chart-4: 350 89% 60%;
-        --chart-5: 240 5% 55%;
+        --chart-5: 240 5% 45%;
     }
 }
 
@@ -387,51 +385,117 @@ html.terminal-mode [class*="bg-primary "] {
 [data-theme="dark"] .text-zinc-400,
 [data-theme="dark"] .text-neutral-400 { color: var(--v3-text-3) !important; }
 
-/* Preserve the v3 accent whenever a legacy page uses amber/emerald/rose
-   as semantic colour cues (status chips, buttons etc.) — but tame the
-   lime variants that were v1-era "primary". */
+/* Preserve the brand accent whenever a legacy page uses lime/amber
+   as "primary" — remap to yellow.  Keep emerald (win) and rose
+   (loss) exactly where they already carry meaning. */
 [data-theme="dark"] .text-lime-300,
 [data-theme="dark"] .text-lime-400,
 [data-theme="dark"] .text-lime-500,
-[data-theme="dark"] .text-primary { color: var(--v3-indigo-fg) !important; }
+[data-theme="dark"] .text-primary { color: var(--brand-yellow) !important; }
 
 [data-theme="dark"] .bg-lime-500,
-[data-theme="dark"] .bg-primary { background-color: var(--v3-indigo) !important; }
+[data-theme="dark"] .bg-primary { background-color: var(--brand-yellow) !important; color: #0b0b0e !important; }
 
-/* ::selection on dark becomes indigo. */
+/* ::selection on dark becomes brand yellow. */
 [data-theme="dark"] ::selection {
-    background: var(--v3-indigo);
-    color: var(--v3-text);
+    background: var(--brand-yellow);
+    color: #0b0b0e;
 }
 
-/* v3 — remap bright accent colors that pages hard-coded for the
-   previous (amber/lime/emerald) design to a single indigo signature,
-   so the whole app reads with one accent instead of five.  Keep
-   semantic emerald/rose/amber where they carry meaning (success,
-   failure, warning). */
-[data-theme="dark"] .bg-emerald-600,
-[data-theme="dark"] .bg-emerald-500 {
-    background-color: var(--v3-indigo) !important;
-}
-[data-theme="dark"] .hover\:bg-emerald-700:hover,
-[data-theme="dark"] .hover\:bg-emerald-600:hover {
-    background-color: #4f46e5 !important;      /* indigo-600 */
-}
-[data-theme="dark"] .bg-emerald-500\/10,
-[data-theme="dark"] .bg-emerald-500\/20,
-[data-theme="dark"] .bg-emerald-600\/20 {
-    background-color: rgba(99, 102, 241, 0.12) !important;
-}
-[data-theme="dark"] .border-emerald-500\/40,
-[data-theme="dark"] .border-emerald-600\/40 {
-    border-color: rgba(99, 102, 241, 0.35) !important;
+/* 2026-12 unified — kill every stray purple / blue / indigo /
+   violet / fuchsia / pink badge and background.  They now
+   render as the brand yellow (strong shades) or neutral card
+   tone (subtle tints).  Emerald/rose/amber remain reserved
+   for wins, losses and warnings. */
+[data-theme="dark"] .bg-indigo-400,
+[data-theme="dark"] .bg-indigo-500,
+[data-theme="dark"] .bg-indigo-600,
+[data-theme="dark"] .bg-indigo-700,
+[data-theme="dark"] .bg-blue-400,
+[data-theme="dark"] .bg-blue-500,
+[data-theme="dark"] .bg-blue-600,
+[data-theme="dark"] .bg-blue-700,
+[data-theme="dark"] .bg-violet-400,
+[data-theme="dark"] .bg-violet-500,
+[data-theme="dark"] .bg-violet-600,
+[data-theme="dark"] .bg-purple-400,
+[data-theme="dark"] .bg-purple-500,
+[data-theme="dark"] .bg-purple-600,
+[data-theme="dark"] .bg-fuchsia-400,
+[data-theme="dark"] .bg-fuchsia-500,
+[data-theme="dark"] .bg-fuchsia-600,
+[data-theme="dark"] .bg-pink-500,
+[data-theme="dark"] .bg-pink-600 {
+    background-color: var(--brand-yellow) !important;
+    color: #0b0b0e !important;
 }
 
-/* v3 — day-strip "today" pill uses indigo instead of lime/emerald. */
+/* Tint surfaces (transparent purples/blues on cards) → muted raised
+   surface so they read as plain panels. */
+[data-theme="dark"] [class*="bg-indigo-"][class*="/10"],
+[data-theme="dark"] [class*="bg-indigo-"][class*="/15"],
+[data-theme="dark"] [class*="bg-indigo-"][class*="/20"],
+[data-theme="dark"] [class*="bg-indigo-"][class*="/30"],
+[data-theme="dark"] [class*="bg-blue-"][class*="/10"],
+[data-theme="dark"] [class*="bg-blue-"][class*="/15"],
+[data-theme="dark"] [class*="bg-blue-"][class*="/20"],
+[data-theme="dark"] [class*="bg-blue-"][class*="/30"],
+[data-theme="dark"] [class*="bg-violet-"][class*="/10"],
+[data-theme="dark"] [class*="bg-violet-"][class*="/20"],
+[data-theme="dark"] [class*="bg-purple-"][class*="/10"],
+[data-theme="dark"] [class*="bg-purple-"][class*="/20"],
+[data-theme="dark"] [class*="bg-fuchsia-"][class*="/10"],
+[data-theme="dark"] [class*="bg-fuchsia-"][class*="/20"],
+[data-theme="dark"] [class*="bg-pink-"][class*="/10"] {
+    background-color: var(--v3-raised) !important;
+    border-color: var(--v3-line) !important;
+}
+
+/* Text accents (purple/blue/violet/indigo/fuchsia) → brand yellow */
+[data-theme="dark"] [class*="text-indigo-"],
+[data-theme="dark"] [class*="text-blue-"],
+[data-theme="dark"] [class*="text-violet-"],
+[data-theme="dark"] [class*="text-purple-"],
+[data-theme="dark"] [class*="text-fuchsia-"],
+[data-theme="dark"] [class*="text-sky-"] {
+    color: var(--brand-yellow) !important;
+}
+
+/* Borders on those tints → neutral hairline */
+[data-theme="dark"] [class*="border-indigo-"],
+[data-theme="dark"] [class*="border-blue-"],
+[data-theme="dark"] [class*="border-violet-"],
+[data-theme="dark"] [class*="border-purple-"],
+[data-theme="dark"] [class*="border-fuchsia-"],
+[data-theme="dark"] [class*="border-sky-"] {
+    border-color: var(--v3-line-2) !important;
+}
+
+/* Ring accents → brand yellow */
+[data-theme="dark"] [class*="ring-indigo-"],
+[data-theme="dark"] [class*="ring-blue-"],
+[data-theme="dark"] [class*="ring-violet-"],
+[data-theme="dark"] [class*="ring-purple-"],
+[data-theme="dark"] [class*="ring-fuchsia-"],
+[data-theme="dark"] [class*="ring-sky-"] {
+    --tw-ring-color: var(--brand-yellow) !important;
+}
+
+/* Kill every coloured gradient — the unified look is flat, not
+   gradient-driven.  Any element that still uses a Tailwind
+   gradient ``bg-gradient-to-*`` paints a flat raised surface
+   instead; semantic emerald/rose/amber backgrounds (set via
+   solid utility classes, not gradients) are untouched. */
+[data-theme="dark"] [class*="bg-gradient-to-"] {
+    background-image: none !important;
+    background-color: var(--v3-raised);
+}
+
+/* "Today" pill — brand yellow */
 [data-theme="dark"] [data-testid*="day-today"],
 [data-theme="dark"] .nd-today-pill {
-    background-color: var(--v3-indigo) !important;
-    color: var(--v3-text) !important;
+    background-color: var(--brand-yellow) !important;
+    color: #0b0b0e !important;
 }
 
 
@@ -480,7 +544,7 @@ html.terminal-mode [class*="bg-primary "] {
 /* ------- Utilities ------- */
 @layer utilities {
     .eyebrow {
-        font-family: 'Geist', ui-sans-serif, system-ui, sans-serif;
+        font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
         font-size: 11px;
         font-weight: 600;
         letter-spacing: 0.14em;
