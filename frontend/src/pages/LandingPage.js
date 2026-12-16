@@ -4,11 +4,6 @@ import {
   ArrowRight,
   CheckCircle2,
   Star,
-  Activity,
-  Calendar,
-  ShieldCheck,
-  TrendingUp,
-  Zap,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import DesignModeToggle from "../components/terminal/DesignModeToggle";
@@ -35,9 +30,12 @@ const LandingPage = () => {
       <header className="border-b border-border sticky top-0 z-40 bg-background/85 backdrop-blur-xl pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-lg bg-foreground text-background grid place-items-center font-display font-bold text-sm shrink-0">
-              N
-            </div>
+            <img
+              src="/ndakubet-logo.jpg"
+              alt="NDAKUBET"
+              className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl object-cover shrink-0"
+              data-testid="landing-logo"
+            />
             <div className="min-w-0">
               <div className="font-display font-bold tracking-tight truncate text-sm sm:text-base">NDAKUBET</div>
               <div className="hidden sm:block text-xs text-muted-foreground">
@@ -177,7 +175,9 @@ const LandingPage = () => {
         </div>
       </section>
 
-      {/* Feature grid */}
+      {/* Three real examples, not six icon cards.  Each section
+          shows a trimmed version of a feature the app actually
+          renders inside the member area. */}
       <section className="border-b border-border">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 sm:py-20">
           <div className="text-center max-w-2xl mx-auto mb-12">
@@ -188,37 +188,110 @@ const LandingPage = () => {
               {t("landing.membersAreaSubtitle")}
             </p>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-            <FeatureCard
-              Icon={Star}
-              title={t("landing.features.trust")}
-              copy={t("landing.features.trustDesc")}
-            />
-            <FeatureCard
-              Icon={Activity}
-              title={t("landing.features.live")}
-              copy={t("landing.features.liveDesc")}
-            />
-            <FeatureCard
-              Icon={Calendar}
-              title={t("landing.features.weekend")}
-              copy={t("landing.features.weekendDesc")}
-            />
-            <FeatureCard
-              Icon={TrendingUp}
-              title={t("landing.features.selfLearning")}
-              copy={t("landing.features.selfLearningDesc")}
-            />
-            <FeatureCard
-              Icon={ShieldCheck}
-              title={t("landing.features.slips")}
-              copy={t("landing.features.slipsDesc")}
-            />
-            <FeatureCard
-              Icon={Zap}
-              title={t("landing.features.betway")}
-              copy={t("landing.features.betwayDesc")}
-            />
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* 1 — Trust Score pick card (mirrors members-area pick row) */}
+            <ExampleBlock
+              title="Every pick has a Trust Score"
+              copy="Star rating earned from the pick's own last 30 days of results, so you can tell a 5★ lock from a 2★ guess at a glance."
+            >
+              <div className="rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between text-xs text-muted-foreground mb-2">
+                  <span>Serie A, Sat 20:45</span>
+                  <span className="font-tabular">1.72</span>
+                </div>
+                <div className="font-display font-bold text-base mb-1">
+                  Inter <span className="text-muted-foreground font-normal">vs</span> Lazio
+                </div>
+                <div className="text-sm text-foreground/90 mb-3">
+                  Over 2.5 goals
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-0.5">
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <Star
+                        key={n}
+                        size={14}
+                        className={
+                          n <= 5
+                            ? "fill-primary text-primary"
+                            : "fill-transparent text-primary/30"
+                        }
+                      />
+                    ))}
+                  </span>
+                  <span className="text-xs text-muted-foreground font-tabular">
+                    Hit-rate 74%, 96 matches
+                  </span>
+                </div>
+              </div>
+            </ExampleBlock>
+
+            {/* 2 — Live in-play signal */}
+            <ExampleBlock
+              title="Live signals every 30 seconds"
+              copy="Watch momentum shift in real time. Next-goal probability, pressure and dangerous attacks refresh while the ball is in play."
+            >
+              <div className="rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between text-xs mb-2">
+                  <span className="inline-flex items-center gap-1.5 text-rose-400">
+                    <span className="inline-block h-2 w-2 rounded-full bg-rose-400 animate-pulse" />
+                    LIVE, 62'
+                  </span>
+                  <span className="font-tabular text-muted-foreground">La Liga</span>
+                </div>
+                <div className="flex items-baseline justify-between mb-3">
+                  <span className="font-display font-bold text-base">Villarreal <span className="text-muted-foreground font-normal">vs</span> Betis</span>
+                  <span className="font-tabular font-bold text-lg">1&nbsp;·&nbsp;0</span>
+                </div>
+                <div className="rounded-lg bg-muted/40 border border-border p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-muted-foreground">Home pressure</span>
+                    <span className="font-tabular font-semibold text-emerald-400">Rising</span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-muted-foreground">Next goal, home</span>
+                    <span className="font-tabular font-semibold text-primary">58%</span>
+                  </div>
+                  <div className="h-1.5 w-full bg-background rounded-full overflow-hidden">
+                    <div className="h-full bg-primary" style={{ width: "58%" }} />
+                  </div>
+                </div>
+              </div>
+            </ExampleBlock>
+
+            {/* 3 — Daily curated betslip */}
+            <ExampleBlock
+              title="Daily curated betslips"
+              copy="Morning and evening accumulators built from the day's highest-trust legs. One tap routes the slip to Betway."
+            >
+              <div className="rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between text-xs text-muted-foreground mb-3">
+                  <span>Today's daily double</span>
+                  <span className="font-tabular">2 legs</span>
+                </div>
+                <ul className="space-y-2 mb-3">
+                  <li className="flex items-center justify-between text-sm">
+                    <div>
+                      <div className="font-medium">Arsenal vs Fulham</div>
+                      <div className="text-xs text-muted-foreground">Home win</div>
+                    </div>
+                    <span className="font-tabular text-sm">1.45</span>
+                  </li>
+                  <li className="flex items-center justify-between text-sm">
+                    <div>
+                      <div className="font-medium">Napoli vs Roma</div>
+                      <div className="text-xs text-muted-foreground">Both teams to score, Yes</div>
+                    </div>
+                    <span className="font-tabular text-sm">1.68</span>
+                  </li>
+                </ul>
+                <div className="flex items-center justify-between pt-3 border-t border-border">
+                  <span className="text-xs text-muted-foreground">Combined odds</span>
+                  <span className="font-tabular font-bold text-primary text-base">2.44</span>
+                </div>
+              </div>
+            </ExampleBlock>
           </div>
         </div>
       </section>
@@ -251,28 +324,18 @@ const LandingPage = () => {
           </p>
         </div>
       </section>
-
-      <footer className="border-t border-border py-8">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-          <p className="text-xs text-muted-foreground">
-            © {new Date().getFullYear()} NDAKUBET. Data-driven football intelligence.
-          </p>
-          <p className="text-[11px] text-muted-foreground max-w-xl">
-            Predictions are for informational purposes only. 18+. Please gamble responsibly.
-          </p>
-        </div>
-      </footer>
     </div>
   );
 };
 
-const FeatureCard = ({ Icon, title, copy }) => (
-  <div className="rounded-2xl border border-border bg-card p-6 hover:border-primary/40 transition-colors">
-    <div className="inline-flex items-center justify-center h-10 w-10 rounded-xl bg-primary/15 text-primary mb-4">
-      <Icon size={18} />
-    </div>
+/** Replaces the generic icon-card: a plain two-line description + a
+ *  trimmed-down version of what the feature actually renders inside
+ *  the member area. */
+const ExampleBlock = ({ title, copy, children }) => (
+  <div className="rounded-2xl border border-border bg-card/40 p-6">
     <h3 className="font-display font-bold text-lg tracking-tight mb-2">{title}</h3>
-    <p className="text-sm text-muted-foreground leading-relaxed">{copy}</p>
+    <p className="text-sm text-muted-foreground leading-relaxed mb-5">{copy}</p>
+    {children}
   </div>
 );
 

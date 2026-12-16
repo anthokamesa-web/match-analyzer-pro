@@ -13,7 +13,7 @@ import { useNavigate } from "react-router-dom";
 import { API } from "../App";
 import { useAuth } from "../context/AuthContext";
 import {
-  ChevronLeft, ChevronRight, Trophy, ArrowUpRight, Lock,
+  ChevronLeft, ChevronRight, Trophy, ArrowUpRight, Lock, Star,
 } from "lucide-react";
 
 const AUTO_ROTATE_MS = 9000;
@@ -186,12 +186,13 @@ const Banner = ({ game, onClick, isAnonymous, sponsor }) => {
   const pred = game.prediction || {};
   const league = game.league || {};
 
-  const conf = pred.confidence ? Math.round(pred.confidence) : null;
-  const confTone =
-    conf == null ? "text-muted-foreground"
-    : conf >= 70 ? "text-emerald-400"
-    : conf >= 55 ? "text-amber-400"
-    : "text-rose-400";
+  // 2026-12-16 — Trust Score (1-5★) replaces the percentage pill.
+  // The compiler attaches `prediction.trust` from each pick's rolling
+  // 30-day calibration; clamp 0..5, fall back to null if absent.
+  const trustRaw = Number(pred.trust);
+  const trust = Number.isFinite(trustRaw)
+    ? Math.max(0, Math.min(5, Math.round(trustRaw)))
+    : null;
 
   return (
     <button
@@ -245,9 +246,23 @@ const Banner = ({ game, onClick, isAnonymous, sponsor }) => {
             <div className="font-display font-black text-2xl sm:text-3xl text-white/95">
               VS
             </div>
-            {conf != null && (
-              <div className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-xs font-semibold ${confTone}`}>
-                {conf}% confidence
+            {trust != null && trust > 0 && (
+              <div
+                className="mt-1 inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-white/10 border border-white/15"
+                data-testid="shock-trust-score"
+                aria-label={`Trust Score ${trust} of 5`}
+              >
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <Star
+                    key={n}
+                    size={12}
+                    className={
+                      n <= trust
+                        ? "fill-primary text-primary"
+                        : "fill-transparent text-primary/30"
+                    }
+                  />
+                ))}
               </div>
             )}
           </div>
@@ -268,9 +283,11 @@ const Banner = ({ game, onClick, isAnonymous, sponsor }) => {
       {/* Footer ribbon — NDAKUBET prediction */}
       <div className="absolute bottom-0 inset-x-0 bg-black/55 backdrop-blur-sm border-t border-white/10 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="w-7 h-7 rounded-lg bg-primary flex items-center justify-center font-bold text-[11px] text-primary-foreground shrink-0">
-            N
-          </div>
+          <img
+            src="/ndakubet-logo.jpg"
+            alt="NDAKUBET"
+            className="w-7 h-7 rounded-lg object-cover shrink-0"
+          />
           <div className="min-w-0">
             <div className="text-xs text-white/60 font-medium leading-tight">
               Predicted by NDAKUBET AI

@@ -1,5 +1,14 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — Home page tidy-up (SHIPPED)
+- **Logo everywhere on the home**: the `N`-letter tile in both the Landing-page header and the Shock-games carousel footer ribbon now renders `/ndakubet-logo.jpg` (same asset already used by `TopNav`, `AuthPage`, `Footer`, `TerminalChrome`).
+- **One footer**: removed `LandingPage.js`'s inline `<footer>` so only the site-wide `<Footer />` from `App.js` renders; DOM check confirms exactly one `<footer>` element on the page.
+- **Three real examples instead of six icon cards**: the feature grid now shows three `ExampleBlock`s with trimmed-down versions of the actual member-area UI: (1) Trust-Score pick card (Inter vs Lazio, Over 2.5, 5★, "Hit-rate 74%, 96 matches"), (2) live in-play signal (Villarreal vs Betis 1-0, 62', "Home pressure Rising", "Next goal, home 58%"), (3) daily curated 2-leg accumulator with combined odds 2.44.
+- **Trust Score stars replace the 99% confidence pill** on the featured Shock Showdown card: reads `prediction.trust` (0-5) from the compiler payload, clamps 0..5, and hides when absent or zero.
+- Removed now-unused lucide imports (`Activity`, `Calendar`, `ShieldCheck`, `TrendingUp`, `Zap`) from `LandingPage.js`.  No feature, data, or bet-placement code touched; frontend compiles cleanly.
+
+
+
 ## 2026-12-16 — Calmer copy, fewer decorations (SHIPPED)
 - Removed the AI-template small-caps / letter-spaced "eyebrow" labels on the public pages.  "FOOTBALL INTELLIGENCE, NOT NOISE" → "Football predictions you can trust"; "SHOCK GAMES OF THE DAY · TOP 3 PICKS" → "Shock games of the day  Top 3 picks"; "HT BOTH TEAMS TO SCORE" → "Half-time, both teams to score"; "PREDICTED BY NDAKUBET AI" → "Predicted by NDAKUBET AI"; "LOG IN TO VIEW" / "SEE ANALYSIS" / "BET NOW / BETWAY" / "AI FOOTBALL INTEL" all in sentence case.
 - Dropped the Flame + Sparkles icons from the Shock-games strip and sample-pick card.
