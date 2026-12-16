@@ -49,19 +49,14 @@ const LandingPage = () => {
           popover so the bar never wraps or clips any control. */}
       <header className="border-b border-border sticky top-0 z-40 bg-background/85 backdrop-blur-xl pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center min-w-0">
             <img
-              src="/ndakubet-logo.jpg"
+              src="/ndakubet-logo.png"
               alt="NDAKUBET"
-              className="h-9 w-9 sm:h-10 sm:w-10 rounded-xl object-cover shrink-0"
+              className="h-8 sm:h-9 w-auto shrink-0 select-none"
               data-testid="landing-logo"
+              draggable={false}
             />
-            <div className="min-w-0">
-              <div className="font-display font-bold tracking-tight truncate text-sm sm:text-base">NDAKUBET</div>
-              <div className="hidden sm:block text-xs text-muted-foreground">
-                AI football intel
-              </div>
-            </div>
           </div>
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {/* Desktop controls — hidden on mobile to free the bar. */}

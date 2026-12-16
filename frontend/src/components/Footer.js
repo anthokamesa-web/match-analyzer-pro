@@ -28,21 +28,12 @@ export const Footer = () => {
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 grid grid-cols-1 md:grid-cols-4 gap-8">
         <div className="md:col-span-2 space-y-4">
-          <div className="flex items-center gap-2.5">
-            <img
-              src="/ndakubet-logo.jpg"
-              alt="NDAKUBET"
-              className="h-9 w-9 rounded-xl object-cover"
-            />
-            <div>
-              <div className="font-display font-bold tracking-tight text-base">
-                NDAKUBET
-              </div>
-              <div className="text-[10px] uppercase tracking-[0.16em] text-muted-foreground -mt-0.5">
-                AI Football Intel
-              </div>
-            </div>
-          </div>
+          <img
+            src="/ndakubet-logo.png"
+            alt="NDAKUBET"
+            className="h-9 w-auto select-none"
+            draggable={false}
+          />
           <p className="text-sm text-muted-foreground max-w-md leading-relaxed">
             {t("footer.tagline")}
           </p>

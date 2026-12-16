@@ -62,18 +62,13 @@ const AuthPage = () => {
         className="w-full max-w-md rounded-lg p-10 nd-fade-up"
         style={{ background: "var(--v3-surface)", border: "1px solid var(--v3-line)" }}
       >
-        <Link to="/" className="inline-flex items-center gap-2.5 mb-10" data-testid="auth-logo-link">
+        <Link to="/" className="inline-block mb-10" data-testid="auth-logo-link">
           <img
-            src="/ndakubet-logo.jpg"
+            src="/ndakubet-logo.png"
             alt="NDAKUBET"
-            className="h-9 w-9 rounded-md object-cover"
+            className="h-9 w-auto select-none"
+            draggable={false}
           />
-          <div
-            className="text-[16px]"
-            style={{ fontWeight: 600, letterSpacing: "-0.025em" }}
-          >
-            Ndakubet
-          </div>
         </Link>
 
         <div

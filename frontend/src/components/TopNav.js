@@ -285,22 +285,15 @@ export const TopNav = ({ onPlaceParlayClick }) => {
       }}
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-10 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
-        {/* Logo — compact, v3-clean (no subtitle). */}
-        <Link to="/" className="flex items-center gap-2.5 shrink-0 min-w-0" data-testid="home-logo-link">
+        {/* Logo — horizontal wordmark replaces the square icon + text duo. */}
+        <Link to="/" className="flex items-center shrink-0 min-w-0" data-testid="home-logo-link">
           <img
-            src="/ndakubet-logo.jpg"
+            src="/ndakubet-logo.png"
             alt="NDAKUBET"
-            className="h-7 w-7 sm:h-8 sm:w-8 rounded-md object-cover shrink-0"
+            className="h-7 sm:h-8 w-auto shrink-0 select-none"
             data-testid="home-logo-img"
+            draggable={false}
           />
-          <div className="leading-none min-w-0">
-            <div
-              className="text-[15px]"
-              style={{ fontWeight: 600, letterSpacing: "-0.025em" }}
-            >
-              Ndakubet
-            </div>
-          </div>
         </Link>
 
         {/* Center cluster — 1 pill + 4 dropdowns.  Compact enough to

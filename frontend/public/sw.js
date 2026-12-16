@@ -23,8 +23,8 @@ self.addEventListener("push", (event) => {
   const title = payload.title || "NDAKUBET";
   const options = {
     body: payload.body || "",
-    icon: payload.icon || "/ndakubet-logo.jpg",
-    badge: "/ndakubet-logo.jpg",
+    icon: payload.icon || "/ndakubet-icon.png",
+    badge: "/ndakubet-icon.png",
     tag: payload.tag || "ndakubet",
     data: { url: payload.url || "/" },
     requireInteraction: false,

@@ -223,14 +223,11 @@ function CommandBar() {
       {/* Brand */}
       <Link to="/" className="flex items-center gap-2 shrink-0">
         <img
-          src="/ndakubet-logo.jpg"
+          src="/ndakubet-logo.png"
           alt="NDAKUBET"
-          className="w-8 h-8 rounded-lg object-cover"
-          style={{ boxShadow: "0 6px 16px -8px rgba(245, 165, 36, 0.5)" }}
+          className="h-7 w-auto select-none"
+          draggable={false}
         />
-        <span className="font-heading text-base font-semibold tracking-tight hidden sm:inline">
-          NDAKUBET
-        </span>
         <span
           className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-md"
           style={{

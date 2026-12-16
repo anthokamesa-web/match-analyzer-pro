@@ -1,5 +1,15 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — New Ndakubet logo everywhere (SHIPPED)
+- **Asset**: new horizontal wordmark PNG (1774×887, transparent background, blue "NDAKUBET" + N-swoosh + football icon, tagline "PREDICT · ANALYZE · WIN") saved at `/app/frontend/public/ndakubet-logo.png`. Cropped square-icon variant (256×256) auto-generated at `/app/frontend/public/ndakubet-icon.png` for small square slots and push/favicon.
+- **Horizontal spots** now use `/ndakubet-logo.png` height-only, replacing the square-icon-plus-text combos: `TopNav.js`, `Footer.js`, `AuthPage.js`, `LandingPage.js`, `TerminalChrome.js`.
+- **Square spots** use `/ndakubet-icon.png`: `ShockGamesCarousel` footer-ribbon badge, `LivePushNotifier.js` + `public/sw.js` push-notification icon.
+- **HTML meta**: favicon, apple-touch-icon → `/ndakubet-icon.png`; `og:image`, `twitter:image` → `/ndakubet-logo.png` with updated dimensions (1774×887) and refreshed titles/descriptions that match the new plain-language home copy.
+- **Old `/ndakubet-logo.jpg` deleted**; no remaining references.
+- No feature, data, or bet-placement code touched; frontend compiles cleanly; smoke screenshots confirm the new wordmark on desktop and mobile home.
+
+
+
 ## 2026-12-16 — Unified member-area look (SHIPPED)
 - **New shared UI-kit**: `/app/frontend/src/components/ui-kit/StatusBadge.js` (one Pending / Won / Lost / Failed badge, plus `mapStatusToVariant` helper that folds every backend state string — `queued`, `placing`, `placed`, `settled`, `won`, `lost`, `rejected`, `failed`, `needs_review`, `uncertain`, etc. — into the four semantic variants) and `/app/frontend/src/components/ui-kit/PageHeader.js` (one eyebrow + title + subtitle + right-slot header with consistent spacing).
 - **Global CSS rules** in `index.css` under "UNIFIED MEMBER-AREA LOOK": all `.nd-card`, `.bg-card`, `.bg-card/*` and `.app-card` wrappers now share the same background, hairline border, and 14px radius so pages can't drift to a bespoke card shape; `.app-status-badge` fixes the pill geometry; `table .num / .tabular-nums / .font-tabular / .font-mono` right-align numeric cells with tabular + slashed-zero figures.

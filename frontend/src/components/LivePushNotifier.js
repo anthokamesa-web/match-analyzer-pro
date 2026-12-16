@@ -94,7 +94,7 @@ const LivePushNotifier = () => {
             try {
               new Notification(`${followedSide} are playing now`, {
                 body: `${homeName} vs ${awayName}\n${league} · ${status}`,
-                icon: m.home_team?.logo || "/ndakubet-logo.jpg",
+                icon: m.home_team?.logo || "/ndakubet-icon.png",
                 tag: `live-${fid}`,
                 requireInteraction: false,
               });
@@ -129,7 +129,7 @@ const LivePushNotifier = () => {
                     body: `${scoreLine}${elapsed ? ` (${elapsed})` : ""}\n${league}`,
                     icon:
                       (scorerSide === "home" ? m.home_team?.logo : m.away_team?.logo) ||
-                      "/ndakubet-logo.jpg",
+                      "/ndakubet-icon.png",
                     // tag uses score so multiple goals in one match each fire
                     tag: `goal-${fid}-${homeGoals}-${awayGoals}`,
                     requireInteraction: false,
@@ -208,7 +208,7 @@ const LivePushNotifier = () => {
           body: `${scoreLine}${elapsed ? ` (${elapsed})` : ""}\n${ev.league?.name || ""}`,
           icon:
             (scorerSide === "home" ? ev.home_team?.logo : ev.away_team?.logo) ||
-            "/ndakubet-logo.jpg",
+            "/ndakubet-icon.png",
           // Same tag scheme as the polling path → browser de-dups cross-channel.
           tag: `goal-${fid}-${homeGoals}-${awayGoals}`,
           requireInteraction: false,

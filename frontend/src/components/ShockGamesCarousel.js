@@ -288,9 +288,10 @@ const Banner = ({ game, onClick, isAnonymous, sponsor }) => {
       <div className="absolute bottom-0 inset-x-0 bg-black/55 backdrop-blur-sm border-t border-white/10 px-3 sm:px-6 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-3">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <img
-            src="/ndakubet-logo.jpg"
+            src="/ndakubet-icon.png"
             alt="NDAKUBET"
-            className="w-7 h-7 rounded-lg object-cover shrink-0"
+            className="w-7 h-7 rounded-lg object-contain shrink-0 bg-white/5"
+            draggable={false}
           />
           <div className="min-w-0 flex-1">
             <div className="text-[11px] sm:text-xs text-white/60 font-medium leading-tight">
