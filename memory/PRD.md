@@ -1,5 +1,15 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — 390px phone layout fixes (SHIPPED)
+- **Bottom tab bar only for logged-in users**: `MobileBottomNav.js` now returns null when `useAuth().user` is falsy, so the public home / landing / auth no longer have the fixed bar covering the "Create your free account" CTA.
+- **Landing header de-crowded**: Language, theme and design-mode toggles moved into a right-aligned kebab popover (`landing-mobile-menu-btn`), which freed the bar for logo, "Log in" link and "Get started" CTA at 390px; desktop ≥sm continues to show all toggles inline.
+- **Shock Showdown card fully readable on mobile**: card aspect changed from 21/9 to 4/3 at <sm so crests have vertical room; player cutouts hidden <sm so they can't eat crest width; sponsor pill shrunk, capped to 45% max-width, tagline hidden <sm; footer-ribbon pick text no longer `truncate`s — it wraps with `leading-snug break-words`; "Log in to view" shortened to "Log in" at narrow widths.
+- **"Shock games of the day · Top 3 picks"** header now uses `flex-wrap` so the pagination dots drop below cleanly when the title doesn't fit.
+- **Sweep at 390px**: `/`, `/live`, `/schedule`, `/halftime`, `/history`, `/accuracy` all report `document.scrollWidth - innerWidth == 0` (no horizontal overflow); visual sweep clean.
+- No feature, data, or bet-placement code touched; frontend compiles cleanly.
+
+
+
 ## 2026-12-16 — Home page tidy-up (SHIPPED)
 - **Logo everywhere on the home**: the `N`-letter tile in both the Landing-page header and the Shock-games carousel footer ribbon now renders `/ndakubet-logo.jpg` (same asset already used by `TopNav`, `AuthPage`, `Footer`, `TerminalChrome`).
 - **One footer**: removed `LandingPage.js`'s inline `<footer>` so only the site-wide `<Footer />` from `App.js` renders; DOM check confirms exactly one `<footer>` element on the page.

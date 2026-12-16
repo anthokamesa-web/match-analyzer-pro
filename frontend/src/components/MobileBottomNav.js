@@ -49,8 +49,11 @@ export default function MobileBottomNav() {
   const [marketsOpen, setMarketsOpen] = useState(false);
 
   // Hide on the public-facing landing/auth/share routes — these don't
-  // benefit from app-chrome and look better full-bleed.
+  // benefit from app-chrome and look better full-bleed.  Also hide for
+  // anonymous visitors anywhere: the bar's tabs lead to pages they can't
+  // use yet, and it covers the public hero's CTAs on narrow screens.
   const HIDE_ON = ["/auth", "/share"];
+  if (!user) return null;
   if (HIDE_ON.some((p) => pathname.startsWith(p))) return null;
 
   const handleSheetLink = (to) => {

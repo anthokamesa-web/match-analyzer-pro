@@ -1,9 +1,11 @@
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
   Star,
+  MoreVertical,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import DesignModeToggle from "../components/terminal/DesignModeToggle";
@@ -21,12 +23,30 @@ const LandingPage = () => {
   const navigate = useNavigate();
   const { theme, toggleTheme } = useTheme();
   const { t } = useTranslation();
+  // 2026-12-16 — Compact mobile header: language / theme / design-mode
+  // live inside a kebab menu so Log in + Get started always fit at 390px.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocClick = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("touchstart", onDocClick);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("touchstart", onDocClick);
+    };
+  }, [menuOpen]);
 
   return (
     <div className="min-h-screen bg-background text-foreground">
-      {/* Top nav (minimal — no app links yet).
-          Iter 145t — Mobile compact mode: hide subtitle + "Log in" text-button
-          on <sm so the bar fits a 360-393px iPhone width without wrapping. */}
+      {/* Top nav — compact at 390px: logo + Log in + Get started + kebab.
+          Language, theme and design-mode toggles live inside the kebab
+          popover so the bar never wraps or clips any control. */}
       <header className="border-b border-border sticky top-0 z-40 bg-background/85 backdrop-blur-xl pt-safe">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -44,19 +64,22 @@ const LandingPage = () => {
             </div>
           </div>
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            <LanguageSwitcher compact />
-            <button
-              onClick={toggleTheme}
-              className="text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors px-2 sm:px-3 py-1.5 min-touch sm:min-h-0 sm:min-w-0"
-              data-testid="landing-theme-toggle"
-              aria-label="Toggle theme"
-            >
-              {theme === "dark" ? "☀" : "☾"}
-            </button>
-            <DesignModeToggle />
+            {/* Desktop controls — hidden on mobile to free the bar. */}
+            <div className="hidden sm:flex items-center gap-2">
+              <LanguageSwitcher compact />
+              <button
+                onClick={toggleTheme}
+                className="text-xs font-semibold text-muted-foreground hover:text-foreground transition-colors px-3 py-1.5"
+                data-testid="landing-theme-toggle"
+                aria-label="Toggle theme"
+              >
+                {theme === "dark" ? "☀" : "☾"}
+              </button>
+              <DesignModeToggle />
+            </div>
             <button
               onClick={() => navigate("/auth")}
-              className="hidden sm:inline-flex text-sm font-semibold px-4 py-2 rounded-full hover:bg-muted transition-colors"
+              className="text-xs sm:text-sm font-semibold px-3 sm:px-4 py-2 rounded-full hover:bg-muted transition-colors"
               data-testid="landing-login-btn"
             >
               {t("common.login")}
@@ -68,6 +91,41 @@ const LandingPage = () => {
             >
               {t("common.getStarted")}
             </button>
+            {/* Mobile kebab — hosts language / theme / design-mode. */}
+            <div className="relative sm:hidden" ref={menuRef}>
+              <button
+                onClick={() => setMenuOpen((v) => !v)}
+                className="min-touch flex items-center justify-center rounded-full hover:bg-muted transition-colors"
+                data-testid="landing-mobile-menu-btn"
+                aria-label="More options"
+                aria-expanded={menuOpen}
+              >
+                <MoreVertical size={18} className="text-muted-foreground" />
+              </button>
+              {menuOpen && (
+                <div
+                  className="absolute right-0 top-full mt-2 min-w-[180px] rounded-xl border border-border bg-card shadow-2xl p-2 z-50 flex flex-col gap-1"
+                  data-testid="landing-mobile-menu"
+                >
+                  <div className="flex items-center justify-between px-2 py-1.5">
+                    <span className="text-xs text-muted-foreground">Language</span>
+                    <LanguageSwitcher compact />
+                  </div>
+                  <button
+                    onClick={() => { toggleTheme(); setMenuOpen(false); }}
+                    className="flex items-center justify-between px-2 py-2 rounded-lg hover:bg-muted transition-colors text-sm"
+                    data-testid="landing-mobile-theme-toggle"
+                  >
+                    <span>Theme</span>
+                    <span className="text-muted-foreground">{theme === "dark" ? "Dark" : "Light"}</span>
+                  </button>
+                  <div className="flex items-center justify-between px-2 py-1.5">
+                    <span className="text-xs text-muted-foreground">Design</span>
+                    <DesignModeToggle />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
