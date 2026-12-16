@@ -6,9 +6,9 @@ import {
   Star,
   Activity,
   Calendar,
-  Sparkles,
   ShieldCheck,
   TrendingUp,
+  Zap,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import DesignModeToggle from "../components/terminal/DesignModeToggle";
@@ -40,7 +40,7 @@ const LandingPage = () => {
             </div>
             <div className="min-w-0">
               <div className="font-display font-bold tracking-tight truncate text-sm sm:text-base">NDAKUBET</div>
-              <div className="hidden sm:block text-[10px] tracking-[0.18em] uppercase text-muted-foreground">
+              <div className="hidden sm:block text-xs text-muted-foreground">
                 AI football intel
               </div>
             </div>
@@ -78,20 +78,17 @@ const LandingPage = () => {
 
       {/* Hero */}
       <section className="relative overflow-hidden border-b border-border">
-        <div className="pointer-events-none absolute -top-32 -right-32 h-[28rem] w-[28rem] rounded-full bg-amber-400/15 blur-[120px]" />
-        <div className="pointer-events-none absolute -bottom-32 -left-32 h-[26rem] w-[26rem] rounded-full bg-emerald-500/10 blur-[120px]" />
         <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 sm:py-24 lg:py-28">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
             {/* Copy */}
             <div className="lg:col-span-7">
-              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-[0.16em] uppercase text-amber-600 dark:text-amber-400 mb-5">
-                <Sparkles size={14} className="fill-amber-400 text-amber-400" />
-                <span>{t("landing.eyebrow")}</span>
+              <div className="text-sm font-medium text-muted-foreground mb-5">
+                {t("landing.eyebrow")}
               </div>
               <h1 className="font-display text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight leading-[1.05]">
                 {t("landing.headlinePart1")}
                 <br />
-                <span className="text-amber-600 dark:text-amber-400">{t("landing.headlineHighlight")}</span> {t("landing.headlinePart2")}
+                <span className="text-primary">{t("landing.headlineHighlight")}</span>
               </h1>
               <p className="mt-6 text-base sm:text-lg text-muted-foreground max-w-xl leading-relaxed">
                 {t("landing.subhead")}
@@ -134,19 +131,19 @@ const LandingPage = () => {
             {/* Sample card mockup */}
             <div className="lg:col-span-5">
               <div className="relative rounded-3xl border border-border bg-card/95 backdrop-blur-sm p-6 shadow-2xl">
-                <div className="absolute -top-3 -right-3 inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-500 text-emerald-50 text-[10px] font-bold tracking-[0.16em] uppercase shadow-md">
-                  ● {t("landing.samplePick")}
+                <div className="absolute -top-3 -right-3 inline-flex items-center gap-1 px-3 py-1 rounded-full bg-success text-success-foreground text-xs font-semibold shadow-md">
+                  {t("landing.samplePick")}
                 </div>
-                <div className="flex items-center justify-between text-[10px] font-bold tracking-[0.08em] uppercase text-muted-foreground mb-3">
+                <div className="flex items-center justify-between text-xs text-muted-foreground mb-3">
                   <span>🇬🇧 Premier League</span>
-                  <span className="font-tabular">SAT 16:30</span>
+                  <span className="font-tabular">Sat 16:30</span>
                 </div>
                 <div className="font-display text-lg sm:text-xl font-bold leading-snug mb-3">
                   Manchester City <span className="text-muted-foreground font-normal">vs</span> Brentford
                 </div>
                 <div className="rounded-2xl bg-muted/40 border border-border p-4">
-                  <div className="flex items-center justify-between text-[10px] font-bold tracking-[0.08em] uppercase text-muted-foreground mb-2">
-                    <span>HT Both teams to score</span>
+                  <div className="flex items-center justify-between text-xs text-muted-foreground mb-2">
+                    <span>Half-time, both teams to score</span>
                     <span className="inline-flex items-center gap-0.5">
                       {[1, 2, 3, 4, 5].map((n) => (
                         <Star
@@ -154,8 +151,8 @@ const LandingPage = () => {
                           size={11}
                           className={
                             n <= 4
-                              ? "fill-amber-400 text-amber-400"
-                              : "fill-transparent text-amber-400/30"
+                              ? "fill-primary text-primary"
+                              : "fill-transparent text-primary/30"
                           }
                         />
                       ))}
@@ -163,16 +160,16 @@ const LandingPage = () => {
                   </div>
                   <div className="flex items-baseline justify-between">
                     <span className="font-display font-bold text-2xl">No</span>
-                    <span className="font-tabular font-bold text-2xl text-amber-600 dark:text-amber-400">
+                    <span className="font-tabular font-bold text-2xl text-primary">
                       85%
                     </span>
                   </div>
                   <div className="mt-2 h-1.5 w-full bg-background rounded-full overflow-hidden">
-                    <div className="h-full bg-amber-400" style={{ width: "85%" }} />
+                    <div className="h-full bg-primary" style={{ width: "85%" }} />
                   </div>
                 </div>
                 <p className="mt-4 text-xs text-muted-foreground">
-                  Trust 4★ · league hit-rate 70% (n=180) · calibrated bucket gap 4.2pp
+                  Trust 4★, league hit-rate 70% over the last 180 matches.
                 </p>
               </div>
             </div>
@@ -218,7 +215,7 @@ const LandingPage = () => {
               copy={t("landing.features.slipsDesc")}
             />
             <FeatureCard
-              Icon={Sparkles}
+              Icon={Zap}
               title={t("landing.features.betway")}
               copy={t("landing.features.betwayDesc")}
             />
@@ -258,7 +255,7 @@ const LandingPage = () => {
       <footer className="border-t border-border py-8">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
-            © {new Date().getFullYear()} NDAKUBET · Data-driven football intelligence
+            © {new Date().getFullYear()} NDAKUBET. Data-driven football intelligence.
           </p>
           <p className="text-[11px] text-muted-foreground max-w-xl">
             Predictions are for informational purposes only. 18+. Please gamble responsibly.
@@ -270,8 +267,8 @@ const LandingPage = () => {
 };
 
 const FeatureCard = ({ Icon, title, copy }) => (
-  <div className="rounded-2xl border border-border bg-card p-6 hover:border-amber-400/40 transition-colors">
-    <div className="inline-flex items-center justify-center h-10 w-10 rounded-xl bg-amber-400/15 text-amber-600 dark:text-amber-400 mb-4">
+  <div className="rounded-2xl border border-border bg-card p-6 hover:border-primary/40 transition-colors">
+    <div className="inline-flex items-center justify-center h-10 w-10 rounded-xl bg-primary/15 text-primary mb-4">
       <Icon size={18} />
     </div>
     <h3 className="font-display font-bold text-lg tracking-tight mb-2">{title}</h3>

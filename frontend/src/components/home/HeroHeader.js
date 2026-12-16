@@ -22,22 +22,22 @@ export const HeroHeader = ({ title, subtitle, eyebrow = "Top 25 daily picks", ri
         }
       >
         <div className="flex flex-col gap-5">
-          <span className="eyebrow" data-testid="hero-eyebrow">{eyebrow}</span>
+          <span className="text-sm font-medium text-muted-foreground" data-testid="hero-eyebrow">{eyebrow}</span>
           <h1
             className="font-display text-[44px] sm:text-[64px] lg:text-[84px] font-bold leading-[0.95] tracking-[-0.035em] text-foreground"
             data-testid="hero-title"
           >
             {title || (
               <>
-                Easy-to-Predict
+                Easy-to-predict
                 <br />
-                <span className="text-primary">Top 25 Games.</span>
+                <span className="text-primary">top 25 games.</span>
               </>
             )}
           </h1>
           <p className="text-base sm:text-lg text-muted-foreground max-w-2xl leading-relaxed">
             {subtitle ||
-              "Data-driven football betting intelligence powered by multi-source consensus, team stats and an ELO + bivariate-Poisson engine."}
+              "Clear picks, honest odds, and a star rating on every tip so you know how often it has actually won."}
           </p>
           <div className="pt-1">
             <TrackRecordBadge days={30} />

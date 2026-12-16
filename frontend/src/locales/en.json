@@ -54,27 +54,27 @@
     "backToPredictions": "← Back to predictions"
   },
   "landing": {
-    "eyebrow": "Football intelligence, not noise",
-    "headlinePart1": "Bet with the model that",
-    "headlineHighlight": "teaches itself",
-    "headlinePart2": "every match.",
-    "subhead": "NDAKUBET fuses ELO + bivariate-Poisson math with live in-play signals and a self-learning calibration layer. Every market comes with a 1-5★ Trust Score so you know which picks the model has actually proven, not just predicted.",
+    "eyebrow": "Football predictions you can trust",
+    "headlinePart1": "Smarter football picks,",
+    "headlineHighlight": "every match day.",
+    "headlinePart2": "",
+    "subhead": "Clear picks, honest odds, and a star rating on every tip so you know how often the call has actually won. Browse today's slate, build a slip, and place it in a tap.",
     "samplePick": "Sample pick",
     "membersAreaTitle": "Everything inside the members area.",
-    "membersAreaSubtitle": "No tier paywalls — your free account unlocks the entire stack the moment you sign up.",
+    "membersAreaSubtitle": "No tier paywalls. Your free account unlocks the entire stack the moment you sign up.",
     "features": {
-      "trust": "1-5★ Trust Scores",
-      "trustDesc": "Every pick carries a star rating earned from rolling-30-day calibration data.",
+      "trust": "1 to 5 star trust scores",
+      "trustDesc": "Every pick carries a star rating earned from its last 30 days of results.",
       "live": "Live in-play signals",
-      "liveDesc": "Momentum, pressure, dangerous attacks, next-goal probability — refreshed every 30s.",
+      "liveDesc": "Momentum, pressure, dangerous attacks, next-goal odds, refreshed every 30 seconds.",
       "weekend": "Weekend Big Slate",
-      "weekendDesc": "Curated 4-5★ elite-league picks ranked across Saturday + Sunday.",
-      "selfLearning": "Self-learning calibration",
-      "selfLearningDesc": "Every settled match retunes the per-market shrink rules — accuracy compounds.",
+      "weekendDesc": "Curated 4 and 5 star picks ranked across Saturday and Sunday.",
+      "selfLearning": "Accuracy that compounds",
+      "selfLearningDesc": "Every settled match retunes the model, so the picks get sharper with time.",
       "slips": "Daily curated betslips",
-      "slipsDesc": "Morning + evening accumulators built from the day's highest-trust legs.",
-      "betway": "One-click Betway routing",
-      "betwayDesc": "Place the slip on Betway directly from the card — no copy-paste."
+      "slipsDesc": "Morning and evening accumulators built from the day's highest-trust legs.",
+      "betway": "One-tap Betway routing",
+      "betwayDesc": "Place the slip on Betway directly from the card. No copy-paste."
     },
     "ctaTitle": "Ready to see the slate?",
     "ctaSubtitle": "Sign up free in under 30 seconds. We never sell your data."
@@ -85,9 +85,9 @@
     "avgConfidence": "Avg confidence",
     "highConfidencePicks": "High-confidence picks",
     "weekendBigSlate": "This Weekend's Big Slate",
-    "weekendEyebrow": "Sat – Sun · 4-5★ picks",
+    "weekendEyebrow": "Saturday and Sunday, 4 and 5 star picks",
     "nowPlaying": "Now Playing",
-    "nowPlayingEyebrow": "Live · polls every 60s",
+    "nowPlayingEyebrow": "Live, polls every 60 seconds",
     "noLive": "No live matches right now",
     "watchLive": "Watch live",
     "betLive": "Bet live"
@@ -100,7 +100,7 @@
     "lingala": "Lingala"
   },
   "footer": {
-    "tagline": "AI football intelligence — bet with the model that teaches itself every match.",
+    "tagline": "AI football intelligence. Picks that explain themselves, every match.",
     "rights": "All rights reserved.",
     "responsible": "Always gamble responsibly. NDAKUBET is informational and does not place bets on your behalf without explicit consent.",
     "links": {

@@ -51,27 +51,27 @@
     "backToPredictions": "← Zonga na ba prédictions"
   },
   "landing": {
-    "eyebrow": "Intelligence ya football, makelele te",
-    "headlinePart1": "Beta na modèle oyo",
-    "headlineHighlight": "emiteyelaka yango moko",
-    "headlinePart2": "na match nyonso.",
-    "subhead": "NDAKUBET e sangisaka maths ya ELO + bivariate-Poisson na ba signaux ya direct ná couche ya calibration oyo emiteyelaka yango moko. Marché nyonso ezali na Score ya Confiance 1-5★ mpo oyeba ba picks nini modèle emonisaki solo, kaka e prédire te.",
+    "eyebrow": "Ba prédictions ya football oyo okoki kotia motema",
+    "headlinePart1": "Ba picks ya football ya mayele,",
+    "headlineHighlight": "mokolo nyonso ya match.",
+    "headlinePart2": "",
+    "subhead": "Ba picks ya polele, ba côtes ya solo, mpe minzoto na pick nyonso mpo oyeba mbala boni oyo esilá kolonga. Tala slate ya lelo, tonga slip, mpe tia yango na clic moko.",
     "samplePick": "Exemple ya pick",
     "membersAreaTitle": "Nionso kati ya espace ya ba membres.",
-    "membersAreaSubtitle": "Mur ya kofuta te — kɔnti na yo ya ofele efungolaka pile mobimba ntango okangami.",
+    "membersAreaSubtitle": "Mur ya kofuta te. Kɔnti na yo ya ofele efungolaka pile mobimba ntango okangami.",
     "features": {
       "trust": "Ba Scores ya Confiance 1-5★",
-      "trustDesc": "Pick nyonso ezali na minzoto oyo ewutaki na ba données ya calibration ya mikolo 30.",
+      "trustDesc": "Pick nyonso ezali na minzoto oyo ewutaki na ba résultats ya mikolo 30 ya kala.",
       "live": "Ba signaux ya direct",
-      "liveDesc": "Momentum, pression, ba attaques ya danger, probabilité ya but oyo elandi — e rafraîchir na ba secondes 30.",
+      "liveDesc": "Momentum, pression, ba attaques ya danger, probabilité ya but oyo elandi, e rafraîchir na ba secondes 30.",
       "weekend": "Slate monene ya weekend",
-      "weekendDesc": "Ba picks 4-5★ ya ba ligues ya nkembo ya samedi + dimanche.",
-      "selfLearning": "Calibration oyo emiteyelaka yango moko",
-      "selfLearningDesc": "Match nyonso oyo esili e retuner ba règles ya shrink ya marché — bosikisiki e matisaka.",
+      "weekendDesc": "Ba picks 4 na 5★ ya samedi na dimanche.",
+      "selfLearning": "Bosikisiki oyo ematisaka",
+      "selfLearningDesc": "Match nyonso oyo esili e retuner modèle, bongo ba picks e komaka makasi na ntango.",
       "slips": "Ba betslips ya mokolo",
-      "slipsDesc": "Ba accumulateurs ya ntɔngɔ + mpokwa oyo etongami na ba legs ya confiance makasi.",
+      "slipsDesc": "Ba accumulateurs ya ntɔngɔ na mpokwa oyo etongami na ba legs ya confiance makasi.",
       "betway": "Routing Betway ya clic moko",
-      "betwayDesc": "Tia slip na Betway directement banda carte — ko copier-coller te."
+      "betwayDesc": "Tia slip na Betway directement banda carte. Ko copier-coller te."
     },
     "ctaTitle": "Ozali pene omona slate?",
     "ctaSubtitle": "Mikoma ofele na kati ya ba secondes 30 te. Totɛkaka ba données na yo te."
@@ -82,9 +82,9 @@
     "avgConfidence": "Confiance moyenne",
     "highConfidencePicks": "Ba picks ya confiance makasi",
     "weekendBigSlate": "Slate monene ya weekend oyo",
-    "weekendEyebrow": "Sam – Dim · ba picks 4-5★",
+    "weekendEyebrow": "Samedi na dimanche, ba picks 4 na 5★",
     "nowPlaying": "Ezali kokima lelo",
-    "nowPlayingEyebrow": "Direct · esondaka na ba secondes 60",
+    "nowPlayingEyebrow": "Direct, esondaka na ba secondes 60",
     "noLive": "Match ya direct ezali te sikoyo",
     "watchLive": "Talá direct",
     "betLive": "Beta direct"
@@ -97,7 +97,7 @@
     "lingala": "Lingála"
   },
   "footer": {
-    "tagline": "Intelligence AI ya football — beta na modèle oyo emiteyelaka yango moko na match nyonso.",
+    "tagline": "Intelligence AI ya football. Ba picks ya polele, na match nyonso.",
     "rights": "Ba droits nyonso ebombami.",
     "responsible": "Beta na mayele ntango nyonso. NDAKUBET ezali kaka makambo te ná etielaka ba paris te na kombo na yo soki ondimi te polele.",
     "links": {

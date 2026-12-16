@@ -1,5 +1,15 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-16 — Calmer copy, fewer decorations (SHIPPED)
+- Removed the AI-template small-caps / letter-spaced "eyebrow" labels on the public pages.  "FOOTBALL INTELLIGENCE, NOT NOISE" → "Football predictions you can trust"; "SHOCK GAMES OF THE DAY · TOP 3 PICKS" → "Shock games of the day  Top 3 picks"; "HT BOTH TEAMS TO SCORE" → "Half-time, both teams to score"; "PREDICTED BY NDAKUBET AI" → "Predicted by NDAKUBET AI"; "LOG IN TO VIEW" / "SEE ANALYSIS" / "BET NOW / BETWAY" / "AI FOOTBALL INTEL" all in sentence case.
+- Dropped the Flame + Sparkles icons from the Shock-games strip and sample-pick card.
+- Removed the two decorative amber/emerald blur-glows under the hero and the radial-gradient "stadium mesh" behind the carousel card.  The "N" badge in the carousel footer is now flat brand yellow instead of amber→rose gradient.
+- Rewrote the home headline and subhead in plain, confident bettor language.  All "bivariate-Poisson", "self-learning calibration" and "calibrated bucket gap 4.2pp" references are stripped from the public page and from `HeroHeader.js`'s fallback copy.  The sample-pick footer now reads "Trust 4★, league hit-rate 70% over the last 180 matches."
+- Em-dashes in public copy (`en.json`, `ln.json`, `LandingPage.js` footer) replaced with commas or full stops.  Lingala copy mirrors the new tone.
+- No feature, data, or bet-placement code touched.  Smoke screenshot clean, frontend compiles with no errors.
+
+
+
 ## 2026-12-16 — Unified sportsbook design system (SHIPPED)
 - **One look, one guide**: new `/app/design_guidelines.md` is the single source of truth — dark canvas, brand yellow (logo) as the only accent, green = win, red = loss, no other colour carries meaning.
 - **Two typefaces only**: Inter (all text) + IBM Plex Mono (odds, stakes, P/L, timestamps).  Removed the live imports of Barlow Condensed, Bricolage Grotesque, Geist, Geist Mono, IBM Plex Sans, Inter Tight and JetBrains Mono from `public/index.html`, `index.css`, and `tailwind.config.js`.
