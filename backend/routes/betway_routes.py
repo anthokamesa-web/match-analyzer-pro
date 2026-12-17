@@ -343,6 +343,16 @@ def build_betway_router(db) -> APIRouter:
                 "updated_at": doc.get("updated_at"),
             }
 
+    @router.get("/capabilities")
+    async def get_capabilities(user=Depends(get_current_user)):
+        """Ticket 335223 - what the user's Betway site supports, so the UI
+        can grey out Booking code only where codes don't exist."""
+        from betway_automation import booking_codes_supported
+        doc = await db.betway_accounts.find_one(
+            {"user_id": user["id"]}, {"_id": 0, "betway_url": 1},
+        ) or {}
+        return {"booking_codes": booking_codes_supported(doc.get("betway_url"))}
+
     @router.delete("/account")
     async def delete_account(user=Depends(get_current_user)):
         res = await db.betway_accounts.delete_one({"user_id": user["id"]})

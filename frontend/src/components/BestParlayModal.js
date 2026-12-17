@@ -41,6 +41,14 @@ export const BestParlayModal = ({ open, onOpenChange, predictions }) => {
   const [betId, setBetId] = useState(null);
   const [betDoc, setBetDoc] = useState(null);
   const [action, setAction] = useState("place");
+  // Ticket 335223 - booking codes don't exist on Betway Canada.
+  const [bookingCodes, setBookingCodes] = useState(true);
+  useEffect(() => {
+    if (!open || !token) return;
+    axios.get(`${API}/betway/capabilities`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => setBookingCodes(r.data?.booking_codes !== false))
+      .catch(() => {});
+  }, [open, token]);
 
   useEffect(() => {
     if (open) {
@@ -418,7 +426,8 @@ export const BestParlayModal = ({ open, onOpenChange, predictions }) => {
               </button>
               <button
                 type="button" role="radio" aria-checked={action === "booking_code"}
-                onClick={() => setAction("booking_code")}
+                onClick={() => bookingCodes && setAction("booking_code")}
+                disabled={!bookingCodes}
                 data-testid="action-booking-code"
                 className={`p-3 rounded-xl border text-left transition-colors ${
                   action === "booking_code"
@@ -430,7 +439,9 @@ export const BestParlayModal = ({ open, onOpenChange, predictions }) => {
                   <Ticket className="w-4 h-4" /> Booking code only
                 </div>
                 <div className="text-xs text-muted-foreground mt-1">
-                  Bot builds the slip then returns a share code — you place it yourself.
+                  {bookingCodes
+                    ? "Bot builds the slip then returns a share code — you place it yourself."
+                    : "Betway's Canadian site doesn't offer booking codes, so Booking code only can't produce a code there. Use Automatic placement, or place the picks yourself from Slip History."}
                 </div>
               </button>
             </div>

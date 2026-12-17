@@ -1,5 +1,17 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-17 — Predict toolbar redesign (SHIPPED)
+- Rewrote `frontend/src/components/home/HeroActionBar.js` to match `design_guidelines.md`.  Pure visual + layout refactor — every prop, handler, API call, `data-testid` and the bet-placement code remain unchanged.
+- **Two zones**: a Filters card (`hero-filters-zone`) containing League scope + Day + Competition / Tier; a flat Actions row (`hero-actions-zone`).  Filters no longer look like actions.
+- **Flat segmented controls**: `rounded-md h-9`, text only, no icons.  Scope shows "All leagues / Big Leagues Premium / Elite week" (mobile: "All / Big leagues / Elite week"); Day shows "Today / Tomorrow"; LIVE pill badge replaced with a small green dot (`scope-big-leagues-live-dot`).
+- **Tier is now a single Select** (`tier-select-trigger`) labelled "Tier"; options are All / Diamond / Platinum / Gold / Silver / Bronze with each description, **no emojis**.  Elite-league dropdown also lost the flag emojis; label is sentence-case "Elite leagues, 7-day window".
+- **Actions row**: Regenerate is the only primary yellow button — no Sparkles, no glow shadow.  Compile tiers and Export are outline buttons.  Below 640 px (`sm`), Compile tiers + Export collapse into one "More" dropdown next to Regenerate (`actions-more-btn`).  Original desktop testids retained; mobile variants carry `-mobile` suffixes so no existing tests break.
+- **Regenerate confirm**: removed the Sparkles icon and the "Bivariate Poisson" wording; the dialog now simply says "recomputes every match from scratch".
+- **Label style**: all-caps "TIER" eyebrow removed; filters use sentence-case `text-xs text-muted-foreground` labels.
+- Signed-in sweep: 390 px toolbar has `scrollWidth - innerWidth == 0` (zero overflow) and fits in three tidy rows (League scope → Day → Tier) with a single actions row below.  1400 px lays out as a clean horizontal card with Regenerate + outlines.
+
+
+
 ## 2026-12-16 — Logo swap to the white wordmark (SHIPPED)
 - New white NDAKUBET wordmark (N-swoosh + football + "PREDICT · ANALYZE · WIN" tagline) saved at `/app/frontend/public/ndakubet-logo.png` (1922×433 after margin-trim, background made transparent so it reads cleanly on the dark canvas). Regenerated square-icon crop (256×256) at `/app/frontend/public/ndakubet-icon.png` from the new mark for favicon / apple-touch-icon / push / Shock Games badge.
 - No code edits needed: every call site already points to `/ndakubet-logo.png` and `/ndakubet-icon.png` from the previous rollout.

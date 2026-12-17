@@ -45,6 +45,14 @@ export default function AutoBetPage() {
   const [draft, setDraft] = useState(null);
 
   const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+  // Ticket 335223 - booking codes don't exist on Betway Canada.
+  const [bookingCodes, setBookingCodes] = useState(true);
+  useEffect(() => {
+    if (!token) return;
+    axios.get(`${API}/betway/capabilities`, { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => setBookingCodes(r.data?.booking_codes !== false))
+      .catch(() => {});
+  }, [token]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -197,8 +205,15 @@ export default function AutoBetPage() {
                 className="bg-slate-950 border border-slate-700 rounded-md px-2 py-2 text-sm text-slate-100"
               >
                 <option value="auto">Automatic placement</option>
-                <option value="booking_code">Booking code only</option>
+                <option value="booking_code" disabled={!bookingCodes}>
+                  {bookingCodes ? "Booking code only" : "Booking code only (not on Betway Canada)"}
+                </option>
               </select>
+              {!bookingCodes && (
+                <p className="text-xs text-amber-300" data-testid="booking-code-unavailable-note">
+                  Betway's Canadian site doesn't offer booking codes, so Booking code only can't produce a code there. Use Automatic placement, or place the picks yourself from Slip History.
+                </p>
+              )}
             </div>
           </CardContent>
           <div className="px-6 pb-4 text-xs text-slate-500">

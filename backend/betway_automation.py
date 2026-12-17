@@ -11269,6 +11269,25 @@ async def _run(
         await _tear_down(pw, browser)
 
 
+# Ticket 335223 - Betway's global platform (betway.com/g/..., which serves
+# Canada, and betway.ca) has no booking-code / share-slip feature: every
+# booking_code run against it ended in no_booking_code.  Fail fast instead
+# of opening a browser for a code that can't exist.  Regional sites with
+# their own domain (e.g. betway.com.gh) keep the normal booking-code flow.
+_NO_BOOKING_CODE_HOSTS = ("betway.com", "betway.ca")
+BOOKING_CODE_UNAVAILABLE_MSG = (
+    "Betway's Canadian site doesn't offer booking codes, so no code can be "
+    "made. Switch Placement mode to Automatic placement, or place these "
+    "picks yourself from Slip History."
+)
+
+
+def booking_codes_supported(betway_url: Optional[str] = None) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(betway_url or BETWAY_URL).hostname or "").lower()
+    return not any(host == h or host.endswith("." + h) for h in _NO_BOOKING_CODE_HOSTS)
+
+
 async def run_betway_parlay(
     *,
     username: str,
@@ -11293,6 +11312,12 @@ async def run_betway_parlay(
     # ``verify_only`` runs now also hold the lock (they still open a
     # browser session and clobber a parallel placement).  ``probe_only``
     # — pure HTTP, no browser — stays lock-free.
+    if action == "booking_code" and not probe_only and not booking_codes_supported(betway_url):
+        return {
+            "success": False, "stage": "booking_code_unavailable",
+            "message": BOOKING_CODE_UNAVAILABLE_MSG, "booking_code": None,
+            "bet_id": None, "screenshot_b64": "", "skipped_selections": [],
+        }
     # Ticket 335223 — Local Companion routing.  A paired user's task
     # runs on the pod that holds their companion link ("local"), is
     # handed to that pod ("remote"), or pauses ("offline").  It never

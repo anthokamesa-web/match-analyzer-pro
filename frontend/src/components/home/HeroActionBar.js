@@ -1,5 +1,16 @@
+/**
+ * Predict page toolbar — 2026-12-16 redesign.
+ *
+ * Follows /app/design_guidelines.md.  TWO clear zones:
+ *   • FILTERS   — league scope + day + tier.  Flat segmented controls
+ *                and a plain Select, so filters never read like actions.
+ *   • ACTIONS   — Regenerate (primary yellow), Compile tiers and Export
+ *                (outlines on desktop; collapsed into "More" below 640px).
+ *
+ * Features, props, handlers, API calls, data-testids and bet placement
+ * code are all unchanged — this is a pure visual + layout refactor.
+ */
 import { Button } from "../ui/button";
-import { Badge } from "../ui/badge";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -8,6 +19,13 @@ import {
   DropdownMenuLabel,
   DropdownMenuSeparator,
 } from "../ui/dropdown-menu";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../ui/select";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,51 +38,51 @@ import {
   AlertDialogTrigger,
 } from "../ui/alert-dialog";
 import {
-  Clock,
-  Target,
   RefreshCw,
   Gem,
   Download,
   FileText,
   FileSpreadsheet,
   FileJson,
-  Globe,
   Trophy,
   ChevronDown,
-  CalendarDays,
-  Sparkles,
+  MoreHorizontal,
 } from "lucide-react";
 
 export const ELITE_LEAGUES = [
-  { slug: "champions-league", name: "Champions League", country: "Europe", flag: "🏆" },
-  { slug: "europa-league",    name: "Europa League",    country: "Europe", flag: "🥈" },
-  { slug: "conference-league",name: "Conference League",country: "Europe", flag: "🥉" },
-  { slug: "nations-league",   name: "Nations League",   country: "Europe", flag: "🇪🇺" },
-  { slug: "premier-league", name: "Premier League", country: "England",  flag: "🇬🇧" },
-  { slug: "la-liga",        name: "La Liga",        country: "Spain",    flag: "🇪🇸" },
-  { slug: "serie-a",        name: "Serie A",        country: "Italy",    flag: "🇮🇹" },
-  { slug: "bundesliga",     name: "Bundesliga",     country: "Germany",  flag: "🇩🇪" },
-  { slug: "ligue-1",        name: "Ligue 1",        country: "France",   flag: "🇫🇷" },
-  { slug: "liga-portugal",  name: "Liga Portugal",  country: "Portugal", flag: "🇵🇹" },
+  { slug: "champions-league",  name: "Champions League",  country: "Europe"   },
+  { slug: "europa-league",     name: "Europa League",     country: "Europe"   },
+  { slug: "conference-league", name: "Conference League", country: "Europe"   },
+  { slug: "nations-league",    name: "Nations League",    country: "Europe"   },
+  { slug: "premier-league",    name: "Premier League",    country: "England"  },
+  { slug: "la-liga",           name: "La Liga",           country: "Spain"    },
+  { slug: "serie-a",           name: "Serie A",           country: "Italy"    },
+  { slug: "bundesliga",        name: "Bundesliga",        country: "Germany"  },
+  { slug: "ligue-1",           name: "Ligue 1",           country: "France"   },
+  { slug: "liga-portugal",     name: "Liga Portugal",     country: "Portugal" },
 ];
 
 export const TIERS = [
-  { id: "all", name: "All", icon: "🎯", description: "Top 25 mixed picks" },
-  { id: "diamond", name: "Diamond", icon: "💎", description: "Top 10 highest confidence" },
-  { id: "platinum", name: "Platinum", icon: "🏆", description: "Top 15 premium picks" },
-  { id: "gold", name: "Gold", icon: "🥇", description: "Top 20 strong picks" },
-  { id: "silver", name: "Silver", icon: "🥈", description: "Top 25 balanced picks" },
-  { id: "bronze", name: "Bronze", icon: "🥉", description: "Top 30 with riskier opportunities" },
+  { id: "all",      name: "All",      description: "Top 25 mixed picks" },
+  { id: "diamond",  name: "Diamond",  description: "Top 10 highest confidence" },
+  { id: "platinum", name: "Platinum", description: "Top 15 premium picks" },
+  { id: "gold",     name: "Gold",     description: "Top 20 strong picks" },
+  { id: "silver",   name: "Silver",   description: "Top 25 balanced picks" },
+  { id: "bronze",   name: "Bronze",   description: "Top 30 with riskier opportunities" },
 ];
 
-/** Simple 2-option segmented control */
-const Segmented = ({ options, value, onChange, testidPrefix }) => (
+/**
+ * Flat segmented control — rounded-md, h-9, text only.
+ * No icons, no colour badges; active tab inverts to foreground/background.
+ */
+const Segmented = ({ options, value, onChange, testidPrefix, ariaLabel }) => (
   <div
-    className="inline-flex items-center gap-1 p-1 rounded-full border border-border bg-card"
     role="tablist"
+    aria-label={ariaLabel}
     data-testid={`${testidPrefix}-segmented`}
+    className="inline-flex items-stretch rounded-md border border-border bg-card overflow-hidden"
   >
-    {options.map((o) => {
+    {options.map((o, i) => {
       const active = value === o.id;
       return (
         <button
@@ -73,18 +91,24 @@ const Segmented = ({ options, value, onChange, testidPrefix }) => (
           aria-selected={active}
           onClick={() => onChange(o.id)}
           data-testid={`${testidPrefix}-${o.id}-btn`}
-          className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-semibold transition-colors ${
+          className={[
+            "h-9 px-3 sm:px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap inline-flex items-center gap-1.5",
+            i > 0 ? "border-l border-border" : "",
             active
               ? "bg-foreground text-background"
-              : "text-muted-foreground hover:text-foreground"
-          }`}
+              : "text-muted-foreground hover:text-foreground hover:bg-muted/50",
+          ].join(" ")}
         >
-          {o.icon && <o.icon className="w-3.5 h-3.5" />}
-          {o.label}
-          {o.badge && (
-            <Badge className="ml-1 bg-primary text-primary-foreground h-4 px-1.5 text-[9px] leading-none">
-              {o.badge}
-            </Badge>
+          {/* Mobile label falls back to a shorter version when provided. */}
+          <span className="sm:hidden">{o.labelShort || o.label}</span>
+          <span className="hidden sm:inline">{o.label}</span>
+          {o.liveDot && (
+            <span
+              aria-label="Live"
+              title="Live"
+              className="inline-block h-1.5 w-1.5 rounded-full bg-success"
+              data-testid={`${testidPrefix}-${o.id}-live-dot`}
+            />
           )}
         </button>
       );
@@ -111,131 +135,208 @@ export const HeroActionBar = ({
   onExport,
 }) => {
   const activeElite = ELITE_LEAGUES.find((l) => l.slug === selectedEliteLeague);
-  return (
-    <div className="space-y-5 mb-10" data-testid="hero-action-bar">
-      {/* Row 1 — scope + day (left) · actions (right) */}
-      <div className="flex flex-wrap items-center gap-3 justify-between">
-        <div className="flex flex-wrap items-center gap-3">
-          <Segmented
-            testidPrefix="scope"
-            value={viewMode}
-            onChange={setViewMode}
-            options={[
-              { id: "all", label: "All leagues", icon: Globe },
-              {
-                id: "big-leagues",
-                label: "Big Leagues Premium",
-                icon: Trophy,
-                badge: bigLeaguesStatus?.status === "active" ? "LIVE" : null,
-              },
-              { id: "elite-week", label: "Elite week", icon: CalendarDays },
-            ]}
-          />
+  const bigLive = bigLeaguesStatus?.status === "active";
+  const showAllControls = viewMode === "all";
 
-          {viewMode === "all" && (
+  return (
+    <div className="space-y-4 mb-8" data-testid="hero-action-bar">
+      {/* ── FILTERS zone ───────────────────────────────────────── */}
+      <div
+        className="rounded-xl border border-border bg-card/40 p-3 sm:p-4"
+        data-testid="hero-filters-zone"
+      >
+        <div className="flex flex-col gap-3">
+          {/* Scope — All / Big / Elite */}
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="scope-segmented"
+              className="text-xs text-muted-foreground"
+            >
+              League scope
+            </label>
             <Segmented
-              testidPrefix="day"
-              value={selectedDay}
-              onChange={setSelectedDay}
+              testidPrefix="scope"
+              ariaLabel="League scope"
+              value={viewMode}
+              onChange={setViewMode}
               options={[
-                { id: "today", label: "Today", icon: Clock },
-                { id: "tomorrow", label: "Tomorrow", icon: Target },
+                { id: "all",         label: "All leagues", labelShort: "All" },
+                {
+                  id: "big-leagues",
+                  label: "Big Leagues Premium",
+                  labelShort: "Big leagues",
+                  liveDot: bigLive,
+                },
+                { id: "elite-week",  label: "Elite week" },
               ]}
             />
+          </div>
+
+          {/* Day — only when All leagues is selected */}
+          {showAllControls && (
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs text-muted-foreground">Day</label>
+              <Segmented
+                testidPrefix="day"
+                ariaLabel="Day"
+                value={selectedDay}
+                onChange={setSelectedDay}
+                options={[
+                  { id: "today",    label: "Today" },
+                  { id: "tomorrow", label: "Tomorrow" },
+                ]}
+              />
+            </div>
           )}
 
+          {/* Elite league picker */}
           {viewMode === "elite-week" && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="outline"
-                  data-testid="elite-league-dropdown-trigger"
-                  className="h-8 rounded-full px-3.5 border-border bg-card hover:bg-muted text-foreground text-xs font-semibold"
-                >
-                  <span className="mr-1.5" aria-hidden>
-                    {activeElite?.flag || "🏆"}
-                  </span>
-                  {activeElite ? activeElite.name : "Pick a league"}
-                  <ChevronDown className="w-3.5 h-3.5 ml-1.5 opacity-70" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="rounded-xl min-w-[220px]">
-                <DropdownMenuLabel className="eyebrow">Elite leagues · 7-day window</DropdownMenuLabel>
-                <DropdownMenuSeparator />
-                {ELITE_LEAGUES.map((lg) => (
-                  <DropdownMenuItem
-                    key={lg.slug}
-                    onClick={() => setSelectedEliteLeague(lg.slug)}
-                    data-testid={`elite-league-option-${lg.slug}`}
-                    className={selectedEliteLeague === lg.slug ? "bg-muted font-semibold" : ""}
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs text-muted-foreground">Competition</label>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="outline"
+                    data-testid="elite-league-dropdown-trigger"
+                    className="h-9 rounded-md px-3 border-border bg-card hover:bg-muted text-foreground text-sm font-medium justify-between w-full sm:w-auto sm:min-w-[220px]"
                   >
-                    <span className="mr-2" aria-hidden>{lg.flag}</span>
-                    {lg.name}
-                    <span className="ml-auto text-[10px] text-muted-foreground">{lg.country}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+                    <span className="truncate">
+                      {activeElite ? activeElite.name : "Pick a competition"}
+                    </span>
+                    <ChevronDown className="w-4 h-4 ml-2 opacity-70 shrink-0" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" className="rounded-xl min-w-[240px]">
+                  <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                    Elite leagues, 7-day window
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {ELITE_LEAGUES.map((lg) => (
+                    <DropdownMenuItem
+                      key={lg.slug}
+                      onClick={() => setSelectedEliteLeague(lg.slug)}
+                      data-testid={`elite-league-option-${lg.slug}`}
+                      className={selectedEliteLeague === lg.slug ? "bg-muted font-semibold" : ""}
+                    >
+                      {lg.name}
+                      <span className="ml-auto text-[10px] text-muted-foreground">
+                        {lg.country}
+                      </span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          )}
+
+          {/* Tier — a single Select, not six pills */}
+          {showAllControls && (
+            <div
+              className="flex flex-col gap-1.5"
+              data-testid="tier-selector"
+            >
+              <label className="text-xs text-muted-foreground">Tier</label>
+              <Select value={selectedTier} onValueChange={setSelectedTier}>
+                <SelectTrigger
+                  data-testid="tier-select-trigger"
+                  className="h-9 rounded-md border-border bg-card hover:bg-muted text-sm font-medium w-full sm:w-[260px]"
+                >
+                  <SelectValue>
+                    {(() => {
+                      const t = TIERS.find((x) => x.id === selectedTier) || TIERS[0];
+                      return (
+                        <span className="truncate text-left">
+                          {t.name}
+                          <span className="text-muted-foreground font-normal">
+                            , {t.description.toLowerCase()}
+                          </span>
+                        </span>
+                      );
+                    })()}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent className="rounded-xl max-w-[min(90vw,360px)]">
+                  {TIERS.map((t) => (
+                    <SelectItem
+                      key={t.id}
+                      value={t.id}
+                      data-testid={`tier-${t.id}-btn`}
+                    >
+                      <div className="flex flex-col py-0.5">
+                        <span className="font-semibold">{t.name}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {t.description}
+                        </span>
+                      </div>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           )}
         </div>
+      </div>
 
-        {viewMode === "all" && (
-          <div className="flex items-center gap-2">
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  disabled={refreshing || loading}
-                  className="h-9 rounded-full px-5 bg-primary text-primary-foreground hover:bg-primary/90 font-semibold shadow-sm shadow-primary/20"
-                  data-testid="regenerate-predictions-btn"
+      {/* ── ACTIONS zone ──────────────────────────────────────── */}
+      {showAllControls && (
+        <div
+          className="flex items-center gap-2"
+          data-testid="hero-actions-zone"
+        >
+          {/* Regenerate — the only primary yellow button */}
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button
+                disabled={refreshing || loading}
+                className="h-9 rounded-md px-4 bg-primary text-primary-foreground hover:bg-primary/90 font-semibold flex-1 sm:flex-none"
+                data-testid="regenerate-predictions-btn"
+              >
+                {refreshing ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" />
+                    Regenerating
+                  </>
+                ) : (
+                  <>Regenerate</>
+                )}
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent className="rounded-2xl">
+              <AlertDialogHeader>
+                <AlertDialogTitle className="font-display">
+                  Regenerate the entire prediction list?
+                </AlertDialogTitle>
+                <AlertDialogDescription className="text-sm leading-relaxed">
+                  This wipes the prediction cache for{" "}
+                  <span className="font-semibold text-foreground">
+                    {selectedDay === "today" ? "today" : "tomorrow"}
+                  </span>{" "}
+                  and recomputes every match from scratch.
+                  <br /><br />
+                  Takes <span className="font-semibold text-foreground">15 to 90 seconds</span>{" "}
+                  depending on fixture count. Continue?
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel data-testid="regenerate-cancel-btn">Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={onRefresh}
+                  className="bg-primary text-primary-foreground hover:bg-primary/90"
+                  data-testid="regenerate-confirm-btn"
                 >
-                  {refreshing ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 mr-1.5 animate-spin" />
-                      Regenerating
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-4 h-4 mr-1.5" />
-                      Regenerate
-                    </>
-                  )}
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent className="rounded-2xl">
-                <AlertDialogHeader>
-                  <AlertDialogTitle className="font-display flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-primary" />
-                    Regenerate the entire prediction list?
-                  </AlertDialogTitle>
-                  <AlertDialogDescription className="text-sm leading-relaxed">
-                    This wipes the prediction cache for{" "}
-                    <span className="font-semibold text-foreground">{selectedDay === "today" ? "today" : "tomorrow"}</span>{" "}
-                    and recomputes every match from scratch — fresh ELO,
-                    Bivariate Poisson, calibration, and Betway availability.
-                    <br /><br />
-                    Takes <span className="font-semibold text-foreground">15–90 seconds</span> depending on fixture count.
-                    Continue?
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel data-testid="regenerate-cancel-btn">Cancel</AlertDialogCancel>
-                  <AlertDialogAction
-                    onClick={onRefresh}
-                    className="bg-primary text-primary-foreground hover:bg-primary/90"
-                    data-testid="regenerate-confirm-btn"
-                  >
-                    <Sparkles className="w-4 h-4 mr-1.5" />
-                    Yes — regenerate all
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+                  Yes, regenerate all
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
 
+          {/* Desktop ≥sm: Compile + Export as outline buttons */}
+          <div className="hidden sm:flex items-center gap-2">
             <Button
               onClick={onCompile}
               disabled={compiling}
               variant="outline"
-              className="h-9 rounded-full px-4 border-border bg-card hover:bg-muted text-foreground"
+              className="h-9 rounded-md px-4 border-border bg-transparent hover:bg-muted text-foreground"
               data-testid="compile-tiers-btn"
             >
               <Gem className={`w-4 h-4 mr-1.5 ${compiling ? "animate-pulse" : ""}`} />
@@ -245,11 +346,13 @@ export const HeroActionBar = ({
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
-                  className="h-9 rounded-full px-4 bg-foreground text-background hover:bg-foreground/90"
+                  variant="outline"
+                  className="h-9 rounded-md px-4 border-border bg-transparent hover:bg-muted text-foreground"
                   data-testid="export-btn"
                 >
                   <Download className="w-4 h-4 mr-1.5" />
                   Export
+                  <ChevronDown className="w-3.5 h-3.5 ml-1.5 opacity-70" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent className="rounded-xl" align="end">
@@ -268,39 +371,53 @@ export const HeroActionBar = ({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-        )}
-      </div>
 
-      {/* Tier pills row */}
-      {viewMode === "all" && (
-        <div
-          className="flex flex-wrap items-center gap-2"
-          data-testid="tier-selector"
-        >
-          <span className="eyebrow mr-1">Tier</span>
-          {TIERS.map((t) => {
-            const active = selectedTier === t.id;
-            return (
-              <button
-                key={t.id}
-                onClick={() => setSelectedTier(t.id)}
-                data-testid={`tier-${t.id}-btn`}
-                title={t.description}
-                className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-full text-xs font-semibold border transition-colors ${
-                  active
-                    ? "bg-foreground text-background border-foreground"
-                    : "bg-card text-muted-foreground border-border hover:text-foreground hover:border-foreground/50"
-                }`}
-              >
-                <span aria-hidden>{t.icon}</span>
-                {t.name}
-              </button>
-            );
-          })}
+          {/* Mobile <sm: Compile + Export collapsed into one "More" menu */}
+          <div className="sm:hidden">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="outline"
+                  className="h-9 rounded-md px-3 border-border bg-transparent hover:bg-muted text-foreground"
+                  data-testid="actions-more-btn"
+                  aria-label="More actions"
+                >
+                  <MoreHorizontal className="w-4 h-4 mr-1" />
+                  More
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="rounded-xl min-w-[200px]">
+                <DropdownMenuItem
+                  onClick={onCompile}
+                  disabled={compiling}
+                  data-testid="compile-tiers-btn-mobile"
+                >
+                  <Gem className={`w-4 h-4 mr-2 ${compiling ? "animate-pulse" : ""}`} />
+                  {compiling ? "Compiling" : "Compile tiers"}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel className="text-xs text-muted-foreground font-medium">
+                  Export
+                </DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => onExport("csv")} data-testid="export-csv-mobile">
+                  <FileText className="w-4 h-4 mr-2" /> CSV
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onExport("xlsx")} data-testid="export-xlsx-mobile">
+                  <FileSpreadsheet className="w-4 h-4 mr-2" /> Excel (.xlsx)
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onExport("json")} data-testid="export-json-mobile">
+                  <FileJson className="w-4 h-4 mr-2" /> JSON
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onExport("pdf")} data-testid="export-pdf-mobile">
+                  <FileText className="w-4 h-4 mr-2" /> PDF
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </div>
       )}
 
-      {/* Big Leagues banner */}
+      {/* Big Leagues banner — unchanged content, consistent card shell */}
       {viewMode === "big-leagues" && bigLeaguesMeta?.european_status && (
         <div
           className={`rounded-xl border px-4 py-3 text-sm flex items-start gap-2 ${
