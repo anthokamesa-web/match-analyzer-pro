@@ -1,5 +1,40 @@
 """Shared pytest configuration for /app/backend/tests."""
+import os
+import pathlib
+
 import pytest
+
+# Load /app/backend/.env for every pytest run so tests don't need
+# ``set -a && . ./.env`` beforehand.  Only variables that aren't
+# already set in the environment are populated, so an outer
+# ``docker --env`` / CI secret always wins.
+def _load_backend_env() -> None:
+    env_path = pathlib.Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
+    try:
+        for raw in env_path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if not key:
+                continue
+            # Strip optional surrounding quotes.
+            if (len(val) >= 2
+                and val[0] == val[-1]
+                and val[0] in ("'", '"')):
+                val = val[1:-1]
+            os.environ.setdefault(key, val)
+    except OSError:
+        # Reading is best-effort; a missing/unreadable .env must not
+        # crash the entire test collection.
+        pass
+
+
+_load_backend_env()
 
 
 def pytest_configure(config):

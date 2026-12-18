@@ -50,6 +50,7 @@ from typing import Any, Dict, List, Optional
 # is already loaded in every entry point that reaches this file.
 from betway_automation import (
     SELECTORS,
+    build_outcome_locators,
     check_odds_band,
     check_require_all_legs,
 )
@@ -120,25 +121,47 @@ class BridgeClient:
         return await self._rpc({"type": "bridge.status"}, timeout=timeout)
 
     # ─── Composed DOM primitives (ISOLATED-world) ─────────────────
-    async def click_first(self, selectors: List[str]) -> bool:
-        """Click the first visible element that matches any selector
-        in the list.  Returns True on success.  Mirrors the fallback
-        behaviour of ``_safe_click`` on the CDP runner."""
+    async def click_first(self, selectors: List[Any]) -> bool:
+        """Click the first visible element matched by any locator in
+        the list.  Each entry may be either:
+
+          * a plain CSS string — matches by ``querySelector`` only
+          * a ``{"css": "...", "text": "..."}`` dict — matches by
+            ``querySelectorAll(css)`` filtered by
+            ``textContent`` substring (case-insensitive).
+
+        Mirrors the ``[css] :has-text('v')`` race ``run_betway_parlay``
+        runs through for every outcome tile — same structure, same
+        order, just native ``querySelector`` on the bridge side so
+        it works inside ``bridge.exec``'s ISOLATED world.
+        """
         r = await self.exec(
-            """function main({selectors}) {
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (el && !el.disabled) {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0) {
-                            el.click();
-                            return {ok:true, selector:sel};
+            """function main({locators}) {
+                const visible = (el) => {
+                    if (!el || el.disabled) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                for (const loc of locators) {
+                    const css  = (typeof loc === 'string') ? loc : (loc && loc.css);
+                    const text = (typeof loc === 'object' && loc)   ? (loc.text || '') : '';
+                    if (!css) continue;
+                    let nodes = [];
+                    try { nodes = Array.from(document.querySelectorAll(css)); }
+                    catch (e) { continue; }
+                    for (const el of nodes) {
+                        if (!visible(el)) continue;
+                        if (text) {
+                            const t = (el.textContent || '').trim().toLowerCase();
+                            if (!t.includes(text.toLowerCase())) continue;
                         }
+                        el.click();
+                        return {ok:true, css, text};
                     }
                 }
                 return {ok:false};
             }""",
-            {"selectors": selectors},
+            {"locators": selectors},
         )
         return bool(isinstance(r, dict) and r.get("ok"))
 
@@ -208,25 +231,44 @@ class BridgeClient:
 async def _add_leg(cli: BridgeClient, sel: Dict[str, Any]) -> Dict[str, Any]:
     """Attach a single selection to the slip through ``bridge.exec``.
 
-    Strategy:
-      1. If the selection carries a ``url`` and the current page is
-         not already on it, navigate there first.
-      2. Click the first visible element that matches
-         ``sel["selector"]`` (the Betway outcome-tile selector the
-         candidate builder confirmed earlier in the pipeline).
-      3. Read the slip-count badge via ``SELECTORS["slip_count_display"]``
-         and return ``{ok, slip_count}``.
+    Strategy — identical in spirit to ``run_betway_parlay``'s per-leg
+    flow, just with the transport swapped:
+
+      1. If the selection carries a ``url`` / ``event_url`` and the
+         current page isn't already on it, navigate there first.
+      2. Build the ordered outcome-locator race from
+         ``selection["selector"]`` + ``selection["alt_selectors"]``.
+         When the caller didn't provide them (older callers, or edge
+         cases) fall back to the shared ``build_outcome_locators``
+         which runs the SAME match + market lookup the CDP runner
+         uses live.
+      3. Click the first visible match via
+         ``BridgeClient.click_first``, which races the locator list
+         through native ``querySelector`` in the extension's
+         ISOLATED world.
+      4. Read the slip-count badge via
+         ``SELECTORS["slip_count_display"]`` and return
+         ``{ok, slip_count}``.
 
     Returns ``{"ok": False, "reason": "..."}`` on any failure so
     ``run_bridge_parlay`` can push the leg onto ``skipped_selections``.
     """
-    outcome_selectors: List[str] = []
-    s_sel = sel.get("selector")
-    if isinstance(s_sel, str) and s_sel.strip():
-        outcome_selectors.append(s_sel.strip())
-    if isinstance(sel.get("alt_selectors"), list):
-        outcome_selectors += [str(x) for x in sel["alt_selectors"] if x]
-    if not outcome_selectors:
+    # Primary locator — accept either the structured {css,text} form
+    # OR a plain CSS string (back-compat with older callers and the
+    # mock fixture).
+    locators: List[Any] = []
+    primary = sel.get("selector")
+    if primary:
+        locators.append(primary)
+    alt = sel.get("alt_selectors")
+    if isinstance(alt, list):
+        locators += list(alt)
+
+    # If neither was supplied, run the shared match + market lookup
+    # so bridge-mode still works for pre-enrichment callers.
+    if not locators:
+        locators = list(build_outcome_locators(sel))
+    if not locators:
         return {"ok": False, "reason": "no_selector"}
 
     url = sel.get("url") or sel.get("event_url")
@@ -236,11 +278,9 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any]) -> Dict[str, Any]:
         except BridgeError as e:
             return {"ok": False, "reason": f"navigate_failed:{e.detail}"}
 
-    clicked = await cli.click_first(outcome_selectors)
+    clicked = await cli.click_first(locators)
     if not clicked:
         return {"ok": False, "reason": "outcome_not_found"}
-    # Verify slip count moved.  A missing slip-count badge means we
-    # can't confirm the leg attached — treat as skipped.
     sc = await cli.read_int(SELECTORS["slip_count_display"])
     return {"ok": True, "slip_count": sc}
 

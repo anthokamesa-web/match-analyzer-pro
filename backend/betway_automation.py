@@ -4778,6 +4778,68 @@ def _dedup(items: List[str]) -> List[str]:
     return res
 
 
+# ─── Shared outcome-locator builder ─────────────────────────────────
+# 2026-12-19 — The CDP runner races the same (CSS × text) matrix per
+# pick when it searches an event page for the outcome tile.  Promoting
+# it to a module helper so every caller (``to_betway_selections``,
+# ``picks_to_parlay_selections``) can enrich selections with
+# ``selector`` + ``alt_selectors`` fields, and so
+# ``betway_bridge._add_leg`` can replay the SAME locator race through
+# ``bridge.exec`` in the extension's ISOLATED world.  No new selectors
+# are introduced here — the CSS set and the pick-variant generator are
+# both pre-existing.
+_OUTCOME_CSS = "button, [role='button'], a, [data-testid='outcome']"
+
+
+def build_outcome_locators(selection: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Return the ordered list of ``{css, text}`` locators that the
+    CDP runner races through when clicking an outcome tile.  Mirrors
+    the ``button:has-text(v), [role='button']:has-text(v), ...`` race
+    used inside ``_run`` (see the per-variant outcome lookup block).
+
+    Each locator is a dict:
+      - ``css``:  plain CSS selector list the browser's native
+                   ``querySelectorAll`` can read.
+      - ``text``: substring the element's ``textContent`` must contain
+                   (case-insensitive).  Empty string means "no text
+                   filter".
+
+    The bridge runner calls this at placement time, not at build time,
+    so changes to ``_pick_variants`` or Betway's outcome CSS take
+    effect on every new task without a redeploy of the caller.
+    """
+    pick   = selection.get("pick") or ""
+    home   = selection.get("home_team") or selection.get("home") or ""
+    away   = selection.get("away_team") or selection.get("away") or ""
+    market = selection.get("market_label") or selection.get("market") or ""
+    variants = _pick_variants(str(pick), str(home), str(away), str(market))
+    out: List[Dict[str, str]] = []
+    for v in variants:
+        out.append({"css": _OUTCOME_CSS, "text": v})
+    return out
+
+
+def enrich_selection_with_locators(selection: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of ``selection`` with ``selector`` +
+    ``alt_selectors`` populated from the shared outcome-locator
+    builder — unless the caller already provided them (e.g. mock
+    tests using testid-pinned buttons).
+
+    Called by ``parlay_engine.to_betway_selections`` and
+    ``x5_rollover_engine.picks_to_parlay_selections`` so every bridge-
+    bound task carries the locators Autopilot / Bet Slip / Autonomous /
+    Progressive / Rollover already derived from match + market
+    metadata."""
+    out = dict(selection)
+    if out.get("selector") or out.get("alt_selectors"):
+        return out
+    locs = build_outcome_locators(out)
+    if locs:
+        out["selector"]      = locs[0]
+        out["alt_selectors"] = locs[1:]
+    return out
+
+
 def _positional_index(pick: str, market: str) -> Optional[int]:
     """
     Return the zero-based index of the pick button inside a Betway market

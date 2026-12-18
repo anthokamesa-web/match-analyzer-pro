@@ -339,10 +339,21 @@ def parlay_dedup_key(legs: List[ParlayLeg], verdicts: List[LegVerdict]) -> str:
 
 
 def to_betway_selections(req: ParlayRequest) -> List[Dict[str, Any]]:
-    """Convert the slip legs into the dict shape Betway automation expects."""
+    """Convert the slip legs into the dict shape Betway automation expects.
+
+    Each dict is enriched with ``selector`` + ``alt_selectors`` fields
+    via ``betway_automation.enrich_selection_with_locators`` — the same
+    outcome-locator race ``run_betway_parlay`` runs live.  This lets
+    the Session Bridge runner click the correct outcome tile without
+    re-doing the match + market lookup on the backend side.
+    """
+    # Imported here (not at module top) so a circular import between
+    # betway_automation and parlay_engine can't deadlock on cold start.
+    from betway_automation import enrich_selection_with_locators
+
     out: List[Dict[str, Any]] = []
     for leg in req.legs:
-        out.append({
+        out.append(enrich_selection_with_locators({
             "match_id": leg.match_id,
             "home_team": leg.home_team,
             "away_team": leg.away_team,
@@ -358,5 +369,5 @@ def to_betway_selections(req: ParlayRequest) -> List[Dict[str, Any]]:
             "odds": leg.odds,
             "confidence": leg.quantum_confidence,
             "is_live": leg.is_live,
-        })
+        }))
     return out

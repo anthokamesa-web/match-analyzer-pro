@@ -97,43 +97,75 @@ class _FakeCompanion:
     def _do_exec(self, frame):
         args = frame.get("args") or {}
         func = frame.get("func", "")
+        # click_first now uses ``locators`` (structured {css,text} or
+        # plain CSS).  Older primitives still use ``selectors``.
+        locs: List[Any] = args.get("locators") or []
         sels: List[str] = args.get("selectors") or (
             [args["selector"]] if args.get("selector") else []
         )
-        # click_first(outcome tile OR button)
-        if "el.click()" in func and "const sel of selectors" in func:
-            return self._do_click(sels)
-        # fill_first
+        if "const loc of locators" in func:
+            return self._do_click_locators(locs)
         if "el.focus" in func and "const sel of selectors" in func:
             return self._do_fill(sels, str(args.get("value") or ""))
-        # text_first
         if "textContent" in func and "const sel of selectors" in func:
             return self._do_text(sels)
         return None
 
-    def _do_click(self, sels: List[str]):
-        # Outcome tile?  We treat any selector containing "outcome-"
-        # as an outcome.  Respect outcome_fail_idx.
-        is_outcome = any("outcome-" in s for s in sels)
-        if is_outcome:
+    def _do_click_locators(self, locators: List[Any]):
+        """Mimic ``click_first``'s CSS+text match against a tiny
+        model of the mock slip."""
+        # Mock outcome tiles the slip exposes.
+        tiles = [
+            {"testid": "outcome-1", "text": "Home 2.0",       "odds": 2.0},
+            {"testid": "outcome-2", "text": "Over 1.5",       "odds": 1.5},
+            {"testid": "outcome-3", "text": "BTTS Yes 1.9",   "odds": 1.9},
+            {"testid": "outcome-4", "text": "1X 1.3",         "odds": 1.3},
+        ]
+        action_buttons = {
+            "place-bets-button":    "Place Bet",
+            "share-betslip-button": "Share Betslip",
+        }
+        for i, loc in enumerate(locators):
+            css   = loc.get("css")  if isinstance(loc, dict) else loc
+            text  = (loc.get("text") if isinstance(loc, dict) else "") or ""
+            if not css:
+                continue
+            # Testid-pinned CSS short-circuit for the mock's action
+            # buttons and the fixture's outcome-N tests.
+            for tid in ("place-bets-button", "share-betslip-button",
+                        "outcome-1", "outcome-2", "outcome-3", "outcome-4"):
+                if f'"{tid}"' in css or f"'{tid}'" in css:
+                    return self._do_specific_click(tid, i)
+            # Otherwise: structured outcome locator → filter the four
+            # tiles by text substring (case-insensitive).
+            if "button" in css or "[role=" in css or "data-testid" in css:
+                t = text.lower()
+                for tile in tiles:
+                    if t and t in tile["text"].lower():
+                        return self._do_specific_click(tile["testid"], i,
+                                                       mult=tile["odds"])
+        return {"ok": False}
+
+    def _do_specific_click(self, tid: str, idx: int, *, mult: float = 2.0):
+        if tid.startswith("outcome-"):
             self._outcome_calls += 1
             if self._outcome_calls - 1 == self._fail_idx:
                 return {"ok": False}
             self.slip["count"] += 1
-            self.slip["odds"] *= 2.0   # mock picks always multiply by 2
-            return {"ok": True, "selector": sels[0]}
-        # Place-bet button?
-        if any("place-bets-button" in s for s in sels):
+            self.slip["odds"] *= mult
+            return {"ok": True, "css": f"[data-testid='{tid}']", "text": ""}
+        if tid == "place-bets-button":
             self.place_bet_clicks += 1
             if self.slip["count"] and self.slip["stake"]:
                 self.slip["placed"] = True
-            return {"ok": True, "selector": "[data-testid='place-bets-button']"}
-        # Share-betslip button?
-        if any("share-betslip-button" in s for s in sels):
+            return {"ok": True, "css": f"[data-testid='{tid}']", "text": ""}
+        if tid == "share-betslip-button":
             self.booking_clicks += 1
-            return {"ok": True, "selector": "[data-testid='share-betslip-button']"}
-        # Default — generic match
-        return {"ok": True, "selector": sels[0] if sels else ""}
+            return {"ok": True, "css": f"[data-testid='{tid}']", "text": ""}
+        return {"ok": True}
+
+    def _do_click(self, sels: List[str]):   # kept for legacy callers
+        return self._do_click_locators(sels)
 
     def _do_fill(self, sels: List[str], value: str):
         if any("stake" in s or "wager" in s for s in sels):
@@ -210,9 +242,11 @@ def _run(coro):
 
 
 def _selections(n: int, odds: List[float] | None = None) -> List[Dict]:
-    """Build N mock selections with outcome-tile selectors.  Each
-    selection carries a ``selector`` field pointing at the mock's
-    pre-populated outcome tile — the bridge runner clicks it."""
+    """Build N mock selections with outcome-tile CSS selectors.  Each
+    selection carries a plain-CSS ``selector`` pointing at the mock's
+    pre-populated outcome-N tile — this exercises the back-compat
+    plain-CSS path.  The structured-locator (match + market lookup)
+    path is covered by ``_selections_from_match`` below."""
     odds = odds or [2.0] * n
     return [
         {"market_label": "Mock", "pick": f"P{i+1}",
@@ -220,6 +254,15 @@ def _selections(n: int, odds: List[float] | None = None) -> List[Dict]:
          "selector": f'[data-testid="outcome-{i+1}"]'}
         for i in range(n)
     ]
+
+
+def _selections_from_match(legs: List[Dict]) -> List[Dict]:
+    """Build selections with NO hand-crafted selector — each leg goes
+    through ``enrich_selection_with_locators`` so the test exercises
+    the real match + market lookup that Autopilot / Bet Slip /
+    Autonomous / Progressive / Rollover now share."""
+    from betway_automation import enrich_selection_with_locators
+    return [enrich_selection_with_locators(leg) for leg in legs]
 
 
 # ─── Safety primitives ───────────────────────────────────────────
@@ -431,3 +474,108 @@ def test_bridge_uses_real_betway_selectors():
                 f"'bet-slip-odds' is not a real Betway testid; "
                 f"found in SELECTORS[{key!r}]: {v!r}"
             )
+
+
+# ─── Shared match + market lookup drives the bridge add_leg ─────
+def test_enrichment_populates_structured_locators_for_every_pick():
+    """to_betway_selections / picks_to_parlay_selections now enrich
+    every leg with ``selector`` + ``alt_selectors`` built from the
+    SAME ``_pick_variants`` the CDP runner races at click time."""
+    from betway_automation import enrich_selection_with_locators
+    enriched = enrich_selection_with_locators({
+        "home_team": "Mock FC", "away_team": "Test United",
+        "market_label": "1X2", "pick": "Home", "odds": 2.0,
+    })
+    assert isinstance(enriched["selector"], dict)
+    assert enriched["selector"]["css"].startswith("button, [role='button']")
+    assert enriched["selector"]["text"] == "Home"
+    # alt_selectors exists (may be empty for simple picks).
+    assert isinstance(enriched["alt_selectors"], list)
+
+
+def test_enrichment_preserves_caller_supplied_selector():
+    """When a caller (e.g. an E2E test harness or an older client)
+    already set ``selector`` on the dict, the enrichment leaves it
+    alone — no silent overwrite of a hand-picked testid."""
+    from betway_automation import enrich_selection_with_locators
+    enriched = enrich_selection_with_locators({
+        "selector": '[data-testid="outcome-1"]',
+        "pick": "Home", "home_team": "A", "away_team": "B",
+        "market_label": "1X2",
+    })
+    assert enriched["selector"] == '[data-testid="outcome-1"]'
+
+
+def test_parlay_engine_enriches_selections(monkeypatch):
+    """``parlay_engine.to_betway_selections`` must produce selections
+    that carry the structured locators every bridge-mode caller
+    (Autopilot / Bet Slip / Autonomous / Auto-parlay) relies on."""
+    from datetime import datetime, timezone
+    import parlay_engine as pe
+    legs = [
+        pe.ParlayLeg(
+            match_id="m1", home_team="Mock FC", away_team="Test United",
+            league="Mock Lg", country="Mockland",
+            kickoff_utc=datetime.now(tz=timezone.utc),
+            market_label="1X2", pick="Home", odds=2.0,
+            quantum_confidence=0.7, is_live=False,
+        )
+    ]
+    req = pe.ParlayRequest(legs=legs, stake=1.0)
+    sels = pe.to_betway_selections(req)
+    assert len(sels) == 1
+    assert sels[0]["selector"]["text"] == "Home"
+    assert "button" in sels[0]["selector"]["css"]
+
+
+def test_rollover_engine_enriches_selections():
+    """``x5_rollover_engine.picks_to_parlay_selections`` (used by
+    both X5 and T20 rollover) must enrich picks with the same
+    structured locators."""
+    import x5_rollover_engine as x5
+    sels = x5.picks_to_parlay_selections([{
+        "match_id": "m1", "home": "Mock FC", "away": "Test United",
+        "league_name": "Mock Lg", "league_country": "Mockland",
+        "market_type": "BTTS", "prediction": "Yes",
+        "odds": 1.9, "confidence": 0.71,
+    }])
+    assert sels[0]["selector"]["text"] == "Yes"
+    assert "button" in sels[0]["selector"]["css"]
+
+
+def test_bridge_places_mock_bet_using_match_market_lookup(patched_rpc):
+    """End-to-end mock-only placement using ONLY the match + market
+    lookup — the selection carries no hand-crafted selector."""
+    fake = patched_rpc(_FakeCompanion())
+    sels = _selections_from_match([
+        {"home_team": "Mock FC", "away_team": "Test United",
+         "market_label": "1X2", "pick": "Home", "odds": 2.0},
+        {"home_team": "Demo City", "away_team": "Sample Rovers",
+         "market_label": "BTTS",  "pick": "Yes",  "odds": 1.9},
+    ])
+    out = _run(run_bridge_parlay(None, "u", {
+        "betway_url": MOCK_URL, "stake": "10", "action": "place",
+        "selections": sels,
+    }))
+    assert out["success"] is True, out
+    assert out["stage"] == "placed"
+    assert out["slip_count"] == 2
+    assert fake.place_bet_clicks == 1
+
+
+def test_bridge_booking_code_using_match_market_lookup(patched_rpc):
+    """Same enrichment path, booking-code flow — asserts no place-bet
+    click ever fires even though the mock exposes that button."""
+    fake = patched_rpc(_FakeCompanion(fake_booking_code="MOCK-BC-777"))
+    sels = _selections_from_match([
+        {"home_team": "Mock FC", "away_team": "Test United",
+         "market_label": "1X2", "pick": "Home", "odds": 2.0},
+    ])
+    out = _run(run_bridge_parlay(None, "u", {
+        "betway_url": MOCK_URL, "stake": 100, "action": "booking_code",
+        "selections": sels,
+    }))
+    assert out["success"] is True, out
+    assert out["stage"] == "booking_code"
+    assert out["booking_code"] == "MOCK-BC-777"
+    assert fake.place_bet_clicks == 0

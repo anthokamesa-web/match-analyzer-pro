@@ -122,10 +122,17 @@ def picks_to_parlay_selections(picks: List[Dict[str, Any]]) -> List[Dict[str, An
     """Convert snapshot picks to the selection dicts ``run_betway_parlay``
     expects.  Mirrors the shape produced by
     ``parlay_engine.to_betway_selections`` (NO import of that module,
-    kept independent per spec)."""
+    kept independent per spec).
+
+    Each dict is enriched with ``selector`` + ``alt_selectors`` via
+    the shared ``enrich_selection_with_locators`` — same match +
+    market lookup the CDP runner uses live — so bridge-mode users
+    can click the right outcome tile through ``bridge.exec``.
+    """
+    from betway_automation import enrich_selection_with_locators
     out: List[Dict[str, Any]] = []
     for p in picks:
-        out.append({
+        out.append(enrich_selection_with_locators({
             "match_id": str(p.get("match_id") or ""),
             "home_team": str(p.get("home") or p.get("home_team") or ""),
             "away_team": str(p.get("away") or p.get("away_team") or ""),
@@ -137,7 +144,7 @@ def picks_to_parlay_selections(picks: List[Dict[str, Any]]) -> List[Dict[str, An
             "odds": float(p.get("odds") or 0.0) or 1.01,  # placeholder; real odds read live
             "confidence": float(p.get("confidence") or 0.0),
             "is_live": False,
-        })
+        }))
     return out
 
 
