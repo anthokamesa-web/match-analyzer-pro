@@ -66,6 +66,7 @@ import os
 import secrets
 import socket
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
@@ -272,7 +273,7 @@ async def _bridge_rpc(
     if ws is None:
         raise RuntimeError("companion_offline")
     pending = live.setdefault("bridge_pending", {})
-    rid = f"br-{int(time.time() * 1000)}-{len(pending)}"
+    rid = f"br-{uuid.uuid4().hex}"
     out = dict(frame)
     out["request_id"] = rid
     fut: asyncio.Future = asyncio.get_event_loop().create_future()
@@ -311,12 +312,17 @@ async def _call_on_stage(on_stage: Any, stage: Any) -> None:
 async def dispatch_to_owner(
     user_id: str, owner_pod: str, run_kwargs: Dict[str, Any],
     on_stage: Any = None, timeout_s: float = DISPATCH_TIMEOUT_SEC,
+    runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Hand a Betway task to the pod that holds the user's companion
     link and wait for its result.  Stage updates are forwarded to
     ``on_stage``.  If the caller is cancelled (e.g. ``wait_for``
     timeout) the owner pod is told to cancel too, so a bet is never
-    placed after the caller gave up."""
+    placed after the caller gave up.
+
+    ``runner="bridge"`` makes the owner pod execute the task with
+    ``betway_bridge.run_bridge_parlay`` (``run_kwargs`` is then the
+    bridge request dict) instead of the CDP runner."""
     col = _DB[TASKS_COL]
     task_id = secrets.token_hex(12)
     created = time.monotonic()
@@ -327,6 +333,7 @@ async def dispatch_to_owner(
             "owner_pod": owner_pod,
             "state":     "queued",
             "kwargs":    run_kwargs,
+            "runner":    runner or "cdp",
             "stages":    [],
             "created_at": _now_iso(),
         })
@@ -420,6 +427,9 @@ async def _handle_task(doc: Dict[str, Any]) -> None:
 
     async def work() -> Dict[str, Any]:
         async with user_lock(user_id):
+            if doc.get("runner") == "bridge":
+                from betway_bridge import run_bridge_parlay
+                return await run_bridge_parlay(None, user_id, doc["kwargs"])
             return await _ba._run(
                 **doc["kwargs"], on_stage=stage_writer,
                 app_user_id=user_id, companion=True,

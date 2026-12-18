@@ -11450,19 +11450,33 @@ async def run_betway_parlay(
             logger.warning(f"Betway: companion mode lookup failed — {_mode_err}")
         if _mode == "bridge":
             from betway_bridge import run_bridge_parlay
-            return await run_bridge_parlay(
-                None, app_user_id,
-                {
-                    "selections":   selections,
-                    "stake":        stake,
-                    "betway_url":   betway_url,
-                    "action":       action,
-                    "min_odds":     min_odds,
-                    "max_odds":     max_odds,
-                    "require_all_legs": require_all_legs,
-                    "expected_event_url": expected_event_url,
-                },
-            )
+            _breq = {
+                "selections":   selections,
+                "stake":        stake,
+                "betway_url":   betway_url,
+                "action":       action,
+                "min_odds":     min_odds,
+                "max_odds":     max_odds,
+                "require_all_legs": require_all_legs,
+                "expected_event_url": expected_event_url,
+            }
+            # Production runs several pods and the bridge websocket
+            # lives on exactly one.  Same routing as CDP mode: run
+            # here if we hold the socket, hand the task to the owner
+            # pod via the Mongo tasks collection otherwise.  A truly
+            # offline companion still runs locally and fails with
+            # ``companion_offline`` as before.
+            _broute = _bowner = None
+            try:
+                _broute, _bowner = await _cr_mode.companion_route(app_user_id)
+            except Exception as _br_err:
+                logger.warning(f"Betway: bridge route lookup failed — {_br_err}")
+            if _broute == "remote":
+                return await _cr_mode.dispatch_to_owner(
+                    app_user_id, _bowner, _breq, on_stage, runner="bridge",
+                )
+            async with _cr_mode.user_lock(app_user_id):
+                return await run_bridge_parlay(None, app_user_id, _breq)
     # Ticket 335223 — Local Companion routing.  A paired user's task
     # runs on the pod that holds their companion link ("local"), is
     # handed to that pod ("remote"), or pauses ("offline").  It never
