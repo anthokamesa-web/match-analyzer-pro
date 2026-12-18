@@ -48,6 +48,21 @@ Chrome Beta, then falls back to Playwright's bundled Chromium with a
 clear warning. Your installed Chrome is read-only: nothing is modified
 inside its main user data directory.
 
+## Two operating modes
+
+* **Default (legacy)**: `python3 ndakubet_companion.py` launches a
+  **separate** Chrome window with its own persistent profile. You sign
+  in to Betway inside that window. Good for testing or if you want a
+  dedicated automation profile.
+
+* **Bridge (recommended, extension-first)**:
+  `python3 ndakubet_companion.py --bridge` **reuses your real,
+  already-signed-in Chrome**. No second browser, no duplicate login,
+  no second Cloudflare challenge. See
+  [`extension/README.md`](extension/README.md) for the full install
+  flow (sideload the MV3 extension, register the native messaging
+  host, click *Attach this tab*).
+
 ## What this does NOT do
 
 The companion is a **transport** between the NdakuBet server and your

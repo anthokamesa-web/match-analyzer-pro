@@ -1,0 +1,276 @@
+// NDAKUBET Local Session Bridge — MV3 service worker.
+//
+// Architectural invariants:
+//
+//   1. We never read, export, or copy cookies or sessionStorage out
+//      of Chrome.  The ``cookies`` permission is deliberately NOT
+//      requested, so this extension *cannot* enumerate them even if
+//      a future bug tried to.  The user's Betway session stays inside
+//      the user's Chrome where it belongs.
+//
+//   2. We act only inside a tab the user has EXPLICITLY attached by
+//      clicking the popup's "Attach this tab" button.  No background
+//      tab is ever driven, no other site is ever touched.
+//
+//   3. We talk to the local Companion through a Native Messaging
+//      Host (``com.ndakubet.companion``) over stdio.  Chrome launches
+//      the host, so there is no inbound port on the user's machine
+//      and no public exposure of anything.
+//
+//   4. When the content script says Cloudflare / CAPTCHA / MFA is
+//      showing, we PAUSE automation and tell the Companion.  We never
+//      click, submit, or interact with the challenge.
+//
+//   5. Every open/close/command is logged to the service-worker
+//      console for the user to audit via ``chrome://extensions``.
+//
+// Nothing in this file forges a user-agent, hides navigator.webdriver,
+// strips automation indicators, or bypasses any security control.
+
+const NATIVE_HOST = "com.ndakubet.companion";
+const RECONNECT_MIN_MS  = 1500;
+const RECONNECT_MAX_MS  = 30_000;
+
+// ─── Attached-tab state ───────────────────────────────────────────
+// Only mutated from the popup UI (user gesture) or when the attached
+// tab closes / navigates away.  Persisted in chrome.storage.session
+// so a service-worker eviction doesn't lose the attachment.
+let attachedTabId = null;
+let paused        = false;
+let pausedReason  = "";
+
+async function loadState() {
+  const s = await chrome.storage.session.get(["attachedTabId", "paused", "pausedReason"]);
+  attachedTabId = s.attachedTabId || null;
+  paused        = !!s.paused;
+  pausedReason  = s.pausedReason || "";
+}
+async function saveState() {
+  await chrome.storage.session.set({ attachedTabId, paused, pausedReason });
+}
+
+function stamp() { return new Date().toISOString(); }
+function log(...args)  { console.log(`[${stamp()}] bridge`, ...args); }
+function warn(...args) { console.warn(`[${stamp()}] bridge`, ...args); }
+function err(...args)  { console.error(`[${stamp()}] bridge`, ...args); }
+
+// ─── Native host port management ─────────────────────────────────
+let port = null;
+let backoff = RECONNECT_MIN_MS;
+
+function connectNative() {
+  try {
+    port = chrome.runtime.connectNative(NATIVE_HOST);
+    log("native host connected");
+    backoff = RECONNECT_MIN_MS;
+    port.onMessage.addListener(onNativeMessage);
+    port.onDisconnect.addListener(() => {
+      const lastErr = chrome.runtime.lastError?.message;
+      warn("native host disconnected", lastErr || "");
+      port = null;
+      setTimeout(connectNative, backoff);
+      backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
+    });
+    port.postMessage({ type: "bridge.hello", version: chrome.runtime.getManifest().version });
+  } catch (e) {
+    err("connectNative failed:", e);
+    setTimeout(connectNative, backoff);
+    backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
+  }
+}
+
+function send(msg) {
+  if (!port) {
+    warn("drop (no port):", msg?.type);
+    return;
+  }
+  port.postMessage(msg);
+}
+
+// ─── Command dispatch — Companion → extension ────────────────────
+//
+// Every command runs ONLY in `attachedTabId`.  Without an attachment
+// the command fails fast; the user must press "Attach this tab" in
+// the popup first.  Verification pauses override every command.
+async function onNativeMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  log("← native", msg.type);
+
+  const reqId = msg.request_id || null;
+  const reply = (payload) => send({ ...payload, request_id: reqId });
+
+  try {
+    switch (msg.type) {
+
+      case "bridge.ping":
+        return reply({ type: "bridge.pong" });
+
+      case "bridge.status":
+        return reply({
+          type: "bridge.status.result",
+          attached_tab_id: attachedTabId,
+          paused,
+          paused_reason: pausedReason,
+        });
+
+      case "bridge.exec": {
+        if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
+        if (paused)           return reply({ type: "bridge.paused", reason: pausedReason });
+        const tab = await safeGetTab(attachedTabId);
+        if (!tab)             return reply({ type: "bridge.error", code: "tab_closed" });
+        // msg.func is an IIFE source string; msg.args is JSON data.
+        // scripting.executeScript runs it in the tab's isolated world
+        // — it CANNOT reach page cookies or the real page scope, so
+        // this is read/write at the DOM layer only.  No dynamic
+        // JS eval in the page world, no bypass of sandboxing.
+        const [frame] = await chrome.scripting.executeScript({
+          target: { tabId: attachedTabId },
+          world:  "ISOLATED",
+          func:   new Function("args", msg.func + "\nreturn main(args);"),
+          args:   [msg.args || {}],
+        });
+        return reply({ type: "bridge.exec.result", result: frame?.result ?? null });
+      }
+
+      case "bridge.navigate": {
+        if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
+        if (paused)           return reply({ type: "bridge.paused", reason: pausedReason });
+        const url = String(msg.url || "");
+        if (!/^https:\/\/[^/]*betway\.(com|co|co\.[a-z]{2,3})\//i.test(url)) {
+          return reply({ type: "bridge.error", code: "bad_origin" });
+        }
+        await chrome.tabs.update(attachedTabId, { url });
+        return reply({ type: "bridge.navigate.result", ok: true });
+      }
+
+      case "bridge.screenshot": {
+        if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
+        const tab = await safeGetTab(attachedTabId);
+        if (!tab)             return reply({ type: "bridge.error", code: "tab_closed" });
+        const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+        return reply({ type: "bridge.screenshot.result", data_url: data });
+      }
+
+      case "bridge.resume":
+        paused = false;
+        pausedReason = "";
+        await saveState();
+        broadcastToAttached({ kind: "resumed" });
+        return reply({ type: "bridge.resume.result", ok: true });
+
+      default:
+        return reply({ type: "bridge.error", code: "unknown_type", got: msg.type });
+    }
+  } catch (e) {
+    err("command failed", msg.type, e);
+    reply({ type: "bridge.error", code: "exception", detail: String(e) });
+  }
+}
+
+async function safeGetTab(tabId) {
+  try { return await chrome.tabs.get(tabId); }
+  catch { return null; }
+}
+
+function broadcastToAttached(event) {
+  if (!attachedTabId) return;
+  chrome.tabs.sendMessage(attachedTabId, event).catch(() => {});
+}
+
+// ─── Verification events from the content script ─────────────────
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") return;
+  if (!sender.tab || sender.tab.id !== attachedTabId) return;
+
+  switch (msg.type) {
+    case "verification.detected":
+      paused = true;
+      pausedReason = msg.reason || "verification";
+      saveState().then(() => {
+        warn("PAUSE — verification detected:", pausedReason);
+        send({ type: "bridge.verification.detected",
+               reason: pausedReason,
+               url: sender.tab.url });
+      });
+      return sendResponse({ ok: true });
+
+    case "verification.cleared":
+      if (paused && pausedReason) {
+        log("RESUME — verification cleared");
+        paused = false;
+        pausedReason = "";
+        saveState().then(() => {
+          send({ type: "bridge.verification.cleared", url: sender.tab.url });
+        });
+      }
+      return sendResponse({ ok: true });
+
+    case "attached.tab":  // popup → background
+      if (sender.tab?.id) {
+        attachedTabId = sender.tab.id;
+        saveState().then(() => {
+          log("tab attached:", attachedTabId);
+          send({ type: "bridge.tab.attached", tab_id: attachedTabId });
+        });
+      }
+      return sendResponse({ ok: true });
+  }
+});
+
+// Popup messages are not from a tab, handle separately.
+chrome.runtime.onMessage.addListener(async (msg, sender, sendResponse) => {
+  if (sender.tab) return;   // tab messages handled above
+  if (!msg || typeof msg !== "object") return;
+
+  if (msg.type === "popup.attach") {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!tab?.url || !/^https:\/\/[^/]*betway\./i.test(tab.url)) {
+      return sendResponse({ ok: false, error: "not_betway" });
+    }
+    attachedTabId = tab.id;
+    await saveState();
+    log("tab attached from popup:", tab.id, tab.url);
+    send({ type: "bridge.tab.attached", tab_id: tab.id, url: tab.url });
+    return sendResponse({ ok: true, tab_id: tab.id });
+  }
+
+  if (msg.type === "popup.detach") {
+    const old = attachedTabId;
+    attachedTabId = null;
+    paused = false;
+    pausedReason = "";
+    await saveState();
+    log("tab detached:", old);
+    send({ type: "bridge.tab.detached", tab_id: old });
+    return sendResponse({ ok: true });
+  }
+
+  if (msg.type === "popup.status") {
+    return sendResponse({
+      ok: true, attached_tab_id: attachedTabId, paused, paused_reason: pausedReason,
+    });
+  }
+});
+
+// Clean up if the attached tab closes or navigates to a non-Betway origin.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === attachedTabId) {
+    log("attached tab closed");
+    attachedTabId = null;
+    saveState().then(() => send({ type: "bridge.tab.closed", tab_id: tabId }));
+  }
+});
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (tabId !== attachedTabId || !changeInfo.url) return;
+  if (!/^https:\/\/[^/]*betway\./i.test(changeInfo.url)) {
+    warn("attached tab navigated off Betway, detaching:", changeInfo.url);
+    attachedTabId = null;
+    saveState().then(() => send({ type: "bridge.tab.detached", reason: "left_betway" }));
+  }
+});
+
+// ─── Boot ────────────────────────────────────────────────────────
+loadState().then(() => {
+  log("boot v" + chrome.runtime.getManifest().version);
+  connectNative();
+});

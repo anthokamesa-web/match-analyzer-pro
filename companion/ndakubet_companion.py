@@ -422,9 +422,14 @@ def _cli() -> None:
     ap.add_argument("--server", default=DEFAULT_SERVER,
                      help="NdakuBet server URL (default: %(default)s)")
     ap.add_argument("--profile-dir", default=str(DEFAULT_PROFILE_DIR),
-                     help="Chrome profile directory")
+                     help="Chrome profile directory (Playwright mode only)")
     ap.add_argument("--pair-code",
                      help="One-time pairing code from /account; skip if already paired.")
+    ap.add_argument("--bridge", action="store_true",
+                     help=("Extension-first mode: do NOT launch a second Chrome.  "
+                           "Listen on 127.0.0.1 for the NDAKUBET Chrome Extension's "
+                           "native messaging host; reuse the user's existing, "
+                           "already-signed-in Chrome tab.  See companion/extension/."))
     ap.add_argument("--headless", action="store_true",
                      help=argparse.SUPPRESS)  # automated tests only
     args = ap.parse_args()
@@ -437,6 +442,14 @@ def _cli() -> None:
         ).strip().upper()
         if not pair_code:
             raise SystemExit("No pairing code given; aborting.")
+    if args.bridge:
+        # Delayed import — only needed in bridge mode.
+        from bridge_mode import run_bridge
+        try:
+            asyncio.run(run_bridge(args.server, pair_code, token))
+        except KeyboardInterrupt:
+            print("\nBye.")
+        return
     profile_dir = pathlib.Path(args.profile_dir).resolve()
     profile_dir.mkdir(parents=True, exist_ok=True)
     try:

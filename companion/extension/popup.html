@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>NDAKUBET bridge</title>
+  <style>
+    :root {
+      --bg: #09090b; --fg: #fafafa; --mute: #a1a1aa;
+      --brand: #FACC15; --line: #27272a; --card: #111113;
+      --win: #22c55e; --loss: #f43f5e;
+    }
+    html, body { margin:0; padding:0; background:var(--bg); color:var(--fg);
+      font:14px/1.5 system-ui, -apple-system, sans-serif; width:300px; }
+    .wrap { padding:14px; }
+    h1 { font-size:14px; margin:0 0 10px; letter-spacing:-0.01em; }
+    .card { border:1px solid var(--line); border-radius:10px; background:var(--card);
+      padding:10px 12px; margin-bottom:10px; }
+    .row { display:flex; justify-content:space-between; gap:8px; align-items:center; }
+    .mute { color:var(--mute); font-size:12px; }
+    .ok { color:var(--win); } .bad { color:var(--loss); } .warn { color:var(--brand); }
+    button { all:unset; display:block; width:100%; text-align:center;
+      padding:9px 10px; border-radius:8px; font-weight:600; cursor:pointer;
+      border:1px solid var(--line); background:transparent; color:var(--fg); }
+    button.primary { background:var(--brand); color:#0b0b0e; border-color:var(--brand); }
+    button + button { margin-top:6px; }
+    .foot { font-size:11px; color:var(--mute); margin-top:8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>NDAKUBET Local Session Bridge</h1>
+
+    <div class="card">
+      <div class="row">
+        <span class="mute">Native host</span>
+        <span id="host-state" class="mute">—</span>
+      </div>
+      <div class="row">
+        <span class="mute">Attached tab</span>
+        <span id="tab-state" class="mute">—</span>
+      </div>
+      <div class="row">
+        <span class="mute">Status</span>
+        <span id="run-state" class="mute">—</span>
+      </div>
+    </div>
+
+    <button id="attach-btn" class="primary">Attach this tab</button>
+    <button id="detach-btn">Detach</button>
+
+    <div class="foot">
+      The bridge only drives the tab you attach here.
+      Verification (Cloudflare, OTP, MFA) is always YOUR tap.
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

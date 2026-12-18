@@ -516,6 +516,12 @@ def build_companion_router(db) -> APIRouter:
             return None
         pair_code = (hello.get("pair_code") or "").strip().upper()
         token = (hello.get("token") or "").strip()
+        # 2026-12-17 — Extension-first ("bridge") mode is the opt-in
+        # architecture where the Companion reuses the user's real,
+        # already-signed-in Chrome via the MV3 extension + native
+        # messaging host.  We persist this so the autopilot preflight
+        # routes tasks to `bridge.exec` instead of `cdp_open`.
+        mode = "bridge" if hello.get("mode") == "bridge" else "cdp"
         if pair_code:
             now_iso = _now_iso()
             # Atomic consume: a code works exactly once, before expiry.
@@ -539,13 +545,14 @@ def build_companion_router(db) -> APIRouter:
                     "enc_token":  encrypt_str(new_token),
                     "token_hash": _hash(new_token),
                     "status":     "online",
+                    "mode":       mode,
                     "owner_pod":  POD_ID,
                     "last_seen_at": _now_iso(),
                     "paired_at":  _now_iso(),
                 }, "$unset": {"unpaired_at": ""}},
                 upsert=True,
             )
-            await websocket.send_json({"ok": True, "token": new_token, "pod": POD_ID})
+            await websocket.send_json({"ok": True, "token": new_token, "pod": POD_ID, "mode": mode})
             return user_id
         if token:
             row = await db[COMPANIONS_COL].find_one({
@@ -562,11 +569,12 @@ def build_companion_router(db) -> APIRouter:
                 {"user_id": user_id},
                 {"$set": {
                     "status":       "online",
+                    "mode":         mode,
                     "owner_pod":    POD_ID,
                     "last_seen_at": _now_iso(),
                 }},
             )
-            await websocket.send_json({"ok": True, "pod": POD_ID})
+            await websocket.send_json({"ok": True, "pod": POD_ID, "mode": mode})
             return user_id
         await websocket.send_json({"ok": False, "error": "pair_code or token required"})
         await websocket.close(code=4400)
@@ -636,6 +644,42 @@ def build_companion_router(db) -> APIRouter:
                                 {"user_id": user_id, "owner_pod": POD_ID},
                                 {"$set": {"last_seen_at": _now_iso()}},
                             )
+                        continue
+                    # 2026-12-17 — Bridge-mode control frames
+                    # (``{"type":"bridge.*"}``) are relayed here, not
+                    # part of any CDP tunnel.  Accept them as control
+                    # envelopes so they aren't silently dropped by the
+                    # "late CDP frame" guard below.  Verification
+                    # events update the per-user status so the Account
+                    # page can show "paused for verification".
+                    if isinstance(payload, str) and payload.startswith('{"type":"bridge.'):
+                        try:
+                            ctl = json.loads(payload)
+                        except Exception:
+                            continue
+                        ctype = ctl.get("type", "")
+                        if ctype == "bridge.verification.detected":
+                            await db[COMPANIONS_COL].update_one(
+                                {"user_id": user_id},
+                                {"$set": {
+                                    "verification_required": True,
+                                    "verification_reason":   ctl.get("reason") or "",
+                                    "verification_at":       _now_iso(),
+                                    "last_seen_at":          _now_iso(),
+                                }},
+                            )
+                        elif ctype == "bridge.verification.cleared":
+                            await db[COMPANIONS_COL].update_one(
+                                {"user_id": user_id},
+                                {"$set": {
+                                    "verification_required": False,
+                                    "last_seen_at":          _now_iso(),
+                                }, "$unset": {"verification_reason": "", "verification_at": ""}},
+                            )
+                        # Future: bridge.exec.result, bridge.tab.*, etc.
+                        # are left for the task router to consume via
+                        # live["recv_queue"] once bridge-mode task
+                        # routing lands on the backend.
                         continue
                     if not live["tunnel_active"]:
                         continue  # late frames from a finished task: drop
