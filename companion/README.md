@@ -39,8 +39,31 @@ python3 -m pip install -r requirements.txt
 python3 -m playwright install chromium
 ```
 
-Playwright downloads a Chrome binary just for this companion; your
-system Chrome is never touched.
+Playwright downloads a Chrome binary just for this companion if you
+don't already have Google Chrome installed. **For best compatibility
+with Betway's Cloudflare checks and TLS stack, install Google Chrome**
+from https://www.google.com/chrome/ before running the companion — on
+startup it prefers the user's real Chrome (`channel="chrome"`), then
+Chrome Beta, then falls back to Playwright's bundled Chromium with a
+clear warning. Your installed Chrome is read-only: nothing is modified
+inside its main user data directory.
+
+## What this does NOT do
+
+The companion is a **transport** between the NdakuBet server and your
+own authorised Chrome session. It does not try to look like anything
+it isn't:
+
+* No TLS fingerprint spoofing. Chrome's own handshake is used as-is.
+* No hiding of `navigator.webdriver`. Chrome announces itself as
+  automated, which is accurate.
+* No removal of the "Chrome is being controlled by automated test
+  software" infobar.
+* No injected anti-detection scripts, no user-agent override, no
+  timezone / locale override, no proxy.
+* No auto-click or auto-solve of Cloudflare Turnstile or any other
+  human-verification challenge. If one is showing, the companion
+  reports that state so Autopilot pauses and asks YOU to clear it.
 
 ## Pair the companion (one-off)
 

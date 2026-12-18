@@ -36,6 +36,9 @@ What this program NEVER does
   the local Chrome profile.
 * Auto-click or auto-solve the Cloudflare human-check.  Turnstile
   is YOUR job, always.
+* Spoof TLS fingerprints, hide ``navigator.webdriver``, strip
+  automation indicators, or bypass any security control.  Chrome
+  announces itself as automated — that's correct and intentional.
 """
 from __future__ import annotations
 
@@ -72,6 +75,44 @@ HEARTBEAT_INTERVAL_SEC = 20
 RECONNECT_BACKOFF_SEC = 5
 
 
+# 2026-12-17 — Playwright ships its Chromium with a long list of CI-
+# flavoured default flags that visibly change Chrome's network stack
+# (disable-background-networking, disable-features=..., metrics,
+# client-side-phishing-detection, …).  We strip the ones that tamper
+# with TLS / HTTP / client-hints or that silence legitimate security
+# features, so the companion behaves like a user's real Chrome from
+# the target site's point of view.  We intentionally LEAVE IN
+# ``--enable-automation`` (the legitimate automation indicator).
+_PLAYWRIGHT_DEFAULTS_TO_DROP = [
+    # Spoofs navigator.webdriver → the one thing we must never hide.
+    "--disable-blink-features=AutomationControlled",
+    # Breaks CRLSets / NEL / Reporting / component updates — all
+    # legitimate pieces of Chrome's network stack.
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-client-side-phishing-detection",
+    "--disable-sync",
+    # Chrome's default feature list carries legitimate protocol
+    # negotiation knobs (AcceptCHFrame, PaintHolding, HttpsUpgrades,
+    # PrivacySandboxSettings4 …).  Playwright's blanket "disable
+    # all of these" changes the TLS/HTTP posture the target site
+    # sees, so we let Chrome use its own defaults instead.
+    "--disable-features=ImprovedCookieControls,LazyFrameLoading,GlobalMediaControls,"
+    "DestroyProfileOnBrowserClose,MediaRouter,DialMediaRouteProvider,AcceptCHFrame,"
+    "AutoExpandDetailsElement,CertificateTransparencyComponentUpdater,"
+    "AvoidUnnecessaryBeforeUnloadCheckSync,Translate,HttpsUpgrades,PaintHolding,"
+    "PrivacySandboxSettings4",
+    # Metrics / phishing / IPC / renderer-backgrounding: CI
+    # conveniences that reduce Chrome's normal posture.
+    "--metrics-recording-only",
+    "--disable-ipc-flooding-protection",
+    "--disable-renderer-backgrounding",
+    "--disable-hang-monitor",
+    "--disable-popup-blocking",
+    "--disable-breakpad",
+]
+
+
 def _save_token(token: str) -> None:
     try:
         TOKEN_FILE.write_text(token, encoding="utf-8")
@@ -95,25 +136,63 @@ def _load_token() -> Optional[str]:
 async def _launch_chrome(profile_dir: pathlib.Path, headless: bool = False):
     """Open a visible Chrome with CDP enabled on a random local port.
 
-    ``launch_persistent_context`` is used so cookies, localStorage
-    and the sign-in survive restarts — the whole point of the
-    companion.  The remote-debugging port is bound to 127.0.0.1
-    (loopback), so the outside world cannot reach it; only this
-    companion process tunnels frames in and out.
+    Ordering of preference (highest = best TLS/HTTP compatibility with
+    the target site, which is the whole point of the companion):
+
+      1. ``channel="chrome"`` — the user's installed Google Chrome.
+         Real Chrome binary, real Chrome TLS fingerprint, real
+         Chrome client-hints, real auto-updated stack.
+      2. ``channel="chrome-beta"`` — same posture, newer version.
+      3. Playwright's bundled Chromium — last resort.  Still a genuine
+         Chromium build, but its TLS fingerprint may differ slightly
+         from the target site's expectations; we warn the user.
+
+    No automation indicator is hidden; ``navigator.webdriver`` stays
+    truthful and the "Chrome is being controlled by automated test
+    software" infobar is left intact.  The remote-debugging port is
+    bound to 127.0.0.1 so the outside world cannot reach it.
     """
     pw = await async_playwright().start()
-    # ``--remote-debugging-port=0`` → Chrome picks a free port and
-    # writes it to DevToolsActivePort in the profile dir.  Bound to
-    # localhost by default in Chromium, so the port is not public.
-    context = await pw.chromium.launch_persistent_context(
-        str(profile_dir),
+    launch_kwargs = dict(
+        user_data_dir=str(profile_dir),
         headless=headless,
         args=[
+            # Chrome picks a free port and writes it to
+            # DevToolsActivePort in the profile dir.  Loopback only.
             "--remote-debugging-port=0",
             "--remote-debugging-address=127.0.0.1",
         ],
+        ignore_default_args=list(_PLAYWRIGHT_DEFAULTS_TO_DROP),
         viewport=None,
     )
+    context = None
+    last_err: Optional[Exception] = None
+    for channel in ("chrome", "chrome-beta", None):
+        try:
+            if channel:
+                context = await pw.chromium.launch_persistent_context(
+                    channel=channel, **launch_kwargs
+                )
+                logger.info(
+                    "Launched Google Chrome (channel=%s) — using the user's "
+                    "real Chrome network stack for TLS and HTTP.",
+                    channel,
+                )
+            else:
+                context = await pw.chromium.launch_persistent_context(**launch_kwargs)
+                logger.warning(
+                    "Google Chrome not found — falling back to Playwright's "
+                    "bundled Chromium.  For best compatibility with Betway, "
+                    "install Chrome from https://www.google.com/chrome/ and "
+                    "restart the companion."
+                )
+            break
+        except Exception as e:  # pragma: no cover — channel availability
+            last_err = e
+            logger.info("Chrome channel %r unavailable: %s", channel, e)
+            continue
+    if context is None:
+        raise RuntimeError(f"Could not launch any Chrome variant: {last_err}")
     # Read the port Chrome chose so we can connect its CDP WS.
     port_file = profile_dir / "DevToolsActivePort"
     for _ in range(40):   # ~8 s
@@ -143,7 +222,65 @@ async def _chrome_ws_url(port: int) -> str:
     return json.loads(data)["webSocketDebuggerUrl"]
 
 
-async def _serve(app_ws, port: int) -> None:
+async def _scan_for_verification(context) -> dict:
+    """Detection-only sweep for Cloudflare / Turnstile human-checks.
+
+    Walks the companion context's currently open Betway pages and
+    reports whether any of them is showing a bot-protection or
+    human-verification challenge right now.  Pure read-only DOM
+    inspection — no click, no focus, no form submit, no cookie read,
+    no script injection beyond ``page.evaluate`` reading
+    ``document.title`` and known Turnstile selectors.
+
+    Returns ``{"challenge": bool, "signals": [...], "url": "..."}`` so
+    the server can propagate the signal to the Account page and
+    pause Autopilot until the user clears the check themselves.
+    """
+    signals: list[str] = []
+    url = ""
+    for page in list(context.pages):
+        try:
+            u = page.url or ""
+            if not u.startswith("http"):
+                continue
+            # Only inspect Betway tabs — the companion must not snoop
+            # on the user's other open sites.
+            if "betway" not in u.lower():
+                continue
+            url = u
+            found = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const sel = [
+                        'iframe[src*="challenges.cloudflare.com"]',
+                        'div.cf-turnstile',
+                        'input[name="cf-turnstile-response"]',
+                        '#challenge-running',
+                        '#challenge-form',
+                        '#cf-challenge-running',
+                    ];
+                    for (const s of sel) {
+                        if (document.querySelector(s)) out.push(s);
+                    }
+                    const t = (document.title || '').toLowerCase();
+                    if (t.includes('verify') || t.includes('just a moment')
+                        || t.includes('attention required')) {
+                        out.push('title:' + t);
+                    }
+                    return out;
+                }"""
+            )
+            if found:
+                signals.extend(found)
+                break
+        except Exception:
+            # A navigating / crashed page is not a reason to crash
+            # the scan — we just skip it.
+            continue
+    return {"challenge": bool(signals), "signals": signals, "url": url}
+
+
+async def _serve(app_ws, port: int, context) -> None:
     """Serve one authenticated link to the app.
 
     For every Betway task the server sends ``cdp_open``: we open a
@@ -183,6 +320,17 @@ async def _serve(app_ws, port: int) -> None:
                 kind = env.get("__companion")
                 if kind == "ping":
                     await app_ws.send(json.dumps({"__companion": "pong"}))
+                elif kind == "verify_scan":
+                    # Detection-only sweep of open Betway tabs.  No
+                    # click, no solve, no tampering — we tell the
+                    # server what the user currently sees so Autopilot
+                    # can pause until the human clears the check.
+                    result = await _scan_for_verification(context)
+                    await app_ws.send(json.dumps({
+                        "__companion": "verify_result",
+                        "request_id": env.get("request_id"),
+                        **result,
+                    }))
                 elif kind == "cdp_open":
                     await close_chrome()
                     chrome_ws = await websockets.connect(
@@ -246,7 +394,7 @@ async def _connect_and_run(
                         "Companion ONLINE. Sign in to Betway in the Chrome "
                         "window if you haven't yet."
                     )
-                    await _serve(app_ws, port)
+                    await _serve(app_ws, port, context)
                     logger.info("Link closed, will reconnect.")
             except SystemExit:
                 raise
