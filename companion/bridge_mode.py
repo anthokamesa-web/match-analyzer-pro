@@ -204,6 +204,15 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
                     msg = json.loads(raw)
                 except Exception:
                     continue
+                # Keep-alive: the server pings every ~30s to refresh
+                # ``last_seen_at``.  Answer here and do NOT forward to
+                # the native host — pings have no browser-side work.
+                if isinstance(msg, dict) and msg.get("__companion") == "ping":
+                    try:
+                        await ws.send(json.dumps({"__companion": "pong"}))
+                    except Exception as e:
+                        logger.info("ws pong send failed: %s", e)
+                    continue
                 await host_out.put(msg)
         except Exception as e:
             logger.info("ws stream ended: %s", e)

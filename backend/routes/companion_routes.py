@@ -728,6 +728,18 @@ def build_companion_router(db) -> APIRouter:
                         except Exception:
                             continue
                         ctype = ctl.get("type", "")
+                        # 2026-12-19 — Refresh ``last_seen_at`` on every
+                        # bridge frame, not just verification events.
+                        # Every ``bridge.*.result``, ``bridge.paused``,
+                        # ``bridge.verification.*`` etc. counts as
+                        # proof-of-life from the paired companion and
+                        # must keep its heartbeat fresh.  Running this
+                        # first means we never miss a tick even if the
+                        # branches below short-circuit.
+                        await db[COMPANIONS_COL].update_one(
+                            {"user_id": user_id, "owner_pod": POD_ID},
+                            {"$set": {"last_seen_at": _now_iso()}},
+                        )
                         if ctype == "bridge.verification.detected":
                             await db[COMPANIONS_COL].update_one(
                                 {"user_id": user_id},
