@@ -1,9 +1,12 @@
 <!DOCTYPE html>
 <!-- Mock bookmaker — slip builder.  Used by the Session Bridge E2E
-     tests to verify the ported real-Betway placement checks end-to-end
-     without touching Betway.  Every testid that the bridge runner
-     drives in the "mock" selector profile has a matching element
-     below. -->
+     tests to verify the real-Betway selector profile end-to-end
+     without touching Betway.  Every data-testid below is a verbatim
+     Betway testid from betway_automation.SELECTORS, so the bridge
+     runner's single selector set works in both worlds.
+
+     Legacy aliases (slip-container / place-slip / receipt) are kept
+     hidden for test_companion_routes_and_mock.py. -->
 <html lang="en"><head>
 <meta charset="utf-8">
 <title>Mock Bookmaker — Slip</title>
@@ -14,6 +17,7 @@
            margin:.4rem 0; flex-wrap: wrap; }
   .leg  { padding:.5rem .7rem; margin:.35rem 0;
            border:1px solid #334155; border-radius:6px; font-size: .9rem; }
+  .outcomes button { margin-right:.4rem; }
   input { padding:.45rem .6rem; border-radius:4px; border:1px solid #475569;
            background:#111827; color:#e2e8f0; width: 9rem; }
   button { padding:.5rem .9rem; border-radius:6px;
@@ -22,15 +26,24 @@
   button[disabled] { opacity:.5; cursor:not-allowed; }
   .muted { color:#94a3b8; font-size: .85rem; }
   .ok   { color:#4ade80; }
-  .err  { color:#f87171; }
 </style>
 </head><body>
 <h2>Mock Slip Builder</h2>
 
+<!-- Outcome tiles: the bridge runner clicks one of these per
+     selection via its real-Betway selector profile. -->
+<div class="outcomes">
+  <button data-testid="outcome-1" onclick="addLeg({market:'1X2',  pick:'Home', odds:2.0})">Home 2.0</button>
+  <button data-testid="outcome-2" onclick="addLeg({market:'O/U',  pick:'Over', odds:1.5})">Over 1.5</button>
+  <button data-testid="outcome-3" onclick="addLeg({market:'BTTS', pick:'Yes',  odds:1.9})">BTTS Yes 1.9</button>
+  <button data-testid="outcome-4" onclick="addLeg({market:'DC',   pick:'1X',   odds:1.3})">1X 1.3</button>
+</div>
+
 <div class="row">
   <strong>Slip count:</strong>
-  <span data-testid="slip-count">0</span>
-  <span class="muted">· odds <span data-testid="slip-odds">1.00</span></span>
+  <span data-testid="bet-slip-count">0</span>
+  <span class="muted">· combined odds
+    <span data-testid="accumulator-price">1.00</span></span>
 </div>
 
 <div id="slip" data-testid="slip-container"></div>
@@ -38,21 +51,19 @@
 <div class="row">
   <label>Stake</label>
   <input data-testid="stake-input" placeholder="Stake" />
-  <span class="muted">registered: <span data-testid="stake-registered">—</span></span>
 </div>
 
 <div class="row">
-  <button data-testid="booking-code-btn" onclick="genCode()">
+  <button data-testid="share-betslip-button" onclick="genCode()">
     Share Betslip
   </button>
-  <button data-testid="place-bet-btn" onclick="place()">
+  <button data-testid="place-bets-button" onclick="place()">
     Place Bet
   </button>
-  <!-- Back-compat aliases kept for test_companion_routes_and_mock.py -->
+  <!-- Legacy alias kept hidden for test_companion_routes_and_mock.py -->
   <button data-testid="place-slip" style="display:none"
           onclick="place()">Place slip</button>
 </div>
-<div data-testid="receipt" style="display:none"></div>
 
 <div class="row">
   <span class="muted">Booking code:</span>
@@ -60,60 +71,54 @@
 </div>
 
 <div class="row" style="margin-top:.8rem">
-  <span data-testid="bet-confirmation" class="ok"></span>
+  <span data-testid="bet-confirmation-success" class="ok"></span>
   <span data-testid="bet-receipt-id"></span>
 </div>
+
+<!-- Legacy alias kept hidden for test_companion_routes_and_mock.py -->
+<div data-testid="receipt" style="display:none"></div>
 
 <script>
   // ─── Slip state (per-page) ───────────────────────────────────
   const legs = [];
   const $slip  = document.querySelector('[data-testid="slip-container"]');
-  const $count = document.querySelector('[data-testid="slip-count"]');
-  const $odds  = document.querySelector('[data-testid="slip-odds"]');
-  const $stakeReg = document.querySelector('[data-testid="stake-registered"]');
+  const $count = document.querySelector('[data-testid="bet-slip-count"]');
+  const $odds  = document.querySelector('[data-testid="accumulator-price"]');
   const $stake = document.querySelector('[data-testid="stake-input"]');
   const $code  = document.querySelector('[data-testid="booking-code"]');
-  const $conf  = document.querySelector('[data-testid="bet-confirmation"]');
+  const $conf  = document.querySelector('[data-testid="bet-confirmation-success"]');
   const $rid   = document.querySelector('[data-testid="bet-receipt-id"]');
 
-  // Bridge runner adds a leg by calling addLeg() through bridge.exec.
-  // Each outcome has its own testid so the runner can target legs
-  // individually and verify the slip count incremented by 1.
-  window.addLeg = function (leg) {
+  function addLeg(leg) {
     legs.push(leg);
     const d = document.createElement('div');
     d.className = 'leg';
     d.setAttribute('data-testid', 'leg-' + legs.length);
     d.textContent =
       (legs.length) + '. ' +
-      (leg.market_label || 'market') + ' · ' +
+      (leg.market || 'market') + ' · ' +
       (leg.pick || 'pick') + ' @ ' +
       (leg.odds || '—');
     $slip.appendChild(d);
     $count.textContent = String(legs.length);
     const combined = legs.reduce((a, l) => a * (Number(l.odds) || 1), 1);
     $odds.textContent = combined.toFixed(2);
-    return { ok: true, slip_count: legs.length };
-  };
+  }
+  // Expose for any external harness that wants to drive the slip
+  // programmatically (older tests).  New bridge path clicks outcome
+  // tiles directly — it does NOT depend on this function existing.
+  window.addLeg = addLeg;
 
-  // Stake "registration" mirrors the real bookmaker's behaviour:
-  // the value becomes "registered" after a debounce/blur.  The bridge
-  // runner's _verify_stake_registered step reads this.
-  $stake.addEventListener('input', () => {
-    const v = $stake.value.trim();
-    $stakeReg.textContent = v ? v : '—';
-  });
-
-  window.genCode = function () {
+  function genCode() {
     if (!legs.length) { $code.textContent = ''; return; }
     $code.textContent = 'MOCK-BC-' + (Math.floor(Math.random()*9000)+1000);
-  };
+  }
 
-  window.place = function () {
+  function place() {
     if (!legs.length)  { $conf.textContent = ''; return; }
     if (!$stake.value.trim()) { $conf.textContent = ''; return; }
     $conf.textContent = 'Bet placed.';
     $rid.textContent  = 'MOCK-RCPT-' + Date.now();
-  };
+  }
 </script>
 </body></html>

@@ -1797,7 +1797,84 @@ SELECTORS = {
         "input[readonly][value]",
         ".booking-code",
     ],
+    # 2026-12-19 — Promoted to SELECTORS for the Session Bridge port.
+    # The outer combined-odds node Betway exposes on the slip (and that
+    # ``_read_slip_odds`` strategy 1 reads).  There is NO
+    # ``bet-slip-odds`` testid anywhere in Betway's DOM — don't invent it.
+    "slip_odds_display": [
+        "[data-testid='accumulator-price']",
+        "[data-testid='combined-odds']",
+        "[data-testid='total-odds']",
+    ],
+    # Slip-count badge on the slip toggle / header.  Used by the bridge
+    # runner to verify every ``add_leg`` increments the slip by one.
+    "slip_count_display": [
+        "[data-testid='bet-slip-count']",
+    ],
 }
+
+
+# ─── Shared placement-check helpers ────────────────────────────────
+# 2026-12-19 — Promoted out of ``run_betway_parlay`` so the Session
+# Bridge runner (``betway_bridge.run_bridge_parlay``) uses the same
+# gate math and produces the same stage/message strings.  Both sites
+# call these; no second copy exists.
+def check_odds_band(
+    combined: Optional[float],
+    min_odds: Optional[float] = None,
+    max_odds: Optional[float] = None,
+) -> Optional[Tuple[str, str]]:
+    """Return ``(stage, message)`` if the slip's combined decimal odds
+    fall outside the caller-supplied ``[min, max]`` band (or if the
+    odds could not be read).  ``None`` means "ok, place the bet".
+    """
+    if min_odds is None and max_odds is None:
+        return None
+    if combined is None:
+        return (
+            "odds_rejected",
+            f"odds_rejected: could not read slip odds from any source "
+            f"(readslip_odds, slip-card American, per-leg product) "
+            f"(min={min_odds}, max={max_odds}); refusing to place blind.",
+        )
+    if min_odds is not None and combined < float(min_odds) - 1e-9:
+        return (
+            "odds_rejected",
+            f"odds_rejected: slip odds {combined:.3f} < min_odds "
+            f"{float(min_odds):.3f}; refusing to place.",
+        )
+    if max_odds is not None and combined > float(max_odds) + 1e-9:
+        return (
+            "odds_rejected",
+            f"odds_rejected: slip odds {combined:.3f} > max_odds "
+            f"{float(max_odds):.3f}; refusing to place.",
+        )
+    return None
+
+
+def check_require_all_legs(
+    require_all_legs: bool,
+    added: int,
+    skipped: List[Dict[str, Any]],
+) -> Optional[Tuple[str, str, str]]:
+    """Return ``(stage, message, first_skip_reason)`` if the all-or-
+    nothing requirement is violated.  ``None`` means "ok, keep going".
+
+    Mirrors the message format at
+    ``run_betway_parlay`` → "incomplete_slip" so Autopilot callers see
+    identical strings whether the CDP runner or the bridge produced
+    the result.
+    """
+    if not (require_all_legs and skipped and added > 0):
+        return None
+    first = skipped[0].get("reason") if skipped else None
+    return (
+        "incomplete_slip",
+        (f"Aborted parlay — {len(skipped)} of "
+         f"{added + len(skipped)} leg(s) could not be added. "
+         "Slip rejected to honour all-or-nothing requirement."),
+        first or "",
+    )
 
 
 # ------------------------------ helpers --------------------------------------
@@ -9658,21 +9735,21 @@ async def _run(
         # nothing": if ANY leg failed to be added we must NOT submit a
         # shorter slip than the caller planned.  The user can still see
         # which leg failed via `skipped_selections` / `skip_reason`.
-        if require_all_legs and skipped and added > 0:
-            result["stage"] = "incomplete_slip"
+        # 2026-12-19 — gate logic shared with the Session Bridge runner
+        # via ``check_require_all_legs``; message strings are identical.
+        _ral = check_require_all_legs(require_all_legs, added, skipped)
+        if _ral is not None:
+            _stage, _msg, _first_reason = _ral
+            result["stage"] = _stage
             cur_url = page.url or ""
             for s in skipped:
                 s.setdefault("url", cur_url)
-            result["skip_reason"] = skipped[0].get("reason")
-            result["message"] = (
-                f"Aborted parlay — {len(skipped)} of "
-                f"{added + len(skipped)} leg(s) could not be added. "
-                "Slip rejected to honour all-or-nothing requirement."
-            )
+            result["skip_reason"] = _first_reason or None
+            result["message"] = _msg
             logger.warning(
                 f"Betway: aborting slip (require_all_legs). "
                 f"added={added} skipped={len(skipped)} "
-                f"first_reason={skipped[0].get('reason')!r}"
+                f"first_reason={_first_reason!r}"
             )
             # Ticket #288530 - Betway's slip is saved on the account: clear the
             # partial slip so its legs cannot ride into a later bet.
@@ -10897,38 +10974,17 @@ async def _run(
         result["slip_odds"] = slip_odds
         result["slip_odds_source"] = odds_source
         combined = slip_odds.get("combined_decimal")
+        # 2026-12-19 — band math shared with Session Bridge runner via
+        # ``check_odds_band``; message strings are identical.
+        _band = check_odds_band(combined, min_odds, max_odds)
+        if _band is not None:
+            _stage, reason = _band
+            logger.warning(reason)
+            result["stage"] = _stage
+            result["message"] = reason
+            result["screenshot_b64"] = await _screenshot_b64(page)
+            return result
         if (min_odds is not None or max_odds is not None):
-            if combined is None:
-                reason = (
-                    f"odds_rejected: could not read slip odds from any source "
-                    f"(readslip_odds, slip-card American, per-leg product) "
-                    f"(min={min_odds}, max={max_odds}); refusing to place blind."
-                )
-                logger.warning(reason)
-                result["stage"] = "odds_rejected"
-                result["message"] = reason
-                result["screenshot_b64"] = await _screenshot_b64(page)
-                return result
-            if min_odds is not None and combined < float(min_odds) - 1e-9:
-                reason = (
-                    f"odds_rejected: slip odds {combined:.3f} < min_odds "
-                    f"{float(min_odds):.3f}; refusing to place."
-                )
-                logger.warning(reason)
-                result["stage"] = "odds_rejected"
-                result["message"] = reason
-                result["screenshot_b64"] = await _screenshot_b64(page)
-                return result
-            if max_odds is not None and combined > float(max_odds) + 1e-9:
-                reason = (
-                    f"odds_rejected: slip odds {combined:.3f} > max_odds "
-                    f"{float(max_odds):.3f}; refusing to place."
-                )
-                logger.warning(reason)
-                result["stage"] = "odds_rejected"
-                result["message"] = reason
-                result["screenshot_b64"] = await _screenshot_b64(page)
-                return result
             logger.info(
                 f"Slip odds {combined:.3f} within band "
                 f"[min={min_odds}, max={max_odds}] — proceeding to place."
