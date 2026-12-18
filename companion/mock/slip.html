@@ -1,45 +1,119 @@
 <!DOCTYPE html>
-<!-- Mock bookmaker — slip builder.  Used by the E2E companion test
-     to verify the task flow places a slip through a real browser
-     without touching Betway. -->
+<!-- Mock bookmaker — slip builder.  Used by the Session Bridge E2E
+     tests to verify the ported real-Betway placement checks end-to-end
+     without touching Betway.  Every testid that the bridge runner
+     drives in the "mock" selector profile has a matching element
+     below. -->
 <html lang="en"><head>
 <meta charset="utf-8">
 <title>Mock Bookmaker — Slip</title>
 <style>
   body { font-family: system-ui; background: #0b1120; color: #e2e8f0;
-          padding: 2rem; max-width: 520px; margin: 0 auto; }
-  .leg { padding: .6rem; margin: .5rem 0; border: 1px solid #334155;
-          border-radius: 6px; }
-  button { padding: .6rem 1rem; border-radius: 6px;
-            border: 1px solid #06b6d4; background: #06b6d4;
-            color: #0b1120; font-weight: 600; cursor: pointer; }
+          padding: 1.5rem; max-width: 560px; margin: 0 auto; }
+  .row  { display:flex; gap:.5rem; align-items:center;
+           margin:.4rem 0; flex-wrap: wrap; }
+  .leg  { padding:.5rem .7rem; margin:.35rem 0;
+           border:1px solid #334155; border-radius:6px; font-size: .9rem; }
+  input { padding:.45rem .6rem; border-radius:4px; border:1px solid #475569;
+           background:#111827; color:#e2e8f0; width: 9rem; }
+  button { padding:.5rem .9rem; border-radius:6px;
+            border:1px solid #06b6d4; background:#06b6d4;
+            color:#0b1120; font-weight:600; cursor:pointer; }
+  button[disabled] { opacity:.5; cursor:not-allowed; }
+  .muted { color:#94a3b8; font-size: .85rem; }
+  .ok   { color:#4ade80; }
+  .err  { color:#f87171; }
 </style>
 </head><body>
 <h2>Mock Slip Builder</h2>
+
+<div class="row">
+  <strong>Slip count:</strong>
+  <span data-testid="slip-count">0</span>
+  <span class="muted">· odds <span data-testid="slip-odds">1.00</span></span>
+</div>
+
 <div id="slip" data-testid="slip-container"></div>
-<button data-testid="place-slip" onclick="place()">Place slip</button>
-<div id="receipt" style="margin-top:1rem"
-     data-testid="receipt"></div>
+
+<div class="row">
+  <label>Stake</label>
+  <input data-testid="stake-input" placeholder="Stake" />
+  <span class="muted">registered: <span data-testid="stake-registered">—</span></span>
+</div>
+
+<div class="row">
+  <button data-testid="booking-code-btn" onclick="genCode()">
+    Share Betslip
+  </button>
+  <button data-testid="place-bet-btn" onclick="place()">
+    Place Bet
+  </button>
+  <!-- Back-compat aliases kept for test_companion_routes_and_mock.py -->
+  <button data-testid="place-slip" style="display:none"
+          onclick="place()">Place slip</button>
+</div>
+<div data-testid="receipt" style="display:none"></div>
+
+<div class="row">
+  <span class="muted">Booking code:</span>
+  <span data-testid="booking-code"></span>
+</div>
+
+<div class="row" style="margin-top:.8rem">
+  <span data-testid="bet-confirmation" class="ok"></span>
+  <span data-testid="bet-receipt-id"></span>
+</div>
+
 <script>
-  const legs = [
-    { id: 1, match: "Mock FC vs Test United", pick: "Over 2.5",
-      odds: 1.85 },
-    { id: 2, match: "Demo City vs Sample Rovers", pick: "Home",
-      odds: 2.10 },
-  ];
-  const $ = document.getElementById('slip');
-  legs.forEach(l => {
+  // ─── Slip state (per-page) ───────────────────────────────────
+  const legs = [];
+  const $slip  = document.querySelector('[data-testid="slip-container"]');
+  const $count = document.querySelector('[data-testid="slip-count"]');
+  const $odds  = document.querySelector('[data-testid="slip-odds"]');
+  const $stakeReg = document.querySelector('[data-testid="stake-registered"]');
+  const $stake = document.querySelector('[data-testid="stake-input"]');
+  const $code  = document.querySelector('[data-testid="booking-code"]');
+  const $conf  = document.querySelector('[data-testid="bet-confirmation"]');
+  const $rid   = document.querySelector('[data-testid="bet-receipt-id"]');
+
+  // Bridge runner adds a leg by calling addLeg() through bridge.exec.
+  // Each outcome has its own testid so the runner can target legs
+  // individually and verify the slip count incremented by 1.
+  window.addLeg = function (leg) {
+    legs.push(leg);
     const d = document.createElement('div');
     d.className = 'leg';
-    d.setAttribute('data-testid', 'leg-' + l.id);
-    d.textContent = l.match + " · " + l.pick + " @ " + l.odds;
-    $.appendChild(d);
+    d.setAttribute('data-testid', 'leg-' + legs.length);
+    d.textContent =
+      (legs.length) + '. ' +
+      (leg.market_label || 'market') + ' · ' +
+      (leg.pick || 'pick') + ' @ ' +
+      (leg.odds || '—');
+    $slip.appendChild(d);
+    $count.textContent = String(legs.length);
+    const combined = legs.reduce((a, l) => a * (Number(l.odds) || 1), 1);
+    $odds.textContent = combined.toFixed(2);
+    return { ok: true, slip_count: legs.length };
+  };
+
+  // Stake "registration" mirrors the real bookmaker's behaviour:
+  // the value becomes "registered" after a debounce/blur.  The bridge
+  // runner's _verify_stake_registered step reads this.
+  $stake.addEventListener('input', () => {
+    const v = $stake.value.trim();
+    $stakeReg.textContent = v ? v : '—';
   });
-  function place() {
-    const combined = legs.reduce((a, l) => a * l.odds, 1);
-    document.getElementById('receipt').innerHTML =
-      "<strong>Placed</strong> — combined " + combined.toFixed(2) +
-      " · ref MOCK-" + Date.now();
-  }
+
+  window.genCode = function () {
+    if (!legs.length) { $code.textContent = ''; return; }
+    $code.textContent = 'MOCK-BC-' + (Math.floor(Math.random()*9000)+1000);
+  };
+
+  window.place = function () {
+    if (!legs.length)  { $conf.textContent = ''; return; }
+    if (!$stake.value.trim()) { $conf.textContent = ''; return; }
+    $conf.textContent = 'Bet placed.';
+    $rid.textContent  = 'MOCK-RCPT-' + Date.now();
+  };
 </script>
 </body></html>

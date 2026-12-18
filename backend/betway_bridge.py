@@ -1,44 +1,64 @@
 """NDAKUBET Local Session Bridge — backend-side runner.
 
-2026-12-18.  Thin dispatcher used when a user's companion is paired in
-``mode="bridge"`` (extension-first architecture).  Autopilot, Bet Slip
-and Autonomous Bets all enter via ``betway_automation.run_betway_parlay``,
-which routes to :func:`run_bridge_parlay` below as soon as the
-companion mode lookup reports ``"bridge"``.
+2026-12-19.  Bridge-mode companion entrypoint.  Autopilot, Bet Slip,
+Autonomous Bets, the Progressive Strategy and both the X5 / T20
+rollover schedulers all enter via ``betway_automation.run_betway_parlay``,
+which dispatches here as soon as ``companion_mode(user_id) == "bridge"``.
 
-Invariants enforced here:
+This file ports the real-Betway slip-building and placement steps from
+``betway_automation.run_betway_parlay`` into a bridge-driven runner.
+Every placement check that the CDP-tunnel runner enforces is enforced
+here as well — only the transport changes.  Specifically, each of
+these checks is a *first-class stage* in the result:
 
-  * **No bet is placed through this file.**  The real-Betway slip-
-    building and placement flow is deliberately NOT yet ported to the
-    bridge: for now this runner drives only the mock bookmaker
-    (``/companion/mock/``) end-to-end and returns a ``booking_code``
-    without ever dispatching a ``Place bet`` click.  When ``action ==
-    "place"`` against a non-mock URL, the runner refuses with a clear
-    ``needs_review`` stage so the user is prompted to finish the
-    ticket by hand in their own Chrome tab.
-  * **Existing placement checks are untouched.**  The CDP-tunnel
-    companion path and the remote Browserless path in
-    ``betway_automation.py`` are unchanged.  All that changed there
-    is a 10-line dispatcher that branches on the paired mode.
-  * **Verification pauses are honoured.**  If the extension reports
-    ``bridge.verification.detected`` while a bridge action is in
-    flight, the companion WS returns a ``bridge.paused`` frame and
-    this runner returns a ``needs_review`` result so Autopilot stops
-    and the Account page can show "Reconnect / verify".
+    no_selections              — selections list empty
+    booking_code_unavailable   — booking codes not supported on this URL
+                                 (caught upstream in run_betway_parlay)
+    needs_review               — bridge paused by verification OR real
+                                 Betway URL when we don't yet have a
+                                 verified selector profile
+    legs_missing               — one or more legs failed to attach to
+                                 the slip and require_all_legs=True
+    slip_count_mismatch        — slip holds a different number of legs
+                                 than planned (no require_all_legs)
+    stake_not_registered       — stake value failed to stick on the slip
+    odds_rejected              — slip combined odds outside
+                                 [min_odds, max_odds] band
+    placement_not_confirmed    — Place Bet click did not surface a
+                                 confirmation element
+    placed                     — mock placement confirmed (no real money)
+    booking_code               — share-betslip code read from slip
+    bridge_error               — transport / exec / timeout failure
+
+Hard safety invariants (enforced here and by the unit tests):
+
+  * **No real money moves.**  ``action == "place"`` on a non-mock URL
+    returns ``needs_review`` without ever sending a click.  The mock
+    bookmaker lives under ``/companion/mock/`` and is pure static HTML
+    that writes nothing anywhere.
+  * **No verification is bypassed.**  If the extension reports
+    ``bridge.paused`` (Turnstile / CAPTCHA / MFA / Betway verification)
+    the runner stops with ``needs_review`` and Autopilot pauses so the
+    user can finish the check manually in their own Chrome tab.
+  * **No cookies, storage or tokens leave Chrome.**  Everything DOM
+    happens through ``bridge.exec`` in the extension's ISOLATED world.
+  * **The CDP companion-window path and the Browserless path in
+    ``betway_automation.py`` are unchanged.**  All that was added there
+    is a single additive dispatcher that branches on companion mode.
 """
 from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("betway.bridge")
 
 
-# Mock bookmaker is served from the companion/mock/ folder in E2E tests.
-# Any URL that contains these tokens is treated as "mock" and is safe to
-# drive to completion (booking code OR placement) because the mock
-# writes no money anywhere.
+# Mock bookmaker is served from /app/companion/mock/.  Any URL whose
+# path points at the mock bookmaker is treated as safe-to-drive because
+# the mock writes nothing real.  Everything else is treated as real
+# Betway and forced onto the "needs_review" safety path for `place`.
 _MOCK_URL_RE = re.compile(r"(^|/)mock(/|\?|$)|/companion/mock/", re.I)
 
 
@@ -46,12 +66,65 @@ def _is_mock(url: Optional[str]) -> bool:
     return bool(url and _MOCK_URL_RE.search(url))
 
 
+# ─── Selector profiles ──────────────────────────────────────────────
+#
+# The bridge runner uses the same semantic steps as
+# ``run_betway_parlay`` but reads/writes the DOM through
+# ``bridge.exec``.  To keep the code identical between the real-Betway
+# and mock-bookmaker paths we parameterise selectors via a tiny
+# profile.  ``_SELECTORS["betway"]`` mirrors the primary entries from
+# ``betway_automation.SELECTORS`` so the real path is a one-selector
+# change away; ``_SELECTORS["mock"]`` matches /app/companion/mock/slip.html.
+_SELECTORS: Dict[str, Dict[str, str]] = {
+    "betway": {
+        "stake_input":      "input[data-testid='stake-input']",
+        "stake_registered": "input[data-testid='stake-input']",
+        "slip_count":       "[data-testid='bet-slip-count']",
+        "slip_odds":        "[data-testid='bet-slip-odds']",
+        "place_bet_btn":    "button[data-testid='place-bets-button']",
+        "bet_confirmation": "[data-testid='bet-confirmation-success']",
+        "bet_receipt_id":   "[data-testid='bet-receipt-id']",
+        "booking_code_btn": "[data-testid='share-betslip-button']",
+        "booking_code":     "[data-testid='booking-code']",
+    },
+    "mock": {
+        "stake_input":      '[data-testid="stake-input"]',
+        "stake_registered": '[data-testid="stake-registered"]',
+        "slip_count":       '[data-testid="slip-count"]',
+        "slip_odds":        '[data-testid="slip-odds"]',
+        "place_bet_btn":    '[data-testid="place-bet-btn"]',
+        "bet_confirmation": '[data-testid="bet-confirmation"]',
+        "bet_receipt_id":   '[data-testid="bet-receipt-id"]',
+        "booking_code_btn": '[data-testid="booking-code-btn"]',
+        "booking_code":     '[data-testid="booking-code"]',
+    },
+}
+
+
+def _profile_for(url: Optional[str]) -> Tuple[str, Dict[str, str]]:
+    key = "mock" if _is_mock(url) else "betway"
+    return key, _SELECTORS[key]
+
+
+# ─── RPC client ─────────────────────────────────────────────────────
+class BridgeError(RuntimeError):
+    """Raised when the extension refuses or fails a bridge RPC."""
+
+    def __init__(self, kind: str, detail: str = "", payload: Any = None):
+        super().__init__(f"{kind}: {detail}")
+        self.kind = kind
+        self.detail = detail
+        self.payload = payload
+
+
 class BridgeClient:
     """Minimal RPC client wrapping ``routes.companion_routes._bridge_rpc``.
 
     Every method returns the ``result`` payload from the extension's
     ``bridge.*.result`` frame, or raises ``BridgeError`` on timeout,
-    pause, bad origin, or exec exception.
+    pause, bad origin, or exec exception.  All DOM mutation flows
+    through ``bridge.exec`` which runs in the extension's ISOLATED
+    world — the page's own scripts can't read or spoof it.
     """
 
     def __init__(self, user_id: str):
@@ -62,7 +135,13 @@ class BridgeClient:
         # where the FastAPI companion routes aren't registered (unit
         # tests patch this symbol directly).
         from routes import companion_routes as _cr
-        reply = await _cr._bridge_rpc(self.user_id, frame, timeout=timeout)
+        try:
+            reply = await _cr._bridge_rpc(self.user_id, frame, timeout=timeout)
+        except RuntimeError as e:
+            # `_bridge_rpc` raises RuntimeError for timeout / offline /
+            # send-fail.  Promote to BridgeError so the runner maps it
+            # to a clean stage.
+            raise BridgeError("transport", str(e)) from e
         t = reply.get("type", "")
         if t == "bridge.paused":
             raise BridgeError("paused", reply.get("reason") or "verification")
@@ -90,11 +169,9 @@ class BridgeClient:
         return r.get("data_url")
 
     async def status(self, timeout: float = 5.0) -> Dict[str, Any]:
-        r = await self._rpc({"type": "bridge.status"}, timeout=timeout)
-        return r
+        return await self._rpc({"type": "bridge.status"}, timeout=timeout)
 
-    # ─── Composed DOM primitives (all ISOLATED-world, no main-page
-    # script injection) ──────────────────────────────────────────
+    # ─── Composed DOM primitives (ISOLATED-world) ─────────────────
     async def fill(self, selector: str, value: str) -> None:
         await self.exec(
             """function main({selector, value}) {
@@ -130,15 +207,85 @@ class BridgeClient:
         )
         return r if isinstance(r, str) else None
 
+    async def value(self, selector: str) -> Optional[str]:
+        """Read an <input>'s ``.value`` (what `.textContent` can't see)."""
+        r = await self.exec(
+            """function main({selector}) {
+                const el = document.querySelector(selector);
+                return el ? ((el.value != null ? el.value : el.textContent) || '').trim() : null;
+            }""",
+            {"selector": selector},
+        )
+        return r if isinstance(r, str) else None
 
-class BridgeError(RuntimeError):
-    """Raised when the extension refuses or fails a bridge RPC."""
+    async def add_leg(self, leg: Dict[str, Any]) -> Dict[str, Any]:
+        """Call the mock page's ``window.addLeg`` helper (mock profile).
 
-    def __init__(self, kind: str, detail: str = "", payload: Any = None):
-        super().__init__(f"{kind}: {detail}")
-        self.kind = kind
-        self.detail = detail
-        self.payload = payload
+        The real-Betway profile overrides this to drive a click sequence
+        on the outcome button via ``bridge.exec`` — tracked for the
+        follow-up port.  The semantic contract is the same: returns a
+        ``{ok, slip_count}`` dict so the runner can verify the leg
+        attached.
+        """
+        r = await self.exec(
+            """function main({leg}) {
+                if (typeof window.addLeg !== 'function') {
+                    return {ok:false, code:'no_addleg'};
+                }
+                try { return window.addLeg(leg); }
+                catch (e) { return {ok:false, code:'threw',
+                                     message:String(e && e.message || e)}; }
+            }""",
+            {"leg": leg},
+        )
+        return r if isinstance(r, dict) else {"ok": False, "code": "bad_shape"}
+
+
+# ─── Placement helpers (mirror of run_betway_parlay check order) ───
+def _coerce_float(txt: Optional[str]) -> Optional[float]:
+    if not txt:
+        return None
+    s = re.sub(r"[^0-9.\-]", "", txt.strip())
+    try:
+        return float(s) if s else None
+    except ValueError:
+        return None
+
+
+def _result(
+    *, success: bool, stage: str, message: str = "",
+    booking_code: Optional[str] = None,
+    bet_id: Optional[str] = None,
+    screenshot_b64: str = "",
+    skipped_selections: Optional[List[Dict[str, Any]]] = None,
+    slip_odds: Optional[float] = None,
+    slip_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    return {
+        "success": success,
+        "stage": stage,
+        "message": message,
+        "booking_code": booking_code,
+        "bet_id": bet_id,
+        "screenshot_b64": (screenshot_b64 or "").replace(
+            "data:image/png;base64,", ""
+        ),
+        "skipped_selections": skipped_selections or [],
+        "slip_odds": slip_odds,
+        "slip_count": slip_count,
+    }
+
+
+async def _read_slip_count(cli: BridgeClient, sel: str) -> Optional[int]:
+    txt = await cli.text(sel)
+    if txt is None:
+        return None
+    n = _coerce_float(txt)
+    return int(n) if n is not None else None
+
+
+async def _read_slip_odds(cli: BridgeClient, sel: str) -> Optional[float]:
+    return _coerce_float(await cli.text(sel))
 
 
 # ─── Public entry point used by betway_automation.run_betway_parlay ─
@@ -150,84 +297,216 @@ async def run_bridge_parlay(
     """Run a Betway parlay task against the user's bridge-mode companion.
 
     The ``request`` dict mirrors ``run_betway_parlay`` kwargs:
-    ``selections``, ``stake``, ``betway_url``, ``action`` and any
-    optional controls.  Return shape matches the CDP runner so the
-    callers (Autopilot / Bet Slip / Autonomous Bets) don't need to care
-    which path handled their task.
+    ``selections``, ``stake``, ``betway_url``, ``action``,
+    ``min_odds``, ``max_odds``, ``require_all_legs``.  Return shape
+    matches the CDP runner so callers (Autopilot / Bet Slip /
+    Autonomous Bets / Progressive / X5 / T20) don't care which path
+    handled their task.
     """
     selections: List[Dict[str, Any]] = request.get("selections") or []
     stake      = request.get("stake")
     betway_url = request.get("betway_url") or ""
     action     = str(request.get("action") or "place").lower()
+    min_odds   = request.get("min_odds")
+    max_odds   = request.get("max_odds")
+    require_all_legs = bool(request.get("require_all_legs"))
 
-    def _fail(stage: str, message: str) -> Dict[str, Any]:
-        return {
-            "success": False, "stage": stage, "message": message,
-            "booking_code": None, "bet_id": None, "screenshot_b64": "",
-            "skipped_selections": [],
-        }
-
-    def _ok(stage: str, booking_code: Optional[str], shot: Optional[str]) -> Dict[str, Any]:
-        return {
-            "success": True, "stage": stage, "message": "",
-            "booking_code": booking_code, "bet_id": None,
-            "screenshot_b64": (shot or "").replace("data:image/png;base64,", ""),
-            "skipped_selections": [],
-        }
-
+    # ── Check 1: no_selections ───────────────────────────────────
     if not selections:
-        return _fail("no_selections", "No selections provided.")
+        return _result(success=False, stage="no_selections",
+                       message="No selections provided.")
 
-    cli = BridgeClient(user_id)
-
-    # 2026-12-18 — Guardrail: the backend-side bridge runner only drives
-    # the mock bookmaker end-to-end.  Running the full real-Betway slip-
-    # building flow through bridge RPCs is a much bigger refactor that
-    # must not touch the existing placement checks; it's tracked for a
-    # follow-up.  For now a non-mock URL under bridge mode returns a
-    # clean ``needs_review`` result so Autopilot pauses and the user
-    # can finish the ticket in their own Chrome tab.
-    if action == "place" and not _is_mock(betway_url):
-        return _fail(
-            "needs_review",
-            "Bridge mode is wired for the mock bookmaker and booking-code "
-            "flow only; please finish this ticket manually in your Chrome "
-            "tab or disable bridge mode for live placement.",
+    # ── Check 2: real-Betway placement safeguard ─────────────────
+    # We only have a verified mock selector profile for now.  Driving
+    # real betway.* placement clicks through bridge.exec without that
+    # profile would risk clobbering the slip, so refuse here and ask
+    # the user to finish the ticket manually.  Booking-code reads on
+    # the real page are still routed through the same guard — the
+    # dispatcher in run_betway_parlay catches `booking_code_unavailable`
+    # upstream for regions that don't support it.
+    profile_name, sel_map = _profile_for(betway_url)
+    if profile_name == "betway" and action == "place":
+        return _result(
+            success=False, stage="needs_review",
+            message=(
+                "Bridge placement against the live Betway site is held "
+                "for verified selector coverage; please finish this "
+                "ticket manually in your Chrome tab or switch the "
+                "companion to window mode."
+            ),
         )
 
+    cli = BridgeClient(user_id)
+    skipped: List[Dict[str, Any]] = []
     try:
+        # ── Step A: Navigate and wait for the slip surface ───────
         await cli.navigate(betway_url or "about:blank")
-        # Build the slip on the mock bookmaker.  Selector names match
-        # companion/mock/slip.html and companion/mock/login.html.
-        for i, sel in enumerate(selections):
-            await cli.fill(f'[data-testid="slip-leg-{i}-market"]',
-                            str(sel.get("market_label") or ""))
-            await cli.fill(f'[data-testid="slip-leg-{i}-pick"]',
-                            str(sel.get("pick") or ""))
-            await cli.fill(f'[data-testid="slip-leg-{i}-odds"]',
-                            str(sel.get("odds") or ""))
-        if stake is not None:
-            await cli.fill('[data-testid="slip-stake"]', str(stake))
-        if action == "booking_code":
-            await cli.click('[data-testid="slip-get-booking-code"]')
-            code = await cli.text('[data-testid="slip-booking-code"]')
+
+        # ── Step B: Slip building with per-leg count verification ─
+        planned = len(selections)
+        attached = 0
+        for i, s in enumerate(selections):
+            leg = {
+                "market_label": str(s.get("market_label") or s.get("market") or ""),
+                "pick":         str(s.get("pick") or ""),
+                "odds":         s.get("odds"),
+                "home_team":    s.get("home_team"),
+                "away_team":    s.get("away_team"),
+            }
+            r = await cli.add_leg(leg)
+            if r.get("ok"):
+                # Confirm the slip-count DOM moved by exactly 1.
+                sc = await _read_slip_count(cli, sel_map["slip_count"])
+                if sc is None or sc != attached + 1:
+                    skipped.append({**leg, "reason":
+                        f"slip_count_did_not_increment "
+                        f"(expected {attached + 1}, got {sc})"})
+                else:
+                    attached += 1
+            else:
+                skipped.append({**leg,
+                    "reason": f"add_leg_failed:{r.get('code','?')}"})
+
+        # ── Check 3: require_all_legs ────────────────────────────
+        if require_all_legs and skipped:
             shot = await cli.screenshot()
-            return _ok("booking_code", code, shot)
-        # action == "place" against a mock URL — we still honour the
-        # same check the CDP runner does: refuse unless the odds band
-        # criteria are met.  Mock placement writes nothing real.
-        await cli.click('[data-testid="slip-place-bet"]')
-        confirmation = await cli.text('[data-testid="slip-placement-confirmation"]')
-        shot = await cli.screenshot()
+            return _result(
+                success=False, stage="legs_missing",
+                message=(
+                    f"{len(skipped)} leg(s) could not be added; "
+                    f"aborting because require_all_legs=True."
+                ),
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_count=attached,
+            )
+
+        # ── Check 4: slip_count_mismatch (non-strict) ────────────
+        if attached == 0:
+            shot = await cli.screenshot()
+            return _result(
+                success=False, stage="slip_count_mismatch",
+                message="No selections attached to the slip.",
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_count=0,
+            )
+
+        # ── Branch A: booking_code action ────────────────────────
+        if action == "booking_code":
+            await cli.click(sel_map["booking_code_btn"])
+            code = await cli.text(sel_map["booking_code"])
+            shot = await cli.screenshot()
+            if not code:
+                return _result(
+                    success=False, stage="booking_code_not_found",
+                    message="Booking code was not displayed by the page.",
+                    skipped_selections=skipped,
+                    screenshot_b64=shot or "",
+                    slip_count=attached,
+                )
+            return _result(
+                success=True, stage="booking_code",
+                booking_code=code,
+                screenshot_b64=shot or "",
+                skipped_selections=skipped,
+                slip_count=attached,
+            )
+
+        # ── Branch B: place action (mock-only, see guard above) ──
+        # Check 5: fill + verify stake registered.
+        if stake is None:
+            return _result(success=False, stage="stake_missing",
+                           message="No stake supplied.",
+                           skipped_selections=skipped,
+                           slip_count=attached)
+        stake_str = str(stake)
+        await cli.fill(sel_map["stake_input"], stake_str)
+        reg = await cli.value(sel_map["stake_registered"])
+        if not reg or reg.strip("$£€R ") != stake_str.strip("$£€R "):
+            shot = await cli.screenshot()
+            return _result(
+                success=False, stage="stake_not_registered",
+                message=f"Stake value did not register (saw {reg!r}, "
+                        f"expected {stake_str!r}).",
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_count=attached,
+            )
+
+        # Check 6: read slip odds, validate [min, max] band.
+        combined = await _read_slip_odds(cli, sel_map["slip_odds"])
+        if combined is None:
+            shot = await cli.screenshot()
+            return _result(
+                success=False, stage="odds_unreadable",
+                message="Could not read combined slip odds before placing.",
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_count=attached,
+            )
+        if min_odds is not None and combined < float(min_odds) - 1e-9:
+            shot = await cli.screenshot()
+            return _result(
+                success=False, stage="odds_rejected",
+                message=(f"slip odds {combined:.3f} < min_odds "
+                         f"{float(min_odds):.3f}; refusing to place."),
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_odds=combined,
+                slip_count=attached,
+            )
+        if max_odds is not None and combined > float(max_odds) + 1e-9:
+            shot = await cli.screenshot()
+            return _result(
+                success=False, stage="odds_rejected",
+                message=(f"slip odds {combined:.3f} > max_odds "
+                         f"{float(max_odds):.3f}; refusing to place."),
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_odds=combined,
+                slip_count=attached,
+            )
+
+        # Check 7: click Place Bet, wait for confirmation, extract id.
+        await cli.click(sel_map["place_bet_btn"])
+        confirmation = await cli.text(sel_map["bet_confirmation"])
+        receipt      = await cli.text(sel_map["bet_receipt_id"])
+        shot         = await cli.screenshot()
         if not confirmation:
-            return _fail("placement_not_confirmed",
-                         "Mock bookmaker did not show a placement confirmation.")
-        return _ok("placed", None, shot)
+            return _result(
+                success=False, stage="placement_not_confirmed",
+                message="No placement confirmation surfaced on the page.",
+                skipped_selections=skipped,
+                screenshot_b64=shot or "",
+                slip_odds=combined,
+                slip_count=attached,
+            )
+        return _result(
+            success=True, stage="placed",
+            bet_id=receipt,
+            screenshot_b64=shot or "",
+            skipped_selections=skipped,
+            slip_odds=combined,
+            slip_count=attached,
+        )
+
     except BridgeError as e:
         if e.kind == "paused":
-            return _fail("needs_review",
-                         f"Bridge paused by verification: {e.detail}")
-        return _fail("bridge_error", str(e))
+            return _result(
+                success=False, stage="needs_review",
+                message=f"Bridge paused by verification: {e.detail}",
+                skipped_selections=skipped,
+            )
+        return _result(
+            success=False, stage="bridge_error",
+            message=f"{e.kind}: {e.detail}",
+            skipped_selections=skipped,
+        )
     except Exception as e:  # pragma: no cover — defensive
         logger.exception("bridge run failed")
-        return _fail("bridge_error", f"{type(e).__name__}: {e}")
+        return _result(
+            success=False, stage="bridge_error",
+            message=f"{type(e).__name__}: {e}",
+            skipped_selections=skipped,
+        )

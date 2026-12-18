@@ -394,6 +394,7 @@ async def run_t20_day(db, user_id: str, *, trigger: str = "scheduler",
                         selections=selections, betway_url=bw_url,
                         action="place", require_all_legs=True,
                         min_odds=min_odds, max_odds=max_odds,
+                        app_user_id=user_id,
                     ),
                     timeout=300,
                 )

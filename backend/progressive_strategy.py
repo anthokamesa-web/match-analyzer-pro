@@ -335,6 +335,7 @@ async def execute_strategy_for_user(
                 selections=selections,
                 betway_url=account.get("betway_url"),
                 action="place",
+                app_user_id=user_id,
             ),
             timeout=60 + len(selections) * 30,
         )

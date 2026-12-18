@@ -488,6 +488,7 @@ async def run_x5_day(db, user_id: str, *, trigger: str = "scheduler",
                         action="place",
                         require_all_legs=True,
                         min_odds=min_odds, max_odds=max_odds,
+                        app_user_id=user_id,
                     ),
                     timeout=300,
                 )
