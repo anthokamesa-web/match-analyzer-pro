@@ -11318,6 +11318,33 @@ async def run_betway_parlay(
             "message": BOOKING_CODE_UNAVAILABLE_MSG, "booking_code": None,
             "bet_id": None, "screenshot_b64": "", "skipped_selections": [],
         }
+    # 2026-12-18 — Session Bridge dispatcher.  If this user's companion
+    # is paired in ``mode="bridge"``, hand the task to the extension-
+    # first runner.  This branch is additive: the CDP-tunnel companion
+    # path and the Browserless path below are unchanged, and nothing in
+    # the placement-check sequence moves.
+    if app_user_id and not probe_only:
+        try:
+            import routes.companion_routes as _cr_mode
+            _mode = await _cr_mode.companion_mode(app_user_id)
+        except Exception as _mode_err:
+            _mode = None
+            logger.warning(f"Betway: companion mode lookup failed — {_mode_err}")
+        if _mode == "bridge":
+            from betway_bridge import run_bridge_parlay
+            return await run_bridge_parlay(
+                None, app_user_id,
+                {
+                    "selections":   selections,
+                    "stake":        stake,
+                    "betway_url":   betway_url,
+                    "action":       action,
+                    "min_odds":     min_odds,
+                    "max_odds":     max_odds,
+                    "require_all_legs": require_all_legs,
+                    "expected_event_url": expected_event_url,
+                },
+            )
     # Ticket 335223 — Local Companion routing.  A paired user's task
     # runs on the pod that holds their companion link ("local"), is
     # handed to that pod ("remote"), or pauses ("offline").  It never

@@ -224,6 +224,71 @@ async def companion_route(user_id: Optional[str]) -> Tuple[Optional[str], Option
     return "offline", owner
 
 
+async def companion_mode(user_id: Optional[str]) -> Optional[str]:
+    """Return the paired companion's operating mode (``"cdp"`` or
+    ``"bridge"``), or ``None`` if the user has no companion at all.
+
+    Bridge-mode wiring (Autopilot / Bet Slip / Autonomous Bets):
+
+        companion_mode == "bridge"  → run_betway_parlay dispatches to
+                                       betway_bridge.run_bridge_parlay()
+        companion_mode == "cdp"     → existing CDP tunnel path (unchanged)
+        companion_mode is None      → no companion; normal browser path
+    """
+    if not user_id or _DB is None:
+        return None
+    row = await _DB[COMPANIONS_COL].find_one(
+        {"user_id": user_id},
+        {"_id": 0, "mode": 1, "status": 1},
+    )
+    if not row:
+        return None
+    # ``unpaired`` rows should not steer routing at all.
+    if (row.get("status") or "") == "unpaired":
+        return None
+    return str(row.get("mode") or "cdp")
+
+
+async def _bridge_rpc(
+    user_id: str, frame: Dict[str, Any], timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Send a ``bridge.*`` command to the user's paired extension and
+    await its ``*.result`` / ``bridge.error`` reply.
+
+    The frame MUST already carry a ``type`` string (e.g. ``bridge.exec``);
+    this helper adds a fresh ``request_id`` and tracks the pending reply
+    in ``live["bridge_pending"]``.  A timeout or extension error raises
+    ``RuntimeError`` so the caller can convert it to a stage result.
+
+    Chrome's Native Messaging transport caps individual frames at 1 MiB;
+    callers that need to send more (e.g. big script bodies) should split
+    the work.  We do not try to enforce the cap here — Chrome does.
+    """
+    async with _LIVE_LOCK:
+        live = _LIVE_COMPANIONS.get(user_id)
+    if live is None:
+        raise RuntimeError("companion_offline")
+    ws = live.get("ws")
+    if ws is None:
+        raise RuntimeError("companion_offline")
+    pending = live.setdefault("bridge_pending", {})
+    rid = f"br-{int(time.time() * 1000)}-{len(pending)}"
+    out = dict(frame)
+    out["request_id"] = rid
+    fut: asyncio.Future = asyncio.get_event_loop().create_future()
+    pending[rid] = fut
+    try:
+        await ws.send_json(out)
+    except Exception as e:
+        pending.pop(rid, None)
+        raise RuntimeError(f"companion_send_failed: {e}") from e
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    except asyncio.TimeoutError as e:
+        pending.pop(rid, None)
+        raise RuntimeError("bridge_rpc_timeout") from e
+
+
 def user_lock(user_id: str) -> asyncio.Lock:
     """One Betway task at a time per companion (one CDP tunnel)."""
     lk = _USER_LOCKS.get(user_id)
@@ -601,6 +666,11 @@ def build_companion_router(db) -> APIRouter:
                 "ws":   websocket,
                 "recv_queue": asyncio.Queue(maxsize=10000),
                 "tunnel_active": False,
+                # 2026-12-18 — Bridge-mode in-flight requests.
+                #   { request_id: asyncio.Future }
+                # Resolved by the recv loop when a ``bridge.*.result``
+                # frame arrives.  Set/consumed by ``_bridge_rpc`` below.
+                "bridge_pending": {},
                 "attached_at": _now_iso(),
             }
             async with _LIVE_LOCK:
@@ -676,10 +746,18 @@ def build_companion_router(db) -> APIRouter:
                                     "last_seen_at":          _now_iso(),
                                 }, "$unset": {"verification_reason": "", "verification_at": ""}},
                             )
-                        # Future: bridge.exec.result, bridge.tab.*, etc.
-                        # are left for the task router to consume via
-                        # live["recv_queue"] once bridge-mode task
-                        # routing lands on the backend.
+                        # 2026-12-18 — Any bridge frame carrying a
+                        # ``request_id`` that matches an in-flight
+                        # ``_bridge_rpc`` resolves that call's future.
+                        # This is the backend-side RPC tail of the
+                        # extension's ``bridge.exec``/``bridge.navigate``/
+                        # ``bridge.screenshot``/``bridge.status``
+                        # commands.
+                        rid = ctl.get("request_id")
+                        if rid is not None:
+                            fut = live.get("bridge_pending", {}).pop(rid, None)
+                            if fut is not None and not fut.done():
+                                fut.set_result(ctl)
                         continue
                     if not live["tunnel_active"]:
                         continue  # late frames from a finished task: drop
