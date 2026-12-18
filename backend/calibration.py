@@ -41,6 +41,7 @@ never display more confidence than the bucket has historically delivered.
 
 from __future__ import annotations
 from typing import Dict, Optional, List, Tuple, Any
+import asyncio
 import logging
 import math
 import time
@@ -750,6 +751,18 @@ def _aggregate_calibration_sync(
     }
 
 
+_INSERT_BATCH = 3000
+
+
+async def _insert_in_batches(coll, rows, batch: int = _INSERT_BATCH) -> None:
+    """``insert_many`` in slices, yielding to the event loop between
+    slices.  One 190k-row call encodes the whole list to BSON in a
+    single go and starves ``/health`` and the companion sockets."""
+    for i in range(0, len(rows), batch):
+        await coll.insert_many(rows[i:i + batch])
+        await asyncio.sleep(0)
+
+
 async def rebuild_calibration_table(db) -> Dict:
     """
     Walk db.prediction_results and rebuild db.market_calibration with rows for
@@ -821,11 +834,11 @@ async def rebuild_calibration_table(db) -> Dict:
     # Phase 3 — async writes.
     await db.market_calibration.delete_many({})
     if rows:
-        await db.market_calibration.insert_many(rows)
+        await _insert_in_batches(db.market_calibration, rows)
 
     await db.team_market_calibration.delete_many({})
     if team_rows:
-        await db.team_market_calibration.insert_many(team_rows)
+        await _insert_in_batches(db.team_market_calibration, team_rows)
         try:
             await db.team_market_calibration.create_index([
                 ("team_norm", 1), ("market_type", 1)

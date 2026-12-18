@@ -202,6 +202,50 @@ def reconnect_result(status_val: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+LAST_SEEN_WRITE_SEC = 10
+
+
+def _touch_last_seen(live: Dict[str, Any], user_id: str) -> None:
+    """Record proof-of-life for a companion without blocking the
+    receive loop.  The in-memory stamp is updated on every frame;
+    Mongo's ``last_seen_at`` is written at most once per
+    ``LAST_SEEN_WRITE_SEC`` by a background task, so a slow Mongo
+    cannot delay frame handling.  The 90 s stale rule (STALE_SEC) is
+    unchanged and still reads the Mongo value."""
+    now = time.monotonic()
+    live["last_seen_mem"] = now
+    if now - live.get("last_seen_written", float("-inf")) < LAST_SEEN_WRITE_SEC:
+        return
+    live["last_seen_written"] = now  # claim the slot before spawning
+
+    async def _write() -> None:
+        try:
+            await _DB[COMPANIONS_COL].update_one(
+                {"user_id": user_id, "owner_pod": POD_ID},
+                {"$set": {"last_seen_at": _now_iso()}},
+            )
+        except Exception as e:
+            logger.warning(f"[companion-ws] last_seen write failed user={user_id}: {e}")
+
+    t = asyncio.create_task(_write())
+    tasks = live.setdefault("bg_tasks", set())
+    tasks.add(t)
+    t.add_done_callback(tasks.discard)
+
+
+def _fail_pending_bridge(live: Dict[str, Any]) -> int:
+    """Fail every in-flight ``_bridge_rpc`` of this socket with
+    ``companion_offline`` and clear the table.  Returns how many."""
+    pending = live.get("bridge_pending") or {}
+    n = 0
+    for fut in list(pending.values()):
+        if not fut.done():
+            fut.set_exception(RuntimeError("companion_offline"))
+            n += 1
+    pending.clear()
+    return n
+
+
 async def companion_route(user_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     """Decide where a Betway task for ``user_id`` must run.
 
@@ -278,16 +322,33 @@ async def _bridge_rpc(
     out["request_id"] = rid
     fut: asyncio.Future = asyncio.get_event_loop().create_future()
     pending[rid] = fut
+    _t0 = time.monotonic()
+    _ftype = out.get("type")
     try:
         await ws.send_json(out)
     except Exception as e:
         pending.pop(rid, None)
+        logger.warning(
+            f"[bridge-rpc] send_failed user={user_id} pod={POD_ID} "
+            f"rid={rid} type={_ftype} err={e}")
         raise RuntimeError(f"companion_send_failed: {e}") from e
+    logger.info(
+        f"[bridge-rpc] send user={user_id} pod={POD_ID} rid={rid} "
+        f"type={_ftype} timeout={timeout}s")
     try:
-        return await asyncio.wait_for(fut, timeout=timeout)
+        reply = await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError as e:
         pending.pop(rid, None)
+        logger.warning(
+            f"[bridge-rpc] TIMEOUT (no extension reply) user={user_id} "
+            f"pod={POD_ID} rid={rid} type={_ftype} "
+            f"elapsed_ms={int((time.monotonic() - _t0) * 1000)}")
         raise RuntimeError("bridge_rpc_timeout") from e
+    logger.info(
+        f"[bridge-rpc] reply user={user_id} pod={POD_ID} rid={rid} "
+        f"type={_ftype} reply_type={reply.get('type')} "
+        f"elapsed_ms={int((time.monotonic() - _t0) * 1000)}")
+    return reply
 
 
 def user_lock(user_id: str) -> asyncio.Lock:
@@ -326,6 +387,9 @@ async def dispatch_to_owner(
     col = _DB[TASKS_COL]
     task_id = secrets.token_hex(12)
     created = time.monotonic()
+    logger.info(
+        f"[companion-dispatch] enqueue user={user_id} from_pod={POD_ID} "
+        f"owner_pod={owner_pod} task={task_id} runner={runner or 'cdp'}")
     try:
         await col.insert_one({
             "task_id":   task_id,
@@ -357,6 +421,10 @@ async def dispatch_to_owner(
             seen = len(stages)
             state = row.get("state")
             if state in ("done", "error", "cancelled"):
+                logger.info(
+                    f"[companion-dispatch] finished user={user_id} "
+                    f"owner_pod={owner_pod} task={task_id} state={state} "
+                    f"elapsed_ms={int((time.monotonic() - created) * 1000)}")
                 await col.delete_one({"task_id": task_id})
                 return row.get("result") or {
                     "success": False, "stage": state or "error",
@@ -376,6 +444,10 @@ async def dispatch_to_owner(
                         await col.delete_one({"task_id": task_id})
                         return reconnect_result("unreachable")
             if now - created > timeout_s:
+                logger.warning(
+                    f"[companion-dispatch] TIMEOUT (owner pod did not finish) "
+                    f"user={user_id} owner_pod={owner_pod} task={task_id} "
+                    f"state={state} elapsed_ms={int((now - created) * 1000)}")
                 await col.update_one(
                     {"task_id": task_id, "state": {"$in": ["queued", "running"]}},
                     {"$set": {"state": "cancel_requested"}},
@@ -435,6 +507,11 @@ async def _handle_task(doc: Dict[str, Any]) -> None:
                 app_user_id=user_id, companion=True,
             )
 
+    logger.info(
+        f"[companion-task] start task={task_id} user={user_id} pod={POD_ID} "
+        f"runner={doc.get('runner') or 'cdp'} "
+        f"queue_wait_ms={int((_now() - created).total_seconds() * 1000) if isinstance(created, datetime) else -1}")
+    _t_start = time.monotonic()
     t = asyncio.create_task(work())
     while not t.done():
         await asyncio.wait({t}, timeout=1.0)
@@ -451,6 +528,10 @@ async def _handle_task(doc: Dict[str, Any]) -> None:
         logger.exception(f"[companion-task] {task_id} failed")
         result, state = {"success": False, "stage": "error",
                          "message": str(e)[:300]}, "error"
+    logger.info(
+        f"[companion-task] end task={task_id} user={user_id} pod={POD_ID} "
+        f"state={state} stage={(result or {}).get('stage')} "
+        f"elapsed_ms={int((time.monotonic() - _t_start) * 1000)}")
     await col.update_one({"task_id": task_id}, {"$set": {
         "state": state, "result": _bson_safe(result), "finished_at": _now_iso(),
     }})
@@ -666,6 +747,10 @@ def build_companion_router(db) -> APIRouter:
         await websocket.accept()
         user_id: Optional[str] = None
         live: Optional[Dict[str, Any]] = None
+        connected_at: Optional[float] = None
+        close_code: Any = None
+        close_reason: Any = None
+        exit_exc: Optional[BaseException] = None
         try:
             user_id = await _authenticate(websocket)
             if not user_id:
@@ -692,6 +777,9 @@ def build_companion_router(db) -> APIRouter:
                 except Exception:
                     pass
             _ensure_task_poller()
+            connected_at = time.monotonic()
+            logger.info(
+                f"[companion-ws] connected user={user_id} pod={POD_ID}")
 
             async def heartbeat() -> None:
                 try:
@@ -710,9 +798,12 @@ def build_companion_router(db) -> APIRouter:
                 while True:
                     try:
                         msg = await websocket.receive()
-                    except WebSocketDisconnect:
+                    except WebSocketDisconnect as e:
+                        close_code, close_reason = e.code, getattr(e, "reason", None)
                         break
                     if msg.get("type") == "websocket.disconnect":
+                        close_code = msg.get("code")
+                        close_reason = msg.get("reason")
                         break
                     payload = msg.get("text") or msg.get("bytes")
                     if payload is None:
@@ -720,10 +811,7 @@ def build_companion_router(db) -> APIRouter:
                     # Control envelope?
                     if isinstance(payload, str) and payload.startswith('{"__companion"'):
                         if '"pong"' in payload:
-                            await db[COMPANIONS_COL].update_one(
-                                {"user_id": user_id, "owner_pod": POD_ID},
-                                {"$set": {"last_seen_at": _now_iso()}},
-                            )
+                            _touch_last_seen(live, user_id)
                         continue
                     # 2026-12-17 — Bridge-mode control frames
                     # (``{"type":"bridge.*"}``) are relayed here, not
@@ -746,10 +834,7 @@ def build_companion_router(db) -> APIRouter:
                         # must keep its heartbeat fresh.  Running this
                         # first means we never miss a tick even if the
                         # branches below short-circuit.
-                        await db[COMPANIONS_COL].update_one(
-                            {"user_id": user_id, "owner_pod": POD_ID},
-                            {"$set": {"last_seen_at": _now_iso()}},
-                        )
+                        _touch_last_seen(live, user_id)
                         if ctype == "bridge.verification.detected":
                             await db[COMPANIONS_COL].update_one(
                                 {"user_id": user_id},
@@ -790,6 +875,7 @@ def build_companion_router(db) -> APIRouter:
             finally:
                 hb_task.cancel()
         except Exception as e:
+            exit_exc = e
             logger.exception(f"[companion-ws] fatal: {e}")
         finally:
             if user_id and live is not None:
@@ -798,6 +884,17 @@ def build_companion_router(db) -> APIRouter:
                     if _LIVE_COMPANIONS.get(user_id) is live:
                         _LIVE_COMPANIONS.pop(user_id, None)
                         still_mine = True
+                # Requests sent over this socket can never be answered
+                # now: fail them at once instead of letting each wait
+                # out its RPC timeout.  Only this socket's own table is
+                # touched, so a newer registration is unaffected.
+                failed = _fail_pending_bridge(live)
+                logger.info(
+                    f"[companion-ws] closed user={user_id} pod={POD_ID} "
+                    f"connected_s={(time.monotonic() - connected_at) if connected_at else 0:.1f} "
+                    f"close_code={close_code} close_reason={close_reason!r} "
+                    f"exc={type(exit_exc).__name__ if exit_exc else None} "
+                    f"registered={still_mine} pending_failed={failed}")
                 if still_mine:
                     try:
                         await db[COMPANIONS_COL].update_one(

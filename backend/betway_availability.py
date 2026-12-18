@@ -445,42 +445,40 @@ async def _persist_cache():
     the motor `_db` handle was created on the main FastAPI loop.
     Awaiting motor coroutines on the wrong loop raises "attached to
     a different loop".
+
+    The blocking pymongo call runs on the ordered writer thread
+    (``_SYNC_WRITER``), never on an event loop, and shares the cached
+    client with ``_save_league_progress``.
     """
     if _db is None or _CACHE["updated_at"] == 0:
         return
     try:
-        import os
-        from pymongo import MongoClient
-        mongo_url = os.environ.get("MONGO_URL")
-        db_name = os.environ.get("DB_NAME")
-        if not mongo_url or not db_name:
-            return
-        sync_client = MongoClient(mongo_url, serverSelectionTimeoutMS=5000)
-        try:
-            sync_client[db_name][_PERSIST_COLLECTION].update_one(
-                {"_id": "latest"},
-                {"$set": {
-                    "leagues": _CACHE["leagues"],
-                    "updated_at": _CACHE["updated_at"],
-                    # Ticket 298874 — persist per-league scrape times so a
-                    # restart does not make every league look infinitely old.
-                    "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
-                    # 2026-02 resume: persist per-league "last checked"
-                    # times + current cycle anchor so a restart picks up
-                    # from the next unchecked league instead of starting
-                    # over from the top.
-                    "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
-                    "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
-                    # 2026-02 (retry-cap): persist so the cap survives
-                    # a restart within the same cycle (otherwise a
-                    # chronically broken league would be re-attempted
-                    # indefinitely after every pod restart).
-                    "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
-                }},
-                upsert=True,
-            )
-        finally:
-            sync_client.close()
+        doc = {
+            "leagues": _CACHE["leagues"],
+            "updated_at": _CACHE["updated_at"],
+            # Ticket 298874 — persist per-league scrape times so a
+            # restart does not make every league look infinitely old.
+            "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
+            # 2026-02 resume: persist per-league "last checked"
+            # times + current cycle anchor so a restart picks up
+            # from the next unchecked league instead of starting
+            # over from the top.
+            "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
+            "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
+            # 2026-02 (retry-cap): persist so the cap survives
+            # a restart within the same cycle (otherwise a
+            # chronically broken league would be re-attempted
+            # indefinitely after every pod restart).
+            "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
+        }
+
+        def _write() -> None:
+            coll = _sync_cache_coll()
+            if coll is None:
+                return
+            coll.update_one({"_id": "latest"}, {"$set": doc}, upsert=True)
+
+        await asyncio.get_running_loop().run_in_executor(_sync_writer(), _write)
     except Exception as e:
         logger.warning(f"availability persist failed: {e}")
 
@@ -599,6 +597,19 @@ def _record_league_outcome(
 
 
 _SYNC_MONGO = None
+_SYNC_WRITER = None
+
+
+def _sync_writer():
+    """Single-thread executor for blocking pymongo writes.  One worker
+    keeps writes to the ``latest`` doc in submission order, and keeps
+    pymongo off every event loop."""
+    global _SYNC_WRITER
+    if _SYNC_WRITER is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _SYNC_WRITER = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="avail-mongo")
+    return _SYNC_WRITER
 
 
 def _sync_cache_coll():
@@ -616,6 +627,11 @@ def _sync_cache_coll():
         from pymongo import MongoClient
         _SYNC_MONGO = MongoClient(url, serverSelectionTimeoutMS=5000)
     return _SYNC_MONGO[name][_PERSIST_COLLECTION]
+
+
+def _sync_cache_coll_available() -> bool:
+    import os
+    return bool(_db is not None and os.environ.get("MONGO_URL") and os.environ.get("DB_NAME"))
 
 
 def _save_league_progress(
@@ -656,22 +672,29 @@ def _save_league_progress(
     lp[primary] = prog
     _CACHE["league_progress"] = lp
     try:
-        coll = _sync_cache_coll()
-        if coll is not None:
+        if _sync_cache_coll_available():
             safe_key = primary.replace(".", "_").replace("$", "_")
-            coll.update_one(
-                {"_id": "latest"},
-                {"$set": {
-                    "leagues": _CACHE.get("leagues") or {},
-                    "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
-                    "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
-                    "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
-                    "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
-                    f"league_progress.{safe_key}": prog,
-                    "last_progress": prog,
-                }},
-                upsert=True,
-            )
+            # Snapshot now (on the caller's loop); the blocking write
+            # itself runs on the ordered writer thread.
+            upd = {"$set": {
+                "leagues": _CACHE.get("leagues") or {},
+                "league_updated_at": dict(_CACHE.get("league_updated_at") or {}),
+                "league_checked_at": dict(_CACHE.get("league_checked_at") or {}),
+                "league_retry_count": dict(_CACHE.get("league_retry_count") or {}),
+                "cycle_started_at": float(_CACHE.get("cycle_started_at") or 0.0),
+                f"league_progress.{safe_key}": prog,
+                "last_progress": prog,
+            }}
+
+            def _write() -> None:
+                try:
+                    coll = _sync_cache_coll()
+                    if coll is not None:
+                        coll.update_one({"_id": "latest"}, upd, upsert=True)
+                except Exception as e:
+                    logger.warning(f"[avail] progress save failed for {primary!r}: {e}")
+
+            _sync_writer().submit(_write)
     except Exception as e:
         logger.warning(f"[avail] progress save failed for {primary!r}: {e}")
     return status

@@ -52,6 +52,7 @@ import os
 import pathlib
 import secrets
 import socket
+import time
 from typing import Optional
 
 import websockets
@@ -60,7 +61,12 @@ logger = logging.getLogger("ndakubet-companion.bridge")
 
 HERE = pathlib.Path(__file__).resolve().parent
 ENDPOINT_FILE = HERE / ".bridge-endpoint"
-RECONNECT_BACKOFF_SEC = 5
+RECONNECT_BACKOFF_SEC = 2          # first retry delay (kept for compatibility)
+RECONNECT_BACKOFF_MIN_SEC = 2
+RECONNECT_BACKOFF_MAX_SEC = 30
+RECONNECT_RESET_AFTER_SEC = 60     # a link that lived longer resets backoff
+WS_PING_INTERVAL_SEC = 25
+WS_PING_TIMEOUT_SEC = 60           # tolerate a short server stall
 
 # Mirror the limit imposed by Chrome's native messaging transport so
 # a misbehaving extension cannot flood this process with large frames.
@@ -71,7 +77,8 @@ MAX_FRAME_BYTES = 1 << 20
 async def _ws_connect(server: str, pair_code: Optional[str], token: Optional[str]):
     wss = server.replace("http://", "ws://").replace("https://", "wss://").rstrip("/")
     url = f"{wss}/api/companion/ws"
-    ws = await websockets.connect(url, max_size=None, ping_interval=25, ping_timeout=25)
+    ws = await websockets.connect(url, max_size=None, ping_interval=WS_PING_INTERVAL_SEC,
+                                 ping_timeout=WS_PING_TIMEOUT_SEC)
     # Server expects the first message to carry ``__companion:"auth"``.
     hello: dict = {"__companion": "auth", "mode": "bridge"}
     if token:     hello["token"]     = token
@@ -92,6 +99,14 @@ async def _ws_connect(server: str, pair_code: Optional[str], token: Optional[str
 
 
 # ─── Local TCP endpoint for the Native Messaging Host ────────────
+def _read_saved_token() -> Optional[str]:
+    try:
+        t = (HERE / ".companion_token").read_text(encoding="utf-8").strip()
+        return t or None
+    except Exception:
+        return None
+
+
 def _publish_endpoint(port: int, token: str) -> None:
     data = {"host": "127.0.0.1", "port": port, "token": token}
     ENDPOINT_FILE.write_text(json.dumps(data), encoding="utf-8")
@@ -233,12 +248,20 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
             except Exception as e:
                 logger.warning("host send failed: %s", e)
 
+    backoff = RECONNECT_BACKOFF_MIN_SEC
     try:
         while True:
+            connected_at = None
             try:
                 ws = await _ws_connect(server, pair_code, token)
+                connected_at = time.monotonic()
                 logger.info("Companion ONLINE in bridge mode.")
-                token = token  # ws may have refreshed it; harmless
+                # A pairing code is single-use.  Once the server has
+                # issued a token (saved by _ws_connect), every later
+                # attempt must re-authenticate with that token.
+                saved = _read_saved_token()
+                if saved:
+                    token, pair_code = saved, None
                 tasks = [
                     asyncio.create_task(ws_sender(ws)),
                     asyncio.create_task(ws_receiver(ws)),
@@ -250,13 +273,18 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
                 for t in pending: t.cancel()
                 try: await ws.close()
                 except Exception: pass
-                logger.info("Link closed, will reconnect.")
+                lived = time.monotonic() - connected_at
+                logger.info("Link closed after %.1fs, will reconnect.", lived)
             except SystemExit:
                 raise
             except Exception as e:
-                logger.warning("Link down (%s); retrying in %ss …",
-                               e, RECONNECT_BACKOFF_SEC)
-            await asyncio.sleep(RECONNECT_BACKOFF_SEC)
+                lived = (time.monotonic() - connected_at) if connected_at else 0.0
+                logger.warning("Link down after %.1fs (%s); retrying in %ss …",
+                               lived, e, backoff)
+            if lived > RECONNECT_RESET_AFTER_SEC:
+                backoff = RECONNECT_BACKOFF_MIN_SEC
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX_SEC)
     finally:
         _unpublish_endpoint()
         server_obj.close()

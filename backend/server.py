@@ -8301,6 +8301,15 @@ async def admin_ws_test_broadcast(type: str = "goal"):
     return {"delivered": sent, "subscribers": _live_events_broker.client_count}
 
 
+@app.get("/health", include_in_schema=False)
+async def _root_health():
+    """Pod liveness/readiness target.  Served at the root (no /api
+    prefix, which only ``/api/healthz`` has).  Touches no Mongo, Redis
+    or any other slow dependency; answers 200 whenever the process
+    is up and the loop can schedule this handler."""
+    return {"status": "ok"}
+
+
 # CORS Middleware
 app.add_middleware(
     CORSMiddleware,
