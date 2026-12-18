@@ -14,8 +14,9 @@
 
   "host_permissions": [
     "https://*.betway.com/*",
-    "https://*.betway.co.*/*",
-    "https://*.betway.co/*"
+    "https://*.betway.co.za/*",
+    "https://*.betway.com.gh/*",
+    "https://*.betway.ca/*"
   ],
 
   "background": {
@@ -43,8 +44,9 @@
     {
       "matches": [
         "https://*.betway.com/*",
-        "https://*.betway.co.*/*",
-        "https://*.betway.co/*"
+        "https://*.betway.co.za/*",
+        "https://*.betway.com.gh/*",
+        "https://*.betway.ca/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle",

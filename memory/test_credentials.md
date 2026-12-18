@@ -3,11 +3,11 @@
 ## API Keys (in /app/backend/.env)
 - `RAPIDAPI_KEY=924f04b91acb395d4eca500c3931fcb8` — API-Sports **Mega plan**, 150 000 req/day, expires 2026-06-28 (cbondsavoir@gmail.com)
 - `B365_TOKEN=227863-TqnaMl6hiQHEs7` — has PERMISSION_DENIED on free endpoints (no-op secondary fallback only)
-- `FERNET_KEY=hcLrvIvJjGJNpbO9fRfu9mda-PtxsduDBpHWedmYhTQ=` — encrypts Betway creds at rest
+- `FERNET_KEY` — encrypts Betway creds at rest (value held only in `/app/backend/.env`)
 - `JWT_SECRET=AVcyOqQlUlCIb8i3IqRNqBEKXONypGVtn73O2Rtk5ft--BcVVP1aMKU2Rvrilqmw9HlNBS-nSIrCUoKGWajfRw` — JWT signing key
 - `JWT_EXPIRE_MINUTES=10080` — 7-day tokens
 - `BETWAY_PROXY_SERVER` / `BETWAY_PROXY_USERNAME` / `BETWAY_PROXY_PASSWORD` — **OPTIONAL** upstream proxy for regionally geo-fenced Betway products (e.g. betway.com/g/en-ca/sports only accepts Canadian IPs). Any Playwright-compatible proxy works (BrightData, Oxylabs, Smartproxy, Webshare residential, or a self-hosted SOCKS/HTTP tunnel). When set, every `_launch()` egresses through it. Unset by default — the automation runs direct.
-- `BETWAY_USERNAME=danielnzo` / `BETWAY_PASSWORD=Precious1$` — owner-supplied Betway account creds for the Iter 202 Bet Coach auto-sync. Region: `betway.com/g/en-ca/`.
+- `BETWAY_USERNAME` / `BETWAY_PASSWORD` — owner-supplied Betway account creds for the Iter 202 Bet Coach auto-sync. Region: `betway.com/g/en-ca/`. Values held only in `/app/backend/.env`; refer by variable name.
 - `BETWAY_LOGIN_URL=https://betway.com/g/en-ca/` / `BETWAY_MY_BETS_URL=https://betway.com/g/en-ca/my-bets/open` — Iter 202 scraper endpoints.
 - `SENDGRID_API_KEY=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` — **NEW (Feb 2026)** SendGrid Mail Send key, validated 202 Accepted. Shared with `talitha-koumi-events` Emergent project.
 - `SENDGRID_FROM_EMAIL=betslips@ndakubet.com` — authenticated single-sender on SendGrid.
@@ -19,7 +19,7 @@
 - Test account already seeded:
   - **email**: `testuser1@ndakubet.com`
   - **password**: `strongpass123`
-  - has Betway creds linked (mybetway_user / betwaypass) for parlay smoke testing
+  - has Betway creds linked (variables `BETWAY_USERNAME` / `BETWAY_PASSWORD`) for parlay smoke testing
 - **Admin account (NEW Iter 49 — May 2026)**:
   - **email**: `admin@ndakubet.com`
   - **password**: `adminpass123`

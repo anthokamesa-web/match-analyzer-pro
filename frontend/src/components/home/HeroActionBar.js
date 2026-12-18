@@ -146,7 +146,7 @@ export const HeroActionBar = ({
         data-testid="hero-filters-zone"
       >
         <div className="flex flex-col gap-3">
-          {/* Scope — All / Big / Elite */}
+          {/* Scope — All / Big / Elite (row 1 on mobile) */}
           <div className="flex flex-col gap-1.5">
             <label
               htmlFor="scope-segmented"
@@ -160,7 +160,7 @@ export const HeroActionBar = ({
               value={viewMode}
               onChange={setViewMode}
               options={[
-                { id: "all",         label: "All leagues", labelShort: "All" },
+                { id: "all",         label: "All leagues" },
                 {
                   id: "big-leagues",
                   label: "Big Leagues Premium",
@@ -172,20 +172,64 @@ export const HeroActionBar = ({
             />
           </div>
 
-          {/* Day — only when All leagues is selected */}
+          {/* Day + Tier (row 2 on mobile — side by side) */}
           {showAllControls && (
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs text-muted-foreground">Day</label>
-              <Segmented
-                testidPrefix="day"
-                ariaLabel="Day"
-                value={selectedDay}
-                onChange={setSelectedDay}
-                options={[
-                  { id: "today",    label: "Today" },
-                  { id: "tomorrow", label: "Tomorrow" },
-                ]}
-              />
+            <div className="grid grid-cols-2 gap-3">
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs text-muted-foreground">Day</label>
+                <Segmented
+                  testidPrefix="day"
+                  ariaLabel="Day"
+                  value={selectedDay}
+                  onChange={setSelectedDay}
+                  options={[
+                    { id: "today",    label: "Today" },
+                    { id: "tomorrow", label: "Tomorrow" },
+                  ]}
+                />
+              </div>
+              <div
+                className="flex flex-col gap-1.5 min-w-0"
+                data-testid="tier-selector"
+              >
+                <label className="text-xs text-muted-foreground">Tier</label>
+                <Select value={selectedTier} onValueChange={setSelectedTier}>
+                  <SelectTrigger
+                    data-testid="tier-select-trigger"
+                    className="h-9 rounded-md border-border bg-card hover:bg-muted text-sm font-medium w-full min-w-0"
+                  >
+                    <SelectValue>
+                      {(() => {
+                        const t = TIERS.find((x) => x.id === selectedTier) || TIERS[0];
+                        return (
+                          <span className="truncate text-left block">
+                            {t.name}
+                            <span className="hidden sm:inline text-muted-foreground font-normal">
+                              , {t.description.toLowerCase()}
+                            </span>
+                          </span>
+                        );
+                      })()}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent className="rounded-xl max-w-[min(90vw,360px)]">
+                    {TIERS.map((t) => (
+                      <SelectItem
+                        key={t.id}
+                        value={t.id}
+                        data-testid={`tier-${t.id}-btn`}
+                      >
+                        <div className="flex flex-col py-0.5">
+                          <span className="font-semibold">{t.name}</span>
+                          <span className="text-xs text-muted-foreground">
+                            {t.description}
+                          </span>
+                        </div>
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
           )}
 
@@ -226,52 +270,6 @@ export const HeroActionBar = ({
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-            </div>
-          )}
-
-          {/* Tier — a single Select, not six pills */}
-          {showAllControls && (
-            <div
-              className="flex flex-col gap-1.5"
-              data-testid="tier-selector"
-            >
-              <label className="text-xs text-muted-foreground">Tier</label>
-              <Select value={selectedTier} onValueChange={setSelectedTier}>
-                <SelectTrigger
-                  data-testid="tier-select-trigger"
-                  className="h-9 rounded-md border-border bg-card hover:bg-muted text-sm font-medium w-full sm:w-[260px]"
-                >
-                  <SelectValue>
-                    {(() => {
-                      const t = TIERS.find((x) => x.id === selectedTier) || TIERS[0];
-                      return (
-                        <span className="truncate text-left">
-                          {t.name}
-                          <span className="text-muted-foreground font-normal">
-                            , {t.description.toLowerCase()}
-                          </span>
-                        </span>
-                      );
-                    })()}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent className="rounded-xl max-w-[min(90vw,360px)]">
-                  {TIERS.map((t) => (
-                    <SelectItem
-                      key={t.id}
-                      value={t.id}
-                      data-testid={`tier-${t.id}-btn`}
-                    >
-                      <div className="flex flex-col py-0.5">
-                        <span className="font-semibold">{t.name}</span>
-                        <span className="text-xs text-muted-foreground">
-                          {t.description}
-                        </span>
-                      </div>
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
             </div>
           )}
         </div>

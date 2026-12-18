@@ -491,14 +491,6 @@ html.terminal-mode [class*="bg-primary "] {
     background-color: var(--v3-raised);
 }
 
-/* "Today" pill — brand yellow */
-[data-theme="dark"] [data-testid*="day-today"],
-[data-theme="dark"] .nd-today-pill {
-    background-color: var(--brand-yellow) !important;
-    color: #0b0b0e !important;
-}
-
-
 /* ───────── 2026-12-16 UNIFIED MEMBER-AREA LOOK ─────────
    One card style, one heading spacing, one status-badge shape
    and right-aligned numeric table cells for every member-area

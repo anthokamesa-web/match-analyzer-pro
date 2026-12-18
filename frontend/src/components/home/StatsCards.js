@@ -9,7 +9,7 @@ const Stat = ({ label, value, Icon, testid, delay = 0, accent = "foreground" }) 
   >
     <div className="flex items-start justify-between gap-4">
       <div className="min-w-0">
-        <p className="eyebrow truncate">{label}</p>
+        <p className="text-xs font-medium text-muted-foreground truncate">{label}</p>
         <p
           className={`mt-2 font-display font-bold text-3xl sm:text-4xl lg:text-5xl tracking-tight font-tabular ${
             accent === "primary" ? "text-primary" : "text-foreground"

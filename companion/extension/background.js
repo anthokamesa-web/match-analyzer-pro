@@ -27,6 +27,13 @@
 // Nothing in this file forges a user-agent, hides navigator.webdriver,
 // strips automation indicators, or bypasses any security control.
 
+// Explicit list of allowed Betway hosts — must stay in sync with
+// manifest.json ``host_permissions`` and ``content_scripts.matches``.
+// Chrome MV3 does not accept wildcard TLD patterns like ``*.betway.co.*``,
+// so every regional product is enumerated.
+const BETWAY_HOST_RE =
+  /^https:\/\/([^/]+\.)?betway\.(com|co\.za|com\.gh|ca)(?::\d+)?\//i;
+
 const NATIVE_HOST = "com.ndakubet.companion";
 const RECONNECT_MIN_MS  = 1500;
 const RECONNECT_MAX_MS  = 30_000;
@@ -136,7 +143,7 @@ async function onNativeMessage(msg) {
         if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
         if (paused)           return reply({ type: "bridge.paused", reason: pausedReason });
         const url = String(msg.url || "");
-        if (!/^https:\/\/[^/]*betway\.(com|co|co\.[a-z]{2,3})\//i.test(url)) {
+        if (!BETWAY_HOST_RE.test(url)) {
           return reply({ type: "bridge.error", code: "bad_origin" });
         }
         await chrome.tabs.update(attachedTabId, { url });
@@ -224,7 +231,7 @@ chrome.runtime.onMessage.addListener(async (msg, sender, sendResponse) => {
 
   if (msg.type === "popup.attach") {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tab?.url || !/^https:\/\/[^/]*betway\./i.test(tab.url)) {
+    if (!tab?.url || !BETWAY_HOST_RE.test(tab.url)) {
       return sendResponse({ ok: false, error: "not_betway" });
     }
     attachedTabId = tab.id;
@@ -262,7 +269,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (tabId !== attachedTabId || !changeInfo.url) return;
-  if (!/^https:\/\/[^/]*betway\./i.test(changeInfo.url)) {
+  if (!BETWAY_HOST_RE.test(changeInfo.url)) {
     warn("attached tab navigated off Betway, detaching:", changeInfo.url);
     attachedTabId = null;
     saveState().then(() => send({ type: "bridge.tab.detached", reason: "left_betway" }));

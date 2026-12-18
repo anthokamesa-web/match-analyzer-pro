@@ -94,14 +94,14 @@ export const HeroTopPickCard = ({ prediction }) => {
 
       <div className="relative mt-6 grid grid-cols-2 gap-3">
         <div className="rounded-2xl border border-border/70 bg-background/50 p-3">
-          <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-[0.18em] text-muted-foreground">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Target className="w-3 h-3" /> Model pick
           </div>
           <div className="mt-1.5 text-sm font-bold text-foreground truncate">{pick}</div>
-          <div className="text-[11px] text-muted-foreground uppercase tracking-wider">{market}</div>
+          <div className="text-xs text-muted-foreground">{market}</div>
         </div>
         <div className="rounded-2xl border border-primary/40 bg-primary/10 p-3">
-          <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-[0.18em] text-primary">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
             <ShieldCheck className="w-3 h-3" /> Confidence
           </div>
           <div className="mt-1.5 font-display text-3xl font-bold text-primary leading-none">

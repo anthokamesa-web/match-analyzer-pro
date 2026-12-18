@@ -1,5 +1,16 @@
 # NDAKUBET — Football Predictions Platform — PRD
 
+## 2026-12-18 — Predict toolbar + test_credentials + extension manifest gap-fixes (SHIPPED)
+- **Gap 1**: deleted the `[data-theme="dark"] [data-testid*="day-today"]` yellow override in `index.css`; the Day control now inherits the same flat active style as League scope, so Regenerate is the only yellow button in the Predict toolbar.
+- **Gap 2**: `HeroActionBar` scope segmented always shows "All leagues"; only "Big Leagues Premium" shortens to "Big leagues" below `sm`.
+- **Gap 3**: restructured the Filters card so Day and Tier share one `grid-cols-2` row.  Signed-in 390 px measurements — row 1 (League scope) `top=397,bottom=457`, row 2 (Day + Tier) `top=469,bottom=529`, row 3 (Regenerate + More) `top=558,bottom=594`; `document.scrollWidth == innerWidth == 390` (zero overflow).  Desktop 1400 px reports `scrollWidth == 1400`, zero overflow.
+- **Gap 4**: `HeroTopPickCard.js` "Model pick" and "Confidence" eyebrows swapped from `text-[10px] uppercase tracking-[0.18em]` to sentence-case `text-xs font-medium`; `StatsCards.js` label swapped from the global `.eyebrow` class to `text-xs font-medium text-muted-foreground`.  The `.eyebrow` rule in `index.css` is unchanged.
+- **Gap 5**: `/app/memory/test_credentials.md` — removed the raw `FERNET_KEY` value, the inline `BETWAY_USERNAME=…` / `BETWAY_PASSWORD=…` line, and the linked-Betway creds "(mybetway_user / betwaypass)".  All three are now referred to by variable name only; actual values stay in `/app/backend/.env`.
+- **Gap 6**: `companion/extension/manifest.json` — replaced the invalid wildcard-TLD pattern `https://*.betway.co.*/*` in both `host_permissions` and `content_scripts.matches` with the three explicit regional hosts: `*.betway.co.za`, `*.betway.com.gh`, `*.betway.ca` (alongside the existing `*.betway.com`).  Added `companion/extension/background.js` `BETWAY_HOST_RE` regex locked to the same list.  New test suite `backend/tests/test_companion_extension_manifest.py` (6 tests) locks the manifest to MV3 validity, least privilege, explicit regions, no wildcard TLDs, content-script-matches / host-permissions parity, origin-regex parity with lookalike-bypass coverage, and content-script non-interactivity.
+- All 12 companion tests pass; frontend compiles cleanly; no feature, data, prop, handler, API call, `data-testid`, or bet-placement code touched.
+
+
+
 ## 2026-12-17 — Predict toolbar redesign (SHIPPED)
 - Rewrote `frontend/src/components/home/HeroActionBar.js` to match `design_guidelines.md`.  Pure visual + layout refactor — every prop, handler, API call, `data-testid` and the bet-placement code remain unchanged.
 - **Two zones**: a Filters card (`hero-filters-zone`) containing League scope + Day + Competition / Tier; a flat Actions row (`hero-actions-zone`).  Filters no longer look like actions.
