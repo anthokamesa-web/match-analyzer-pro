@@ -766,6 +766,24 @@ async def _insert_in_batches(coll, rows, batch: int = _INSERT_BATCH) -> None:
         await asyncio.sleep(0)
 
 
+_DELETE_BATCH = 3000
+
+
+async def _clear_in_batches(coll, batch: int = _DELETE_BATCH) -> None:
+    """Delete all docs in slices instead of one ``delete_many({})`` call.
+
+    A single ``delete_many({})`` over 50k-120k rows is one uninterrupted
+    Mongo round-trip with no yield point, same failure mode as the old
+    unbatched insert -- it stalls the event loop long enough to drop
+    ``/health`` and the companion websocket RPCs mid-rebuild."""
+    while True:
+        ids = [d["_id"] async for d in coll.find({}, {"_id": 1}).limit(batch)]
+        if not ids:
+            break
+        await coll.delete_many({"_id": {"$in": ids}})
+        await asyncio.sleep(0)
+
+
 async def rebuild_calibration_table(db) -> Dict:
     """
     Walk db.prediction_results and rebuild db.market_calibration with rows for
@@ -842,17 +860,22 @@ async def rebuild_calibration_table(db) -> Dict:
     )
 
     # Phase 3 — async writes.
-    await db.market_calibration.delete_many({})
+    await _clear_in_batches(db.market_calibration)
     if rows:
         await _insert_in_batches(db.market_calibration, rows)
 
-    await db.team_market_calibration.delete_many({})
+    await _clear_in_batches(db.team_market_calibration)
     if team_rows:
         await _insert_in_batches(db.team_market_calibration, team_rows)
+        # Index already exists after the first rebuild; recreating it on
+        # every cycle was another unyielding blocking call over 100k+
+        # rows. Only (re)build it the first time it's missing.
         try:
-            await db.team_market_calibration.create_index([
-                ("team_norm", 1), ("market_type", 1)
-            ])
+            existing = await db.team_market_calibration.index_information()
+            if "team_norm_1_market_type_1" not in existing:
+                await db.team_market_calibration.create_index([
+                    ("team_norm", 1), ("market_type", 1)
+                ])
         except Exception:
             pass
 
