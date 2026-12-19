@@ -754,6 +754,9 @@ def _aggregate_calibration_sync(
 _INSERT_BATCH = 3000
 
 
+FETCH_YIELD_EVERY = 500
+
+
 async def _insert_in_batches(coll, rows, batch: int = _INSERT_BATCH) -> None:
     """``insert_many`` in slices, yielding to the event loop between
     slices.  One 190k-row call encodes the whole list to BSON in a
@@ -797,12 +800,19 @@ async def rebuild_calibration_table(db) -> Dict:
     cutoff_90d = now_dt - timedelta(days=90)
 
     # Phase 1 — async fetch of all docs (Mongo I/O stays on the loop).
+    # A tight ``async for`` with no await between appends can still
+    # starve ``/health`` and the companion socket across ~80k+ docs,
+    # even though Motor yields on each network round-trip — so yield
+    # explicitly every FETCH_YIELD_EVERY docs too (same idea as
+    # _insert_in_batches below).
     docs: List[Dict] = []
     async for doc in db.prediction_results.find(
         {"results": {"$exists": True}, "origin": {"$ne": "historical_backfill"}},
         {"_id": 0},
     ):
         docs.append(doc)
+        if len(docs) % FETCH_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
     fetch_ms = int((time.time() - t0) * 1000)
     logger.info(
         f"[cal-rebuild] fetched {len(docs)} docs in {fetch_ms} ms — "

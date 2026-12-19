@@ -1121,6 +1121,9 @@ def _aggregate_accuracy_sync(
     }
 
 
+FETCH_YIELD_EVERY = 500
+
+
 async def rebuild_accuracy_summary(db) -> Dict:
     """Aggregate db.prediction_results into a flat summary doc.
 
@@ -1141,13 +1144,18 @@ async def rebuild_accuracy_summary(db) -> Dict:
 
     disabled = await get_disabled_markets(db, "classic")
 
-    # Phase 1 — fetch docs (I/O stays on the loop; motor yields between batches).
+    # Phase 1 — fetch docs. Motor yields on each network round-trip,
+    # but a tight ``async for`` with no await between appends can still
+    # starve ``/health`` and the companion socket across ~80k+ docs, so
+    # yield explicitly every FETCH_YIELD_EVERY docs too.
     docs: List[Dict] = []
     async for doc in db.prediction_results.find(
         {"origin": {"$ne": "historical_backfill"}},
         {"_id": 0, "results": 1},
     ):
         docs.append(doc)
+        if len(docs) % FETCH_YIELD_EVERY == 0:
+            await asyncio.sleep(0)
     fetch_ms = int((_time.time() - t0) * 1000)
     logger.info(
         f"[acc-rebuild] fetched {len(docs)} docs in {fetch_ms} ms — "
