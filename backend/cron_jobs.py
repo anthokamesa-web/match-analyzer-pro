@@ -40,6 +40,34 @@ def _next_run_iso(hour: int, minute: int) -> str:
     return target.isoformat()
 
 
+async def _loop_lag_monitor(threshold_s: float = 1.0, interval_s: float = 0.25):
+    """Diagnostic only (ticket 340196) -- logs whenever the main event
+    loop goes longer than `threshold_s` between checks, which means
+    something blocked it long enough to risk starving /health and the
+    companion websocket RPCs. Logs the names of whatever asyncio tasks
+    were alive at that moment so the blocking coroutine can be pinned
+    down from real evidence instead of guessing."""
+    loop = asyncio.get_event_loop()
+    last = loop.time()
+    while True:
+        await asyncio.sleep(interval_s)
+        now = loop.time()
+        lag = now - last - interval_s
+        if lag > threshold_s:
+            try:
+                tasks = [t for t in asyncio.all_tasks() if not t.done()]
+                names = [t.get_name() for t in tasks][:15]
+            except Exception:
+                names = ["<unavailable>"]
+            logger.warning(
+                f"[loop-lag] event loop stalled {lag:.2f}s "
+                f"(threshold {threshold_s}s) at "
+                f"{datetime.now(timezone.utc).isoformat()} -- "
+                f"live tasks: {names}"
+            )
+        last = now
+
+
 async def _daily_loop(
     name: str,
     hour: int,
@@ -217,6 +245,10 @@ async def _interval_loop(name: str, interval_s: int, job: Callable[[], Awaitable
 
 def start_cron(db, api_key: str, sync_fixtures_fn, settle_fn):
     tasks = []
+
+    # Diagnostic only (ticket 340196) -- surfaces exactly what blocks the
+    # loop the next time /health times out, instead of guessing further.
+    tasks.append(asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"))
 
     async def settle_job():
         if not api_key:
