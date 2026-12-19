@@ -77,8 +77,16 @@ MAX_FRAME_BYTES = 1 << 20
 async def _ws_connect(server: str, pair_code: Optional[str], token: Optional[str]):
     wss = server.replace("http://", "ws://").replace("https://", "wss://").rstrip("/")
     url = f"{wss}/api/companion/ws"
-    ws = await websockets.connect(url, max_size=None, ping_interval=WS_PING_INTERVAL_SEC,
-                                 ping_timeout=WS_PING_TIMEOUT_SEC)
+    # 2026-12-19 — The app-level {__companion: ping/pong} heartbeat
+    # (HEARTBEAT_SEC/STALE_SEC on the server) already proves liveness.
+    # Leaving the websockets library's own transport-level ping on too
+    # meant that when host_sender() blocked briefly on a slow/absent
+    # native-host write, the library could miss acking its own PING
+    # within WS_PING_TIMEOUT_SEC and tear the link down itself
+    # (logged here as "ws stream ended: ..."), even though the app
+    # heartbeat was still healthy. Disabling it matches ndakubet_companion.py
+    # window mode, which never hit this failure.
+    ws = await websockets.connect(url, max_size=None, ping_interval=None)
     # Server expects the first message to carry ``__companion:"auth"``.
     hello: dict = {"__companion": "auth", "mode": "bridge"}
     if token:     hello["token"]     = token
