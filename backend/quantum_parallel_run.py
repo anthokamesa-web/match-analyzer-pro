@@ -11,6 +11,7 @@ samples a fraction of fixtures when `parallel_sample_rate < 1.0`.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List
@@ -156,6 +157,16 @@ async def parallel_run_for_date(
         except Exception as e:
             logger.warning("[quantum-batch] fid=%s failed: %s", fid, e)
             failed += 1
+
+        # predict_match / predict_match_halftime / apply_quantum_calibration
+        # are CPU-heavy under the hood (Wilson posterior, isotonic
+        # interpolation, per-market Kelly sizing across every league
+        # bucket) -- this loop ran 100+ matches back-to-back with no
+        # yield point, and the event loop measurably stalled (>9s lag
+        # observed in production) during a run, starving /health and the
+        # companion websocket. Yield once per match, same pattern already
+        # used in calibration.py's fetch/insert loops.
+        await asyncio.sleep(0)
 
     duration = (datetime.now(timezone.utc) - started).total_seconds()
     summary = {
