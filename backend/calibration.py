@@ -535,21 +535,34 @@ async def get_team_calibration(
     return out
 
 
-def _aggregate_calibration_sync(
+def _accumulate_calibration_chunk(
     docs: List[Dict],
     disabled_markets: set,
     cutoff_30d_iso: str,
     cutoff_90d_iso: str,
-) -> Dict[str, Any]:
-    """CPU-heavy aggregation extracted out of the main event loop.
+    agg: Dict[str, Dict[str, Dict[int, Dict]]],
+    team_agg: Dict[str, Dict[str, Dict]],
+) -> None:
+    """CPU-heavy per-doc accumulation for one chunk of docs, extracted
+    out of the main event loop.
 
     2026-11 reliability — this used to live inline inside an ``async``
     function.  Even though ``async for doc in cursor`` yielded between
     Mongo batches, the per-doc Python work (dict insert, bucket calc,
     recency weight) is 100 % sync CPU and starved the main event loop
     for minutes on large datasets, blocking ``/health`` and every
-    other request.  Called via ``asyncio.to_thread`` so the event loop
-    stays responsive.
+    other request.
+
+    2026-12 (ticket 340196) — running the *entire* doc set through this
+    in one ``asyncio.to_thread`` call still starves the loop: this
+    container's CPU quota is ~1.7 cores, so the worker thread and the
+    event-loop thread genuinely compete for real CPU time (not just
+    GIL turns) while tens of thousands of docs are aggregated back to
+    back. ``rebuild_calibration_table`` now calls this function once
+    per chunk via ``asyncio.to_thread`` and awaits ``asyncio.sleep(0)``
+    between chunks, so the loop gets real turns throughout the rebuild
+    instead of only before and after it. ``agg``/``team_agg`` persist
+    across chunks so the result is identical to one big pass.
     """
     from datetime import datetime
     cutoff_30d = datetime.fromisoformat(cutoff_30d_iso)
@@ -567,9 +580,6 @@ def _aggregate_calibration_sync(
             return 0.4
         except Exception:
             return 0.5
-
-    agg: Dict[str, Dict[str, Dict[int, Dict]]] = {}
-    team_agg: Dict[str, Dict[str, Dict]] = {}
 
     for doc in docs:
         settled_iso = doc.get("settled_at") or doc.get("generated_at") or ""
@@ -630,6 +640,16 @@ def _aggregate_calibration_sync(
                     slot["w_samples"] += rw
                     slot["w_hits"] += rw if outcome else 0
 
+
+def _finalize_calibration_aggregation(
+    agg: Dict[str, Dict[str, Dict[int, Dict]]],
+    team_agg: Dict[str, Dict[str, Dict]],
+) -> Dict[str, Any]:
+    """Build the same output dict ``_aggregate_calibration_sync`` used
+    to return, from the accumulators ``_accumulate_calibration_chunk``
+    filled in. Pure in-memory reduction over already-aggregated
+    buckets (small relative to the raw doc set), so it stays a single
+    call instead of being chunked too."""
     rows: List[Dict] = []
     for mt, leagues in agg.items():
         for league_key, buckets in leagues.items():
@@ -837,15 +857,34 @@ async def rebuild_calibration_table(db) -> Dict:
         f"starting sync aggregation via asyncio.to_thread"
     )
 
-    # Phase 2 — heavy aggregation in a worker thread.
+    # Phase 2 — heavy aggregation in a worker thread, chunked.
+    #
+    # A single asyncio.to_thread() call over the whole doc set still
+    # starved /health and the companion websocket (ticket 340196):
+    # this container's CPU quota (~1.7 cores) means the worker thread
+    # and the event-loop thread compete for real CPU time while the
+    # thread runs, regardless of it technically being "off the loop".
+    # Chunking + an explicit yield between chunks gives the loop real
+    # turns throughout instead of only before/after the whole rebuild.
+    _AGG_CHUNK = 2000
     agg_t0 = time.time()
-    out = await asyncio.to_thread(
-        _aggregate_calibration_sync,
-        docs,
-        set(disabled_markets),
-        cutoff_30d.isoformat(),
-        cutoff_90d.isoformat(),
-    )
+    agg: Dict[str, Dict[str, Dict[int, Dict]]] = {}
+    team_agg: Dict[str, Dict[str, Dict]] = {}
+    disabled_set = set(disabled_markets)
+    cutoff_30d_iso = cutoff_30d.isoformat()
+    cutoff_90d_iso = cutoff_90d.isoformat()
+    for i in range(0, len(docs), _AGG_CHUNK):
+        await asyncio.to_thread(
+            _accumulate_calibration_chunk,
+            docs[i:i + _AGG_CHUNK],
+            disabled_set,
+            cutoff_30d_iso,
+            cutoff_90d_iso,
+            agg,
+            team_agg,
+        )
+        await asyncio.sleep(0)
+    out = await asyncio.to_thread(_finalize_calibration_aggregation, agg, team_agg)
     agg_ms = int((time.time() - agg_t0) * 1000)
     rows = out["rows"]
     team_rows = out["team_rows"]
