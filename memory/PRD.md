@@ -9033,3 +9033,11 @@ No bet placement code, no autopilot ticker, no Browserless
 chrome overlay.  No collection drops.  No automated
 interaction with the Cloudflare challenge (iframe just proxies
 real user input).
+
+## 2026-12-21 — Bridge keep-alive: live 3-minute preview check
+- Paired a real `ndakubet_companion.py --bridge` process to the preview backend (throwaway user, cleaned up afterwards).
+- About 5 minutes online, no reconnects. `/api/companion/status` stayed `online:true`, and `last_seen_at` moved forward every ~30s from ping/pong.
+- Pings never reached the native host (no "dropped (no host attached)" logs).
+- A fake native-host `bridge.status.result` frame sent between pings refreshed Mongo `last_seen_at` within 1s.
+- Known issue: `tests/test_x5_rollover_dry.py` has 2 tests failing for missing asyncio markers. These failures existed before this work.
+
