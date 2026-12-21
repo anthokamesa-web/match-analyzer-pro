@@ -25,12 +25,53 @@ import os
 import pathlib
 import re
 import sys
+from typing import Optional
 
 
 HOST_NAME = "com.ndakubet.companion"
 HERE = pathlib.Path(__file__).resolve().parent
 HOST_PY = HERE / "ndakubet_native_host.py"
 TEMPLATE = HERE / "com.ndakubet.companion.template.json"
+LAUNCHER = HERE / "ndakubet_native_host.bat"
+
+NO_REAL_PYTHON_MSG = (
+    "ERROR: {exe} is the Python install manager / Microsoft Store shortcut.\n"
+    "Chrome cannot use it: it opens its own console window, so the native\n"
+    "host's messages never reach Chrome and every bridge command times out.\n"
+    "No real python.exe was found under %LOCALAPPDATA%\\Python\\.\n"
+    "Install a runtime (for example `py install 3.13`, or the python.org\n"
+    "installer), then re-run this script with that python.exe."
+)
+
+
+def _is_windowsapps(path: str) -> bool:
+    return "\\windowsapps\\" in path.replace("/", "\\").lower()
+
+
+def _version_key(name: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", name))
+
+
+def resolve_windows_python(executable: str, localappdata: Optional[str]) -> str:
+    """Absolute path of a real python.exe (never the WindowsApps shortcut)."""
+    if executable and not _is_windowsapps(executable):
+        return executable
+    found = []
+    if localappdata:
+        root = pathlib.Path(localappdata) / "Python"
+        found = [
+            p for p in root.glob("*/python.exe")
+            if p.parent.name.lower() != "bin" and not _is_windowsapps(str(p))
+        ]
+    if not found:
+        raise SystemExit(NO_REAL_PYTHON_MSG.format(exe=executable))
+    found.sort(key=lambda p: _version_key(p.parent.name), reverse=True)
+    return str(found[0])
+
+
+def build_windows_launcher(python_exe: str, host_py: str) -> str:
+    """The .bat Chrome runs.  Prints nothing itself; stdout is the pipe."""
+    return f'@echo off\r\n"{python_exe}" -u "{host_py}" %*\r\n'
 
 
 def _chrome_dirs() -> list[pathlib.Path]:
@@ -56,6 +97,10 @@ def _chrome_dirs() -> list[pathlib.Path]:
 def _install_windows(ext_id: str, manifest: dict) -> list[str]:
     """Windows uses a per-user registry key pointing at the manifest file."""
     import winreg   # type: ignore
+    python_exe = resolve_windows_python(sys.executable, os.environ.get("LOCALAPPDATA"))
+    LAUNCHER.write_bytes(build_windows_launcher(python_exe, str(HOST_PY)).encode("utf-8"))
+    manifest["path"] = str(LAUNCHER)
+    print(f"Launcher {LAUNCHER} runs {python_exe} -u")
     # Drop the manifest next to the host so the path is predictable.
     target = HERE / "com.ndakubet.companion.json"
     target.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -79,10 +124,8 @@ def main() -> int:
     os.chmod(HOST_PY, 0o755)
 
     manifest = json.loads(TEMPLATE.read_text(encoding="utf-8"))
-    # On macOS / Linux Chrome needs an absolute path to the executable.
-    # On Windows we point at the .py directly and rely on the Python
-    # association; users on Windows typically run through a .bat shim
-    # (left as a follow-up, same idea).
+    # macOS / Linux: absolute path to the executable script.
+    # Windows: _install_windows() points this at the .bat launcher.
     manifest["path"] = str(HOST_PY)
     manifest["allowed_origins"] = [f"chrome-extension://{ext_id}/"]
 

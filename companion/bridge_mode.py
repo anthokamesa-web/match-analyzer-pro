@@ -160,6 +160,18 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
     # disconnects.
     host_writer: Optional[asyncio.StreamWriter] = None
     host_lock = asyncio.Lock()
+    host_write_lock = asyncio.Lock()
+    roundtrip_pending: dict = {}   # request_id -> monotonic start
+
+    async def to_host(w: asyncio.StreamWriter, msg: dict) -> None:
+        async with host_write_lock:
+            await _send_line(w, msg)
+
+    async def start_roundtrip(w: asyncio.StreamWriter) -> None:
+        rid = "rt-" + secrets.token_hex(6)
+        roundtrip_pending[rid] = time.monotonic()
+        logger.info("Round trip test → native host request_id=%s", rid)
+        await to_host(w, {"type": "bridge.roundtrip", "request_id": rid})
 
     async def handle_host(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         nonlocal host_writer
@@ -184,6 +196,21 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
                 frame = await _recv_line(reader)
                 if frame is None:
                     break
+                ftype, rid = frame.get("type"), frame.get("request_id")
+                # Local self-test reply: confirm to the extension, never forward.
+                if ftype == "bridge.roundtrip.result":
+                    started = roundtrip_pending.pop(rid, None)
+                    if started is None:
+                        logger.info("Stale round trip reply request_id=%s", rid)
+                        continue
+                    logger.info("Round trip OK request_id=%s (%.0f ms)",
+                                rid, (time.monotonic() - started) * 1000)
+                    await to_host(writer, {"type": "bridge.roundtrip.ok", "request_id": rid})
+                    continue
+                if rid is not None:
+                    logger.info("← native host reply %s request_id=%s", ftype, rid)
+                if ftype == "bridge.tab.attached":
+                    await start_roundtrip(writer)
                 # Forward native-host → server.  We do NOT interpret
                 # payloads — only the server gets to decide what to
                 # do with `bridge.*` events (pause, resume, result).
@@ -252,7 +279,9 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
                 logger.info("dropped (no host attached): %s", msg.get("type"))
                 continue
             try:
-                await _send_line(w, msg)
+                await to_host(w, msg)
+                logger.info("→ native host %s request_id=%s",
+                            msg.get("type"), msg.get("request_id"))
             except Exception as e:
                 logger.warning("host send failed: %s", e)
 

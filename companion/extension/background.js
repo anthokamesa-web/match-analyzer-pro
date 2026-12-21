@@ -46,6 +46,23 @@ let attachedTabId = null;
 let paused        = false;
 let pausedReason  = "";
 
+// Companion → host → extension → host → companion self-test, started
+// by the Companion after "Attach this tab".  "ok" is set ONLY when the
+// Companion confirms it received our reply (bridge.roundtrip.ok).
+const ROUNDTRIP_TIMEOUT_MS = 10_000;
+let roundTrip = { state: null, request_id: null, gen: 0 };
+
+function startRoundTripWait() {
+  const gen = roundTrip.gen + 1;
+  roundTrip = { state: "pending", request_id: null, gen };
+  setTimeout(() => {
+    if (roundTrip.gen === gen && roundTrip.state === "pending") {
+      roundTrip.state = "failed";
+      warn("round trip: no reply within", ROUNDTRIP_TIMEOUT_MS, "ms");
+    }
+  }, ROUNDTRIP_TIMEOUT_MS);
+}
+
 async function loadState() {
   const s = await chrome.storage.session.get(["attachedTabId", "paused", "pausedReason"]);
   attachedTabId = s.attachedTabId || null;
@@ -111,6 +128,17 @@ async function onNativeMessage(msg) {
 
       case "bridge.ping":
         return reply({ type: "bridge.pong" });
+
+      case "bridge.roundtrip":
+        roundTrip.request_id = reqId;
+        return reply({ type: "bridge.roundtrip.result" });
+
+      case "bridge.roundtrip.ok":
+        if (reqId && reqId === roundTrip.request_id) {
+          roundTrip.state = "ok";
+          log("round trip OK", reqId);
+        }
+        return;
 
       case "bridge.status":
         return reply({
@@ -236,6 +264,7 @@ chrome.runtime.onMessage.addListener(async (msg, sender, sendResponse) => {
     }
     attachedTabId = tab.id;
     await saveState();
+    startRoundTripWait();
     log("tab attached from popup:", tab.id, tab.url);
     send({ type: "bridge.tab.attached", tab_id: tab.id, url: tab.url });
     return sendResponse({ ok: true, tab_id: tab.id });
@@ -255,6 +284,7 @@ chrome.runtime.onMessage.addListener(async (msg, sender, sendResponse) => {
   if (msg.type === "popup.status") {
     return sendResponse({
       ok: true, attached_tab_id: attachedTabId, paused, paused_reason: pausedReason,
+      round_trip: roundTrip.state,
     });
   }
 });
