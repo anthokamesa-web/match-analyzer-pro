@@ -96,20 +96,17 @@ class _FakeCompanion:
     # ── exec dispatcher ───────────────────────────────────────────
     def _do_exec(self, frame):
         args = frame.get("args") or {}
-        func = frame.get("func", "")
-        # click_first now uses ``locators`` (structured {css,text} or
-        # plain CSS).  Older primitives still use ``selectors``.
+        assert "func" not in frame, "bridge.exec must send an action name, not source"
+        action = frame.get("action", "")
         locs: List[Any] = args.get("locators") or []
-        sels: List[str] = args.get("selectors") or (
-            [args["selector"]] if args.get("selector") else []
-        )
-        if "const loc of locators" in func:
+        sels: List[str] = args.get("selectors") or []
+        if action == "click_first":
             return self._do_click_locators(locs)
-        if "el.focus" in func and "const sel of selectors" in func:
+        if action == "fill_first":
             return self._do_fill(sels, str(args.get("value") or ""))
-        if "textContent" in func and "const sel of selectors" in func:
+        if action == "text_first":
             return self._do_text(sels)
-        return None
+        raise AssertionError(f"unknown bridge.exec action {action!r}")
 
     def _do_click_locators(self, locators: List[Any]):
         """Mimic ``click_first``'s CSS+text match against a tiny

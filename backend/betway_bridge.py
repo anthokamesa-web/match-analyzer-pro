@@ -95,7 +95,9 @@ class BridgeClient:
         if t == "bridge.paused":
             raise BridgeError("paused", reply.get("reason") or "verification")
         if t == "bridge.error":
-            raise BridgeError("exec_failed", reply.get("code") or "unknown", reply)
+            code = reply.get("code") or "unknown"
+            extra = reply.get("detail")
+            raise BridgeError("exec_failed", f"{code}: {extra}" if extra else code, reply)
         return reply
 
     async def navigate(self, url: str, timeout: float = 20.0) -> None:
@@ -103,10 +105,12 @@ class BridgeClient:
         if not r.get("ok"):
             raise BridgeError("navigate_failed", "ok=false", r)
 
-    async def exec(self, func_src: str, args: Dict[str, Any] | None = None,
+    async def exec(self, action: str, args: Dict[str, Any] | None = None,
                    timeout: float = 20.0) -> Any:
+        """Run a named DOM action packaged in the extension
+        (``companion/extension/dom_actions.js``)."""
         r = await self._rpc({"type": "bridge.exec",
-                             "func": func_src,
+                             "action": action,
                              "args": args or {}}, timeout=timeout)
         return r.get("result")
 
@@ -135,34 +139,7 @@ class BridgeClient:
         order, just native ``querySelector`` on the bridge side so
         it works inside ``bridge.exec``'s ISOLATED world.
         """
-        r = await self.exec(
-            """function main({locators}) {
-                const visible = (el) => {
-                    if (!el || el.disabled) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                };
-                for (const loc of locators) {
-                    const css  = (typeof loc === 'string') ? loc : (loc && loc.css);
-                    const text = (typeof loc === 'object' && loc)   ? (loc.text || '') : '';
-                    if (!css) continue;
-                    let nodes = [];
-                    try { nodes = Array.from(document.querySelectorAll(css)); }
-                    catch (e) { continue; }
-                    for (const el of nodes) {
-                        if (!visible(el)) continue;
-                        if (text) {
-                            const t = (el.textContent || '').trim().toLowerCase();
-                            if (!t.includes(text.toLowerCase())) continue;
-                        }
-                        el.click();
-                        return {ok:true, css, text};
-                    }
-                }
-                return {ok:false};
-            }""",
-            {"locators": selectors},
-        )
+        r = await self.exec("click_first", {"locators": selectors})
         return bool(isinstance(r, dict) and r.get("ok"))
 
     async def fill_first(self, selectors: List[str], value: str) -> bool:
@@ -170,46 +147,14 @@ class BridgeClient:
         Mirrors the fallback behaviour of ``_safe_fill`` on the CDP
         runner (minus the keypad fallback — bridge sites use the
         normal <input>)."""
-        r = await self.exec(
-            """function main({selectors, value}) {
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (!el) continue;
-                    el.focus();
-                    if ('value' in el) {
-                        el.value = value;
-                    } else {
-                        el.textContent = value;
-                    }
-                    el.dispatchEvent(new Event('input',  {bubbles:true}));
-                    el.dispatchEvent(new Event('change', {bubbles:true}));
-                    return {ok:true, selector:sel};
-                }
-                return {ok:false};
-            }""",
-            {"selectors": selectors, "value": value},
-        )
+        r = await self.exec("fill_first", {"selectors": selectors, "value": value})
         return bool(isinstance(r, dict) and r.get("ok"))
 
     async def text_first(self, selectors: List[str]) -> Optional[str]:
         """Return the textContent (or input .value) of the first
         matching selector, trimmed.  Mirrors ``_find_first`` + read
         on the CDP runner."""
-        r = await self.exec(
-            """function main({selectors}) {
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (!el) continue;
-                    const v = ('value' in el && el.value != null)
-                              ? String(el.value)
-                              : (el.textContent || '');
-                    const t = v.trim();
-                    if (t) return t;
-                }
-                return null;
-            }""",
-            {"selectors": selectors},
-        )
+        r = await self.exec("text_first", {"selectors": selectors})
         return r if isinstance(r, str) else None
 
     async def read_int(self, selectors: List[str]) -> Optional[int]:
@@ -506,6 +451,7 @@ async def run_bridge_parlay(
                 message=f"Bridge paused by verification: {e.detail}",
                 skipped_selections=skipped,
             )
+        logger.warning("bridge run failed user=%s %s: %s", user_id, e.kind, e.detail)
         return _result(
             success=False, stage="bridge_error",
             message=f"{e.kind}: {e.detail}",

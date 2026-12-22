@@ -27,6 +27,8 @@
 // Nothing in this file forges a user-agent, hides navigator.webdriver,
 // strips automation indicators, or bypasses any security control.
 
+import { DOM_ACTIONS } from "./dom_actions.js";
+
 // Explicit list of allowed Betway hosts — must stay in sync with
 // manifest.json ``host_permissions`` and ``content_scripts.matches``.
 // Chrome MV3 does not accept wildcard TLD patterns like ``*.betway.co.*``,
@@ -149,22 +151,25 @@ async function onNativeMessage(msg) {
         });
 
       case "bridge.exec": {
+        // msg.action names one of the packaged DOM_ACTIONS; msg.args is
+        // JSON data.  No source text is ever accepted or evaluated.
+        const action = String(msg.action || "");
+        if (!Object.hasOwn(DOM_ACTIONS, action)) {
+          return reply({ type: "bridge.error", code: "unknown_action", detail: action });
+        }
         if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
         if (paused)           return reply({ type: "bridge.paused", reason: pausedReason });
         const tab = await safeGetTab(attachedTabId);
         if (!tab)             return reply({ type: "bridge.error", code: "tab_closed" });
-        // msg.func is an IIFE source string; msg.args is JSON data.
-        // scripting.executeScript runs it in the tab's isolated world
-        // — it CANNOT reach page cookies or the real page scope, so
-        // this is read/write at the DOM layer only.  No dynamic
-        // JS eval in the page world, no bypass of sandboxing.
+        // Runs in the tab's ISOLATED world — it CANNOT reach page
+        // cookies or the real page scope; DOM read/write only.
         const [frame] = await chrome.scripting.executeScript({
           target: { tabId: attachedTabId },
           world:  "ISOLATED",
-          func:   new Function("args", msg.func + "\nreturn main(args);"),
+          func:   DOM_ACTIONS[action],
           args:   [msg.args || {}],
         });
-        return reply({ type: "bridge.exec.result", result: frame?.result ?? null });
+        return reply({ type: "bridge.exec.result", action, result: frame?.result ?? null });
       }
 
       case "bridge.navigate": {
