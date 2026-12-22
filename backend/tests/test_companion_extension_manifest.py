@@ -56,18 +56,29 @@ def test_manifest_is_valid_mv3_json():
     data = json.loads(MANIFEST.read_text(encoding="utf-8"))
     assert data["manifest_version"] == 3
     assert data["name"].startswith("NDAKUBET")
-    # Least-privilege: cookies / webRequest / <all_urls> must stay OUT.
+    # Least-privilege: cookies / webRequest stay OUT.  <all_urls> is a
+    # host permission only (needed by tabs.captureVisibleTab).
     for forbidden in ("cookies", "webRequest", "webRequestBlocking", "<all_urls>"):
         assert forbidden not in data.get("permissions", []), forbidden
-    for forbidden in ("cookies", "webRequest", "<all_urls>"):
+    for forbidden in ("cookies", "webRequest"):
         assert forbidden not in data.get("host_permissions", []), forbidden
+
+
+def test_screenshot_permissions_present_and_existing_kept():
+    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    perms = data["permissions"]
+    for p in ("nativeMessaging", "scripting", "tabs", "storage", "activeTab"):
+        assert perms.count(p) == 1, p
+    assert data["host_permissions"].count("<all_urls>") == 1
+    assert "captureVisibleTab" in BACKGROUND_JS.read_text(encoding="utf-8")
 
 
 def test_host_permissions_are_the_explicit_betway_regions():
     data = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    assert set(data["host_permissions"]) == EXPECTED_HOSTS
+    assert set(data["host_permissions"]) == EXPECTED_HOSTS | {"<all_urls>"}
     for p in data["host_permissions"]:
-        _assert_valid_chrome_match(p)
+        if p != "<all_urls>":
+            _assert_valid_chrome_match(p)
 
 
 def test_content_script_matches_match_host_permissions():

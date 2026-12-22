@@ -31,6 +31,7 @@ import T20RolloverPanel from "./T20RolloverPanel";
 import HitTrackerBadge from "../components/HitTrackerBadge";
 import { LegRow } from "../components/ParlayLegRow";
 import { StatusBadge, mapStatusToVariant } from "../components/ui-kit/StatusBadge";
+import { RejectedLegs } from "../components/RejectedLegs";
 
 const STATE_BADGE = {
   queued:        { label: "Queued" },
@@ -1062,6 +1063,11 @@ export default function AutopilotPage() {
               {b.message || b.stage}
             </div>
           )}
+          <RejectedLegs
+            items={b.skipped_selections}
+            testId={`autopilot-bet-rejected-legs-${b.id}`}
+            className="text-slate-500 text-xs mt-2"
+          />
         </div>
       </div>
     );

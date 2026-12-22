@@ -173,6 +173,13 @@ class BridgeClient:
 
 
 # ─── add_leg over bridge.exec ───────────────────────────────────────
+def _selection_name(sel: Dict[str, Any]) -> str:
+    home, away = sel.get("home_team"), sel.get("away_team")
+    if home or away:
+        return f"{home or '?'} vs {away or '?'} / {sel.get('pick') or '?'}"
+    return str(sel.get("pick") or sel.get("market_label") or "?")
+
+
 async def _add_leg(cli: BridgeClient, sel: Dict[str, Any]) -> Dict[str, Any]:
     """Attach a single selection to the slip through ``bridge.exec``.
 
@@ -300,9 +307,9 @@ async def run_bridge_parlay(
         for i, s in enumerate(selections):
             r = await _add_leg(cli, s)
             if not r.get("ok"):
-                skipped.append({
-                    **s, "idx": i, "reason": r.get("reason", "add_failed"),
-                })
+                reason = r.get("reason", "add_failed")
+                skipped.append({**s, "idx": i, "reason": reason})
+                logger.warning("bridge leg skipped: %s reason=%s", _selection_name(s), reason)
                 continue
             sc = r.get("slip_count")
             # If the slip badge is present and did NOT move by 1, treat
@@ -310,11 +317,10 @@ async def run_bridge_parlay(
             # slip.  (Matches ``run_betway_parlay`` which logs
             # ``slip_count_after_click`` per leg.)
             if sc is not None and sc != added + 1:
-                skipped.append({
-                    **s, "idx": i,
-                    "reason": (f"slip_count_did_not_increment "
-                               f"(expected {added + 1}, got {sc})"),
-                })
+                reason = (f"slip_count_did_not_increment "
+                          f"(expected {added + 1}, got {sc})")
+                skipped.append({**s, "idx": i, "reason": reason})
+                logger.warning("bridge leg skipped: %s reason=%s", _selection_name(s), reason)
                 continue
             added += 1
 

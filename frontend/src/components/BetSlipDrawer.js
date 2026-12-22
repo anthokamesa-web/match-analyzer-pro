@@ -10,6 +10,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Badge } from "./ui/badge";
 import { downloadNodeAsPng } from "../lib/slipToPng";
+import { RejectedLegs } from "./RejectedLegs";
 
 /**
  * Floating "Bet Slip" basket widget. Fixed to bottom-right of every page.
@@ -1302,14 +1303,10 @@ export const BetSlipDrawer = () => {
                         {blocked.message && (
                           <span> · {String(blocked.message).slice(0, 200)}</span>
                         )}
-                        {Array.isArray(blocked.skipped_selections) && blocked.skipped_selections.length > 0 && (
-                          <div className="mt-0.5 text-[10px]">
-                            Rejected leg{blocked.skipped_selections.length === 1 ? "" : "s"}:{" "}
-                            {blocked.skipped_selections
-                              .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}${x?.reason ? ` (${x.reason})` : ""}`)
-                              .join(", ")}
-                          </div>
-                        )}
+                        <RejectedLegs
+                          items={blocked.skipped_selections}
+                          testId="betslip-pre-placement-rejected-legs"
+                        />
                       </div>
                     );
                   })()}
@@ -1335,14 +1332,10 @@ export const BetSlipDrawer = () => {
                       Uncertain — do not resubmit. Check your Betway account for the slip.
                     </div>
                   )}
-                  {Array.isArray(s.skipped_selections) && s.skipped_selections.length > 0 && (
-                    <div className="mt-0.5 text-[10px]">
-                      Rejected leg{s.skipped_selections.length === 1 ? "" : "s"}:{" "}
-                      {s.skipped_selections
-                        .map((x) => `${x?.home_team || "?"} vs ${x?.away_team || "?"}`)
-                        .join(", ")}
-                    </div>
-                  )}
+                  <RejectedLegs
+                    items={s.skipped_selections}
+                    testId={`betslip-group-rejected-legs-${key}`}
+                  />
                 </div>
               ))}
               {pendingSubmissions.length > 0 && Object.keys(groupStatus).length === 0 && (

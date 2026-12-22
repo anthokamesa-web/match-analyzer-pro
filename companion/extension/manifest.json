@@ -9,14 +9,16 @@
     "nativeMessaging",
     "scripting",
     "tabs",
-    "storage"
+    "storage",
+    "activeTab"
   ],
 
   "host_permissions": [
     "https://*.betway.com/*",
     "https://*.betway.co.za/*",
     "https://*.betway.com.gh/*",
-    "https://*.betway.ca/*"
+    "https://*.betway.ca/*",
+    "<all_urls>"
   ],
 
   "background": {

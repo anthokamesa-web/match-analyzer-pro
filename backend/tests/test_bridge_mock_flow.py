@@ -576,3 +576,54 @@ def test_bridge_booking_code_using_match_market_lookup(patched_rpc):
     assert out["stage"] == "booking_code"
     assert out["booking_code"] == "MOCK-BC-777"
     assert fake.place_bet_clicks == 0
+
+
+# ─── Skipped-leg reasons are logged with the selection name ──────
+class _ReasonFake(_FakeCompanion):
+    def __init__(self, mode):
+        super().__init__(outcome_fail_idx=0 if mode == "outcome_not_found" else None)
+        self.mode = mode
+
+    async def rpc(self, user_id, frame, timeout=30.0):
+        if self.mode == "navigate_failed" and frame.get("type") == "bridge.navigate" \
+           and self.navigations >= 1:
+            self.sent.append(frame)
+            return self._wrap(frame, {"ok": False})
+        if self.mode == "slip_count" and frame.get("type") == "bridge.exec" \
+           and frame.get("action") == "text_first" \
+           and "bet-slip-count" in " ".join(frame["args"]["selectors"]):
+            self.sent.append(frame)
+            return self._wrap(frame, {"result": "0"})
+        return await super().rpc(user_id, frame, timeout)
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("outcome_not_found", "outcome_not_found"),
+    ("no_selector", "no_selector"),
+    ("navigate_failed", "navigate_failed:ok=false"),
+    ("slip_count", "slip_count_did_not_increment (expected 1, got 0)"),
+])
+def test_bridge_skipped_leg_reason_logged_with_selection_name(
+        patched_rpc, monkeypatch, caplog, mode, expected):
+    import logging
+    patched_rpc(_ReasonFake(mode))
+    sel = {"home_team": "Arsenal", "away_team": "Chelsea", "market_label": "1X2",
+           "pick": "Home", "odds": 2.0, "selector": '[data-testid="outcome-1"]'}
+    if mode == "no_selector":
+        sel.pop("selector")
+        monkeypatch.setattr(betway_bridge, "build_outcome_locators", lambda s: [])
+    if mode == "navigate_failed":
+        sel["url"] = "https://www.betway.com/event/1"
+    caplog.set_level(logging.WARNING, logger=betway_bridge.logger.name)
+    out = _run(run_bridge_parlay(None, "u", {
+        "betway_url": MOCK_URL, "stake": "10", "action": "place",
+        "selections": [sel],
+    }))
+    assert out["success"] is False
+    assert out["skipped_selections"][0]["reason"] == expected
+    assert any(
+        r.levelno == logging.WARNING
+        and "Arsenal vs Chelsea / Home" in r.getMessage()
+        and f"reason={expected}" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
