@@ -179,7 +179,13 @@ async function onNativeMessage(msg) {
         if (!BETWAY_HOST_RE.test(url)) {
           return reply({ type: "bridge.error", code: "bad_origin" });
         }
+        const loaded = waitForTabComplete(attachedTabId);
         await chrome.tabs.update(attachedTabId, { url });
+        const outcome = await loaded;
+        if (outcome !== "complete") {
+          return reply({ type: "bridge.navigate.result", ok: false, reason: "load_timeout" });
+        }
+        if (!attachedTabId)   return reply({ type: "bridge.error", code: "tab_detached" });
         return reply({ type: "bridge.navigate.result", ok: true });
       }
 
@@ -187,7 +193,8 @@ async function onNativeMessage(msg) {
         if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
         const tab = await safeGetTab(attachedTabId);
         if (!tab)             return reply({ type: "bridge.error", code: "tab_closed" });
-        const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+        // JPEG q60 keeps the frame under the 1 MiB native-messaging limit.
+        const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
         return reply({ type: "bridge.screenshot.result", data_url: data });
       }
 
@@ -210,6 +217,24 @@ async function onNativeMessage(msg) {
 async function safeGetTab(tabId) {
   try { return await chrome.tabs.get(tabId); }
   catch { return null; }
+}
+
+// Resolves "complete" when tabs.onUpdated reports status complete for
+// tabId, or "timeout" after timeoutMs.  Register BEFORE tabs.update.
+const NAV_TIMEOUT_MS = 20_000;
+function waitForTabComplete(tabId, timeoutMs = NAV_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const onUpdated = (id, info) => {
+      if (id === tabId && info.status === "complete") finish("complete");
+    };
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  });
 }
 
 function broadcastToAttached(event) {

@@ -41,10 +41,13 @@ class _FakeCompanion:
     mock slip's DOM (count, odds, stake, placed, outcome clicks) so
     the ported placement checks see realistic read-backs.
 
-    The ``outcome_fail_idx`` option causes the Nth click_first() call
-    whose selector matches ``[data-testid="outcome-...` to miss (as if
-    the tile wasn't visible) — that lets us simulate skipped legs
-    without touching real state.
+    The ``outcome_fail_idx`` option makes the Nth leg's outcome tile
+    never visible: every retry of that leg's click_first() misses, so
+    the runner gives up with ``outcome_not_found`` — that lets us
+    simulate skipped legs without touching real state.
+
+    ``find_event_href`` (the event-page lookup) answers with
+    ``event_href``; ``None`` simulates "event not on Betway".
     """
 
     def __init__(self, *,
@@ -55,8 +58,13 @@ class _FakeCompanion:
                  fake_confirmation: Any = "Bet placed.",
                  fake_receipt: Any = "MOCK-RCPT-1",
                  fake_booking_code: Any = "MOCK-BC-123",
+                 event_href: Any = "/sports/event/mock-1",
                  ):
         self.sent: List[Dict[str, Any]] = []
+        self.urls: List[str] = []
+        self.event_href = event_href
+        self.click_attempts = 0
+        self._last_locs: Any = None
         self.place_bet_clicks = 0
         self.booking_clicks   = 0
         self.navigations      = 0
@@ -81,6 +89,7 @@ class _FakeCompanion:
                     "request_id": frame.get("request_id")}
         if ftype == "bridge.navigate":
             self.navigations += 1
+            self.urls.append(frame.get("url"))
             return self._wrap(frame, {"ok": True})
         if ftype == "bridge.screenshot":
             return self._wrap(frame, {"data_url":
@@ -106,11 +115,18 @@ class _FakeCompanion:
             return self._do_fill(sels, str(args.get("value") or ""))
         if action == "text_first":
             return self._do_text(sels)
+        if action == "find_event_href":
+            assert args.get("sides"), "event lookup needs both team payloads"
+            return self.event_href
         raise AssertionError(f"unknown bridge.exec action {action!r}")
 
     def _do_click_locators(self, locators: List[Any]):
         """Mimic ``click_first``'s CSS+text match against a tiny
-        model of the mock slip."""
+        model of the mock slip.  A repeat of the previous locator
+        list is a retry of the same leg."""
+        self.click_attempts += 1
+        retry = locators == self._last_locs
+        self._last_locs = locators
         # Mock outcome tiles the slip exposes.
         tiles = [
             {"testid": "outcome-1", "text": "Home 2.0",       "odds": 2.0},
@@ -132,7 +148,7 @@ class _FakeCompanion:
             for tid in ("place-bets-button", "share-betslip-button",
                         "outcome-1", "outcome-2", "outcome-3", "outcome-4"):
                 if f'"{tid}"' in css or f"'{tid}'" in css:
-                    return self._do_specific_click(tid, i)
+                    return self._do_specific_click(tid, i, retry=retry)
             # Otherwise: structured outcome locator → filter the four
             # tiles by text substring (case-insensitive).
             if "button" in css or "[role=" in css or "data-testid" in css:
@@ -140,12 +156,14 @@ class _FakeCompanion:
                 for tile in tiles:
                     if t and t in tile["text"].lower():
                         return self._do_specific_click(tile["testid"], i,
-                                                       mult=tile["odds"])
+                                                       mult=tile["odds"], retry=retry)
         return {"ok": False}
 
-    def _do_specific_click(self, tid: str, idx: int, *, mult: float = 2.0):
+    def _do_specific_click(self, tid: str, idx: int, *, mult: float = 2.0,
+                           retry: bool = False):
         if tid.startswith("outcome-"):
-            self._outcome_calls += 1
+            if not retry:
+                self._outcome_calls += 1
             if self._outcome_calls - 1 == self._fail_idx:
                 return {"ok": False}
             self.slip["count"] += 1
@@ -209,6 +227,11 @@ def patched_rpc(monkeypatch):
     fixture works whether this test file runs alone or alongside
     ``test_companion_dispatch.py`` which imports the real module.
     """
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(betway_bridge, "_sleep", _no_sleep)
+    monkeypatch.setattr(betway_bridge, "_cached_event_href", lambda *a: None)
+
     def _apply(fake: _FakeCompanion):
         async def _impl(user_id, frame, timeout=30.0):
             return await fake.rpc(user_id, frame, timeout=timeout)

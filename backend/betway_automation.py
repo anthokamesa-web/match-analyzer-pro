@@ -903,6 +903,79 @@ def _league_path_fits_country(path: str, country: str, league_name: str) -> bool
     return seg in _COUNTRY_SEGMENT_ALIASES.get(ckey, (ckey,))
 
 
+# Header search box selectors (run_betway_parlay search step + Session Bridge).
+SEARCH_INPUT_SELECTORS: List[str] = [
+    "input[placeholder*='Search' i]",
+    "input[type='search']",
+    "input[aria-label*='search' i]",
+]
+
+
+def build_event_side_payload(t: str) -> Optional[Dict[str, Any]]:
+    """Per-side team-name payload for the event-card finder (shared
+    by run_betway_parlay and the Session Bridge)."""
+    nt = _normalize_team(t or "")
+    if not nt:
+        # Team is made entirely of generic club words
+        # (e.g. "Athletic Club").  Fall back to the
+        # raw ASCII-lowercase name so the JS card
+        # finder still has a string to compare the
+        # listed teams against.  Punctuation →
+        # whitespace so hyphenated names work.
+        raw = _strip_accents_lc(t or "")
+        raw = re.sub(r"[^a-z0-9]+", " ", raw).strip()
+        if not raw:
+            return None
+        nt = raw
+    # Iter 244 — Lower min-token length to 4 so short
+    # team names like "Remo" (4 chars) still produce
+    # at least one usable token for fuzzy fallback.
+    tokens = [tok for tok in nt.split() if len(tok) >= 4]
+    # Ticket 288530 — "MTK U19" has no 4+ letter word, so
+    # only the exact string could match and Betway's
+    # "MTK Budapest U19" never did.  Use its 3-letter
+    # words as whole-word tokens (card text is padded
+    # with spaces in the finder below).
+    if not tokens:
+        tokens = [f" {tok} " for tok in nt.split()
+                  if len(tok) == 3 and not _AGE_GENDER_MARKER.fullmatch(tok)]
+    alts: List[str] = [nt]
+    try:
+        from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
+        canon = canonical_team(t) or ""
+        if canon and canon not in alts:
+            alts.append(canon)
+        for alias in SEED_ALIASES.get(canon, []):
+            an = _basic_norm(alias)
+            if an and an not in alts:
+                alts.append(an)
+        # Also add distinctive long tokens from
+        # each alt so partial matches work.
+        for a in list(alts):
+            for tok in a.split():
+                if len(tok) >= 4 and tok not in tokens:
+                    tokens.append(tok)
+    except Exception:
+        pass
+    # Ticket 288530-NR — DB-backed shared aliases.
+    # If a human has already confirmed the Betway
+    # label for this team, feed it to the JS
+    # event-card finder exactly like a seed alias.
+    try:
+        from team_name_aliases import get_betway_alias
+        bw_alias = get_betway_alias(t) or ""
+        if bw_alias:
+            bw_norm = _basic_norm(bw_alias) or ""
+            if bw_norm and bw_norm not in alts:
+                alts.append(bw_norm)
+            for tok in (bw_norm.split() if bw_norm else []):
+                if len(tok) >= 4 and tok not in tokens:
+                    tokens.append(tok)
+    except Exception:
+        pass
+    return {"full": nt, "alts": alts, "tokens": tokens}
+
+
 def _league_url_path(
     league_name: Optional[str],
     country: Optional[str] = None,
@@ -7305,13 +7378,7 @@ async def _run(
                     searched = True
                 else:
                     search_box = await _find_first(
-                        page,
-                        [
-                            "input[placeholder*='Search' i]",
-                            "input[type='search']",
-                            "input[aria-label*='search' i]",
-                        ],
-                        timeout=1500,
+                        page, SEARCH_INPUT_SELECTORS, timeout=1500,
                     )
                     searched = False
                 if search_box:
@@ -7547,67 +7614,7 @@ async def _run(
                     # Zvezda").  Pass EVERY alias from team_aliases as
                     # an alternate full-name string so the JS card
                     # finder scores correctly on either form.
-                    def _side_payload(t: str):
-                        nt = _normalize_team(t or "")
-                        if not nt:
-                            # Team is made entirely of generic club words
-                            # (e.g. "Athletic Club").  Fall back to the
-                            # raw ASCII-lowercase name so the JS card
-                            # finder still has a string to compare the
-                            # listed teams against.  Punctuation →
-                            # whitespace so hyphenated names work.
-                            raw = _strip_accents_lc(t or "")
-                            raw = re.sub(r"[^a-z0-9]+", " ", raw).strip()
-                            if not raw:
-                                return None
-                            nt = raw
-                        # Iter 244 — Lower min-token length to 4 so short
-                        # team names like "Remo" (4 chars) still produce
-                        # at least one usable token for fuzzy fallback.
-                        tokens = [tok for tok in nt.split() if len(tok) >= 4]
-                        # Ticket 288530 — "MTK U19" has no 4+ letter word, so
-                        # only the exact string could match and Betway's
-                        # "MTK Budapest U19" never did.  Use its 3-letter
-                        # words as whole-word tokens (card text is padded
-                        # with spaces in the finder below).
-                        if not tokens:
-                            tokens = [f" {tok} " for tok in nt.split()
-                                      if len(tok) == 3 and not _AGE_GENDER_MARKER.fullmatch(tok)]
-                        alts: List[str] = [nt]
-                        try:
-                            from team_aliases import canonical_team, SEED_ALIASES, _basic_norm
-                            canon = canonical_team(t) or ""
-                            if canon and canon not in alts:
-                                alts.append(canon)
-                            for alias in SEED_ALIASES.get(canon, []):
-                                an = _basic_norm(alias)
-                                if an and an not in alts:
-                                    alts.append(an)
-                            # Also add distinctive long tokens from
-                            # each alt so partial matches work.
-                            for a in list(alts):
-                                for tok in a.split():
-                                    if len(tok) >= 4 and tok not in tokens:
-                                        tokens.append(tok)
-                        except Exception:
-                            pass
-                        # Ticket 288530-NR — DB-backed shared aliases.
-                        # If a human has already confirmed the Betway
-                        # label for this team, feed it to the JS
-                        # event-card finder exactly like a seed alias.
-                        try:
-                            from team_name_aliases import get_betway_alias
-                            bw_alias = get_betway_alias(t) or ""
-                            if bw_alias:
-                                bw_norm = _basic_norm(bw_alias) or ""
-                                if bw_norm and bw_norm not in alts:
-                                    alts.append(bw_norm)
-                                for tok in (bw_norm.split() if bw_norm else []):
-                                    if len(tok) >= 4 and tok not in tokens:
-                                        tokens.append(tok)
-                        except Exception:
-                            pass
-                        return {"full": nt, "alts": alts, "tokens": tokens}
+                    _side_payload = build_event_side_payload
 
                     sides_payload = [
                         p for p in (_side_payload(team_a), _side_payload(team_b))

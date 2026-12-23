@@ -215,7 +215,7 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
                 # payloads — only the server gets to decide what to
                 # do with `bridge.*` events (pause, resume, result).
                 await ws_out.put(frame)
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
             pass
         finally:
             async with host_lock:
@@ -232,7 +232,11 @@ async def run_bridge(server: str, pair_code: Optional[str], token: Optional[str]
 
     # Bind to 127.0.0.1 with Chrome-chosen-equivalent: let the OS
     # pick a free high port and record it.
-    server_obj = await asyncio.start_server(handle_host, host="127.0.0.1", port=0)
+    # limit=MAX_FRAME_BYTES: readuntil must accept frames up to 1 MiB
+    # (screenshots); the 64 KiB default raised LimitOverrunError.
+    server_obj = await asyncio.start_server(
+        handle_host, host="127.0.0.1", port=0, limit=MAX_FRAME_BYTES,
+    )
     sockname = next(iter(server_obj.sockets)).getsockname()
     port = sockname[1]
     _publish_endpoint(port, ws_token)

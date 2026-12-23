@@ -40,22 +40,33 @@ Result-shape contract (identical to the CDP runner):
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 # Share both the selector lists and the placement-check helpers with
 # the CDP runner.  Importing lazily would break the mock tests (they
 # need SELECTORS at module load); it's safe because betway_automation
 # is already loaded in every entry point that reaches this file.
 from betway_automation import (
+    SEARCH_INPUT_SELECTORS,
     SELECTORS,
+    _league_url_path,
+    build_event_side_payload,
     build_outcome_locators,
     check_odds_band,
     check_require_all_legs,
 )
 
 logger = logging.getLogger("betway.bridge")
+
+# Retry cadence for clicks / event lookup after a navigation.
+RETRY_INTERVAL_S = 0.5
+CLICK_RETRY_TIMEOUT_S = 15.0
+EVENT_FIND_TIMEOUT_S = 8.0
+_sleep = asyncio.sleep
 
 
 # ─── RPC transport ─────────────────────────────────────────────────
@@ -100,10 +111,11 @@ class BridgeClient:
             raise BridgeError("exec_failed", f"{code}: {extra}" if extra else code, reply)
         return reply
 
-    async def navigate(self, url: str, timeout: float = 20.0) -> None:
+    async def navigate(self, url: str, timeout: float = 25.0) -> None:
+        # The extension waits up to 20 s for the tab to finish loading.
         r = await self._rpc({"type": "bridge.navigate", "url": url}, timeout=timeout)
         if not r.get("ok"):
-            raise BridgeError("navigate_failed", "ok=false", r)
+            raise BridgeError("navigate_failed", r.get("reason") or "ok=false", r)
 
     async def exec(self, action: str, args: Dict[str, Any] | None = None,
                    timeout: float = 20.0) -> Any:
@@ -180,34 +192,105 @@ def _selection_name(sel: Dict[str, Any]) -> str:
     return str(sel.get("pick") or sel.get("market_label") or "?")
 
 
-async def _add_leg(cli: BridgeClient, sel: Dict[str, Any]) -> Dict[str, Any]:
+def _absolute_url(target_url: str, href: str) -> str:
+    """Same rule as run_betway_parlay: a site-relative href is joined to
+    the configured Betway region root."""
+    if not href.startswith("/"):
+        return href
+    root = urlparse(target_url)
+    if not root.scheme or not root.netloc:
+        return href
+    return f"{root.scheme}://{root.netloc}{href}"
+
+
+def _cached_event_href(team_a: str, team_b: str, league: str) -> Optional[str]:
+    try:
+        from betway_availability import get_match_href
+        return get_match_href(team_a, team_b, league)
+    except Exception:
+        return None
+
+
+async def _poll_event_href(cli: BridgeClient, sides: List[Dict[str, Any]]) -> Optional[str]:
+    """Run the event-card finder until it returns or EVENT_FIND_TIMEOUT_S."""
+    for attempt in range(int(EVENT_FIND_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
+        if attempt:
+            await _sleep(RETRY_INTERVAL_S)
+        href = await cli.exec("find_event_href", {"sides": sides})
+        if isinstance(href, str) and href:
+            return href
+    return None
+
+
+async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
+                           target_url: str) -> Optional[str]:
+    """Navigate the attached tab to the leg's Betway event page using the
+    run_betway_parlay lookup order: cached event link → league page →
+    search.  Returns how it got there, or None when the event wasn't found.
+    """
+    team_a = sel.get("home_team") or sel.get("team") or ""
+    team_b = sel.get("away_team") or ""
+    league = sel.get("league") or sel.get("league_name") or ""
+    country = sel.get("country") or sel.get("league_country") or ""
+
+    href = _cached_event_href(team_a, team_b, league)
+    if href:
+        await cli.navigate(_absolute_url(target_url, href))
+        return "cached_event_link"
+
+    sides = [p for p in (build_event_side_payload(team_a),
+                         build_event_side_payload(team_b)) if p]
+    if not sides:
+        return None
+
+    league_path = _league_url_path(league, country)
+    if league_path:
+        await cli.navigate(f"{target_url.rstrip('/')}{league_path}")
+        href = await _poll_event_href(cli, sides)
+        if href:
+            return await _go_to_found_event(cli, target_url, href, "league_page")
+
+    if await cli.fill_first(SEARCH_INPUT_SELECTORS, team_a or team_b):
+        href = await _poll_event_href(cli, sides)
+        if href:
+            return await _go_to_found_event(cli, target_url, href, "search")
+    return None
+
+
+async def _go_to_found_event(cli: BridgeClient, target_url: str,
+                             href: str, via: str) -> str:
+    # "__JS_CLICKED__": the finder clicked the card's "More Bets" link and
+    # the SPA is already moving to the event page.
+    if href != "__JS_CLICKED__":
+        await cli.navigate(_absolute_url(target_url, href))
+    return via
+
+
+async def _click_with_retry(cli: BridgeClient, locators: List[Any]) -> bool:
+    for attempt in range(int(CLICK_RETRY_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
+        if attempt:
+            await _sleep(RETRY_INTERVAL_S)
+        if await cli.click_first(locators):
+            return True
+    return False
+
+
+async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
+                   target_url: str = "") -> Dict[str, Any]:
     """Attach a single selection to the slip through ``bridge.exec``.
 
-    Strategy — identical in spirit to ``run_betway_parlay``'s per-leg
-    flow, just with the transport swapped:
-
-      1. If the selection carries a ``url`` / ``event_url`` and the
-         current page isn't already on it, navigate there first.
-      2. Build the ordered outcome-locator race from
-         ``selection["selector"]`` + ``selection["alt_selectors"]``.
-         When the caller didn't provide them (older callers, or edge
-         cases) fall back to the shared ``build_outcome_locators``
-         which runs the SAME match + market lookup the CDP runner
-         uses live.
-      3. Click the first visible match via
-         ``BridgeClient.click_first``, which races the locator list
-         through native ``querySelector`` in the extension's
-         ISOLATED world.
-      4. Read the slip-count badge via
-         ``SELECTORS["slip_count_display"]`` and return
-         ``{ok, slip_count}``.
+    1. Build the outcome locators from ``selector`` + ``alt_selectors``
+       (or the shared ``build_outcome_locators`` match + market lookup).
+    2. Go to the leg's event page: ``url`` / ``event_url`` when the
+       caller supplied one, otherwise the run_betway_parlay lookup
+       (cached event link → league page → search).  Legs with no team
+       names (mock fixtures) stay on the current page.
+    3. Retry ``click_first`` every 0.5 s for up to 15 s.
+    4. Read the slip-count badge and return ``{ok, slip_count}``.
 
     Returns ``{"ok": False, "reason": "..."}`` on any failure so
     ``run_bridge_parlay`` can push the leg onto ``skipped_selections``.
     """
-    # Primary locator — accept either the structured {css,text} form
-    # OR a plain CSS string (back-compat with older callers and the
-    # mock fixture).
     locators: List[Any] = []
     primary = sel.get("selector")
     if primary:
@@ -215,23 +298,24 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any]) -> Dict[str, Any]:
     alt = sel.get("alt_selectors")
     if isinstance(alt, list):
         locators += list(alt)
-
-    # If neither was supplied, run the shared match + market lookup
-    # so bridge-mode still works for pre-enrichment callers.
     if not locators:
         locators = list(build_outcome_locators(sel))
     if not locators:
         return {"ok": False, "reason": "no_selector"}
 
     url = sel.get("url") or sel.get("event_url")
-    if isinstance(url, str) and url.strip():
-        try:
+    try:
+        if isinstance(url, str) and url.strip():
             await cli.navigate(url.strip())
-        except BridgeError as e:
-            return {"ok": False, "reason": f"navigate_failed:{e.detail}"}
+        elif sel.get("home_team") or sel.get("team") or sel.get("away_team"):
+            via = await _open_event_page(cli, sel, target_url)
+            if via is None:
+                return {"ok": False, "reason": "event_not_found"}
+            logger.info("bridge leg %s: event page via %s", _selection_name(sel), via)
+    except BridgeError as e:
+        return {"ok": False, "reason": f"navigate_failed:{e.detail}"}
 
-    clicked = await cli.click_first(locators)
-    if not clicked:
+    if not await _click_with_retry(cli, locators):
         return {"ok": False, "reason": "outcome_not_found"}
     sc = await cli.read_int(SELECTORS["slip_count_display"])
     return {"ok": True, "slip_count": sc}
@@ -305,7 +389,7 @@ async def run_bridge_parlay(
         # ── Step B: add legs with per-leg slip-count verification ─
         added = 0
         for i, s in enumerate(selections):
-            r = await _add_leg(cli, s)
+            r = await _add_leg(cli, s, betway_url)
             if not r.get("ok"):
                 reason = r.get("reason", "add_failed")
                 skipped.append({**s, "idx": i, "reason": reason})
