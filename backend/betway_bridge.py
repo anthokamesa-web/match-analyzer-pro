@@ -66,6 +66,10 @@ logger = logging.getLogger("betway.bridge")
 RETRY_INTERVAL_S = 0.5
 CLICK_RETRY_TIMEOUT_S = 15.0
 EVENT_FIND_TIMEOUT_S = 8.0
+# Soccer hubs scanned when there is no league page and search finds
+# nothing (same fallback run_betway_parlay uses in Browserless mode).
+HUB_PATHS = ("/sports/cat/soccer/calendar", "/sports/cat/soccer")
+HUB_MAX_SCROLLS = 24
 _sleep = asyncio.sleep
 
 
@@ -250,10 +254,49 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
         if href:
             return await _go_to_found_event(cli, target_url, href, "league_page")
 
-    if await cli.fill_first(SEARCH_INPUT_SELECTORS, team_a or team_b):
+    searched = await cli.fill_first(SEARCH_INPUT_SELECTORS, team_a or team_b)
+    if searched:
         href = await _poll_event_href(cli, sides)
         if href:
             return await _go_to_found_event(cli, target_url, href, "search")
+
+    # No league page / search miss: scan the soccer hubs in the attached
+    # tab, scrolling until the card shows up or the page stops growing.
+    for hub in HUB_PATHS:
+        await cli.navigate(f"{target_url.rstrip('/')}{hub}")
+        href = await _scan_hub(cli, sides)
+        if href:
+            return await _go_to_found_event(cli, target_url, href, f"hub:{hub}")
+
+    logger.warning(
+        "bridge leg %s vs %s (%s / %s): event not found - league_page=%s "
+        "search_box=%s hubs=%s", team_a, team_b, country, league,
+        league_path or "none", bool(searched), ",".join(HUB_PATHS))
+    return None
+
+
+async def _scan_hub(cli: BridgeClient, sides: List[Dict[str, Any]]) -> Optional[str]:
+    """Look for the event card on a hub page, scrolling one screen at a
+    time.  Stops when found, after HUB_MAX_SCROLLS, or when the page
+    height has not changed for 3 scrolls.  An extension without the
+    scroll_page action (not reloaded yet) falls back to a plain poll."""
+    prev_h: Any = None
+    stable = 0
+    for _ in range(HUB_MAX_SCROLLS + 1):
+        href = await cli.exec("find_event_href", {"sides": sides})
+        if isinstance(href, str) and href:
+            return href
+        try:
+            h = await cli.exec("scroll_page", {})
+        except BridgeError:
+            return await _poll_event_href(cli, sides)
+        await _sleep(RETRY_INTERVAL_S)
+        if h == prev_h:
+            stable += 1
+            if stable >= 3:
+                break
+        else:
+            stable, prev_h = 0, h
     return None
 
 
@@ -283,7 +326,7 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
        (or the shared ``build_outcome_locators`` match + market lookup).
     2. Go to the leg's event page: ``url`` / ``event_url`` when the
        caller supplied one, otherwise the run_betway_parlay lookup
-       (cached event link → league page → search).  Legs with no team
+       (cached event link → league page → search → soccer hubs).  Legs with no team
        names (mock fixtures) stay on the current page.
     3. Retry ``click_first`` every 0.5 s for up to 15 s.
     4. Read the slip-count badge and return ``{ok, slip_count}``.

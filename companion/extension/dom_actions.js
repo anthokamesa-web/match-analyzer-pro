@@ -127,6 +127,19 @@ export function findEventHref({ sides = [] } = {}) {
   return "__JS_CLICKED__";
 }
 
+// Scroll the page (and Betway's inner scroll containers) down by one
+// step and return the document height, so the bridge can stop once the
+// hub page stops growing.
+export function scrollPage() {
+  window.scrollBy(0, 1500);
+  const els = document.querySelectorAll('#app-main-content, [class*="scrollContainer"]');
+  let h = (document.scrollingElement || document.documentElement).scrollHeight;
+  for (const e of els) {
+    try { e.scrollBy(0, 1500); h += e.scrollHeight; } catch (_) {}
+  }
+  return h;
+}
+
 // The ONLY actions bridge.exec will run.  Keys are the names
 // backend/betway_bridge.py sends.
 export const DOM_ACTIONS = Object.freeze({
@@ -134,4 +147,5 @@ export const DOM_ACTIONS = Object.freeze({
   fill_first:  fillFirst,
   text_first:  textFirst,
   find_event_href: findEventHref,
+  scroll_page: scrollPage,
 });

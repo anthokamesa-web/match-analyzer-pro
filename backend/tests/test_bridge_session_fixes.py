@@ -458,3 +458,45 @@ def test_large_screenshot_frame_forwarded_and_companion_survives(tmp_path, monke
     assert got[1] == ("bridge.status.result", 0)
     assert alive
     assert any(m.get("request_id") == "s3" for m in ws.sent)
+
+
+class _NoSearchFake(Fake):
+    """Betway page without a header search box; hub page grows once."""
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.heights = [1000, 2000]
+
+    async def rpc(self, user_id, frame, timeout=30.0):
+        a = frame.get("action")
+        if frame["type"] == "bridge.exec" and a == "fill_first":
+            self.frames.append(frame)
+            return {"type": "bridge.exec.result", "request_id": frame.get("request_id"),
+                    "result": {"ok": False}}
+        if frame["type"] == "bridge.exec" and a == "scroll_page":
+            self.frames.append(frame)
+            h = self.heights.pop(0) if self.heights else 2000
+            return {"type": "bridge.exec.result", "request_id": frame.get("request_id"),
+                    "result": h}
+        return await super().rpc(user_id, frame, timeout)
+
+
+def test_hub_fallback_when_no_league_page_and_no_search_box(bridge):
+    # Ticket 347646: Tunisia Ligue 1 has no league page and the search box
+    # is missing; the card is found on the calendar hub after one scroll.
+    fake = bridge(_NoSearchFake(finds=(None, "/sports/event/77")))
+    assert _add(_leg(league="Ligue 1", country="Tunisia"))["ok"] is True
+    steps = fake.steps()
+    assert ("nav", f"{TARGET}/sports/cat/soccer/calendar") in steps
+    assert "scroll_page" in [k for k, _ in steps]
+    assert steps.index(("nav", "https://www.betway.ca/sports/event/77")) < _first_click(steps)
+
+
+def test_hub_scan_stops_when_page_stops_growing(bridge):
+    fake = bridge(_NoSearchFake(finds=()))
+    fake.heights = []
+    assert _add(_leg(league="Ligue 1", country="Tunisia")) == {"ok": False, "reason": "event_not_found"}
+    navs = [u for k, u in fake.steps() if k == "nav"]
+    assert navs[-2:] == [f"{TARGET}/sports/cat/soccer/calendar",
+                         f"{TARGET}/sports/cat/soccer"]
+    assert [k for k, _ in fake.steps()].count("scroll_page") <= 2 * 5
+    assert "click_first" not in [k for k, _ in fake.steps()]
