@@ -96,7 +96,8 @@ class _FakeCompanion:
                 "data:image/png;base64,SEEN"})
         if ftype == "bridge.exec":
             if frame.get("action") in ("click_market_outcome", "focus_stake", "tap_key", "type_stake",
-                                        "page_info"):
+                                        "page_info", "slip_state", "clear_slip_step",
+                                        "placement_status"):
                 # models an extension without the new actions (legacy path)
                 return {"type": "bridge.error", "code": "unknown_action",
                         "detail": frame.get("action")}
@@ -355,7 +356,8 @@ def test_bridge_place_requires_confirmation(patched_rpc):
         "selections": _selections(1),
     }))
     assert out["success"] is False
-    assert out["stage"] == "placement_not_confirmed"
+    assert out["stage"] == "no_confirmation"
+    assert out["uncertain"] is True      # duplicate guard: never re-submit
     assert fake.place_bet_clicks == 1
 
 

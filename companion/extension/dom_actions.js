@@ -375,6 +375,125 @@ export function pageInfo() {
   };
 }
 
+// ── Betway bet slip (Browserless parity: _read_slip_state / _clear_betslip) ──
+// Legs on Betway's own slip: header text ("3 Pick Parlay", "Singles (2)",
+// "Bet Slip (1)"), else visible delete-item rows, else quickbet singles.
+// count is null when the slip can't be read.  v marks this build.
+export function slipState() {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden";
+  };
+  const roots = Array.from(document.querySelectorAll(
+    "[data-testid='quickbet'], [data-testid*='betslip' i], [data-testid*='bet-slip' i]"
+  )).filter(visible);
+  const txt = roots.map((r) => r.innerText || r.textContent || "").join("\n").slice(0, 2000);
+  let count = null;
+  let source = null;
+  const RE = [/\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay|legs?)\b/i,
+              /\bsingles\s*\(\s*(\d{1,2})\s*\)/i,
+              /\bbet\s*slip\s*\(\s*(\d{1,2})\s*\)/i];
+  for (const re of RE) {
+    const m = txt.match(re);
+    if (m) { count = parseInt(m[1], 10); source = "header"; break; }
+  }
+  const deletes = Array.from(document.querySelectorAll("[data-testid='delete-item']")).filter(visible).length;
+  if (count == null && deletes > 0) { count = deletes; source = "delete_items"; }
+  if (count == null) {
+    const qb = document.querySelector("[data-testid='quickbet']");
+    if (qb) {
+      const n = Array.from(qb.querySelectorAll("[data-testid^='single_']")).filter(visible).length;
+      if (n) { count = n; source = "singles"; }
+      if (count == null) {
+        const o = Array.from(qb.querySelectorAll("[data-testid='quickbet-odds']")).filter(visible).length;
+        if (o) { count = o; source = "quickbet_odds"; }
+      }
+    }
+  }
+  if (count == null) {
+    const m = txt.match(/wager\s*\(x\s*(\d+)\s*\)/i);
+    if (m) { count = parseInt(m[1], 10); source = "wager_x"; }
+  }
+  return { v: 1, count, deletes, source, roots: roots.length };
+}
+
+// One removal step: click the first visible delete-item.  With none
+// visible, expand a collapsed slip once (quickbet "View All", then the
+// slip bar/toggle); the caller limits how often it may expand.
+export function clearSlipStep({ expand = true } = {}) {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden";
+  };
+  const dels = Array.from(document.querySelectorAll("[data-testid='delete-item']")).filter(visible);
+  if (dels.length) {
+    dels[0].click();
+    return { v: 1, removed: 1, left: dels.length - 1 };
+  }
+  if (expand) {
+    const qb = document.querySelector("[data-testid='quickbet']");
+    if (qb && visible(qb)) {
+      const va = Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
+        (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || ""));
+      if (va) { va.click(); return { v: 1, removed: 0, expanded: "view_all" }; }
+    }
+    for (const sel of ["[data-testid='open-betslip']", "[data-testid='betslip-toggle']",
+                       "[data-testid='bet-slip-button']", "[data-testid='bet-slip-trigger']",
+                       "[data-testid='multi-betslip-bar']", "[data-testid='betslip-bar']",
+                       "[data-testid='bet-slip-bar']"]) {
+      const el = document.querySelector(sel);
+      if (el && visible(el)) { el.click(); return { v: 1, removed: 0, expanded: sel }; }
+    }
+  }
+  return { v: 1, removed: 0, left: 0 };
+}
+
+// After Place Bet: Betway's own confirmation ("Bet successfully placed",
+// receipt), an explicit refusal, the receipt's pick count and bet id.
+export function placementStatus() {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden";
+  };
+  const scopes = Array.from(document.querySelectorAll(
+    "[data-testid='quickbet'], [data-testid*='betslip' i], [data-testid*='bet-slip' i], " +
+    "[data-testid*='receipt' i], [role='dialog'], [role='alert'], [role='status']"
+  )).filter(visible);
+  const txt = scopes.map((s) => s.innerText || s.textContent || "").join("\n").slice(0, 4000);
+  const PLACED = /\bbets?\s+(?:successfully\s+)?placed\b|\bbet\s*slip\s+receipt\b|\bbets?\s+confirmed\b/i;
+  const okNode = document.querySelector("[data-testid='bet-confirmation-success']");
+  let placed = !!(okNode && visible(okNode)) || PLACED.test(txt);
+  if (!placed) {
+    for (const el of document.querySelectorAll("h1, h2, h3, h4, h5, p, span, strong, div")) {
+      const t = (el.innerText || el.textContent || "").trim();
+      if (!t || t.length > 60) continue;
+      if (/^bets?\s+successfully\s+placed\b/i.test(t) && visible(el)) { placed = true; break; }
+    }
+  }
+  const idNode = document.querySelector("[data-testid='bet-receipt-id'], [data-test='bet-id']");
+  let betId = idNode ? (idNode.textContent || "").trim() : "";
+  if (!betId) {
+    const m = txt.match(/\bbet\s*(?:id|ref(?:erence)?|number)\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,})/i);
+    if (m) betId = m[1];
+  }
+  const lm = txt.match(/\b(\d{1,2})\s*pick\s*parlay\b/i);
+  let error = null;
+  if (!placed) {
+    const m = txt.match(/insufficient\s+(?:funds|balance)|odds\s+(?:have\s+)?changed|prices?\s+(?:has\s+|have\s+)?changed|(?:selection|market)s?\s+(?:is\s+|are\s+)?suspended|not\s+(?:been\s+)?accepted|bet\s+(?:was\s+)?rejected/i);
+    if (m) error = m[0];
+  }
+  return { v: 1, placed, betId: betId || null, legs: lm ? parseInt(lm[1], 10) : null, error };
+}
+
 export const DOM_ACTIONS = Object.freeze({
   click_first: clickFirst,
   fill_first:  fillFirst,
@@ -386,4 +505,7 @@ export const DOM_ACTIONS = Object.freeze({
   tap_key: tapKey,
   type_stake: typeStake,
   page_info: pageInfo,
+  slip_state: slipState,
+  clear_slip_step: clearSlipStep,
+  placement_status: placementStatus,
 });

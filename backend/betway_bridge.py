@@ -83,6 +83,14 @@ HUB_MAX_SCROLLS = 24
 STAKE_FIND_TIMEOUT_S = 5.0
 KEYPAD_WAIT_S = 3.0
 KEY_TAP_INTERVAL_S = 0.15
+# Betway slip hygiene + placement confirmation (Browserless parity:
+# _clear_betslip 1s per removal, 20s confirmation window).
+SLIP_SETTLE_S = 6.0
+SLIP_CLEAR_STEP_S = 1.0
+SLIP_CLEAR_MAX = 40
+PLACE_CONFIRM_TIMEOUT_S = 20.0
+PLACE_POLL_S = 0.5
+PLACE_ERROR_GRACE_S = 3.0
 _sleep = asyncio.sleep
 
 
@@ -621,6 +629,101 @@ async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int) -> str:
         raise
 
 
+# ─── Betway slip hygiene / placement confirmation ─────────────────
+# A Betway slip lives server-side: picks left by an aborted run stay on
+# it and ride along with the next Place Bet (25 Dec: a 1-pick slip was
+# placed as a 3-pick parlay).  So every run starts from an empty slip,
+# the slip must hold exactly this run's picks before staking, and a
+# failed run clears what it added.  Actions answer with v=1; anything
+# else is an older extension and keeps the previous behaviour.
+def _unknown(e: BridgeError) -> bool:
+    return "unknown_action" in (e.detail or "")
+
+
+async def _slip_state(cli: BridgeClient) -> Optional[Dict[str, Any]]:
+    try:
+        r = await cli.exec("slip_state", {})
+    except BridgeError as e:
+        if _unknown(e):
+            return None
+        raise
+    return r if isinstance(r, dict) and r.get("v") else None
+
+
+async def _slip_count_settled(cli: BridgeClient, expected: int,
+                              timeout: float = SLIP_SETTLE_S) -> Optional[int]:
+    """Poll until Betway's slip shows ``expected`` legs; return the last
+    readable count (None = never readable)."""
+    last: Optional[int] = None
+    for attempt in range(int(timeout / RETRY_INTERVAL_S) + 1):
+        if attempt:
+            await _sleep(RETRY_INTERVAL_S)
+        st = await _slip_state(cli)
+        if st is None:
+            return last
+        c = st.get("count")
+        if isinstance(c, int):
+            last = c
+            if c == expected:
+                return c
+    return last
+
+
+async def _clear_slip(cli: BridgeClient) -> Optional[int]:
+    """Remove every pick from Betway's slip.  Returns how many were
+    removed, or None for an older extension."""
+    removed = expands = 0
+    for _ in range(SLIP_CLEAR_MAX):
+        try:
+            r = await cli.exec("clear_slip_step", {"expand": expands < 2})
+        except BridgeError as e:
+            if _unknown(e):
+                return None
+            raise
+        if not (isinstance(r, dict) and r.get("v")):
+            return None
+        if r.get("removed"):
+            removed += 1
+            await _sleep(SLIP_CLEAR_STEP_S)
+        elif r.get("expanded"):
+            expands += 1
+            await _sleep(RETRY_INTERVAL_S)
+        else:
+            break
+    if removed:
+        logger.info("bridge slip: removed %d pick(s) from Betway's slip", removed)
+    return removed
+
+
+async def _wait_placement(cli: BridgeClient) -> Optional[Dict[str, Any]]:
+    """Poll for Betway's confirmation after Place Bet.  None = older
+    extension.  An explicit refusal still gets a short grace period in
+    case the success message follows."""
+    last: Dict[str, Any] = {"v": 1, "placed": False}
+    err_since: Optional[float] = None
+    waited = 0.0
+    while True:
+        try:
+            r = await cli.exec("placement_status", {})
+        except BridgeError as e:
+            if _unknown(e):
+                return None
+            raise
+        if not (isinstance(r, dict) and r.get("v")):
+            return None
+        last = r
+        if r.get("placed"):
+            return r
+        if r.get("error"):
+            err_since = waited if err_since is None else err_since
+            if waited - err_since >= PLACE_ERROR_GRACE_S:
+                return r
+        if waited >= PLACE_CONFIRM_TIMEOUT_S:
+            return last
+        await _sleep(PLACE_POLL_S)
+        waited += PLACE_POLL_S
+
+
 # ─── Result shape helper ──────────────────────────────────────────
 def _result(
     *, success: bool, stage: str, message: str = "",
@@ -630,8 +733,10 @@ def _result(
     skipped_selections: Optional[List[Dict[str, Any]]] = None,
     slip_odds: Optional[float] = None,
     slip_count: Optional[int] = None,
+    uncertain: bool = False,
 ) -> Dict[str, Any]:
     return {
+        "uncertain": uncertain,
         "success": success,
         "stage": stage,
         "message": message,
@@ -649,6 +754,26 @@ def _result(
 # ─── Public entry point used by betway_automation.run_betway_parlay ─
 async def run_bridge_parlay(
     db,                      # noqa: ARG001 — kept for API symmetry with the CDP runner
+    user_id: str,
+    request: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the slip, then clear Betway's slip after any run that did not
+    place (or share) it, so its picks never ride along with the next."""
+    res = await _run_bridge_parlay(db, user_id, request)
+    msg = str(res.get("message") or "")
+    if (not res.get("success") and res.get("stage") not in ("no_selections", "stake_missing", "needs_review")
+            and not msg.startswith("transport")):
+        try:
+            n = await _clear_slip(BridgeClient(user_id))
+            if n:
+                res["slip_cleared"] = n
+        except Exception as e:  # noqa: BLE001 — never mask the run's own result
+            logger.warning("bridge slip: clearing after a failed slip did not finish: %s", e)
+    return res
+
+
+async def _run_bridge_parlay(
+    db,                      # noqa: ARG001
     user_id: str,
     request: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -686,6 +811,20 @@ async def run_bridge_parlay(
         # ── Step A: open the slip surface ────────────────────────
         await cli.navigate(betway_url or "about:blank")
 
+        # ── Step A2: start from an empty Betway slip ─────────────
+        smart = (await _clear_slip(cli)) is not None
+        if smart:
+            st = await _slip_state(cli)
+            left = st.get("count") if st else None
+            if isinstance(left, int) and left > 0:
+                return _result(
+                    success=False, stage="slip_not_empty",
+                    message=(f"Betway's bet slip still holds {left} pick(s) from an earlier "
+                             f"slip that could not be removed, so nothing was added. Clear the "
+                             f"Betway bet slip and try again."),
+                    screenshot_b64=(await cli.screenshot()) or "", slip_count=left,
+                )
+
         # ── Step B: add legs with per-leg slip-count verification ─
         added = 0
         for i, s in enumerate(selections):
@@ -695,7 +834,7 @@ async def run_bridge_parlay(
                 skipped.append({**s, "idx": i, "reason": reason})
                 logger.warning("bridge leg skipped: %s reason=%s", _selection_name(s), reason)
                 continue
-            sc = r.get("slip_count")
+            sc = (await _slip_count_settled(cli, added + 1)) if smart else r.get("slip_count")
             # If the slip badge is present and did NOT move by 1, treat
             # the leg as skipped rather than silently placing a partial
             # slip.  (Matches ``run_betway_parlay`` which logs
@@ -733,6 +872,21 @@ async def run_bridge_parlay(
                 screenshot_b64=(await cli.screenshot()) or "",
                 slip_count=0,
             )
+
+        # ── Check 3b: Betway's slip holds exactly this slip's picks ─
+        if smart:
+            sc = await _slip_count_settled(cli, added)
+            if sc != added:
+                return _result(
+                    success=False, stage="slip_mismatch",
+                    message=(f"Betway's bet slip holds {sc} pick(s) but this slip has {added}, "
+                             f"so nothing was placed." if sc is not None else
+                             f"Could not read Betway's bet slip to confirm it holds only this "
+                             f"slip's {added} pick(s), so nothing was placed."),
+                    skipped_selections=skipped,
+                    screenshot_b64=(await cli.screenshot()) or "",
+                    slip_count=sc,
+                )
 
         # ── Branch A: booking_code action ────────────────────────
         if action == "booking_code":
@@ -823,19 +977,42 @@ async def run_bridge_parlay(
                 screenshot_b64=(await cli.screenshot()) or "",
                 slip_odds=combined, slip_count=added,
             )
-        confirmation = await cli.text_first(SELECTORS["bet_confirmation"])
-        receipt      = await cli.text_first(SELECTORS["bet_receipt_id"])
-        shot         = await cli.screenshot()
-        if not confirmation:
+        ps = await _wait_placement(cli)
+        legs_on_receipt = None
+        refused = None
+        if ps is None:   # older extension: one read, as before
+            placed = bool(await cli.text_first(SELECTORS["bet_confirmation"]))
+            receipt = await cli.text_first(SELECTORS["bet_receipt_id"])
+        else:
+            placed = bool(ps.get("placed"))
+            receipt = ps.get("betId")
+            refused = ps.get("error")
+            legs_on_receipt = ps.get("legs")
+        shot = await cli.screenshot()
+        if not placed and refused:
             return _result(
-                success=False, stage="placement_not_confirmed",
-                message="No placement confirmation surfaced on the page.",
-                skipped_selections=skipped,
-                screenshot_b64=shot or "",
+                success=False, stage="placement_rejected",
+                message=f"Betway did not accept the bet: {refused}.",
+                skipped_selections=skipped, screenshot_b64=shot or "",
                 slip_odds=combined, slip_count=added,
             )
+        if not placed:
+            # Same contract as the Browserless runner: status "uncertain",
+            # so the duplicate guard and Autopilot never re-submit it.
+            return _result(
+                success=False, stage="no_confirmation", uncertain=True,
+                message=("Did not see Betway's bet confirmation within 20s. The bet may still "
+                         "have been placed — check My Bets on Betway before trying this slip again."),
+                skipped_selections=skipped, screenshot_b64=shot or "",
+                slip_odds=combined, slip_count=added,
+            )
+        note = ""
+        if isinstance(legs_on_receipt, int) and legs_on_receipt != added:
+            note = (f"Placed, but Betway's receipt shows {legs_on_receipt} picks "
+                    f"(this slip had {added}).")
+            logger.warning("bridge placed: %s", note)
         return _result(
-            success=True, stage="placed",
+            success=True, stage="placed", message=note,
             bet_id=receipt, screenshot_b64=shot or "",
             skipped_selections=skipped,
             slip_odds=combined, slip_count=added,
