@@ -132,12 +132,14 @@ def test_cached_event_link_navigates_before_click(bridge, monkeypatch):
     fake = bridge(Fake(finds=()))
     seen = []
     monkeypatch.setattr(betway_bridge, "_cached_event_href",
-                        lambda a, b, lg: seen.append((a, b, lg)) or "/sports/event/123")
+                        lambda a, b, lg, *rest: seen.append((a, b, lg)) or "/sports/event/123")
     assert _add(_leg()) == {"ok": True, "slip_count": 1}
     assert seen == [("Arsenal", "Chelsea", "Premier League")]
     steps = fake.steps()
     assert steps[0] == ("nav", "https://www.betway.ca/sports/event/123")
-    assert _first_click(steps) == 1
+    # the tab is checked for the match page before the first click
+    assert steps[1] == ("page_info", None)
+    assert _first_click(steps) == 2
     assert ("find_event_href", None) not in steps   # cache hit skips the finder
 
 

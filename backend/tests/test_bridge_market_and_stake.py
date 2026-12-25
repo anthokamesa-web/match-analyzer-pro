@@ -56,6 +56,9 @@ class Ext:
             return {**res, "result": r}
         if a == "text_first":
             return {**res, "result": "1"}
+        if a == "page_info":   # tab is on the match page
+            return {**res, "result": {"href": "https://betway.com/g/en-ca/sports/event/1",
+                                      "markets": 5}}
         return {**res, "result": {"ok": False}}
 
     def actions(self, name=None):

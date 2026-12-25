@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -69,6 +70,10 @@ logger = logging.getLogger("betway.bridge")
 RETRY_INTERVAL_S = 0.5
 CLICK_RETRY_TIMEOUT_S = 15.0
 EVENT_FIND_TIMEOUT_S = 8.0
+# After opening a match, wait this long for the tab to show an /event/
+# page before trusting it (a search-result click can leave the tab on
+# the home page).
+EVENT_PAGE_TIMEOUT_S = 10.0
 # Soccer hubs scanned when there is no league page and search finds
 # nothing (same fallback run_betway_parlay uses in Browserless mode).
 HUB_PATHS = ("/sports/cat/soccer/calendar", "/sports/cat/soccer")
@@ -221,12 +226,112 @@ def _absolute_url(target_url: str, href: str) -> str:
     return f"{root.scheme}://{root.netloc}{href}"
 
 
-def _cached_event_href(team_a: str, team_b: str, league: str) -> Optional[str]:
+def _distinct_sides(team_a: str, team_b: str) -> List[Dict[str, Any]]:
+    """Card-finder payloads for both teams, minus any word the two names
+    share ("USM Alger" / "MC Alger" both reduce to "alger", which also
+    sits inside "Algeria" and would match any Algerian card).  A side
+    left with no word of its own matches on its full name only."""
+    sides = [p for p in (build_event_side_payload(team_a),
+                         build_event_side_payload(team_b)) if p]
+    if len(sides) == 2:
+        shared = set(sides[0].get("tokens") or []) & set(sides[1].get("tokens") or [])
+        if shared:
+            sides = [{**sd, "tokens": [t for t in (sd.get("tokens") or []) if t not in shared]}
+                     for sd in sides]
+    return sides
+
+
+def _side_in_text(side: Dict[str, Any], txt: str) -> bool:
+    """Python twin of the JS finder's per-side test (txt space-padded)."""
+    for a in side.get("alts") or [side.get("full")]:
+        if a and a in txt:
+            return True
+    return any(t and t in txt for t in side.get("tokens") or [])
+
+
+def _event_path_from_id(target_url: str, event_id: Any) -> Optional[str]:
+    """Betway event link built from its id, under the account's region
+    root: https://betway.com/g/en-ca/ -> /g/en-ca/sports/event/<id>."""
     try:
-        from betway_availability import get_match_href
-        return get_match_href(team_a, team_b, league)
+        eid = int(event_id)
+    except (TypeError, ValueError):
+        return None
+    path = urlparse(target_url or "").path.rstrip("/")
+    if path.endswith("/sports"):
+        path = path[: -len("/sports")]
+    return f"{path}/sports/event/{eid}"
+
+
+def _cached_event_id(team_a: str, team_b: str, league: str, country: str) -> Optional[int]:
+    """Betway event id from the availability cache, only when BOTH teams
+    are on the card (the cache's own score also rewards one-team cards).
+    Calendar cards carry the id but often an empty href."""
+    try:
+        import betway_availability as ba
+        if not (team_a and team_b and league):
+            return None
+        upd = ba._CACHE.get("updated_at") or 0
+        if not upd or time.time() - upd > ba.STALENESS_UNKNOWN_S:
+            return None
+        sides = _distinct_sides(team_a, team_b)
+        if len(sides) != 2:
+            return None
+        best, best_id = 0, None
+        for card in ba._resolve_cards(league, country or None) or []:
+            eid = card.get("betway_event_id")
+            txt = " " + str(card.get("norm") or "") + " "
+            if eid is None or not all(_side_in_text(sd, txt) for sd in sides):
+                continue
+            score = ba._score_card_for_match(team_a, team_b, card.get("norm") or "")
+            if score > best:
+                best, best_id = score, eid
+        return best_id
     except Exception:
         return None
+
+
+def _cached_event_href(team_a: str, team_b: str, league: str,
+                       country: str = "", target_url: str = "") -> Optional[str]:
+    """Cached event link, else one built from the cached event id."""
+    try:
+        from betway_availability import get_match_href
+        href = get_match_href(team_a, team_b, league, country or None)
+        if href:
+            return href
+    except Exception:
+        pass
+    eid = _cached_event_id(team_a, team_b, league, country)
+    return _event_path_from_id(target_url, eid) if eid is not None and target_url else None
+
+
+async def _on_event_page(cli: BridgeClient) -> Optional[bool]:
+    """True once the attached tab shows a Betway /event/ page, False if
+    it never does within EVENT_PAGE_TIMEOUT_S, None when the extension
+    can't tell (download older than the page_info action)."""
+    for attempt in range(int(EVENT_PAGE_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
+        if attempt:
+            await _sleep(RETRY_INTERVAL_S)
+        try:
+            info = await cli.exec("page_info", {})
+        except BridgeError as e:
+            if "unknown_action" in (e.detail or ""):
+                return None
+            raise
+        if not isinstance(info, dict):
+            return None
+        if "/event/" in str(info.get("href") or ""):
+            return True
+    return False
+
+
+async def _arrived(cli: BridgeClient, via: str, team_a: str, team_b: str) -> bool:
+    """Trust a lookup step only if the tab really reached the match page."""
+    ok = await _on_event_page(cli)
+    if ok is False:
+        logger.warning("bridge leg %s vs %s: %s did not open the match page, trying next way",
+                       team_a, team_b, via)
+        return False
+    return True
 
 
 async def _poll_event_href(cli: BridgeClient, sides: List[Dict[str, Any]]) -> Optional[str]:
@@ -251,13 +356,13 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
     league = sel.get("league") or sel.get("league_name") or ""
     country = sel.get("country") or sel.get("league_country") or ""
 
-    href = _cached_event_href(team_a, team_b, league)
+    href = _cached_event_href(team_a, team_b, league, country, target_url)
     if href:
         await cli.navigate(_absolute_url(target_url, href))
-        return "cached_event_link"
+        if await _arrived(cli, "cached_event_link", team_a, team_b):
+            return "cached_event_link"
 
-    sides = [p for p in (build_event_side_payload(team_a),
-                         build_event_side_payload(team_b)) if p]
+    sides = _distinct_sides(team_a, team_b)
     if not sides:
         return None
 
@@ -266,13 +371,17 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
         await cli.navigate(f"{target_url.rstrip('/')}{league_path}")
         href = await _poll_event_href(cli, sides)
         if href:
-            return await _go_to_found_event(cli, target_url, href, "league_page")
+            via = await _go_to_found_event(cli, target_url, href, "league_page")
+            if await _arrived(cli, via, team_a, team_b):
+                return via
 
     searched = await cli.fill_first(SEARCH_INPUT_SELECTORS, team_a or team_b)
     if searched:
         href = await _poll_event_href(cli, sides)
         if href:
-            return await _go_to_found_event(cli, target_url, href, "search")
+            via = await _go_to_found_event(cli, target_url, href, "search")
+            if await _arrived(cli, via, team_a, team_b):
+                return via
 
     # No league page / search miss: scan the soccer hubs in the attached
     # tab, scrolling until the card shows up or the page stops growing.
@@ -280,7 +389,9 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
         await cli.navigate(f"{target_url.rstrip('/')}{hub}")
         href = await _scan_hub(cli, sides)
         if href:
-            return await _go_to_found_event(cli, target_url, href, f"hub:{hub}")
+            via = await _go_to_found_event(cli, target_url, href, f"hub:{hub}")
+            if await _arrived(cli, via, team_a, team_b):
+                return via
 
     logger.warning(
         "bridge leg %s vs %s (%s / %s): event not found - league_page=%s "
@@ -361,11 +472,18 @@ async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict
     out.  Returns the last result; ``{"legacy": True}`` when the
     extension predates the action (old download)."""
     last: Dict[str, Any] = {"ok": False, "reason": "market_not_found"}
+    a = dict(args)
     for attempt in range(int(CLICK_RETRY_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
         if attempt:
             await _sleep(RETRY_INTERVAL_S)
+            # Tell the extension how often it already switched tab /
+            # expanded, so it stops clicking and picks the outcome.
+            if last.get("reason") == "tab_switched":
+                a["tabTries"] = a.get("tabTries", 0) + 1
+            elif last.get("reason") == "expanding":
+                a["expandTries"] = a.get("expandTries", 0) + 1
         try:
-            r = await cli.exec("click_market_outcome", args)
+            r = await cli.exec("click_market_outcome", a)
         except BridgeError as e:
             if "unknown_action" in (e.detail or ""):
                 return {"ok": False, "legacy": True}

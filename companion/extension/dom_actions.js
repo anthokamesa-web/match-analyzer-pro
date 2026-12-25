@@ -147,7 +147,8 @@ export function scrollPage() {
 // odds on 1X2 / Draw No Bet / Double Chance buttons, so position is
 // the reliable match there.  Returns {pending:true} after a tab or
 // expand click so the caller retries once the section re-renders.
-export function clickMarketOutcome({ labels = [], variants = [], pos = null, half = false } = {}) {
+export function clickMarketOutcome({ labels = [], variants = [], pos = null, half = false,
+                                     tabTries = 0, expandTries = 0 } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -156,24 +157,38 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     return s.display !== "none" && s.visibility !== "hidden";
   };
   const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const first = (root, sel) => root.querySelectorAll(sel)[0] || null;
   const HDR = "[data-testid='table-header'], button, [role='button'], h2, h3, h4, header";
   const headers = Array.from(document.querySelectorAll(HDR)).filter(visible);
+  // Betway's own section titles first (what the Browserless probe reads),
+  // then any header-like element.  Exact match before "contains";
+  // half-time markets take exact matches only (Browserless parity).
+  const sections = Array.from(document.querySelectorAll("[data-testid='market-table-section']"));
+  const hit = (txt, l, strict) => (strict ? txt === l : txt.includes(l));
   let header = null;
-  for (const strict of [true, false]) {
+  let section = null;
+  for (const strict of (half ? [true] : [true, false])) {
     for (const lab of labels) {
       const l = norm(lab);
       if (!l) continue;
-      header = headers.find((h) => {
-        const t = norm(h.innerText || h.textContent);
-        return strict ? t === l : t.startsWith(l);
-      });
-      if (header) break;
+      for (const s of sections) {
+        const title = first(s, "[data-testid='table-header-title']");
+        if (title && hit(norm(title.innerText || title.textContent), l, strict)) {
+          section = s;
+          header = first(s, "[data-testid='table-header']") || title;
+          break;
+        }
+      }
+      if (!section) {
+        header = headers.find((h) => hit(norm(h.innerText || h.textContent), l, strict)) || null;
+        if (header) section = header.closest("[data-testid='market-table-section'], section");
+      }
+      if (section) break;
+      header = null;
     }
-    if (header) break;
+    if (section) break;
   }
-  if (!header) return { ok: false, reason: "market_not_found" };
-  const section = header.closest("[data-testid='market-table-section'], section");
-  if (!section) return { ok: false, reason: "market_not_found" };
+  if (!header || !section) return { ok: false, reason: "market_not_found" };
 
   const tabIds = half ? ["1st half", "1st half-link"] : ["full time", "full time-link"];
   let tab = null;
@@ -182,15 +197,30 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     if (tab) break;
   }
   if (half && !tab) return { ok: false, reason: "ht_tab_not_found" };
-  if (tab) {
-    const active = tab.getAttribute("aria-selected") === "true"
-      || /\b(active|selected|current)\b/i.test(String(tab.className || ""));
-    if (!active) { tab.click(); return { ok: false, reason: "tab_switched", pending: true }; }
+  // A tab counts as active on any marker Browserless accepted (aria,
+  // data-state, class word incl. CSS-module names like tab_selected__x,
+  // or an active parent tab).  At most 3 clicks, then the outcome is
+  // picked anyway, so an unrecognised marker can never loop.
+  const on = (n) => !!n && (n.getAttribute("aria-selected") === "true"
+    || n.getAttribute("aria-current") === "true" || n.getAttribute("aria-pressed") === "true"
+    || String(n.getAttribute("data-state") || "").toLowerCase() === "active"
+    || /(^|[\s_-])(active|selected|current)($|[\s_-])/i.test(String(n.className || "")));
+  const isActive = (el) => {
+    if (on(el)) return true;
+    const p = el.closest ? el.closest("[role='tab'], li") : null;
+    return !!(p && p !== el && on(p));
+  };
+  if (tab && !isActive(tab) && tabTries < 3) {
+    tab.click();
+    return { ok: false, reason: "tab_switched", pending: true };
   }
 
   let outs = Array.from(section.querySelectorAll("[data-testid='outcome']")).filter(visible);
-  if (!outs.length && header.getAttribute("aria-expanded") !== "true") {
-    header.click();
+  // Expand a collapsed section by its header bar, at most twice, so a
+  // header without aria-expanded is never toggled open and shut forever.
+  const bar = first(section, "[data-testid='table-header']") || header;
+  if (!outs.length && bar.getAttribute("aria-expanded") !== "true" && expandTries < 2) {
+    bar.click();
     return { ok: false, reason: "expanding", pending: true };
   }
   if (!outs.length) {
@@ -335,6 +365,16 @@ export function typeStake({ value = "" } = {}) {
 
 // The ONLY actions bridge.exec will run.  Keys are the names
 // backend/betway_bridge.py sends.
+// Where the attached tab is: the bridge checks for an /event/ page
+// before looking for markets, so a search click that left the tab on
+// the home page is caught instead of reported as "market not found".
+export function pageInfo() {
+  return {
+    href: String(location.href || ""),
+    markets: document.querySelectorAll("section[data-testid='market-table-section']").length,
+  };
+}
+
 export const DOM_ACTIONS = Object.freeze({
   click_first: clickFirst,
   fill_first:  fillFirst,
@@ -345,4 +385,5 @@ export const DOM_ACTIONS = Object.freeze({
   focus_stake: focusStake,
   tap_key: tapKey,
   type_stake: typeStake,
+  page_info: pageInfo,
 });
