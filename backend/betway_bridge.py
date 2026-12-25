@@ -53,7 +53,10 @@ from urllib.parse import urlparse
 from betway_automation import (
     SEARCH_INPUT_SELECTORS,
     SELECTORS,
+    _betway_market_labels,
     _league_url_path,
+    _pick_variants,
+    _positional_index,
     build_event_side_payload,
     build_outcome_locators,
     check_odds_band,
@@ -70,6 +73,11 @@ EVENT_FIND_TIMEOUT_S = 8.0
 # nothing (same fallback run_betway_parlay uses in Browserless mode).
 HUB_PATHS = ("/sports/cat/soccer/calendar", "/sports/cat/soccer")
 HUB_MAX_SCROLLS = 24
+# Stake entry (Browserless parity): click the wager field, wait for
+# Betway's on-screen keypad, tap the digits; type only if no keypad.
+STAKE_FIND_TIMEOUT_S = 5.0
+KEYPAD_WAIT_S = 3.0
+KEY_TAP_INTERVAL_S = 0.15
 _sleep = asyncio.sleep
 
 
@@ -119,7 +127,13 @@ class BridgeClient:
         # The extension waits up to 20 s for the tab to finish loading.
         r = await self._rpc({"type": "bridge.navigate", "url": url}, timeout=timeout)
         if not r.get("ok"):
-            raise BridgeError("navigate_failed", r.get("reason") or "ok=false", r)
+            reason = r.get("reason") or "ok=false"
+            if reason == "load_timeout":
+                # The tab is already on the URL and still loading;
+                # the next lookups retry until the content is there.
+                logger.warning("bridge navigate %s: load_timeout, continuing", url)
+                return
+            raise BridgeError("navigate_failed", reason, r)
 
     async def exec(self, action: str, args: Dict[str, Any] | None = None,
                    timeout: float = 20.0) -> Any:
@@ -318,6 +332,53 @@ async def _click_with_retry(cli: BridgeClient, locators: List[Any]) -> bool:
     return False
 
 
+def _is_half_market(market: str) -> bool:
+    m = (market or "").lower().strip()
+    return ("halftime" in m or "half time" in m or m.startswith("ht ")
+            or m.startswith("ht/") or m == "ht" or m.startswith("1h"))
+
+
+def _market_click_args(sel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Arguments for ``click_market_outcome``, or None when the leg has
+    no market label (mock fixtures / pinned selectors)."""
+    market = str(sel.get("market_label") or sel.get("market") or "")
+    pick = str(sel.get("pick") or "")
+    labels = _betway_market_labels(market) if market else []
+    if not labels or not pick:
+        return None
+    home = str(sel.get("home_team") or sel.get("home") or "")
+    away = str(sel.get("away_team") or sel.get("away") or "")
+    return {
+        "labels": labels,
+        "variants": _pick_variants(pick, home, away, market),
+        "pos": _positional_index(pick, market),
+        "half": _is_half_market(market),
+    }
+
+
+async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Retry ``click_market_outcome`` until it clicks or the timeout runs
+    out.  Returns the last result; ``{"legacy": True}`` when the
+    extension predates the action (old download)."""
+    last: Dict[str, Any] = {"ok": False, "reason": "market_not_found"}
+    for attempt in range(int(CLICK_RETRY_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
+        if attempt:
+            await _sleep(RETRY_INTERVAL_S)
+        try:
+            r = await cli.exec("click_market_outcome", args)
+        except BridgeError as e:
+            if "unknown_action" in (e.detail or ""):
+                return {"ok": False, "legacy": True}
+            raise
+        if isinstance(r, dict):
+            last = r
+            if r.get("ok"):
+                return r
+            if r.get("reason") == "ht_tab_not_found":
+                return r
+    return last
+
+
 async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
                    target_url: str = "") -> Dict[str, Any]:
     """Attach a single selection to the slip through ``bridge.exec``.
@@ -358,10 +419,88 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
     except BridgeError as e:
         return {"ok": False, "reason": f"navigate_failed:{e.detail}"}
 
-    if not await _click_with_retry(cli, locators):
+    margs = None if isinstance(primary, str) else _market_click_args(sel)
+    if margs is not None:
+        # Click inside the leg's own market section (Browserless
+        # parity).  A bare "Yes" / "No" / team name anywhere on the
+        # page is never clicked, so a pick can't land in another market.
+        r = await _click_market_outcome(cli, margs)
+        if r.get("ok"):
+            logger.info("bridge leg %s: clicked %s via %s (%s)", _selection_name(sel),
+                        r.get("name"), r.get("via"), margs["labels"][0])
+        elif r.get("legacy"):
+            if not await _click_with_retry(cli, locators):
+                return {"ok": False, "reason": "outcome_not_found"}
+        else:
+            # Section not found: only a line-specific label (e.g.
+            # "Under 2.5") is safe to match page-wide.
+            specific = [l for l in locators
+                        if isinstance(l, dict) and re.search(r"\d", str(l.get("text") or ""))]
+            if not (r.get("reason") == "market_not_found" and specific
+                    and await cli.click_first(specific)):
+                logger.warning("bridge leg %s: outcome not found (%s) labels=%s pos=%s",
+                               _selection_name(sel), r.get("reason"), margs["labels"], margs["pos"])
+                return {"ok": False, "reason": f"outcome_not_found:{r.get('reason')}"}
+    elif not await _click_with_retry(cli, locators):
         return {"ok": False, "reason": "outcome_not_found"}
     sc = await cli.read_int(SELECTORS["slip_count_display"])
     return {"ok": True, "slip_count": sc}
+
+
+def _stake_matches(shown: Optional[str], stake_str: str) -> bool:
+    """True when the slip shows the stake we entered, numerically
+    ("C$1.00" matches "1", "10" does not match "1")."""
+    if not shown:
+        return False
+    m = re.search(r"\d+(?:[.,]\d+)?", shown)
+    try:
+        return bool(m) and abs(float(m.group().replace(",", ".")) - float(stake_str)) < 0.005
+    except ValueError:
+        return False
+
+
+async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int) -> str:
+    """Enter the stake the way Browserless did: click the wager field,
+    wait for the on-screen keypad and tap each digit; without a keypad,
+    type it.  Returns "ok", "not_found", or "legacy" (old extension →
+    caller uses fill_first)."""
+    try:
+        found = False
+        sels = SELECTORS["betslip_wager_textbox"] + SELECTORS["betslip_stake_input"]
+        for attempt in range(int(STAKE_FIND_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
+            if attempt:
+                await _sleep(RETRY_INTERVAL_S)
+            r = await cli.exec("focus_stake", {"selectors": sels, "multi": legs >= 2})
+            if isinstance(r, dict) and r.get("ok"):
+                found = True
+                break
+        if not found:
+            return "not_found"
+        keypad = False
+        for attempt in range(int(KEYPAD_WAIT_S / 0.25) + 1):
+            if attempt:
+                await _sleep(0.25)
+            r = await cli.exec("tap_key", {"key": ""})
+            if isinstance(r, dict) and r.get("keypad"):
+                keypad = True
+                break
+        if keypad:
+            for ch in stake_str:
+                if ch not in "0123456789.":
+                    continue
+                r = await cli.exec("tap_key", {"key": ch})
+                if not (isinstance(r, dict) and r.get("ok")):
+                    logger.warning("bridge stake: keypad key %r not found", ch)
+                    break
+                await _sleep(KEY_TAP_INTERVAL_S)
+        else:
+            await cli.exec("type_stake", {"value": stake_str})
+        logger.info("bridge stake: entered %s via %s", stake_str, "keypad" if keypad else "typing")
+        return "ok"
+    except BridgeError as e:
+        if "unknown_action" in (e.detail or ""):
+            return "legacy"
+        raise
 
 
 # ─── Result shape helper ──────────────────────────────────────────
@@ -509,7 +648,16 @@ async def run_bridge_parlay(
                            message="No stake supplied.",
                            skipped_selections=skipped, slip_count=added)
         stake_str = str(stake)
-        if not await cli.fill_first(SELECTORS["betslip_stake_input"], stake_str):
+        entry = await _enter_stake(cli, stake_str, added)
+        if entry == "not_found":
+            return _result(
+                success=False, stage="stake_input_not_found",
+                message="Could not find a stake / wager input on the slip.",
+                skipped_selections=skipped,
+                screenshot_b64=(await cli.screenshot()) or "",
+                slip_count=added,
+            )
+        if entry == "legacy" and not await cli.fill_first(SELECTORS["betslip_stake_input"], stake_str):
             # Betway's Quickbet variant uses a <div role=textbox> — try
             # that selector list too.  Keypad-fallback stays on CDP;
             # the bridge path requires a real <input>/textbox.
@@ -524,9 +672,7 @@ async def run_bridge_parlay(
         # Verify stake registered (read what the slip shows back).
         reg = await cli.text_first(SELECTORS["betslip_stake_input"]
                                    + SELECTORS["betslip_wager_textbox"])
-        if not reg or reg.strip("$£€R ").strip() not in (
-            stake_str, stake_str.rstrip("0").rstrip(".")
-        ):
+        if not _stake_matches(reg, stake_str):
             return _result(
                 success=False, stage="stake_not_registered",
                 message=(f"Stake value did not register "

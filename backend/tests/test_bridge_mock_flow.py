@@ -95,6 +95,10 @@ class _FakeCompanion:
             return self._wrap(frame, {"data_url":
                 "data:image/png;base64,SEEN"})
         if ftype == "bridge.exec":
+            if frame.get("action") in ("click_market_outcome", "focus_stake", "tap_key", "type_stake"):
+                # models an extension without the new actions (legacy path)
+                return {"type": "bridge.error", "code": "unknown_action",
+                        "detail": frame.get("action")}
             return self._wrap(frame, {"result": self._do_exec(frame)})
         return self._wrap(frame, {"ok": True})
 

@@ -155,7 +155,8 @@ def test_background_has_no_dynamic_code_evaluation():
 def test_dom_actions_run_directly_and_after_serialisation(tmp_path):
     out = _node(tmp_path, ACTIONS_HARNESS)
     assert out["keys"] == ["click_first", "fill_first", "text_first", "find_event_href",
-                           "scroll_page"]
+                           "scroll_page", "click_market_outcome", "focus_stake",
+                           "tap_key", "type_stake"]
     assert out["frozen"] is True
     for mode, r in out["runs"].items():
         assert r["click"] == {"ok": True, "css": "button.tile", "text": "home"}, mode
@@ -217,10 +218,16 @@ def test_client_sends_action_names_matching_extension(tmp_path, monkeypatch):
         await cli.text_first(["div.count"])
         await cli.exec("find_event_href", {"sides": [{"full": "a", "tokens": []}]})
         await cli.exec("scroll_page", {})
+        await cli.exec("click_market_outcome", {"labels": ["Draw No Bet"], "variants": [], "pos": 1})
+        await cli.exec("focus_stake", {"selectors": [], "multi": False})
+        await cli.exec("tap_key", {"key": "1"})
+        await cli.exec("type_stake", {"value": "1"})
 
     asyncio.run(go())
     assert [f["action"] for f in sent] == ["click_first", "fill_first", "text_first",
-                                           "find_event_href", "scroll_page"]
+                                           "find_event_href", "scroll_page",
+                                           "click_market_outcome", "focus_stake",
+                                           "tap_key", "type_stake"]
     assert all("func" not in f and f["type"] == "bridge.exec" for f in sent)
     assert sent[0]["args"] == {"locators": [{"css": "button", "text": "Home"}]}
     assert sent[1]["args"] == {"selectors": ["input.stake"], "value": "10"}

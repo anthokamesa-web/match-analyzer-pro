@@ -39,6 +39,9 @@ TARGET = "https://www.betway.ca/en/sports"
 node_only = pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 
 
+NEW_ACTIONS = ("click_market_outcome", "focus_stake", "tap_key", "type_stake")
+
+
 # ─── fake companion transport ───────────────────────────────────
 class Fake:
     def __init__(self, *, finds=("/sports/event/9",), click_misses=0, nav=None):
@@ -58,6 +61,8 @@ class Fake:
         if t != "bridge.exec":
             return {**res, "ok": True}
         a = frame["action"]
+        if a in NEW_ACTIONS:   # models an extension without the new actions
+            return {"type": "bridge.error", "code": "unknown_action", "detail": a}
         if a == "find_event_href":
             return {**res, "result": self.finds.pop(0) if self.finds else None}
         if a == "click_first":
@@ -118,7 +123,8 @@ def _add(sel, target=TARGET):
 
 
 def _first_click(steps):
-    return next(i for i, s in enumerate(steps) if s[0] == "click_first")
+    return next(i for i, s in enumerate(steps)
+                if s[0] in ("click_first", "click_market_outcome"))
 
 
 # ─── (1) event-page lookup ──────────────────────────────────────
@@ -185,10 +191,19 @@ def test_caller_supplied_url_still_wins(bridge, monkeypatch):
     assert [k for k, _ in fake.steps() if k == "nav"] == ["nav"]
 
 
-def test_navigate_timeout_reason_is_reported(bridge, monkeypatch):
-    bridge(Fake(nav={"ok": False, "reason": "load_timeout"}))
+def test_slow_page_load_does_not_abort_the_leg(bridge, monkeypatch):
+    # The tab is already on the URL when the 20 s load wait runs out;
+    # the pick click retries until the content is there.
+    fake = bridge(Fake(nav={"ok": False, "reason": "load_timeout"}))
     monkeypatch.setattr(betway_bridge, "_cached_event_href", lambda *a: "/sports/event/1")
-    assert _add(_leg()) == {"ok": False, "reason": "navigate_failed:load_timeout"}
+    assert _add(_leg()) == {"ok": True, "slip_count": 1}
+    assert ("click_first", None) in fake.steps()
+
+
+def test_other_navigate_failures_are_still_reported(bridge, monkeypatch):
+    bridge(Fake(nav={"ok": False, "reason": "bad_origin"}))
+    monkeypatch.setattr(betway_bridge, "_cached_event_href", lambda *a: "/sports/event/1")
+    assert _add(_leg()) == {"ok": False, "reason": "navigate_failed:bad_origin"}
 
 
 def _engine_selection():
