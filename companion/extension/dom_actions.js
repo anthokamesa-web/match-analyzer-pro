@@ -538,8 +538,13 @@ export function slipLegs({ expand = false } = {}) {
   // first; the bridge then reads again.
   if (expand) {
     const qb = document.querySelector("[data-testid='quickbet']");
-    const va = qb && visible(qb) && Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
-      (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || ""));
+    // Betway renders "View All" as plain text on the live slip, so look for
+    // the text itself first, then a button or link.
+    const va = qb && visible(qb) && (
+      Array.from(qb.querySelectorAll("*")).find(
+        (e) => visible(e) && !e.childElementCount && /^\s*view\s+all\s*$/i.test(e.textContent || ""))
+      || Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
+        (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || "")));
     if (va) { va.click(); return { v: 1, legs: [], expanded: "view_all" }; }
   }
   const DEL = "[data-testid='delete-item']";
@@ -581,8 +586,10 @@ export function clearSlipStep({ expand = true } = {}) {
   if (expand) {
     const qb = document.querySelector("[data-testid='quickbet']");
     if (qb && visible(qb)) {
-      const va = Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
-        (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || ""));
+      const va = Array.from(qb.querySelectorAll("*")).find(
+        (e) => visible(e) && !e.childElementCount && /^\s*view\s+all\s*$/i.test(e.textContent || ""))
+        || Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
+          (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || ""));
       if (va) { va.click(); return { v: 1, removed: 0, expanded: "view_all" }; }
     }
     for (const sel of ["[data-testid='open-betslip']", "[data-testid='betslip-toggle']",
