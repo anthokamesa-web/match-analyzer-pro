@@ -70,6 +70,8 @@ logger = logging.getLogger("betway.bridge")
 
 # Retry cadence for clicks / event lookup after a navigation.
 RETRY_INTERVAL_S = 0.5
+PAGE_RELOAD_TRIES = 3
+PAGE_RELOAD_WAIT_S = 1.5
 CLICK_RETRY_TIMEOUT_S = 15.0
 EVENT_FIND_TIMEOUT_S = 8.0
 # After opening a match, wait this long for the tab to show an /event/
@@ -437,6 +439,25 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
     return None
 
 
+async def _open_event_page_retrying(cli: BridgeClient, sel: Dict[str, Any],
+                                    target_url: str) -> Optional[str]:
+    """``_open_event_page``, started again when Betway reloads the page under
+    it (Chrome: "Frame with ID 0 was removed").  Opening a match adds no
+    pick, so repeating it is safe."""
+    for attempt in range(1, PAGE_RELOAD_TRIES + 1):
+        try:
+            return await _open_event_page(cli, sel, target_url)
+        except BridgeError as e:
+            detail = str(e.detail).lower()
+            reloaded = "frame" in detail and "removed" in detail
+            if not reloaded or attempt == PAGE_RELOAD_TRIES:
+                raise
+            logger.info("bridge leg %s: page reloaded while opening, try %d",
+                        _selection_name(sel), attempt + 1)
+            await _sleep(PAGE_RELOAD_WAIT_S)
+    return None
+
+
 async def _scan_hub(cli: BridgeClient, sides: List[Dict[str, Any]]) -> Optional[str]:
     """Look for the event card on a hub page, scrolling one screen at a
     time.  Stops when found, after HUB_MAX_SCROLLS, or when the page
@@ -634,7 +655,7 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
         if isinstance(url, str) and url.strip():
             await cli.navigate(url.strip())
         elif sel.get("home_team") or sel.get("team") or sel.get("away_team"):
-            via = await _open_event_page(cli, sel, target_url)
+            via = await _open_event_page_retrying(cli, sel, target_url)
             if via is None:
                 return {"ok": False, "reason": "event_not_found"}
             logger.info("bridge leg %s: event page via %s", _selection_name(sel), via)
