@@ -55,7 +55,7 @@ async def _row(db, owner):
 def test_socket_on_other_pod_dispatches_and_completes(db, monkeypatch):
     calls = []
 
-    async def fake_bridge(_db, user_id, request):
+    async def fake_bridge(_db, user_id, request, on_stage=None):
         calls.append((user_id, request))
         return {"success": True, "stage": "placed", "bet_id": "R1"}
     monkeypatch.setattr(bb, "run_bridge_parlay", fake_bridge)
@@ -80,7 +80,7 @@ def test_socket_on_other_pod_dispatches_and_completes(db, monkeypatch):
 
 
 def test_remote_result_and_error_are_returned(db, monkeypatch):
-    async def fake_bridge(_db, user_id, request):
+    async def fake_bridge(_db, user_id, request, on_stage=None):
         return {"success": False, "stage": "needs_review",
                 "message": "Bridge paused by verification: x"}
     monkeypatch.setattr(bb, "run_bridge_parlay", fake_bridge)
@@ -99,7 +99,7 @@ def test_remote_result_and_error_are_returned(db, monkeypatch):
 def test_socket_on_local_pod_runs_locally_without_task(db, monkeypatch):
     calls = []
 
-    async def fake_bridge(_db, user_id, request):
+    async def fake_bridge(_db, user_id, request, on_stage=None):
         calls.append(user_id)
         return {"success": True, "stage": "placed"}
     monkeypatch.setattr(bb, "run_bridge_parlay", fake_bridge)

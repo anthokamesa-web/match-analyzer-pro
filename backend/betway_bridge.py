@@ -41,6 +41,7 @@ Result-shape contract (identical to the CDP runner):
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -566,7 +567,13 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
                     and await cli.click_first(specific)):
                 logger.warning("bridge leg %s: outcome not found (%s) labels=%s pos=%s",
                                _selection_name(sel), r.get("reason"), margs["labels"], margs["pos"])
-                return {"ok": False, "reason": f"outcome_not_found:{r.get('reason')}"}
+                why = f"outcome_not_found:{r.get('reason')}"
+                seen = [str(n) for n in (r.get("names") or []) if n][:8]
+                if seen:
+                    # what Betway's market section actually listed, so a miss
+                    # can be matched to the page instead of guessed
+                    why += f" (page shows: {', '.join(seen)})"
+                return {"ok": False, "reason": why}
     elif not await _click_with_retry(cli, locators):
         return {"ok": False, "reason": "outcome_not_found"}
     sc = await cli.read_int(SELECTORS["slip_count_display"])
@@ -725,6 +732,23 @@ async def _wait_placement(cli: BridgeClient) -> Optional[Dict[str, Any]]:
 
 
 # ─── Result shape helper ──────────────────────────────────────────
+async def _emit(on_stage: Any, stage: str, detail: Optional[str] = None) -> None:
+    """Report a step to the UI.  on_stage(stage, detail) is the Bet Slip
+    callback; the cross-pod stage writer takes one argument, so retry with
+    "stage: detail".  A failing callback never aborts a bet."""
+    if on_stage is None:
+        return
+    try:
+        try:
+            r = on_stage(stage, detail)
+        except TypeError:
+            r = on_stage(f"{stage}: {detail}" if detail else stage)
+        if inspect.isawaitable(r):
+            await r
+    except Exception as e:  # noqa: BLE001 - progress must never break placement
+        logger.warning("bridge progress callback failed (%s): %s", stage, e)
+
+
 def _result(
     *, success: bool, stage: str, message: str = "",
     booking_code: Optional[str] = None,
@@ -756,10 +780,12 @@ async def run_bridge_parlay(
     db,                      # noqa: ARG001 — kept for API symmetry with the CDP runner
     user_id: str,
     request: Dict[str, Any],
+    on_stage: Any = None,
 ) -> Dict[str, Any]:
-    """Run the slip, then clear Betway's slip after any run that did not
+    """Run the slip (on_stage(stage, detail) gets each step for the live
+    Bet Slip status), then clear Betway's slip after any run that did not
     place (or share) it, so its picks never ride along with the next."""
-    res = await _run_bridge_parlay(db, user_id, request)
+    res = await _run_bridge_parlay(db, user_id, request, on_stage)
     msg = str(res.get("message") or "")
     if (not res.get("success") and res.get("stage") not in ("no_selections", "stake_missing", "needs_review")
             and not msg.startswith("transport")):
@@ -776,6 +802,7 @@ async def _run_bridge_parlay(
     db,                      # noqa: ARG001
     user_id: str,
     request: Dict[str, Any],
+    on_stage: Any = None,
 ) -> Dict[str, Any]:
     """Run a Betway parlay task against the user's bridge-mode companion.
 
@@ -809,6 +836,7 @@ async def _run_bridge_parlay(
 
     try:
         # ── Step A: open the slip surface ────────────────────────
+        await _emit(on_stage, "opening_betway", "Opening Betway in your browser...")
         await cli.navigate(betway_url or "about:blank")
 
         # ── Step A2: start from an empty Betway slip ─────────────
@@ -828,6 +856,8 @@ async def _run_bridge_parlay(
         # ── Step B: add legs with per-leg slip-count verification ─
         added = 0
         for i, s in enumerate(selections):
+            await _emit(on_stage, "adding_selection",
+                        f"Adding pick {i + 1} of {len(selections)}: {_selection_name(s)}")
             r = await _add_leg(cli, s, betway_url)
             if not r.get("ok"):
                 reason = r.get("reason", "add_failed")
@@ -848,6 +878,8 @@ async def _run_bridge_parlay(
             added += 1
 
         # ── Check 2: require_all_legs (shared helper) ────────────
+        await _emit(on_stage, "selections_complete",
+                    f"{added} of {len(selections)} picks added to the slip")
         _ral = check_require_all_legs(require_all_legs, added, skipped)
         if _ral is not None:
             stage, msg, first = _ral
@@ -920,6 +952,7 @@ async def _run_bridge_parlay(
                            message="No stake supplied.",
                            skipped_selections=skipped, slip_count=added)
         stake_str = str(stake)
+        await _emit(on_stage, "entering_stake", f"Entering the stake ({stake_str})")
         entry = await _enter_stake(cli, stake_str, added)
         if entry == "not_found":
             return _result(
@@ -969,6 +1002,7 @@ async def _run_bridge_parlay(
             )
 
         # Check 6: click Place Bet, wait for confirmation + receipt.
+        await _emit(on_stage, "placing_bet", "Clicking Place Bet")
         if not await cli.click_first(SELECTORS["place_bet_btn"]):
             return _result(
                 success=False, stage="place_btn_not_found",
@@ -977,6 +1011,7 @@ async def _run_bridge_parlay(
                 screenshot_b64=(await cli.screenshot()) or "",
                 slip_odds=combined, slip_count=added,
             )
+        await _emit(on_stage, "confirming", "Waiting for Betway to confirm the bet")
         ps = await _wait_placement(cli)
         legs_on_receipt = None
         refused = None

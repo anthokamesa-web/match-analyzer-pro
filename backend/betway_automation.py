@@ -11483,7 +11483,7 @@ async def run_betway_parlay(
                     app_user_id, _bowner, _breq, on_stage, runner="bridge",
                 )
             async with _cr_mode.user_lock(app_user_id):
-                return await run_bridge_parlay(None, app_user_id, _breq)
+                return await run_bridge_parlay(None, app_user_id, _breq, on_stage=on_stage)
     # Ticket 335223 — Local Companion routing.  A paired user's task
     # runs on the pod that holds their companion link ("local"), is
     # handed to that pod ("remote"), or pauses ("offline").  It never

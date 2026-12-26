@@ -251,7 +251,8 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     el.click();
     return { ok: true, via: "position", pos, name: name(el) };
   }
-  return { ok: false, reason: "outcome_not_in_market", count: outs.length };
+  return { ok: false, reason: "outcome_not_in_market", count: outs.length,
+           names: outs.slice(0, 8).map(name) };
 }
 
 // Click the slip's wager field the way a person does (Browserless

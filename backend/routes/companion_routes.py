@@ -363,7 +363,13 @@ async def _call_on_stage(on_stage: Any, stage: Any) -> None:
     if on_stage is None:
         return
     try:
-        r = on_stage(stage)
+        # stages cross pods as "stage: detail"; the Bet Slip callback wants
+        # (stage, detail), other callbacks take the one string.
+        name, sep, detail = str(stage).partition(": ")
+        try:
+            r = on_stage(name, detail if sep else None)
+        except TypeError:
+            r = on_stage(stage)
         if inspect.isawaitable(r):
             await r
     except Exception as e:  # never let UI progress break a bet
@@ -477,9 +483,10 @@ async def _handle_task(doc: Dict[str, Any]) -> None:
     task_id = doc["task_id"]
     user_id = doc["user_id"]
 
-    async def stage_writer(stage: Any) -> None:
+    async def stage_writer(stage: Any, detail: Any = None) -> None:
+        text = f"{stage}: {detail}" if detail else str(stage)
         await col.update_one(
-            {"task_id": task_id}, {"$push": {"stages": str(stage)[:300]}},
+            {"task_id": task_id}, {"$push": {"stages": text[:300]}},
         )
 
     try:
@@ -501,7 +508,7 @@ async def _handle_task(doc: Dict[str, Any]) -> None:
         async with user_lock(user_id):
             if doc.get("runner") == "bridge":
                 from betway_bridge import run_bridge_parlay
-                return await run_bridge_parlay(None, user_id, doc["kwargs"])
+                return await run_bridge_parlay(None, user_id, doc["kwargs"], on_stage=stage_writer)
             return await _ba._run(
                 **doc["kwargs"], on_stage=stage_writer,
                 app_user_id=user_id, companion=True,
