@@ -112,7 +112,8 @@ def test_pick_not_found_says_what_the_market_showed(monkeypatch):
         return None
     monkeypatch.setattr(betway_bridge, "_sleep", no_sleep)
     monkeypatch.setattr(betway_bridge, "_cached_event_href", lambda *a: "/sports/event/1")
-    e = Ext({"click_market_outcome": [{"ok": False, "reason": "outcome_not_in_market", "count": 4,
+    e = Ext({"click_market_outcome": [{"ok": False, "reason": "line_not_found", "count": 4,
+                                       "line_checked": True,
                                        "names": ["Over 0.5", "Under 0.5", "Over 2.5", "Under 2.5"]}]})
     mod = sys.modules.get("routes.companion_routes")
     if mod is not None and hasattr(mod, "_bridge_rpc"):
@@ -125,7 +126,7 @@ def test_pick_not_found_says_what_the_market_showed(monkeypatch):
     r = asyncio.run(_add_leg(BridgeClient("u"),
                              _sel2("Over/Under 1.5 Goals", "Over 1.5 Goals", "Everton", "Sunderland"), T2))
     assert r["ok"] is False
-    assert r["reason"].startswith("outcome_not_found:outcome_not_in_market")
+    assert r["reason"].startswith("outcome_not_found:line_not_found")
     assert "Over 0.5" in r["reason"] and "Under 2.5" in r["reason"]
 
 

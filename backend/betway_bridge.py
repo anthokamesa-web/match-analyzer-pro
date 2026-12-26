@@ -59,6 +59,7 @@ from betway_automation import (
     _league_url_path,
     _pick_variants,
     _positional_index,
+    _strip_accents_lc,
     build_event_side_payload,
     build_outcome_locators,
     check_odds_band,
@@ -458,6 +459,38 @@ def _is_half_market(market: str) -> bool:
             or m.startswith("ht/") or m == "ht" or m.startswith("1h"))
 
 
+def _fmt_line(v: str) -> str:
+    return format(float(v), "g")
+
+
+def _totals_pick(sel: Dict[str, Any]) -> Optional[Dict[str, Optional[str]]]:
+    """{"side": "over"|"under"|None, "line": "2.5"|None} for an
+    Over/Under leg, None for any other market.  The line comes from the
+    pick ("Over 2.5") or, for a bare "Over", from the market label
+    ("Over/Under 2.5") when it names exactly one line."""
+    market = str(sel.get("market_label") or sel.get("market") or "").lower()
+    pick = str(sel.get("pick") or "").lower()
+    if not ("over/under" in market or "total goals" in market or "o/u" in market
+            or re.match(r"\s*(over|under)\b", pick)):
+        return None
+    found = {(s, _fmt_line(v)) for s, v in
+             re.findall(r"\b(over|under)\b\s*\(?\s*(\d+(?:\.\d+)?)", pick)}
+    if len({_fmt_line(x) for x in re.findall(r"\d+(?:\.\d+)?", pick)}) > 1:
+        return {"side": None, "line": None}       # two lines named
+    if len(found) == 1:
+        side, line = found.pop()
+        return {"side": side, "line": line}
+    if found:                         # both sides named
+        return {"side": None, "line": None}
+    sm = re.match(r"\s*(over|under|o|u)\b", pick)
+    if not sm:
+        return {"side": None, "line": None}
+    side = "over" if sm.group(1).startswith("o") else "under"
+    lines = {_fmt_line(x) for x in re.findall(r"\d+(?:\.\d+)?",
+                                              re.sub(r"\b\d+(st|nd|rd|th)\b", " ", market))}
+    return {"side": side, "line": lines.pop() if len(lines) == 1 else None}
+
+
 def _market_click_args(sel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Arguments for ``click_market_outcome``, or None when the leg has
     no market label (mock fixtures / pinned selectors)."""
@@ -468,12 +501,35 @@ def _market_click_args(sel: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     home = str(sel.get("home_team") or sel.get("home") or "")
     away = str(sel.get("away_team") or sel.get("away") or "")
-    return {
+    args = {
         "labels": labels,
         "variants": _pick_variants(pick, home, away, market),
         "pos": _positional_index(pick, market),
         "half": _is_half_market(market),
     }
+    totals = _totals_pick(sel)
+    if totals is not None:
+        # Side + exact line only: no name variants, never a position.
+        args.update(variants=[], pos=None, totals=totals)
+    return args
+
+
+def _log_total_buttons(sel: Dict[str, Any], r: Dict[str, Any], want: Dict[str, Any]) -> None:
+    """One line per Over/Under button Betway rendered, and where the
+    goal line was found (data-outcomename / aria-label / text / row /
+    title), so a miss can be matched against the real page."""
+    name = _selection_name(sel)
+    level = logging.INFO if r.get("ok") else logging.WARNING
+    for i, b in enumerate(r.get("buttons") or []):
+        logger.log(level,
+                   "bridge leg %s: Total Goals button[%d] data-outcomename=%r aria-label=%r "
+                   "text=%r row=%r -> side=%s line=%s (%s)", name, i,
+                   b.get("outcomename"), b.get("aria"), b.get("text"), b.get("row"),
+                   b.get("side"), b.get("line"), b.get("src"))
+    logger.log(level, "bridge leg %s: wanted %s %s; goal line found in: %s; result=%s",
+               name, want.get("side"), want.get("line"),
+               ", ".join(r.get("line_found_in") or []) or "nowhere",
+               "clicked " + str(r.get("name")) if r.get("ok") else r.get("reason"))
 
 
 async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -503,6 +559,8 @@ async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict
                 return r
             if r.get("reason") == "ht_tab_not_found":
                 return r
+            if args.get("totals") is not None and r.get("reason") == "outcome_not_in_market":
+                return r      # extension without the side + line matcher
     return last
 
 
@@ -534,6 +592,14 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
     if not locators:
         return {"ok": False, "reason": "no_selector"}
 
+    margs = None if isinstance(primary, str) else _market_click_args(sel)
+    totals = (margs or {}).get("totals")
+    if totals is not None and not (totals.get("side") and totals.get("line")):
+        # The pick names no exact goal line: nothing may be clicked.
+        logger.warning("bridge leg %s: Over/Under pick without an exact line (%r / %r)",
+                       _selection_name(sel), sel.get("market_label"), sel.get("pick"))
+        return {"ok": False, "reason": "line_unknown"}
+
     url = sel.get("url") or sel.get("event_url")
     try:
         if isinstance(url, str) and url.strip():
@@ -546,12 +612,16 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
     except BridgeError as e:
         return {"ok": False, "reason": f"navigate_failed:{e.detail}"}
 
-    margs = None if isinstance(primary, str) else _market_click_args(sel)
     if margs is not None:
         # Click inside the leg's own market section (Browserless
         # parity).  A bare "Yes" / "No" / team name anywhere on the
         # page is never clicked, so a pick can't land in another market.
         r = await _click_market_outcome(cli, margs)
+        if totals is not None:
+            _log_total_buttons(sel, r, totals)
+            if r.get("legacy") or r.get("reason") == "outcome_not_in_market":
+                # Extension without the side + line matcher: never click.
+                return {"ok": False, "reason": "extension_outdated:no_line_check"}
         if r.get("ok"):
             logger.info("bridge leg %s: clicked %s via %s (%s)", _selection_name(sel),
                         r.get("name"), r.get("via"), margs["labels"][0])
@@ -560,10 +630,11 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
                 return {"ok": False, "reason": "outcome_not_found"}
         else:
             # Section not found: only a line-specific label (e.g.
-            # "Under 2.5") is safe to match page-wide.
+            # "Under 2.5") is safe to match page-wide — never for
+            # Over/Under, where full time vs half time can't be told apart.
             specific = [l for l in locators
                         if isinstance(l, dict) and re.search(r"\d", str(l.get("text") or ""))]
-            if not (r.get("reason") == "market_not_found" and specific
+            if not (totals is None and r.get("reason") == "market_not_found" and specific
                     and await cli.click_first(specific)):
                 logger.warning("bridge leg %s: outcome not found (%s) labels=%s pos=%s",
                                _selection_name(sel), r.get("reason"), margs["labels"], margs["pos"])
@@ -645,6 +716,48 @@ async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int) -> str:
 # else is an older extension and keeps the previous behaviour.
 def _unknown(e: BridgeError) -> bool:
     return "unknown_action" in (e.detail or "")
+
+
+def _slip_leg_matches(text: str, sel: Dict[str, Any], totals: Dict[str, Any]) -> bool:
+    """True when one Betway slip leg shows this leg's match (both teams),
+    market (Total Goals, full time vs 1st half), side and exact line."""
+    low = _strip_accents_lc(text or "")
+    t = " " + re.sub(r"[^a-z0-9.]+", " ", low) + " "
+    teams_txt = " " + re.sub(r"[^a-z0-9]+", " ", low) + " "
+    sides = _distinct_sides(str(sel.get("home_team") or ""), str(sel.get("away_team") or ""))
+    if len(sides) != 2 or not all(_side_in_text(s, teams_txt) for s in sides):
+        return False
+    half_shown = bool(re.search(r" (1st half|first half|half time|halftime|ht|1h) ", t))
+    if half_shown != _is_half_market(str(sel.get("market_label") or sel.get("market") or "")):
+        return False
+    if not re.search(r" (total goals|over under|o u|goals) ", t):
+        return False
+    side, line = totals["side"], re.escape(totals["line"])
+    return bool(re.search(rf" (?:{side}|{side[0]}) ?{line}(?:0)? ", t))
+
+
+async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> Optional[str]:
+    """Before the stake: every Over/Under leg must appear on Betway's slip
+    with the same match, market, line and side.  Returns a problem
+    message, or None when all such legs check out (or there are none)."""
+    wanted = [(s, t) for s in sels if (t := _totals_pick(s)) and t.get("line")]
+    if not wanted:
+        return None
+    try:
+        r = await cli.exec("slip_legs", {})
+    except BridgeError as e:
+        if _unknown(e):
+            return ("This browser extension can't read the Betway slip's legs, so the "
+                    "Over/Under line could not be confirmed. Update the extension.")
+        raise
+    legs = [str(x) for x in ((r or {}).get("legs") or []) if x]
+    logger.info("bridge slip legs before stake: %s", legs)
+    for s, t in wanted:
+        if not any(_slip_leg_matches(x, s, t) for x in legs):
+            return (f"Betway's bet slip does not show {_selection_name(s)} "
+                    f"{s.get('market_label') or ''} {t['side'].capitalize()} {t['line']} "
+                    f"(slip shows: {'; '.join(legs) or 'nothing readable'}).")
+    return None
 
 
 async def _slip_state(cli: BridgeClient) -> Optional[Dict[str, Any]]:
@@ -855,6 +968,7 @@ async def _run_bridge_parlay(
 
         # ── Step B: add legs with per-leg slip-count verification ─
         added = 0
+        added_sels: List[Dict[str, Any]] = []
         for i, s in enumerate(selections):
             await _emit(on_stage, "adding_selection",
                         f"Adding pick {i + 1} of {len(selections)}: {_selection_name(s)}")
@@ -876,6 +990,7 @@ async def _run_bridge_parlay(
                 logger.warning("bridge leg skipped: %s reason=%s", _selection_name(s), reason)
                 continue
             added += 1
+            added_sels.append(s)
 
         # ── Check 2: require_all_legs (shared helper) ────────────
         await _emit(on_stage, "selections_complete",
@@ -952,6 +1067,18 @@ async def _run_bridge_parlay(
                            message="No stake supplied.",
                            skipped_selections=skipped, slip_count=added)
         stake_str = str(stake)
+        # Check 4a: Over/Under legs show the same match, market, line
+        # and side on Betway's slip before any stake is entered.
+        mismatch = await _check_slip_totals(cli, added_sels)
+        if mismatch:
+            logger.warning("bridge slip check failed: %s", mismatch)
+            return _result(
+                success=False, stage="slip_leg_mismatch",
+                message=mismatch + " Nothing was placed.",
+                skipped_selections=skipped,
+                screenshot_b64=(await cli.screenshot()) or "",
+                slip_count=added,
+            )
         await _emit(on_stage, "entering_stake", f"Entering the stake ({stake_str})")
         entry = await _enter_stake(cli, stake_str, added)
         if entry == "not_found":

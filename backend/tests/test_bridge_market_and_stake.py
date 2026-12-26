@@ -130,20 +130,30 @@ def test_bare_yes_is_never_clicked_page_wide_when_market_missing(ext):
     assert e.actions("click_first") == []
 
 
-def test_line_specific_label_may_match_page_wide_when_market_missing(ext):
+def test_over_under_is_never_clicked_page_wide_when_market_missing(ext):
+    # "Under 2.5" page-wide could be the 1st-half line: refused.
     e = ext(Ext({"click_market_outcome": [{"ok": False, "reason": "market_not_found"}],
                  "click_first": [{"ok": True}]}))
-    assert _add(_sel("Over/Under 2.5", "Under 2.5 Goals"))["ok"] is True
-    texts = [l["text"] for l in e.actions("click_first")[0]["args"]["locators"]]
-    assert texts and all(any(c.isdigit() for c in t) for t in texts)
+    r = _add(_sel("Over/Under 2.5", "Under 2.5 Goals"))
+    assert r == {"ok": False, "reason": "outcome_not_found:market_not_found"}
+    assert e.actions("click_first") == []
 
 
 def test_old_extension_falls_back_to_click_first(ext):
     e = ext(Ext({"click_market_outcome": [{"type": "bridge.error", "code": "unknown_action",
                                            "detail": "click_market_outcome"}],
                  "click_first": [{"ok": True}]}))
-    assert _add(_sel("Over/Under 2.5", "Under 2.5 Goals"))["ok"] is True
+    assert _add(_sel("Both Teams to Score (BTTS)", "Yes - Both Teams Will Score"))["ok"] is True
     assert len(e.actions("click_market_outcome")) == 1 and e.actions("click_first")
+
+
+def test_old_extension_never_clicks_over_under(ext):
+    e = ext(Ext({"click_market_outcome": [{"type": "bridge.error", "code": "unknown_action",
+                                           "detail": "click_market_outcome"}],
+                 "click_first": [{"ok": True}]}))
+    r = _add(_sel("Over/Under 2.5", "Under 2.5 Goals"))
+    assert r == {"ok": False, "reason": "extension_outdated:no_line_check"}
+    assert e.actions("click_first") == []
 
 
 # ─── stake ───────────────────────────────────────────────────────────

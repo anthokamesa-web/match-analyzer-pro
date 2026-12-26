@@ -157,7 +157,7 @@ def test_dom_actions_run_directly_and_after_serialisation(tmp_path):
     assert out["keys"] == ["click_first", "fill_first", "text_first", "find_event_href",
                            "scroll_page", "click_market_outcome", "focus_stake",
                            "tap_key", "type_stake", "page_info",
-                           "slip_state", "clear_slip_step", "placement_status"]
+                           "slip_state", "slip_legs", "clear_slip_step", "placement_status"]
     assert out["frozen"] is True
     for mode, r in out["runs"].items():
         assert r["click"] == {"ok": True, "css": "button.tile", "text": "home"}, mode
@@ -225,6 +225,7 @@ def test_client_sends_action_names_matching_extension(tmp_path, monkeypatch):
         await cli.exec("type_stake", {"value": "1"})
         await cli.exec("page_info", {})
         await cli.exec("slip_state", {})
+        await cli.exec("slip_legs", {})
         await cli.exec("clear_slip_step", {"expand": True})
         await cli.exec("placement_status", {})
 
@@ -233,7 +234,7 @@ def test_client_sends_action_names_matching_extension(tmp_path, monkeypatch):
                                            "find_event_href", "scroll_page",
                                            "click_market_outcome", "focus_stake",
                                            "tap_key", "type_stake", "page_info",
-                           "slip_state", "clear_slip_step", "placement_status"]
+                           "slip_state", "slip_legs", "clear_slip_step", "placement_status"]
     assert all("func" not in f and f["type"] == "bridge.exec" for f in sent)
     assert sent[0]["args"] == {"locators": [{"css": "button", "text": "Home"}]}
     assert sent[1]["args"] == {"selectors": ["input.stake"], "value": "10"}

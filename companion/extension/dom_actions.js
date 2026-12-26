@@ -148,7 +148,7 @@ export function scrollPage() {
 // the reliable match there.  Returns {pending:true} after a tab or
 // expand click so the caller retries once the section re-renders.
 export function clickMarketOutcome({ labels = [], variants = [], pos = null, half = false,
-                                     tabTries = 0, expandTries = 0 } = {}) {
+                                     tabTries = 0, expandTries = 0, totals = null } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -230,6 +230,102 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
       && /\d+\.\d+/.test(el.textContent || ""));
   }
   if (!outs.length) return { ok: false, reason: "no_outcomes" };
+
+  // Over/Under: match BOTH the side and the exact goal line; never by
+  // position or by a bare "over" / "under" name.  Every button is
+  // described (data-outcomename, aria-label, visible text, row label)
+  // so the caller can log where Betway puts the line.
+  if (totals && typeof totals === "object") {
+    const num = (s) => { const f = parseFloat(s); return Number.isFinite(f) ? f : null; };
+    const want = { side: String(totals.side || "").toLowerCase(), line: num(totals.line) };
+    const nums = (s) => (norm(s).replace(/\b\d+(st|nd|rd|th)\b/g, " ").match(/\d+(?:\.\d+)?/g) || []).map(Number);
+    const sideOf = (s) => {
+      const t = norm(s);
+      const found = new Set();
+      if (/(^|[^a-z])over([^a-z]|$)/.test(t)) found.add("over");
+      if (/(^|[^a-z])under([^a-z]|$)/.test(t)) found.add("under");
+      if (!found.size) {
+        const m = t.match(/^(o|u)(?=[\s(\d]|$)/);
+        if (m) found.add(m[1] === "o" ? "over" : "under");
+      }
+      return found.size === 1 ? [...found][0] : (found.size ? "both" : null);
+    };
+    const ADJ = /(?:^|[^a-z])(?:over|under|o|u)\s*\(?\s*(\d+(?:\.\d+)?)/;
+    const adjacent = (s) => { const m = norm(s).match(ADJ); return m ? num(m[1]) : null; };
+    // Visible text holds the price: a side-adjacent number counts as the
+    // line only when another number (the odds) follows it.
+    const textLine = (s) => {
+      const m = norm(s).match(/(?:^|[^a-z])(?:over|under|o|u)\s*\(?\s*(\d+(?:\.\d+)?)\)?\s+[+-]?\d/);
+      return m ? num(m[1]) : null;
+    };
+    // A row label counts only when it is nothing but one line number
+    // (optionally with words like "Total" / "Goals" / "Over").
+    const pureLine = (s) => {
+      const n = [...new Set(nums(s))];
+      const rest = norm(s).replace(/\d+(?:\.\d+)?/g, " ")
+        .replace(/\b(total|goals?|over|under|o|u|line|match)\b|[/()+:,-]/g, " ").trim();
+      return n.length === 1 && !rest ? n[0] : null;
+    };
+    const rowLabel = (el) => {
+      for (let p = el.parentElement, d = 0; p && p !== section && d < 4; p = p.parentElement, d++) {
+        const lab = Array.from(p.children || [])
+          .filter((c) => !outs.some((o) => c === o || (c.contains && c.contains(o)))
+                         && c !== header && !(c.contains && c.contains(header)))
+          .map((c) => (c.innerText || c.textContent || "").trim()).filter(Boolean).join(" ");
+        if (lab) return lab;
+      }
+      return "";
+    };
+    const titleEl = first(section, "[data-testid='table-header-title']") || header;
+    const tNums = [...new Set(nums(titleEl.innerText || titleEl.textContent))];
+    const titleLine = tNums.length === 1 ? tNums[0] : null;
+    const descs = outs.map((el) => {
+      const d = {
+        outcomename: el.getAttribute("data-outcomename") || "",
+        aria: el.getAttribute("aria-label") || "",
+        text: String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60),
+        row: rowLabel(el).replace(/\s+/g, " ").slice(0, 60),
+      };
+      const sides = [d.outcomename, d.aria, d.text].map(sideOf).filter(Boolean);
+      d.side = sides.length && sides.every((s) => s === sides[0]) && sides[0] !== "both" ? sides[0] : null;
+      const textNums = nums(d.text);
+      const odds = textNums.length ? textNums[textNums.length - 1] : null;
+      const ariaNums = nums(d.aria);
+      const ariaLine = adjacent(d.aria);
+      const cands = [];
+      const push = (src, v) => { if (v !== null) cands.push({ src, v }); };
+      push("data-outcomename", adjacent(d.outcomename));
+      if (ariaLine !== null && (ariaNums.length >= 2 || (odds !== null && ariaLine !== odds))) push("aria-label", ariaLine);
+      push("text", textLine(d.text));
+      push("row", pureLine(d.row));
+      const distinct = [...new Set(cands.map((c) => c.v))];
+      if (distinct.length === 1) {
+        d.line = distinct[0];
+        d.src = cands.map((c) => c.src).join("+");
+      } else if (!cands.length && titleLine !== null) {
+        d.line = titleLine;
+        d.src = "title";
+      } else {
+        d.line = null;
+        d.src = distinct.length > 1 ? "conflict" : "none";
+      }
+      return d;
+    });
+    const names = descs.map((d) => `${d.side || "?"} ${d.line ?? "?"}`);
+    const found_in = [...new Set(descs.filter((d) => d.line !== null).map((d) => d.src))];
+    const diag = { line_checked: true, buttons: descs.slice(0, 12), names: names.slice(0, 12),
+                   line_found_in: found_in };
+    if (!want.side || want.line === null) return { ok: false, reason: "line_unknown", ...diag };
+    const hits = outs.filter((_, i) => descs[i].side === want.side && descs[i].line === want.line);
+    if (hits.length !== 1) {
+      return { ok: false, reason: hits.length ? "line_ambiguous" : "line_not_found",
+               count: outs.length, ...diag };
+    }
+    hits[0].scrollIntoView({ block: "center" });
+    hits[0].click();
+    const d = descs[outs.indexOf(hits[0])];
+    return { ok: true, via: "side_and_line", name: `${d.side} ${d.line}`, line_src: d.src, ...diag };
+  }
 
   const name = (el) => norm(el.getAttribute("data-outcomename") || el.getAttribute("aria-label")
                            || el.innerText || el.textContent);
@@ -421,6 +517,38 @@ export function slipState() {
   return { v: 1, count, deletes, source, roots: roots.length };
 }
 
+// Text of each leg on Betway's slip (match, market, selection), so the
+// bridge can confirm what landed before the stake is entered.  A leg is
+// the largest ancestor of its delete-item that holds no other leg.
+export function slipLegs() {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden";
+  };
+  const clean = (el) => String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const DEL = "[data-testid='delete-item']";
+  const legs = [];
+  for (const d of Array.from(document.querySelectorAll(DEL)).filter(visible)) {
+    let card = d;
+    for (let i = 0; i < 8 && card.parentElement; i++) {
+      if (card.parentElement.querySelectorAll(DEL).length > 1) break;
+      card = card.parentElement;
+    }
+    legs.push(clean(card));
+  }
+  let source = "delete_items";
+  if (!legs.length) {
+    source = "singles";
+    for (const s of Array.from(document.querySelectorAll("[data-testid='quickbet'] [data-testid^='single_']")).filter(visible)) {
+      legs.push(clean(s));
+    }
+  }
+  return { v: 1, legs, source };
+}
+
 // One removal step: click the first visible delete-item.  With none
 // visible, expand a collapsed slip once (quickbet "View All", then the
 // slip bar/toggle); the caller limits how often it may expand.
@@ -507,6 +635,7 @@ export const DOM_ACTIONS = Object.freeze({
   type_stake: typeStake,
   page_info: pageInfo,
   slip_state: slipState,
+  slip_legs: slipLegs,
   clear_slip_step: clearSlipStep,
   placement_status: placementStatus,
 });
