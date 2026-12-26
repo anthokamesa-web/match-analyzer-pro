@@ -744,7 +744,10 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
     if not wanted:
         return None
     try:
-        r = await cli.exec("slip_legs", {})
+        r = await cli.exec("slip_legs", {"expand": True})
+        if isinstance(r, dict) and r.get("expanded"):
+            await _sleep(RETRY_INTERVAL_S)
+            r = await cli.exec("slip_legs", {"expand": False})
     except BridgeError as e:
         if _unknown(e):
             return ("This browser extension can't read the Betway slip's legs, so the "
@@ -969,6 +972,7 @@ async def _run_bridge_parlay(
         # ── Step B: add legs with per-leg slip-count verification ─
         added = 0
         added_sels: List[Dict[str, Any]] = []
+        recleared = False
         for i, s in enumerate(selections):
             await _emit(on_stage, "adding_selection",
                         f"Adding pick {i + 1} of {len(selections)}: {_selection_name(s)}")
@@ -979,6 +983,18 @@ async def _run_bridge_parlay(
                 logger.warning("bridge leg skipped: %s reason=%s", _selection_name(s), reason)
                 continue
             sc = (await _slip_count_settled(cli, added + 1)) if smart else r.get("slip_count")
+            # A closed slip can hide an old pick from the start-of-run
+            # clear; it shows once the first pick opens the slip.  Clear
+            # it and add this pick again, once.
+            if smart and not recleared and added == 0 and sc is not None and sc > 1:
+                recleared = True
+                logger.warning("bridge slip: %d picks after the first add; clearing and retrying", sc)
+                await _clear_slip(cli)
+                r = await _add_leg(cli, s, betway_url)
+                if not r.get("ok"):
+                    skipped.append({**s, "idx": i, "reason": r.get("reason", "add_failed")})
+                    continue
+                sc = await _slip_count_settled(cli, 1)
             # If the slip badge is present and did NOT move by 1, treat
             # the leg as skipped rather than silently placing a partial
             # slip.  (Matches ``run_betway_parlay`` which logs

@@ -196,7 +196,12 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     tab = Array.from(section.querySelectorAll(`[data-testid='${id}']`)).find(visible) || null;
     if (tab) break;
   }
-  if (half && !tab) return { ok: false, reason: "ht_tab_not_found" };
+  if (half && !tab) {
+    // report the tabs this market does have, so the miss can be matched
+    const names = Array.from(section.querySelectorAll("[role='tab'], [data-testid$='-link']"))
+      .filter(visible).map((e) => String(e.getAttribute("data-testid") || e.innerText || "").trim().slice(0, 30));
+    return { ok: false, reason: "ht_tab_not_found", ...(names.length ? { names } : {}) };
+  }
   // A tab counts as active on any marker Browserless accepted (aria,
   // data-state, class word incl. CSS-module names like tab_selected__x,
   // or an active parent tab).  At most 3 clicks, then the outcome is
@@ -520,7 +525,7 @@ export function slipState() {
 // Text of each leg on Betway's slip (match, market, selection), so the
 // bridge can confirm what landed before the stake is entered.  A leg is
 // the largest ancestor of its delete-item that holds no other leg.
-export function slipLegs() {
+export function slipLegs({ expand = false } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -529,6 +534,14 @@ export function slipLegs() {
     return s.display !== "none" && s.visibility !== "hidden";
   };
   const clean = (el) => String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 300);
+  // A collapsed Quickbet shows only a summary (no teams or lines): open it
+  // first; the bridge then reads again.
+  if (expand) {
+    const qb = document.querySelector("[data-testid='quickbet']");
+    const va = qb && visible(qb) && Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
+      (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || ""));
+    if (va) { va.click(); return { v: 1, legs: [], expanded: "view_all" }; }
+  }
   const DEL = "[data-testid='delete-item']";
   const legs = [];
   for (const d of Array.from(document.querySelectorAll(DEL)).filter(visible)) {
