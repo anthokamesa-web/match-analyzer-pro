@@ -274,7 +274,7 @@ out.dnbclicks = dnb.o.map((b) => b.clicked);
 // HT market without a 1st-half tab is refused; with an inactive tab it switches first
 let ft = market("Both Teams To Score", [["Yes", "1.8"], ["No", "1.9"]]);
 ROOT = node().add(ft.sec);
-out.htNoTab = A.click_market_outcome({ labels: ["Both Teams To Score"], variants: ["No"], pos: 1, half: true });
+out.htNoTab = A.click_market_outcome({ labels: ["Both Teams To Score"], variants: ["No"], pos: 1, half: true, tabWaits: 8 });
 out.htNoTabClicks = ft.o.map((b) => b.clicked);
 let ht = market("Both Teams To Score", [["Yes", "1.8"], ["No", "1.9"]], { tabs: [["full time", true], ["1st half", false]] });
 ROOT = node().add(ht.sec);

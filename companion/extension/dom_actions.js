@@ -148,7 +148,8 @@ export function scrollPage() {
 // the reliable match there.  Returns {pending:true} after a tab or
 // expand click so the caller retries once the section re-renders.
 export function clickMarketOutcome({ labels = [], variants = [], pos = null, half = false,
-                                     tabTries = 0, expandTries = 0, totals = null } = {}) {
+                                     tabTries = 0, expandTries = 0, totals = null,
+                                     tabWaits = 0 } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -197,6 +198,16 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     if (tab) break;
   }
   if (half && !tab) {
+    // The tab bar is drawn a moment after a section opens: open a closed
+    // section first, then wait a few rounds before giving up.
+    const open = Array.from(section.querySelectorAll("[data-testid='outcome'], [data-outcomename]")).some(visible);
+    const head = first(section, "[data-testid='table-header']") || header;
+    if (!open && head.getAttribute("aria-expanded") !== "true"
+        && (expandTries === 0 || (expandTries === 1 && tabWaits >= 4))) {
+      head.click();
+      return { ok: false, reason: "expanding", pending: true };
+    }
+    if (tabWaits < 8) return { ok: false, reason: "tab_waiting", pending: true };
     // report the tabs this market does have, so the miss can be matched
     const names = Array.from(section.querySelectorAll("[role='tab'], [data-testid$='-link']"))
       .filter(visible).map((e) => String(e.getAttribute("data-testid") || e.innerText || "").trim().slice(0, 30));
@@ -375,7 +386,7 @@ export function focusStake({ selectors = [], multi = false } = {}) {
     for (const f of fields) {
       for (let p = f.parentElement; p && p !== document.body; p = p.parentElement) cands.add(p);
     }
-    const re = /\b(\d+\s*)?pick parlay\b|\bbet builder\b/i;
+    const re = /\b(\d+\s*)?pick (same game )?parlay\b|\bsame game parlay\b|\bbet builder\b/i;
     const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height; };
     const cs = Array.from(cands).filter((c) => visible(c) && re.test(c.innerText || ""))
       .sort((a, b) => area(a) - area(b));
@@ -495,7 +506,7 @@ export function slipState() {
   const txt = roots.map((r) => r.innerText || r.textContent || "").join("\n").slice(0, 2000);
   let count = null;
   let source = null;
-  const RE = [/\b(\d{1,2})\s*(?:bet\s*slip|pick\s*parlay|legs?)\b/i,
+  const RE = [/\b(\d{1,2})\s*(?:bet\s*slip|pick\s*(?:same\s+game\s*)?parlay|legs?)\b/i,
               /\bsingles\s*\(\s*(\d{1,2})\s*\)/i,
               /\bbet\s*slip\s*\(\s*(\d{1,2})\s*\)/i];
   for (const re of RE) {
@@ -634,7 +645,7 @@ export function placementStatus() {
     const m = txt.match(/\bbet\s*(?:id|ref(?:erence)?|number)\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,})/i);
     if (m) betId = m[1];
   }
-  const lm = txt.match(/\b(\d{1,2})\s*pick\s*parlay\b/i);
+  const lm = txt.match(/\b(\d{1,2})\s*pick\s*(?:same\s+game\s*)?parlay\b/i);
   let error = null;
   if (!placed) {
     const m = txt.match(/insufficient\s+(?:funds|balance)|odds\s+(?:have\s+)?changed|prices?\s+(?:has\s+|have\s+)?changed|(?:selection|market)s?\s+(?:is\s+|are\s+)?suspended|not\s+(?:been\s+)?accepted|bet\s+(?:was\s+)?rejected/i);

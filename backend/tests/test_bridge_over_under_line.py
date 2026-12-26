@@ -344,7 +344,7 @@ out.ht2 = call(s, { side: "under", line: "0.5" }, { half: true, tabTries: 1 }); 
 s = totalGoals("Total Goals");
 b = [btn({ "data-outcomename": "Over" }, "O 0.5 1.40")];
 s.add(...b);
-out.htNoTab = call(s, { side: "over", line: "0.5" }, { half: true }); out.htNoTabClicks = clicks(b);
+out.htNoTab = call(s, { side: "over", line: "0.5" }, { half: true, tabWaits: 8 }); out.htNoTabClicks = clicks(b);
 
 // L9 no line requested
 out.noWant = call(totalGoals("Total Goals").add(btn({ "data-outcomename": "Over" }, "O 2.5 1.85")),

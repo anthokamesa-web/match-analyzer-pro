@@ -251,6 +251,27 @@ def _distinct_sides(team_a: str, team_b: str) -> List[Dict[str, Any]]:
     return sides
 
 
+def _search_terms(team_a: str, team_b: str) -> List[str]:
+    """Names to type into Betway's search, best first (at most 4): a
+    confirmed Betway alias, our home name, its next known name, then the
+    away team."""
+    def confirmed(team: str) -> str:
+        try:
+            from team_name_aliases import get_betway_alias
+            return get_betway_alias(team) or ""
+        except Exception:
+            return ""
+
+    alts = ((build_event_side_payload(team_a) or {}).get("alts") or [])[1:] if team_a else []
+    other = next((a for a in alts if len(a) >= 5 and a != team_a.lower()), "")
+    terms: List[str] = []
+    for t in (confirmed(team_a) if team_a else "", team_a, other,
+              (confirmed(team_b) or team_b) if team_b else ""):
+        if t and t.lower() not in [x.lower() for x in terms]:
+            terms.append(t)
+    return terms[:4]
+
+
 def _side_in_text(side: Dict[str, Any], txt: str) -> bool:
     """Python twin of the JS finder's per-side test (txt space-padded)."""
     for a in side.get("alts") or [side.get("full")]:
@@ -385,13 +406,19 @@ async def _open_event_page(cli: BridgeClient, sel: Dict[str, Any],
             if await _arrived(cli, via, team_a, team_b):
                 return via
 
-    searched = await cli.fill_first(SEARCH_INPUT_SELECTORS, team_a or team_b)
-    if searched:
+    # Betway may list a team under another name ("La Louviere" for "RAAL La
+    # Louviere"), so try each known name; the card must still match both sides.
+    searched = False
+    for term in _search_terms(team_a, team_b):
+        if not await cli.fill_first(SEARCH_INPUT_SELECTORS, term):
+            break
+        searched = True
         href = await _poll_event_href(cli, sides)
         if href:
             via = await _go_to_found_event(cli, target_url, href, "search")
             if await _arrived(cli, via, team_a, team_b):
                 return via
+            break  # listed, but the click did not open it: use the soccer lists
 
     # No league page / search miss: scan the soccer hubs in the attached
     # tab, scrolling until the card shows up or the page stops growing.
@@ -547,6 +574,8 @@ async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict
                 a["tabTries"] = a.get("tabTries", 0) + 1
             elif last.get("reason") == "expanding":
                 a["expandTries"] = a.get("expandTries", 0) + 1
+            elif last.get("reason") == "tab_waiting":
+                a["tabWaits"] = a.get("tabWaits", 0) + 1
         try:
             r = await cli.exec("click_market_outcome", a)
         except BridgeError as e:
