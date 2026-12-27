@@ -676,7 +676,24 @@ def build_betway_router(db) -> APIRouter:
                 s.model_dump() for s in payload_.selections
             ]
             leg_count = max(1, len(_worker_selections))
-            timeout_s = 60 + (leg_count * 50)
+            # Ticket 347646 — a Session Bridge run drives the customer's own
+            # Betway tab (search box + hub-scan fallback when a match isn't
+            # cache-hit), which is slower per leg than the hosted Browserless
+            # session the 50s/leg budget above was timed against. Detect
+            # bridge mode up front and give those runs more room per leg so a
+            # hard-to-find leg doesn't eat the whole budget and time out
+            # before the slip is even built (manual Bet Slip never surfaced
+            # bridge timings before — Autopilot/Progressive/Rollover already
+            # ran through bridge via companion_routes.py, just with this same
+            # tight budget baked into their own callers too).
+            _per_leg_s = 50
+            try:
+                import routes.companion_routes as _cr_mode
+                if await _cr_mode.companion_mode(user["id"]) == "bridge":
+                    _per_leg_s = 90
+            except Exception as _mode_err:
+                logger.warning(f"[betway-parlay] companion mode lookup failed — {_mode_err}")
+            timeout_s = 60 + (leg_count * _per_leg_s)
 
             # Iter 315 — ``preview`` is a client-friendly alias for
             # ``verify_only``: the worker logs in, verifies every

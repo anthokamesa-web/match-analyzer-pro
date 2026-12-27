@@ -22,7 +22,8 @@ BACKEND = pathlib.Path(__file__).resolve().parents[1]
 # ─── 1. Timeout budget formula ─────────────────────────────────────
 
 def test_timeout_formula_scales_for_fifteen_legs():
-    """The formula ``60 + leg_count * 50`` is the iter-315 contract.
+    """The formula ``60 + leg_count * 50`` is the iter-315 contract for a
+    plain CDP/Browserless run.
 
     We assert the EXACT literal appears in the handler so a future
     refactor can't silently regress the budget."""
@@ -30,7 +31,8 @@ def test_timeout_formula_scales_for_fifteen_legs():
     # The anchor comment pins the iteration; the formula must
     # appear in the same file.
     assert "Iter 315 — budget scaled to match live timings." in src
-    assert "60 + (leg_count * 50)" in src
+    assert "_per_leg_s = 50" in src
+    assert "timeout_s = 60 + (leg_count * _per_leg_s)" in src
     # Sanity-check the numeric budget for several leg counts.
     def budget(n):
         return 60 + (n * 50)
@@ -40,6 +42,21 @@ def test_timeout_formula_scales_for_fifteen_legs():
     assert budget(15) == 810
     # The old cap of 600s is gone — 15 legs now get a real budget.
     assert budget(15) > 600
+
+
+def test_timeout_formula_gives_bridge_runs_a_bigger_per_leg_budget():
+    """Ticket 347646 — a Session Bridge run drives the customer's own
+    Betway tab (search box + hub-scan fallback), which is slower per leg
+    than the hosted Browserless session the 50s/leg figure was timed
+    against.  Bridge-mode users get 90s/leg instead of 50s/leg so one
+    hard-to-find leg doesn't eat the whole budget."""
+    src = (BACKEND / "routes" / "betway_routes.py").read_text()
+    assert "_per_leg_s = 90" in src
+    assert "companion_mode(user[\"id\"])" in src
+    def budget(n, per_leg):
+        return 60 + (n * per_leg)
+    assert budget(2, 90) == 240   # vs. 160s under the old flat 50s/leg
+    assert budget(2, 50) == 160   # the pre-fix timeout that actually fired
 
 
 def test_timeout_fits_inside_slot_wait_ceiling():

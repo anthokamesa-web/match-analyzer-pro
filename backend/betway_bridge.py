@@ -72,6 +72,9 @@ logger = logging.getLogger("betway.bridge")
 RETRY_INTERVAL_S = 0.5
 PAGE_RELOAD_TRIES = 3
 PAGE_RELOAD_WAIT_S = 1.5
+# A same-game-parlay + singles slip can list more legs than fit on screen;
+# scroll the panel and re-read until every wanted leg shows, or give up.
+SLIP_SCROLL_MAX_TRIES = 6
 CLICK_RETRY_TIMEOUT_S = 15.0
 EVENT_FIND_TIMEOUT_S = 8.0
 # After opening a match, wait this long for the tab to show an /event/
@@ -804,6 +807,40 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
                     "Over/Under line could not be confirmed. Update the extension.")
         raise
     legs = [str(x) for x in ((r or {}).get("legs") or []) if x]
+
+    def _all_found(legs_: List[str]) -> bool:
+        return all(any(_slip_leg_matches(x, s, t) for x in legs_) for s, t in wanted)
+
+    # A same-game-parlay + singles slip can hold more legs than Betway lays
+    # out on screen at once (Ticket 347646 — long mixed slips were verified
+    # against only the legs visible before any scroll).  Scroll the slip
+    # panel and re-read, the same "stop once the page stops growing" rule
+    # as ``_scan_hub``: up to SLIP_SCROLL_MAX_TRIES scrolls, giving up only
+    # after 3 in a row that did not grow the page.
+    prev_h: Any = None
+    stable = 0
+    for _ in range(SLIP_SCROLL_MAX_TRIES):
+        if _all_found(legs):
+            break
+        try:
+            h = await cli.exec("scroll_page", {})
+        except BridgeError:
+            break
+        await _sleep(RETRY_INTERVAL_S)
+        try:
+            r = await cli.exec("slip_legs", {"expand": False})
+        except BridgeError:
+            break
+        new_legs = [str(x) for x in ((r or {}).get("legs") or []) if x]
+        if new_legs:
+            legs = new_legs
+        if h == prev_h:
+            stable += 1
+            if stable >= 3:
+                break
+        else:
+            stable, prev_h = 0, h
+
     logger.info("bridge slip legs before stake: %s", legs)
     for s, t in wanted:
         if not any(_slip_leg_matches(x, s, t) for x in legs):
