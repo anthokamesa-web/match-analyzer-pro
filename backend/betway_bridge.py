@@ -704,11 +704,20 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
     return {"ok": True, "slip_count": sc}
 
 
+STAKE_MARK_SELECTORS = [
+    "[data-ndk-stake='1'] input",
+    "[data-ndk-stake='1'] [role='textbox']",
+    "[data-ndk-stake='1']",
+]
+
+
 def _stake_matches(shown: Optional[str], stake_str: str) -> bool:
     """True when the slip shows the stake we entered, numerically
-    ("C$1.00" matches "1", "10" does not match "1")."""
+    ("C$1.00" matches "1", "10" does not match "1").  The "(x1)"
+    in a "Wager (x1)$20" label is not the stake."""
     if not shown:
         return False
+    shown = re.sub(r"\(\s*x\s*\d+\s*\)", " ", shown, flags=re.I)
     m = re.search(r"\d+(?:[.,]\d+)?", shown)
     try:
         return bool(m) and abs(float(m.group().replace(",", ".")) - float(stake_str)) < 0.005
@@ -1205,7 +1214,11 @@ async def _run_bridge_parlay(
                     slip_count=added,
                 )
         # Verify stake registered (read what the slip shows back).
-        reg = await cli.text_first(SELECTORS["betslip_stake_input"]
+        # Read the field focus_stake typed into first (marked
+        # data-ndk-stake); a long slip has several wager boxes and the
+        # first one in the page is often an empty one (ticket 347646).
+        reg = await cli.text_first(STAKE_MARK_SELECTORS
+                                   + SELECTORS["betslip_stake_input"]
                                    + SELECTORS["betslip_wager_textbox"])
         if not _stake_matches(reg, stake_str):
             return _result(

@@ -404,6 +404,10 @@ export function focusStake({ selectors = [], multi = false } = {}) {
     }
   }
   if (!el) return { ok: false };
+  // Mark the field we type into so the stake check reads this same
+  // field, not the first wager box on a long slip (ticket 347646).
+  document.querySelectorAll("[data-ndk-stake]").forEach((n) => n.removeAttribute("data-ndk-stake"));
+  el.setAttribute("data-ndk-stake", "1");
   el.scrollIntoView({ block: "center" });
   for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
     el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true }));

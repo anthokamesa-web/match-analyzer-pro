@@ -403,6 +403,17 @@ def test_bridge_stake_not_registered(patched_rpc):
     assert fake.place_bet_clicks == 0
 
 
+def test_bridge_stake_check_reads_the_focused_field_first():
+    # ticket 347646: a long slip has several wager boxes; the check must
+    # read the one focus_stake marked, before any generic selector.
+    from betway_bridge import STAKE_MARK_SELECTORS, _stake_matches
+    assert STAKE_MARK_SELECTORS and all("data-ndk-stake" in s for s in STAKE_MARK_SELECTORS)
+    import inspect, betway_bridge
+    src = inspect.getsource(betway_bridge._run_bridge_parlay)
+    assert "text_first(STAKE_MARK_SELECTORS" in src
+    assert _stake_matches("Wager (x1)$20", "20.0")
+
+
 # ─── Shared check: odds band  ───────────────────────────────────
 def test_bridge_odds_rejected_below_min_uses_shared_helper(patched_rpc):
     fake = patched_rpc(_FakeCompanion())

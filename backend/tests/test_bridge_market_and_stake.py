@@ -194,6 +194,9 @@ def test_old_extension_stake_uses_legacy_fill(ext):
 @pytest.mark.parametrize("shown,stake,ok", [
     ("C$1.00", "1", True), ("1", "1", True), ("$12.50", "12.5", True),
     ("10", "1", False), ("1", "10", False), ("", "1", False), (None, "1", False),
+    # ticket 347646: the "(x1)" in Betway's wager label is not the stake
+    ("Wager (x1)$20", "20.0", True), ("Wager (x1)$0.00", "20.0", False),
+    ("Wager (x1)\n$1.00", "1", True), ("Wager (x1)$1", "20.0", False),
 ])
 def test_stake_check_is_numeric(shown, stake, ok):
     assert _stake_matches(shown, stake) is ok
@@ -212,6 +215,8 @@ function node(o = {}) {
     get textContent() { return this.innerText; },
     get parentElement() { return this.parent; },
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
     getBoundingClientRect() { return { width: this.w, height: 10 }; },
     click() { this.clicked++; if (o.onclick) o.onclick(this); },
     focus() {}, scrollIntoView() {}, dispatchEvent(e) { this.events.push(e.type); },
@@ -229,6 +234,7 @@ function one(n, s) {
   if ((m = s.match(/^\[data-testid='([^']+)'\]$/))) return n.attrs["data-testid"] === m[1];
   if ((m = s.match(/^\[data-testid\*='([^']+)' i\]$/))) return (n.attrs["data-testid"] || "").toLowerCase().includes(m[1]);
   if (s === "[role='button']") return n.attrs.role === "button";
+  if (s === "[data-ndk-stake]") return "data-ndk-stake" in n.attrs;
   if (s === "section") return n.tag === "SECTION";
   if (/^(button|h2|h3|h4|header)$/.test(s)) return n.tag === s.toUpperCase();
   if ((m = s.match(/^button\[aria-label='([^']+)'\]$/))) return n.tag === "BUTTON" && n.attrs["aria-label"] === m[1];
@@ -293,6 +299,17 @@ ROOT = node().add(wf, kp);
 out.probe = A.tap_key({ key: "" });
 out.tap1 = A.tap_key({ key: "1" }); out.tap0 = A.tap_key({ key: "0" });
 out.keyClicks = kp.kids.map((b) => b.clicked);
+out.wfMarked = wf.getAttribute("data-ndk-stake");
+// ticket 347646: long slip, Singles field first in the page, Parlay field
+// typed into; only the field actually focused carries the mark
+const single = node({ attrs: { "data-testid": "wager-field" } });
+const parlayWf = node({ attrs: { "data-testid": "wager-field" } });
+const parlay = node({ text: "10 Pick Parlay" }).add(parlayWf);
+ROOT = node({ w: 100 }).add(node({ text: "Singles (9)", w: 100 }).add(single), parlay);
+out.focusMulti = A.focus_stake({ selectors: ["[data-testid='wager-field']"], multi: true });
+out.markSingle = single.getAttribute("data-ndk-stake");
+out.markParlay = parlayWf.getAttribute("data-ndk-stake");
+out.markOld = wf.getAttribute("data-ndk-stake");
 out.focusNone = (ROOT = node(), A.focus_stake({ selectors: ["[data-testid='wager-field']"] }));
 console.log(JSON.stringify(out));
 """
@@ -319,3 +336,5 @@ def test_js_actions_on_fake_betway_dom(tmp_path):
     assert out["tap1"] == {"ok": True, "keypad": True} and out["tap0"] == {"ok": True, "keypad": True}
     assert out["keyClicks"] == [1, 1]
     assert out["focusNone"] == {"ok": False}
+    assert out["wfMarked"] == "1"
+    assert out["focusMulti"]["ok"] and out["markParlay"] == "1" and out["markSingle"] is None
