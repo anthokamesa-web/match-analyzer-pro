@@ -191,12 +191,33 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
   }
   if (!header || !section) return { ok: false, reason: "market_not_found" };
 
+  // Period tabs (Full Time / 1st Half).  The active tab decides which
+  // table the outcome buttons belong to.  1X2, Draw No Bet and Double
+  // Chance are matched by position and the 1st Half table carries the
+  // same three buttons, so a tab left active by an earlier half-time leg
+  // on the same match would otherwise be clicked without being noticed.
+  const periodOf = (s) => {
+    const t = norm(s);
+    if (/\b(1st half|first half|half time|halftime)\b/.test(t)) return "half";
+    if (/\b(full time|fulltime)\b/.test(t)) return "full";
+    return null;
+  };
+  const tagOf = (n) => String(n.getAttribute("data-testid") || n.innerText || n.textContent || "");
+  const periodTabs = Array.from(section.querySelectorAll(
+      "[role='tab'], [data-testid$='-link'], [data-testid='full time'], [data-testid='1st half']"))
+    .filter((n) => visible(n) && periodOf(tagOf(n)) !== null);
+  const wantPeriod = half ? "half" : "full";
+
   const tabIds = half ? ["1st half", "1st half-link"] : ["full time", "full time-link"];
   let tab = null;
   for (const id of tabIds) {
     tab = Array.from(section.querySelectorAll(`[data-testid='${id}']`)).find(visible) || null;
     if (tab) break;
   }
+  // Betway does not always carry the testid: fall back to the tab whose
+  // wording names the period we want, so Full Time is switched back to
+  // rather than silently inherited.
+  if (!tab) tab = periodTabs.find((n) => periodOf(tagOf(n)) === wantPeriod) || null;
   if (half && !tab) {
     // The tab bar is drawn a moment after a section opens: open a closed
     // section first, then wait a few rounds before giving up.
@@ -230,6 +251,34 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     tab.click();
     return { ok: false, reason: "tab_switched", pending: true };
   }
+
+  // The tab clicks above are capped, so by here the wanted tab may still
+  // not be the active one.  Never read outcomes from the other period.
+  const activeSet = new Set();
+  for (const n of periodTabs) {
+    if (!isActive(n)) continue;
+    const p = periodOf(tagOf(n));
+    if (p) activeSet.add(p);
+  }
+  // Exactly one active tab is a reading we can trust.  If the markers
+  // disagree (a stale aria-selected left on the old tab), the period is
+  // simply unknown, and the button check below is what guards the click.
+  const activePeriod = activeSet.size === 1 ? [...activeSet][0] : null;
+  if (periodTabs.length && activePeriod && activePeriod !== wantPeriod) {
+    return { ok: false, reason: "period_tab_unconfirmed", want: wantPeriod, active: activePeriod,
+             tabs: periodTabs.map((n) => tagOf(n).replace(/\s+/g, " ").trim().slice(0, 30)) };
+  }
+  // No readable active marker: fall back to the button's own wording, so
+  // a button that names the other period can still never be clicked.
+  const periodConflict = (el) => {
+    const p = periodOf([el.getAttribute("data-outcomename"), el.getAttribute("aria-label"),
+                        el.innerText || el.textContent].filter(Boolean).join(" "));
+    return p !== null && p !== wantPeriod;
+  };
+  const wrongPeriod = (el) => ({ ok: false, reason: "period_tab_unconfirmed", want: wantPeriod,
+                                 active: activePeriod, button: String(
+      el.getAttribute("data-outcomename") || el.getAttribute("aria-label")
+      || el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40) });
 
   let outs = Array.from(section.querySelectorAll("[data-testid='outcome']")).filter(visible);
   // Expand a collapsed section by its header bar, at most twice, so a
@@ -337,6 +386,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
       return { ok: false, reason: hits.length ? "line_ambiguous" : "line_not_found",
                count: outs.length, ...diag };
     }
+    if (periodConflict(hits[0])) return { ...wrongPeriod(hits[0]), ...diag };
     hits[0].scrollIntoView({ block: "center" });
     hits[0].click();
     const d = descs[outs.indexOf(hits[0])];
@@ -352,6 +402,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     const re = new RegExp("(^|[^a-z0-9])" + esc(w) + "([^a-z0-9]|$)");
     const hit = outs.find((el) => re.test(name(el)));
     if (hit) {
+      if (periodConflict(hit)) return wrongPeriod(hit);
       hit.scrollIntoView({ block: "center" });
       hit.click();
       return { ok: true, via: "name", name: name(hit) };
@@ -359,6 +410,10 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
   }
   if (Number.isInteger(pos) && pos >= 0 && pos < outs.length) {
     const el = outs[pos];
+    // The position path is the one that cannot tell the two tables apart
+    // on its own: 1X2 shows only odds, and the 1st Half table has the
+    // same three buttons in the same order.
+    if (periodConflict(el)) return wrongPeriod(el);
     el.scrollIntoView({ block: "center" });
     el.click();
     return { ok: true, via: "position", pos, name: name(el) };

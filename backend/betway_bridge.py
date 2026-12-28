@@ -612,6 +612,13 @@ async def _click_market_outcome(cli: BridgeClient, args: Dict[str, Any]) -> Dict
                 return r
             if r.get("reason") == "ht_tab_not_found":
                 return r
+            if r.get("reason") == "period_tab_unconfirmed":
+                # The extension already spent its tab clicks: the active
+                # period is not the one this leg asked for, so retrying
+                # would only re-read the same wrong table.
+                logger.warning("bridge leg: wanted %s period, active=%s tabs=%s button=%r",
+                               r.get("want"), r.get("active"), r.get("tabs"), r.get("button"))
+                return r
             if args.get("totals") is not None and r.get("reason") == "outcome_not_in_market":
                 return r      # extension without the side + line matcher
     return last
