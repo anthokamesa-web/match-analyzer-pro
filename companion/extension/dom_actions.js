@@ -166,6 +166,20 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
   // half-time markets take exact matches only (Browserless parity).
   const sections = Array.from(document.querySelectorAll("[data-testid='market-table-section']"));
   const hit = (txt, l, strict) => (strict ? txt === l : txt.includes(l));
+  // Ticket 347646 (29 Dec, live): Full Time 1X2 picks were placed as
+  // "1st Half - Win/Draw/Win".  Betway lists that as its own section, and
+  // the "contains" pass below matched it; it has no period tabs, so no
+  // later guard could notice.  A loose match must name the wanted period
+  // and must not be a combo market.
+  const titlePeriod = (t) => (/\b(1st half|first half|half time|halftime|2nd half|second half)\b/.test(t) ? "half" : "full");
+  const combo = (t) => /&|\band\b/.test(t);
+  const titleOk = (txt, l, strict) => {
+    if (!hit(txt, l, strict)) return false;
+    if (strict) return true;
+    if (titlePeriod(txt) !== (half ? "half" : "full")) return false;
+    if (/\b(2nd half|second half)\b/.test(txt) && !/\b(2nd half|second half)\b/.test(l)) return false;
+    return !(combo(txt) && !combo(l));
+  };
   let header = null;
   let section = null;
   for (const strict of (half ? [true] : [true, false])) {
@@ -174,14 +188,14 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
       if (!l) continue;
       for (const s of sections) {
         const title = first(s, "[data-testid='table-header-title']");
-        if (title && hit(norm(title.innerText || title.textContent), l, strict)) {
+        if (title && titleOk(norm(title.innerText || title.textContent), l, strict)) {
           section = s;
           header = first(s, "[data-testid='table-header']") || title;
           break;
         }
       }
       if (!section) {
-        header = headers.find((h) => hit(norm(h.innerText || h.textContent), l, strict)) || null;
+        header = headers.find((h) => titleOk(norm(h.innerText || h.textContent), l, strict)) || null;
         if (header) section = header.closest("[data-testid='market-table-section'], section");
       }
       if (section) break;
@@ -190,6 +204,8 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     if (section) break;
   }
   if (!header || !section) return { ok: false, reason: "market_not_found" };
+  const secTitle = String((first(section, "[data-testid='table-header-title']") || header).innerText
+    || (first(section, "[data-testid='table-header-title']") || header).textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
 
   // Period tabs (Full Time / 1st Half).  The active tab decides which
   // table the outcome buttons belong to.  1X2, Draw No Bet and Double
@@ -397,7 +413,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     hits[0].scrollIntoView({ block: "center" });
     hits[0].click();
     const d = descs[outs.indexOf(hits[0])];
-    return { ok: true, via: "side_and_line", name: `${d.side} ${d.line}`, line_src: d.src, ...diag };
+    return { ok: true, market: secTitle, via: "side_and_line", name: `${d.side} ${d.line}`, line_src: d.src, ...diag };
   }
 
   const name = (el) => norm(el.getAttribute("data-outcomename") || el.getAttribute("aria-label")
@@ -412,7 +428,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
       if (periodConflict(hit)) return wrongPeriod(hit);
       hit.scrollIntoView({ block: "center" });
       hit.click();
-      return { ok: true, via: "name", name: name(hit) };
+      return { ok: true, market: secTitle, via: "name", name: name(hit) };
     }
   }
   if (Number.isInteger(pos) && pos >= 0 && pos < outs.length) {
@@ -423,7 +439,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     if (periodConflict(el)) return wrongPeriod(el);
     el.scrollIntoView({ block: "center" });
     el.click();
-    return { ok: true, via: "position", pos, name: name(el) };
+    return { ok: true, market: secTitle, via: "position", pos, name: name(el) };
   }
   return { ok: false, reason: "outcome_not_in_market", count: outs.length,
            names: outs.slice(0, 8).map(name) };
@@ -433,7 +449,7 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
 // parity).  With 2+ legs, prefer the field inside the smallest
 // "Pick Parlay" / "Bet Builder" container so a Singles field is not
 // used by mistake.
-export function focusStake({ selectors = [], multi = false } = {}) {
+export function focusStake({ selectors = [], multi = false, picks = null, events = null } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -450,12 +466,33 @@ export function focusStake({ selectors = [], multi = false } = {}) {
     }
     const re = /\b(\d+\s*)?pick (same game )?parlay\b|\bsame game parlay\b|\bbet builder\b/i;
     const area = (n) => { const r = n.getBoundingClientRect(); return r.width * r.height; };
-    const cs = Array.from(cands).filter((c) => visible(c) && re.test(c.innerText || ""))
+    // Ticket 347646: a Bet Builder+ slip also shows each match's own
+    // "3 Pick Same Game Parlay" box.  When the caller says how many picks
+    // the whole slip has, use only a box whose own heading names that
+    // count, and never a one-match same-game box for a multi-match slip.
+    const wantN = Array.isArray(picks) ? picks.map(Number).filter((n) => n > 0) : [];
+    const own = (c) => { const m = String(c.innerText || c.textContent || "").match(/\b(\d+)\s*pick\s+(same game\s+)?parlay\b/i); return m; };
+    const fits = (c) => {
+      if (!wantN.length) return re.test(c.innerText || "");
+      const m = own(c);
+      if (!m || !wantN.includes(parseInt(m[1], 10))) return false;
+      return !(m[2] && Number(events) > 1);
+    };
+    const cs = Array.from(cands).filter((c) => visible(c) && fits(c)
+        && Array.from(c.querySelectorAll("[data-testid='wager-field']")).filter(visible).length === 1)
       .sort((a, b) => area(a) - area(b));
     for (const c of cs) {
       el = fields.find((f) => c.contains(f)) || null;
       if (el) break;
     }
+  }
+  if (multi && !el && Array.isArray(picks) && picks.length) {
+    // The whole-slip parlay may sit in a closed "More Multiples (2)" list.
+    const heads = Array.from(document.querySelectorAll("*")).filter((e) => visible(e)
+      && /^\s*(more\s+)?multiples\s*\(\d+\)\s*$/i.test(e.innerText || e.textContent || ""));
+    const deep = heads.filter((e) => !heads.some((o) => o !== e && e.contains(o)));
+    if (deep.length) { deep[0].click(); return { ok: false, expanded: "multiples" }; }
+    return { ok: false, reason: "whole_slip_parlay_not_found" };
   }
   if (!el) {
     for (const s of selectors) {
@@ -633,6 +670,10 @@ export function slipLegs({ expand = false } = {}) {
         if (el && visible(el)) { el.click(); return { v: 1, legs: [], expanded: sel }; }
       }
     }
+    const sh = Array.from(document.querySelectorAll("*")).filter((e) => visible(e)
+      && /^\s*singles\s*\(\d+\)\s*$/i.test(e.innerText || e.textContent || ""));
+    const shDeep = sh.filter((e) => !sh.some((o) => o !== e && e.contains(o)));
+    if (shDeep.length) { shDeep[0].click(); return { v: 1, legs: [], expanded: "singles" }; }
     const bb = Array.from(document.querySelectorAll("[aria-expanded='false']")).find(
       (e) => visible(e) && /^\s*bet\s*builder\s*\+?/i.test(e.innerText || e.textContent || ""));
     if (bb) { bb.click(); return { v: 1, legs: [], expanded: "bet_builder" }; }
@@ -763,8 +804,9 @@ export function placementStatus() {
 // Which copy of the extension is loaded (the manifest version never
 // changes, so the app cannot tell an old folder apart otherwise).
 export function extInfo() {
-  return { v: 1, build: "2026-12-29.t347646",
-           features: ["period_tab_ids", "slip_event_header", "slip_expand_bar"] };
+  return { v: 1, build: "2026-12-29.t347646.2",
+           features: ["period_tab_ids", "slip_event_header", "slip_expand_bar",
+                      "section_period_guard", "singles_expand", "whole_slip_stake"] };
 }
 
 export const DOM_ACTIONS = Object.freeze({

@@ -358,7 +358,7 @@ def test_js_actions_on_fake_betway_dom(tmp_path):
     out = json.loads(subprocess.run(["node", str(f)], capture_output=True, text=True,
                                     check=True).stdout)
     assert out["x12"]["ok"] and out["x12"]["via"] == "position" and out["x12clicks"] == [0, 0, 1]
-    assert out["btts"] == {"ok": True, "via": "name", "name": "yes"} and out["bttsclicks"] == [1, 0]
+    assert {k: v for k, v in out["btts"].items() if k != "market"} == {"ok": True, "via": "name", "name": "yes"} and out["bttsclicks"] == [1, 0]
     assert out["dnb1"] == {"ok": False, "reason": "expanding", "pending": True} and out["dnbHdr"] == 1
     assert out["dnb2"]["ok"] and out["dnbclicks"] == [0, 1]
     assert out["htNoTab"] == {"ok": False, "reason": "ht_tab_not_found"}

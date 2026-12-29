@@ -121,6 +121,8 @@ class _FakeCompanion:
             return self._do_fill(sels, str(args.get("value") or ""))
         if action == "text_first":
             return self._do_text(sels)
+        if action == "slip_legs":           # Ticket 347646: read before every stake
+            return {"v": 1, "legs": []}
         if action == "find_event_href":
             assert args.get("sides"), "event lookup needs both team payloads"
             return self.event_href

@@ -210,10 +210,12 @@ def test_unreadable_slip_legs_stop_before_stake(run):
     assert not (STAKE & set(bw.actions))
 
 
-def test_slips_without_over_under_skip_the_check(run):
+def test_slips_without_over_under_skip_the_line_check(run):
+    # Ticket 347646: the legs are now read for the 1st Half check too, but
+    # a slip with no Over/Under leg and nothing wrong goes on to the stake.
     bw = SlipBetway(legs=[])
-    run(bw, [_sel("1X2 Match Result", "Home Win")])
-    assert "slip_legs" not in bw.actions
+    out = run(bw, [_sel("1X2 Match Result", "Home Win")])
+    assert out["stage"] != "slip_leg_mismatch" and "focus_stake" in bw.actions
 
 
 # ─── extension on a fake Betway DOM ──────────────────────────────────

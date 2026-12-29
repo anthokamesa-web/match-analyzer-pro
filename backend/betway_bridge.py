@@ -684,7 +684,7 @@ async def _add_leg(cli: BridgeClient, sel: Dict[str, Any],
                 return {"ok": False, "reason": "extension_outdated:no_line_check"}
         if r.get("ok"):
             logger.info("bridge leg %s: clicked %s via %s (%s)", _selection_name(sel),
-                        r.get("name"), r.get("via"), margs["labels"][0])
+                        r.get("name"), r.get("via"), r.get("market") or margs["labels"][0])
         elif r.get("legacy"):
             if not await _click_with_retry(cli, locators):
                 return {"ok": False, "reason": "outcome_not_found"}
@@ -732,7 +732,8 @@ def _stake_matches(shown: Optional[str], stake_str: str) -> bool:
         return False
 
 
-async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int) -> str:
+async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int,
+                       events: Optional[int] = None) -> str:
     """Enter the stake the way Browserless did: click the wager field,
     wait for the on-screen keypad and tap each digit; without a keypad,
     type it.  Returns "ok", "not_found", or "legacy" (old extension →
@@ -743,7 +744,12 @@ async def _enter_stake(cli: BridgeClient, stake_str: str, legs: int) -> str:
         for attempt in range(int(STAKE_FIND_TIMEOUT_S / RETRY_INTERVAL_S) + 1):
             if attempt:
                 await _sleep(RETRY_INTERVAL_S)
-            r = await cli.exec("focus_stake", {"selectors": sels, "multi": legs >= 2})
+            fargs: Dict[str, Any] = {"selectors": sels, "multi": legs >= 2}
+            if legs >= 2 and events:
+                # Betway counts a Bet Builder+ parlay by matches, a plain one
+                # by picks; either way never a one-match same-game box.
+                fargs.update(picks=sorted({legs, events}), events=events)
+            r = await cli.exec("focus_stake", fargs)
             if isinstance(r, dict) and r.get("ok"):
                 found = True
                 break
@@ -789,7 +795,7 @@ def _unknown(e: BridgeError) -> bool:
 
 # Oldest extension build allowed to place a slip (Ticket 347646): copies
 # before it pick 1X2 from the 1st Half table and cannot read Bet Builder+.
-EXT_MIN_BUILD = "2026-12-29"
+EXT_MIN_BUILD = "2026-12-29.t347646.2"
 EXT_OUTDATED_MSG = (
     "The NDAKUBET extension loaded in Chrome is an older copy, so nothing was "
     "placed. Replace the companion folder on this computer with the one from the "
@@ -805,7 +811,7 @@ async def _extension_outdated(cli: "BridgeClient") -> bool:
             return True
         raise
     build = str((r or {}).get("build") or "") if isinstance(r, dict) else ""
-    return build[:10] < EXT_MIN_BUILD
+    return build < EXT_MIN_BUILD
 
 
 def _slip_leg_matches(text: str, sel: Dict[str, Any], totals: Dict[str, Any]) -> bool:
@@ -829,13 +835,78 @@ def _slip_leg_matches(text: str, sel: Dict[str, Any], totals: Dict[str, Any]) ->
     return bool(re.search(rf" (?:{side}{side[0]}|{side}|{side[0]}) ?{line}(?:0)? ", t))
 
 
+def _event_count(sels: List[Dict[str, Any]]) -> int:
+    return len({(str(s.get("home_team") or "").lower(), str(s.get("away_team") or "").lower())
+                for s in sels})
+
+
+_HALF_KINDS = (
+    ("btts", r"both teams to score|btts"),
+    ("dnb", r"draw no bet|dnb"),
+    ("dc", r"double chance"),
+    ("totals", r"total goals|over ?/ ?under|o ?/ ?u\b"),
+    ("result", r"win ?/ ?draw ?/ ?win|1x2|\bresult\b"),
+)
+
+
+def _market_kind(text: str) -> Optional[str]:
+    low = _strip_accents_lc(text or "")
+    for kind, rx in _HALF_KINDS:
+        if re.search(rx, low):
+            return kind
+    return None
+
+
+def _slip_period_problem(legs: List[str], sels: List[Dict[str, Any]]) -> Optional[str]:
+    """A slip leg that shows a 1st Half market for a match where no 1st
+    Half pick of that kind was asked for (29 Dec, Ticket 347646: Full Time
+    1X2 picks were placed as "1st Half - Win/Draw/Win")."""
+    for x in legs:
+        low = _strip_accents_lc(x)
+        t = " " + re.sub(r"[^a-z0-9.]+", " ", low) + " "
+        if not re.search(r" (1st half|first half|half time|halftime) ", t):
+            continue
+        kind = _market_kind(x)
+        teams_txt = " " + re.sub(r"[^a-z0-9]+", " ", low) + " "
+        for s in sels:
+            sides = _distinct_sides(str(s.get("home_team") or ""), str(s.get("away_team") or ""))
+            if len(sides) != 2 or not all(_side_in_text(sd, teams_txt) for sd in sides):
+                continue
+            same = [o for o in sels if (o.get("home_team"), o.get("away_team"))
+                    == (s.get("home_team"), s.get("away_team"))]
+            ok = any(_is_half_market(str(o.get("market_label") or o.get("market") or ""))
+                     and (kind is None or _market_kind(str(o.get("market_label") or o.get("market") or "")) == kind)
+                     for o in same)
+            if not ok:
+                return (f"Betway's bet slip shows a 1st Half pick for {_selection_name(s).split(' / ')[0]} "
+                        f"that was not asked for ({x}).")
+            break
+    return None
+
+
 async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> Optional[str]:
-    """Before the stake: every Over/Under leg must appear on Betway's slip
-    with the same match, market, line and side.  Returns a problem
-    message, or None when all such legs check out (or there are none)."""
+    """Before the stake: no leg may show a 1st Half market that was not
+    asked for, and every Over/Under leg must appear on Betway's slip with
+    the same match, market, line and side.  Returns a problem message, or
+    None when the slip checks out."""
     wanted = [(s, t) for s in sels if (t := _totals_pick(s)) and t.get("line")]
-    if not wanted:
+    if not sels:
         return None
+    if not wanted:
+        # Nothing to match line by line: only the period check, and only
+        # when this extension can read the legs at all.
+        try:
+            r = await cli.exec("slip_legs", {"expand": True})
+            rounds = 0
+            while isinstance(r, dict) and r.get("expanded") and rounds < 3:
+                rounds += 1
+                await _sleep(RETRY_INTERVAL_S)
+                r = await cli.exec("slip_legs", {"expand": rounds < 3})
+        except BridgeError:
+            return None
+        legs0 = [str(x) for x in ((r or {}).get("legs") or []) if x] if isinstance(r, dict) else []
+        logger.info("bridge slip legs before stake: %s", legs0)
+        return _slip_period_problem(legs0, sels)
     try:
         r = await cli.exec("slip_legs", {"expand": True})
         rounds = 0
@@ -874,8 +945,7 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
         except BridgeError:
             break
         new_legs = [str(x) for x in ((r or {}).get("legs") or []) if x]
-        if new_legs:
-            legs = new_legs
+        legs += [x for x in new_legs if x not in legs]
         if h == prev_h:
             stable += 1
             if stable >= 3:
@@ -884,6 +954,9 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
             stable, prev_h = 0, h
 
     logger.info("bridge slip legs before stake: %s", legs)
+    problem = _slip_period_problem(legs, sels)
+    if problem:
+        return problem
     for s, t in wanted:
         if not any(_slip_leg_matches(x, s, t) for x in legs):
             return (f"Betway's bet slip does not show {_selection_name(s)} "
@@ -1228,7 +1301,7 @@ async def _run_bridge_parlay(
                 slip_count=added,
             )
         await _emit(on_stage, "entering_stake", f"Entering the stake ({stake_str})")
-        entry = await _enter_stake(cli, stake_str, added)
+        entry = await _enter_stake(cli, stake_str, added, _event_count(added_sels))
         if entry == "not_found":
             return _result(
                 success=False, stage="stake_input_not_found",
