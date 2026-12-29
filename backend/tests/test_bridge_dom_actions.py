@@ -154,7 +154,7 @@ def test_background_has_no_dynamic_code_evaluation():
 
 def test_dom_actions_run_directly_and_after_serialisation(tmp_path):
     out = _node(tmp_path, ACTIONS_HARNESS)
-    assert out["keys"] == ["click_first", "fill_first", "text_first", "find_event_href",
+    assert out["keys"] == ["ext_info", "click_first", "fill_first", "text_first", "find_event_href",
                            "scroll_page", "click_market_outcome", "focus_stake",
                            "tap_key", "type_stake", "page_info",
                            "slip_state", "slip_legs", "clear_slip_step", "placement_status"]
@@ -228,13 +228,15 @@ def test_client_sends_action_names_matching_extension(tmp_path, monkeypatch):
         await cli.exec("slip_legs", {})
         await cli.exec("clear_slip_step", {"expand": True})
         await cli.exec("placement_status", {})
+        await cli.exec("ext_info", {})
 
     asyncio.run(go())
     assert [f["action"] for f in sent] == ["click_first", "fill_first", "text_first",
                                            "find_event_href", "scroll_page",
                                            "click_market_outcome", "focus_stake",
                                            "tap_key", "type_stake", "page_info",
-                           "slip_state", "slip_legs", "clear_slip_step", "placement_status"]
+                           "slip_state", "slip_legs", "clear_slip_step", "placement_status",
+                           "ext_info"]
     assert all("func" not in f and f["type"] == "bridge.exec" for f in sent)
     assert sent[0]["args"] == {"locators": [{"css": "button", "text": "Home"}]}
     assert sent[1]["args"] == {"selectors": ["input.stake"], "value": "10"}

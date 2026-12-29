@@ -787,6 +787,27 @@ def _unknown(e: BridgeError) -> bool:
     return "unknown_action" in (e.detail or "")
 
 
+# Oldest extension build allowed to place a slip (Ticket 347646): copies
+# before it pick 1X2 from the 1st Half table and cannot read Bet Builder+.
+EXT_MIN_BUILD = "2026-12-29"
+EXT_OUTDATED_MSG = (
+    "The NDAKUBET extension loaded in Chrome is an older copy, so nothing was "
+    "placed. Replace the companion folder on this computer with the one from the "
+    "latest copy of the app's code (GitHub download), reload the NDAKUBET extension "
+    "in chrome://extensions, then try again.")
+
+
+async def _extension_outdated(cli: "BridgeClient") -> bool:
+    try:
+        r = await cli.exec("ext_info", {})
+    except BridgeError as e:
+        if _unknown(e):
+            return True
+        raise
+    build = str((r or {}).get("build") or "") if isinstance(r, dict) else ""
+    return build[:10] < EXT_MIN_BUILD
+
+
 def _slip_leg_matches(text: str, sel: Dict[str, Any], totals: Dict[str, Any]) -> bool:
     """True when one Betway slip leg shows this leg's match (both teams),
     market (Total Goals, full time vs 1st half), side and exact line."""
@@ -802,7 +823,10 @@ def _slip_leg_matches(text: str, sel: Dict[str, Any], totals: Dict[str, Any]) ->
     if not re.search(r" (total goals|over under|o u|goals) ", t):
         return False
     side, line = totals["side"], re.escape(totals["line"])
-    return bool(re.search(rf" (?:{side}|{side[0]}) ?{line}(?:0)? ", t))
+    # Betway prints the side and a short badge together: "UnderU 1.5",
+    # "OverO 2.5" (prod 29 Dec, Ticket 347646), as well as "Under 1.5",
+    # "U 1.5" and "Under1.5".
+    return bool(re.search(rf" (?:{side}{side[0]}|{side}|{side[0]}) ?{line}(?:0)? ", t))
 
 
 async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> Optional[str]:
@@ -814,9 +838,11 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
         return None
     try:
         r = await cli.exec("slip_legs", {"expand": True})
-        if isinstance(r, dict) and r.get("expanded"):
+        rounds = 0
+        while isinstance(r, dict) and r.get("expanded") and rounds < 3:
+            rounds += 1
             await _sleep(RETRY_INTERVAL_S)
-            r = await cli.exec("slip_legs", {"expand": False})
+            r = await cli.exec("slip_legs", {"expand": rounds < 3})
     except BridgeError as e:
         if _unknown(e):
             return ("This browser extension can't read the Betway slip's legs, so the "
@@ -1006,7 +1032,7 @@ async def run_bridge_parlay(
     place (or share) it, so its picks never ride along with the next."""
     res = await _run_bridge_parlay(db, user_id, request, on_stage)
     msg = str(res.get("message") or "")
-    if (not res.get("success") and res.get("stage") not in ("no_selections", "stake_missing", "needs_review")
+    if (not res.get("success") and res.get("stage") not in ("no_selections", "stake_missing", "needs_review", "extension_outdated")
             and not msg.startswith("transport")):
         try:
             n = await _clear_slip(BridgeClient(user_id))
@@ -1057,6 +1083,9 @@ async def _run_bridge_parlay(
         # ── Step A: open the slip surface ────────────────────────
         await _emit(on_stage, "opening_betway", "Opening Betway in your browser...")
         await cli.navigate(betway_url or "about:blank")
+
+        if await _extension_outdated(cli):
+            return _result(success=False, stage="extension_outdated", message=EXT_OUTDATED_MSG)
 
         # ── Step A2: start from an empty Betway slip ─────────────
         smart = (await _clear_slip(cli)) is not None

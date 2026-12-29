@@ -208,7 +208,12 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     .filter((n) => visible(n) && periodOf(tagOf(n)) !== null);
   const wantPeriod = half ? "half" : "full";
 
-  const tabIds = half ? ["1st half", "1st half-link"] : ["full time", "full time-link"];
+  // Betway's live tab bar (test_reports/probe_1h_tab.log): Full Time is
+  // li[data-testid='marketGroup.fullTime'] with a 'marketGroup.fullTime-link'
+  // span; 1st Half is li[data-testid='1st half'] / '1st half-link'.
+  const tabIds = half
+    ? ["1st half", "1st half-link", "marketGroup.firstHalf", "marketGroup.firstHalf-link"]
+    : ["marketGroup.fullTime", "marketGroup.fullTime-link", "full time", "full time-link"];
   let tab = null;
   for (const id of tabIds) {
     tab = Array.from(section.querySelectorAll(`[data-testid='${id}']`)).find(visible) || null;
@@ -248,7 +253,9 @@ export function clickMarketOutcome({ labels = [], variants = [], pos = null, hal
     return !!(p && p !== el && on(p));
   };
   if (tab && !isActive(tab) && tabTries < 3) {
-    tab.click();
+    const inner = /-link$/.test(String(tab.getAttribute("data-testid") || "")) ? null
+      : Array.from(tab.querySelectorAll("[data-testid$='-link']")).find(visible);
+    (inner || tab).click();
     return { ok: false, reason: "tab_switched", pending: true };
   }
 
@@ -616,8 +623,46 @@ export function slipLegs({ expand = false } = {}) {
       || Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
         (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || "")));
     if (va) { va.click(); return { v: 1, legs: [], expanded: "view_all" }; }
+    // A closed multi slip shows only its bar ("5 Bet Slip Parlay"), and a
+    // closed "Bet Builder+" group hides its legs: open them, then re-read.
+    if (!Array.from(document.querySelectorAll("[data-testid='delete-item']")).some(visible)) {
+      for (const sel of ["[data-testid='multi-betslip-bar']", "[data-testid='betslip-bar']",
+                         "[data-testid='bet-slip-bar']", "[data-testid='open-betslip']",
+                         "[data-testid='betslip-toggle']"]) {
+        const el = document.querySelector(sel);
+        if (el && visible(el)) { el.click(); return { v: 1, legs: [], expanded: sel }; }
+      }
+    }
+    const bb = Array.from(document.querySelectorAll("[aria-expanded='false']")).find(
+      (e) => visible(e) && /^\s*bet\s*builder\s*\+?/i.test(e.innerText || e.textContent || ""));
+    if (bb) { bb.click(); return { v: 1, legs: [], expanded: "bet_builder" }; }
   }
   const DEL = "[data-testid='delete-item']";
+  // "Hull City - Leeds United" (an event), never a market such as
+  // "1st Half - Win/Draw/Win" or a slip control.
+  const MARKETY = /\b(half|win\/draw\/win|total goals|both teams|draw no bet|double chance|handicap|result|parlay|bet builder|wager|odds|singles|multiples|bet slip|legs?|events?)\b|\b(over|under)\s*\d/i;
+  const isEvent = (t) => !!t && t.length <= 90 && !MARKETY.test(t)
+    && /\S\s+(?:-|\u2013|vs\.?|v)\s+\S/i.test(t);
+  const ownEvent = (card) => Array.from(card.querySelectorAll("*")).some((e) => isEvent(clean(e)));
+  // The nearest event title that comes before the leg inside an ancestor
+  // (the leg's own group header), climbing until one is found.
+  const eventFor = (card) => {
+    let a = card;
+    for (let i = 0; i < 10 && a.parentElement && a.parentElement !== document.body; i++) {
+      a = a.parentElement;
+      const all = a.querySelectorAll("*");
+      if (all.length > 4000) break;
+      let best = null;
+      for (const e of all) {
+        if (card.contains(e) || e.contains(card) || !visible(e)) continue;
+        if (!(e.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        if (!isEvent(clean(e))) continue;
+        best = e;  // document order: the last hit is the nearest one
+      }
+      if (best) return clean(best);
+    }
+    return "";
+  };
   const legs = [];
   for (const d of Array.from(document.querySelectorAll(DEL)).filter(visible)) {
     let card = d;
@@ -625,7 +670,9 @@ export function slipLegs({ expand = false } = {}) {
       if (card.parentElement.querySelectorAll(DEL).length > 1) break;
       card = card.parentElement;
     }
-    legs.push(clean(card));
+    const txt = clean(card);
+    const ev = ownEvent(card) ? "" : eventFor(card);
+    legs.push(ev ? `${ev} | ${txt}`.slice(0, 300) : txt);
   }
   let source = "delete_items";
   if (!legs.length) {
@@ -713,7 +760,15 @@ export function placementStatus() {
   return { v: 1, placed, betId: betId || null, legs: lm ? parseInt(lm[1], 10) : null, error };
 }
 
+// Which copy of the extension is loaded (the manifest version never
+// changes, so the app cannot tell an old folder apart otherwise).
+export function extInfo() {
+  return { v: 1, build: "2026-12-29.t347646",
+           features: ["period_tab_ids", "slip_event_header", "slip_expand_bar"] };
+}
+
 export const DOM_ACTIONS = Object.freeze({
+  ext_info: extInfo,
   click_first: clickFirst,
   fill_first:  fillFirst,
   text_first:  textFirst,
