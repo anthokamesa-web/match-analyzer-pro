@@ -4,18 +4,17 @@ import { useAuth } from "../../context/AuthContext";
 import { NoGuaranteeNote } from "./PlanCards";
 
 export const Logo = () => (
-  <Link to="/" data-testid="brand-logo" className="flex flex-col leading-none">
-    <span className="text-xl font-extrabold tracking-tight text-white">
-      NDAKU<span className="text-[#dc2626]">BET</span>
-    </span>
-    <span className="mt-1 hidden text-[10px] font-semibold uppercase tracking-[0.25em] text-zinc-500 sm:block">Predict · Analyze · Win</span>
+  <Link to="/" data-testid="brand-logo" className="flex shrink-0 items-center">
+    <img src="/ndakubet-logo.png" alt="NDAKUBET" className="h-7 w-auto shrink-0 select-none sm:h-8" draggable={false} />
   </Link>
 );
 
 export const PublicFooter = () => (
   <footer className="border-t border-[#1f1f23]" data-testid="public-footer">
     <div className="mx-auto flex max-w-7xl flex-col gap-6 px-5 py-10 lg:flex-row lg:items-start lg:justify-between lg:px-8">
-      <Logo />
+      <Link to="/" data-testid="public-footer-logo" className="shrink-0">
+        <img src="/ndakubet-logo.png" alt="NDAKUBET" className="h-9 w-auto select-none" draggable={false} />
+      </Link>
       <NoGuaranteeNote className="max-w-xl" />
       <Link to="/privacy" data-testid="public-footer-privacy" className="text-xs text-zinc-500 hover:text-white">Privacy</Link>
     </div>

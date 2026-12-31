@@ -31,11 +31,11 @@ function FeaturedMatch() {
           </p>
           <div className="mt-4 grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-center">
             <span className="text-xl font-bold text-white" data-testid="featured-match-home">{m.home}</span>
-            <span className="font-mono text-sm text-[#dc2626]">VS</span>
+            <span className="text-sm text-[#dc2626]">VS</span>
             <span className="text-xl font-bold text-white" data-testid="featured-match-away">{m.away}</span>
           </div>
           {k && (
-            <div className="mt-5 flex items-center justify-center gap-4 border-t border-[#1f1f23] pt-4 font-mono text-sm text-zinc-300">
+            <div className="mt-5 flex items-center justify-center gap-4 border-t border-[#1f1f23] pt-4 text-sm text-zinc-300">
               <span className="flex items-center gap-1.5"><CalendarDays className="h-4 w-4" />
                 {k.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</span>
               <span className="flex items-center gap-1.5"><Clock className="h-4 w-4" />
@@ -52,7 +52,7 @@ const Facts = () => (
   <div className="mt-10 grid max-w-xl grid-cols-3 gap-6 text-sm" data-testid="hero-facts">
     {[["5 days", "Free Basic trial"], ["30 days", "Plans renew, cancel any time"], ["Live", "In-play match insights"]].map(([a, b]) => (
       <div key={a} className="border-l-2 border-[#dc2626] pl-3">
-        <div className="font-mono text-lg font-semibold text-white">{a}</div>
+        <div className="text-lg font-semibold text-white">{a}</div>
         <div className="text-zinc-400">{b}</div>
       </div>
     ))}
@@ -86,7 +86,7 @@ export default function PublicHomePage() {
             <h1 className="mt-6 text-4xl font-extrabold leading-[1.05] tracking-tight text-white sm:text-5xl lg:text-6xl">
               Smarter football<br /><span className="text-[#FACC15]">predictions</span>
             </h1>
-            <p className="mt-4 text-lg font-semibold italic text-white md:text-xl">Predict · Analyze · Win</p>
+            <p className="mt-4 text-lg font-semibold text-white md:text-xl">Predict · Analyze · Win</p>
             <p className="mt-4 max-w-lg text-base text-zinc-300">
               Model-driven picks, match analysis and live in-play reads across the leagues you follow — with every
               result graded in the open.
