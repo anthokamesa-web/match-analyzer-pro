@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 from top20_elite import (
     TARGET_POOL_MIN,
@@ -190,6 +191,7 @@ async def _load_week_markets(db, week_start: str) -> List[Dict[str, Any]]:
     hydrate its stored prediction markets, and return them in a flat
     list ready for the Elite `_build_candidates` pipeline."""
     lo, hi = _week_bounds(week_start)
+    await refresh_hidden(db)
     match_cur = db.matches.find(
         {"date": {"$gte": lo, "$lt": hi}, "status": "NS"},
         {"_id": 0},
@@ -210,6 +212,8 @@ async def _load_week_markets(db, week_start: str) -> List[Dict[str, Any]]:
         )
         markets = (pred or {}).get("markets") or (pred or {}).get("top_predictions") or []
         for mk in markets:
+            if is_hidden(mk.get("market_type"), mk.get("prediction")):
+                continue
             flat.append({
                 "match_id": m.get("id") or fid,
                 "fixture_id": fid,

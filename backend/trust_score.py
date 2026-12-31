@@ -23,6 +23,7 @@ Public API:
 import logging
 import math
 from typing import Dict, Optional
+from hidden_picks import mongo_row_filter as hidden_row_filter
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ async def prime_trust_cache(db) -> Dict:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
     pipe = [
         {"$match": {"settled_at": {"$gte": cutoff}}},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {
             "results.outcome": {"$in": [True, False]},
             "results.league_name": {"$nin": [None, "", "Unknown"]},
@@ -80,7 +81,7 @@ async def prime_trust_cache(db) -> Dict:
     _BUCKET_ACC.clear()
     pipe2 = [
         {"$match": {"settled_at": {"$gte": cutoff}}},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$project": {
             "market": "$results.market_type",

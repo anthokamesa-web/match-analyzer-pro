@@ -22,6 +22,7 @@ import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
+from hidden_picks import drop_hidden, refresh as refresh_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,8 @@ async def _fetch_candidate_legs(
                 "confidence": float(conf),
             })
 
+    await refresh_hidden(db)
+    out = drop_hidden(out)
     out.sort(key=lambda x: x["confidence"], reverse=True)
     return out
 

@@ -33,6 +33,10 @@ class _ToggleBody(BaseModel):
     market_type: str
     reason: Optional[str] = None
 
+
+class _HiddenPickBody(BaseModel):
+    hidden: bool
+
 from auth import build_admin_dep
 
 logger = logging.getLogger(__name__)
@@ -435,6 +439,29 @@ def build_admin_router(db) -> APIRouter:
             admin_email=admin_email,
         )
         return {"ok": True, "setting": updated}
+
+    # ── Hidden picks (platform-wide, hidden by default) ─────────────
+    @router.get("/hidden-picks", dependencies=[Depends(get_current_admin)])
+    async def admin_list_hidden_picks() -> Dict[str, Any]:
+        from hidden_picks import list_settings as _hp_list
+        return {"picks": await _hp_list(db)}
+
+    @router.put("/hidden-picks/{key}")
+    async def admin_set_hidden_pick(
+        key: str,
+        body: _HiddenPickBody,
+        admin=Depends(get_current_admin),
+    ) -> Dict[str, Any]:
+        import asyncio as _asyncio
+        from hidden_picks import set_hidden
+        from accuracy_tracker import rebuild_accuracy_summary
+        admin_email = admin.get("email") if isinstance(admin, dict) else getattr(admin, "email", None)
+        try:
+            picks = await set_hidden(db, key, body.hidden, admin_email)
+        except ValueError:
+            raise HTTPException(404, "Unknown pick")
+        _asyncio.create_task(rebuild_accuracy_summary(db))
+        return {"picks": picks}
 
     # ── Iter 275e — Betway catalog monitor endpoints ────────────────
     #

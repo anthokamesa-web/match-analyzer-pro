@@ -3,6 +3,7 @@ Accuracy routes — wraps accuracy_tracker functions.
 """
 import logging
 from typing import Any, Dict, Optional
+from hidden_picks import mongo_row_filter as hidden_row_filter
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 from accuracy_tracker import (
@@ -157,7 +158,7 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
 
         pipeline = [
             match_stage,
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},
                 "results.league_name": {"$ne": None, "$nin": ["", "Unknown"]},
@@ -266,7 +267,7 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
         # Baseline aggregate (full window).
         baseline_pipeline = [
             {"$match": {"settled_at": {"$gte": baseline_cutoff}}},
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},
                 "results.league_name": {"$ne": None, "$nin": ["", "Unknown"]},
@@ -285,7 +286,7 @@ def build_accuracy_router(db, api_key: str) -> APIRouter:
         # Recent aggregate (last `window_days`).
         recent_pipeline = [
             {"$match": {"settled_at": {"$gte": recent_cutoff}}},
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},
                 "results.league_name": {"$ne": None, "$nin": ["", "Unknown"]},

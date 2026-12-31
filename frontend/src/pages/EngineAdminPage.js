@@ -3,6 +3,7 @@ import axios from "axios";
 import { API } from "../App";
 import { toast } from "sonner";
 import { Atom, Cpu, Save, RefreshCcw, Zap } from "lucide-react";
+import { HiddenPicksCard } from "../components/admin/HiddenPicksCard";
 
 const AUTH_HDR = () => ({ Authorization: `Bearer ${localStorage.getItem("ndaku_token") || ""}` });
 
@@ -177,6 +178,8 @@ export default function EngineAdminPage() {
             </button>
           </div>
         </header>
+
+        <HiddenPicksCard />
 
         {/* Engine toggles */}
         <section className="rounded-2xl border border-border bg-card/30 p-5 space-y-4">

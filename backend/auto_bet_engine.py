@@ -304,6 +304,10 @@ def evaluate_risk_gates(
     if not config.enabled:
         v.add("Auto-bet is disabled for this user (toggle it on in Config)")
 
+    from hidden_picks import is_hidden
+    if is_hidden(req.market_label, req.pick):
+        v.add(f"'{req.market_label} {req.pick}' is switched off on this platform")
+
     # Stake
     if req.stake <= 0:
         v.add(f"Stake must be positive (got {req.stake})")

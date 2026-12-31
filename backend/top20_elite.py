@@ -44,6 +44,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -633,6 +634,8 @@ def _flatten_day(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not f.get("has_prediction"):
                 continue
             for m in f.get("markets") or []:
+                if is_hidden(m.get("market_type"), m.get("prediction")):
+                    continue
                 out.append({
                     "match_id": f.get("match_id"),
                     "fixture_id": f.get("fixture_id"),
@@ -1098,6 +1101,7 @@ def _apply_betway_league_filter(
 # ────────────────────────────────────────────────────────────────────────────
 async def select_top20_elite(db, day_payload: Dict[str, Any]) -> Dict[str, Any]:
     profiles = await compute_market_profiles(db)
+    await refresh_hidden(db)
     markets = _flatten_day(day_payload)
 
     # 2026-10 — Betway-league pre-filter, ON by default.  Applied BEFORE

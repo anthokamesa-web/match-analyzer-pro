@@ -13,6 +13,7 @@ Stores results in:
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 import requests
 
@@ -1096,7 +1097,7 @@ def _aggregate_accuracy_sync(
             if outcome is None:
                 continue
             raw_mt = r.get("market_type") or "Unknown"
-            if raw_mt in disabled:
+            if raw_mt in disabled or is_hidden(raw_mt, r.get("prediction")):
                 continue
             mt = _display_market_key(raw_mt, r.get("prediction"))
             risk = r.get("risk_level") or "Medium"
@@ -1143,6 +1144,7 @@ async def rebuild_accuracy_summary(db) -> Dict:
     )
 
     disabled = await get_disabled_markets(db, "classic")
+    await refresh_hidden(db)
 
     # Phase 1 — fetch docs. Motor yields on each network round-trip,
     # but a tight ``async for`` with no await between appends can still
@@ -1238,6 +1240,7 @@ async def get_track_record(db, days: int = 30) -> Dict:
     """
     from market_settings import get_disabled_markets
     disabled = await get_disabled_markets(db, "classic")
+    await refresh_hidden(db)
 
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
@@ -1266,7 +1269,7 @@ async def get_track_record(db, days: int = 30) -> Dict:
                 void += 1
                 continue
             raw_mt = r.get("market_type") or "Unknown"
-            if raw_mt in disabled:
+            if raw_mt in disabled or is_hidden(raw_mt, r.get("prediction")):
                 continue
             # Iter 76 — split BTTS + HT BTTS by direction so the
             # dashboard shows Yes and No as independent rows.

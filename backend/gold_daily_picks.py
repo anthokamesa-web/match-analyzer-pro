@@ -21,6 +21,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from hidden_picks import drop_hidden, is_hidden, mongo_row_filter, refresh as refresh_hidden
 
 from full_market_predictor import predict_all_markets
 
@@ -117,6 +118,7 @@ def _extract_ht_pick(pred: Dict[str, Any]) -> Optional[Tuple[str, str, float]]:
             candidates.append(("HT Over/Under 1.5", "Over 1.5", round(o15 * 100, 2)))
         else:
             candidates.append(("HT Over/Under 1.5", "Under 1.5", round(u15 * 100, 2)))
+    candidates = [c for c in candidates if not is_hidden(c[0], c[1])]
     if not candidates:
         return None
     return max(candidates, key=lambda x: x[2])
@@ -157,7 +159,8 @@ def _extract_ht_btts_pick(pred: Dict[str, Any]) -> Optional[Tuple[str, str, floa
     if y == 0 and n == 0:
         return None
     if y >= n:
-        return ("HT BTTS", "Yes", round(y * 100, 2))
+        # Never swap in the weaker side when the best side is hidden.
+        return None if is_hidden("HT BTTS", "Yes") else ("HT BTTS", "Yes", round(y * 100, 2))
     return ("HT BTTS", "No", round(n * 100, 2))
 
 
@@ -212,6 +215,7 @@ async def compile_gold_daily_picks(db, date_str: Optional[str] = None) -> Dict[s
     back gracefully when the Betway cache is cold (returns picks from
     all leagues so we don't publish an empty slate).
     """
+    await refresh_hidden(db)
     if not date_str:
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     day_start = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -660,6 +664,7 @@ async def gold_accuracy_overview(
     pipeline = [
         {"$match": {"date": {"$gte": since}}},
         {"$unwind": "$markets"},
+        {"$match": mongo_row_filter("markets.")},
         {"$group": {
             "_id": {"date": "$date", "league": "$league_name",
                     "country": "$country", "league_id": "$league_id",
@@ -687,7 +692,7 @@ async def gold_accuracy_overview(
             continue  # full coverage exists — avoid double counting
         for cat_key in ("main_picks", "halftime_picks", "double_chance_picks",
                         "btts_picks", "halftime_btts_picks"):
-            for p in doc.get(cat_key) or []:
+            for p in drop_hidden(doc.get(cat_key) or []):
                 key = OUTCOME_KEY.get(p.get("outcome", "pending"), "pending")
                 _accumulate(day, p.get("league_name") or "?", p.get("country"),
                             p.get("league_id"), p.get("market_type") or "?",

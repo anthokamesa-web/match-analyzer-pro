@@ -7015,6 +7015,13 @@ async def startup_tv_indexes():
 
 
 @app.on_event("startup")
+async def startup_hidden_picks():
+    import hidden_picks
+    _bg(lambda: hidden_picks.refresh(db, force=True), "hidden_picks")
+
+
+
+@app.on_event("startup")
 async def startup_stuck_bets_janitor():
     """Iter 315 — flip stuck ``running`` bets to ``uncertain`` once
     on boot (so the "Resuming previous submission…" spinner clears
@@ -8329,6 +8336,35 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _hide_hidden_picks(request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if (not path.startswith("/api/") or path.startswith(_HIDDEN_PICKS_SKIP)
+            or not (response.headers.get("content-type") or "").startswith("application/json")):
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    headers = {k: v for k, v in response.headers.items() if k.lower() != "content-length"}
+    if b"nder" in body or b"BTTS" in body or b"btts" in body:
+        import json
+        import hidden_picks
+        await hidden_picks.refresh(db)
+        if hidden_picks._state["hidden"]:
+            try:
+                data = json.loads(body)
+                cleaned = (await asyncio.to_thread(hidden_picks.scrub, data)
+                           if len(body) > 200_000 else hidden_picks.scrub(data))
+                body = json.dumps(cleaned).encode("utf-8")
+            except ValueError:
+                pass
+    from fastapi import Response
+    return Response(content=body, status_code=response.status_code, headers=headers,
+                    media_type="application/json", background=response.background)
+
+
+_HIDDEN_PICKS_SKIP = ("/api/betway/history", "/api/admin/hidden-picks", "/api/auth", "/api/billing")
 
 
 # Iter 107 — Security headers middleware.

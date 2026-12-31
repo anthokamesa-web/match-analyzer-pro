@@ -25,6 +25,7 @@ Public API:
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,7 @@ async def _collect_candidate_picks(
     worse is genuinely useless) and let the adaptive-floor gate
     downstream relax dynamically when the pool is thin.
     """
+    await refresh_hidden(db)
     cache_keys = [
         f"predictions_today_{date_str}",
         f"predictions_tomorrow_{date_str}",
@@ -227,7 +229,7 @@ async def _collect_candidate_picks(
                 pass
             for mk in entry.get("top_predictions") or []:
                 mt = mk.get("market_type") or ""
-                if mt in MARKET_BLOCKLIST:
+                if mt in MARKET_BLOCKLIST or is_hidden(mt, mk.get("prediction")):
                     continue
                 conf = float(mk.get("confidence") or 0)
                 # Iter 109 — collect any pick above the absolute floor;

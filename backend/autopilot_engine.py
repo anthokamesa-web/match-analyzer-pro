@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
+from hidden_picks import is_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -648,6 +649,8 @@ def rank_candidates(
                 if not canonical_key or canonical_key not in config.allowed_markets:
                     continue
                 prediction = m.get("prediction") or ""
+                if is_hidden(mt, prediction):
+                    continue
                 tup = normalize_pick(canonical_key, prediction)
                 if not tup:
                     continue

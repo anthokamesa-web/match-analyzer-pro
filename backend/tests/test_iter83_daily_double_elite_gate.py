@@ -311,9 +311,11 @@ async def test_ht_result_home_now_accepted(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ht_btts_yes_now_accepted_when_elite_hardened(monkeypatch):
-    """HT BTTS Yes is riskier than No but with elite hardening it's a
-    legitimate leg on high-scoring leagues."""
+async def test_ht_btts_yes_accepted_when_elite_hardened_and_switched_on(monkeypatch):
+    """HT BTTS Yes is hidden platform-wide by default; when an admin
+    switches it back on, elite hardening admits it again."""
+    import hidden_picks as hp
+
     db = _FakeDB([{
         "cache_key": "predictions_today_2099-01-01",
         "predictions": [_leg(mt="HT BTTS", pr="Yes", fid=1, lid=100)],
@@ -321,6 +323,9 @@ async def test_ht_btts_yes_now_accepted_when_elite_hardened(monkeypatch):
     _install_profiles(monkeypatch, {
         (100, "HT BTTS", "yes"): _elite_profile(),
     })
+    monkeypatch.setitem(hp._state, "hidden", set(hp.PICKS))
+    assert await ddc._candidate_picks(db, "2099-01-01") == []
+    monkeypatch.setitem(hp._state, "hidden", set(hp.PICKS) - {"ht_btts_yes"})
     picks = await ddc._candidate_picks(db, "2099-01-01")
     assert len(picks) == 1
 

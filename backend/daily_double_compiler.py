@@ -19,6 +19,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 # Iter 83 — Wire the Top-20-Elite (NEW) hardening + scoring into the
 # Daily Double so every HT-BTTS-No leg must clear Elite HT floors and
@@ -177,6 +178,7 @@ async def _candidate_picks(
             regenerate flow so users never get legs already in-play.
     """
     excluded = set(exclude_fixture_ids or [])
+    await refresh_hidden(db)
     keys = [
         f"predictions_today_{date_str}",
         f"predictions_tomorrow_{(datetime.fromisoformat(date_str)).strftime('%Y-%m-%d')}",
@@ -216,6 +218,8 @@ async def _candidate_picks(
                     continue
                 mt = mk.get("market_type") or mk.get("market") or ""
                 pr = mk.get("prediction") or mk.get("pick") or ""
+                if is_hidden(mt, pr):
+                    continue
                 key = _odds_key_for(mt, pr)
                 if not key:
                     continue

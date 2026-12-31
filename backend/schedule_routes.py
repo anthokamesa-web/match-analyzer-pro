@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import json
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from hidden_picks import mongo_row_filter as hidden_row_filter
 
 from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -662,6 +663,8 @@ async def get_day_schedule(db, date_iso: str, engine: str = "standard",
     so consecutive schedule loads are fast.
     """
     ts_low, ts_high = _day_bounds(date_iso, app_tz)
+    from hidden_picks import refresh as _hp_refresh, is_hidden as _hp_hidden
+    await _hp_refresh(db)
 
     # 1. Fetch all fixtures for the day.
     matches: List[Dict[str, Any]] = []
@@ -841,6 +844,8 @@ async def get_day_schedule(db, date_iso: str, engine: str = "standard",
         won = 0
         for mk in (m.get("_markets") or []):
             dto = _market_dto(mk)
+            if _hp_hidden(dto.market_type, dto.prediction):
+                continue
             key = (dto.market_type, dto.prediction)
             oc = outcome_lookup.get(key)
             dto.outcome = oc
@@ -909,7 +914,7 @@ async def get_league_accuracy(db, league_id: int, days: int = 30) -> LeagueAccur
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     pipeline = [
         {"$match": {"league_id": league_id, "settled_at": {"$gte": cutoff}}},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$group": {
             "_id": "$results.market_type",
@@ -986,7 +991,7 @@ async def get_league_confidence_trend(db, league_id: int, days: int = 30) -> Con
 
     pipeline = [
         {"$match": {"league_id": league_id, "settled_at": {"$gte": cutoff}}},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$group": {
             "_id": {"$substr": ["$settled_at", 0, 10]},
@@ -1058,7 +1063,7 @@ async def get_analytics_trend(db, days: int = 30, limit: int = 12) -> AnalyticsT
     # Top leagues by settled volume.
     top_leagues_pipeline = [
         {"$match": {"settled_at": {"$gte": cutoff}, "league_id": {"$ne": None}}},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$group": {
             "_id": "$league_id",
@@ -1175,7 +1180,7 @@ async def get_cold_start_leagues(
             "settled_at": {"$gte": cutoff_iso},
             "league_id": {"$in": list(clicks_rows.keys())},
         }},
-        {"$unwind": "$results"},
+        {"$unwind": "$results"}, {"$match": hidden_row_filter()},
         {"$match": {"results.outcome": {"$in": [True, False]}}},
         {"$group": {
             "_id": "$league_id",

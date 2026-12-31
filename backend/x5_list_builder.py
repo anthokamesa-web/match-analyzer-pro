@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Tuple, Any, Dict, List, Optional
+from hidden_picks import is_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +243,8 @@ def _flatten_markets(schedule_payload: Any) -> List[Dict[str, Any]]:
             if not f.get("has_prediction"):
                 continue
             for m in f.get("markets") or []:
+                if is_hidden(m.get("market_type"), m.get("prediction")):
+                    continue
                 out.append({
                     "match_id": f.get("match_id"),
                     "fixture_id": f.get("fixture_id"),

@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
+from hidden_picks import is_hidden, refresh as refresh_hidden
 
 from halftime_reputation import (
     compute_ht_reputation,
@@ -116,6 +117,7 @@ async def compile_halftime_betslip(
         except Exception:
             include_past_kickoffs = False
     ht_rep = await compute_ht_reputation(db)
+    await refresh_hidden(db)
 
     # Pull every prediction the engine has computed for `date_str` —
     # dual-key (today/tomorrow) lookup matches the shock-games pattern.
@@ -257,7 +259,7 @@ async def compile_halftime_betslip(
         for mk in markets:
             mt = mk.get("market_type") or mk.get("market") or ""
             pr = mk.get("prediction") or mk.get("pick") or ""
-            if not _is_ht_market(mt, pr):
+            if not _is_ht_market(mt, pr) or is_hidden(mt, pr):
                 continue
             conf = mk.get("confidence")
             if conf is None or conf < MIN_BASE_CONFIDENCE:

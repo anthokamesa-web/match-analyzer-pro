@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from hidden_picks import is_hidden
 
 TIERS = ("diamond", "platinum", "gold", "silver", "bronze")
 
@@ -506,7 +507,7 @@ async def assemble_candidate_pool(
                 for mkt in pred.get("top_predictions") or []:
                     market_type = str(mkt.get("market_type") or "").strip()
                     prediction = str(mkt.get("prediction") or "").strip()
-                    if not market_type or not prediction:
+                    if not market_type or not prediction or is_hidden(market_type, prediction):
                         continue
                     try:
                         conf = float(mkt.get("confidence") or 0.0)

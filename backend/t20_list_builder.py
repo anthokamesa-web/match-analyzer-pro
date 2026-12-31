@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from hidden_picks import drop_hidden, refresh as refresh_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,7 @@ async def build_or_load_t20_snapshot(
          c. Filter via `verdict(get_history(db), league, country)`.
          d. Persist and return.
     """
+    await refresh_hidden(db)
     # 1. Return already-locked snapshot.
     if not force_rebuild:
         existing = await db[PICKS_COL].find_one(
@@ -112,7 +114,7 @@ async def build_or_load_t20_snapshot(
         )
         if existing and existing.get("picks"):
             return {
-                "picks": existing.get("picks") or [],
+                "picks": drop_hidden(existing.get("picks") or []),
                 "built_now": False,
                 "source": "snapshot",
                 "total_before_filter": existing.get("total_before_filter"),
@@ -126,7 +128,7 @@ async def build_or_load_t20_snapshot(
         {"date": date_iso, "type": MENU_LIST_TYPE, "list_key": list_key},
         {"_id": 0, "picks": 1},
     )
-    raw_picks = [_pick_to_snapshot_shape(p) for p in ((menu or {}).get("picks") or [])]
+    raw_picks = drop_hidden([_pick_to_snapshot_shape(p) for p in ((menu or {}).get("picks") or [])])
     if not raw_picks:
         logger.info(f"[t20-rollover] date={date_iso} no saved {MENU_LIST_TYPE} list")
         return {
@@ -174,7 +176,7 @@ async def build_or_load_t20_snapshot(
             {"_id": 0},
         )
         if existing and existing.get("picks"):
-            picks = existing["picks"]
+            picks = drop_hidden(existing["picks"])
             dropped = existing.get("dropped_betway_supported") or dropped
 
     return {

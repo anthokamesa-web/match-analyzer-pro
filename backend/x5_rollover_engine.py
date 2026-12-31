@@ -26,6 +26,7 @@ import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from hidden_picks import drop_hidden, refresh as refresh_hidden
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,9 @@ async def load_x5_snapshot_picks(db, date_str: str,
         q["list_key"] = list_key
     out: List[Dict[str, Any]] = []
     seen: set = set()
+    await refresh_hidden(db)
     async for snap in db[PICKS_COL].find(q, {"_id": 0, "picks": 1, "list_key": 1}):
-        for p in snap.get("picks") or []:
+        for p in drop_hidden(snap.get("picks") or []):
             mid = str(p.get("match_id") or "")
             if mid and mid in seen:
                 continue

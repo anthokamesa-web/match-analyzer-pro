@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from hidden_picks import is_hidden
 
 from auto_bet_engine import (
     AutoBetConfig,
@@ -164,6 +165,9 @@ class ParlayVerdict:
 # ─────────────────────────────────────────────────────────────
 def _validate_leg(leg: ParlayLeg, autobet: AutoBetConfig, min_leg_conf: float) -> LegVerdict:
     v = LegVerdict(ok=True)
+    if is_hidden(leg.market_label, leg.pick):
+        v.ok = False
+        v.reasons.append(f"'{leg.market_label} {leg.pick}' is switched off on this platform")
     if leg.odds <= 1.0:
         v.ok = False
         v.reasons.append(f"Leg odds {leg.odds} must be > 1.0")

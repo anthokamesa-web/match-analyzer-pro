@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from hidden_picks import mongo_row_filter as hidden_row_filter
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -42,7 +43,7 @@ def build_quantum_accuracy_router(db) -> APIRouter:
         }
         agg = [
             {"$match": match_stage},
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},
                 "results.market_type": {"$nin": list(disabled)},
@@ -146,7 +147,7 @@ def build_quantum_accuracy_router(db) -> APIRouter:
         # Per (market_type, prediction) breakdown; folded to display keys below.
         agg = [
             {"$match": {"settled_at": {"$gte": cutoff}}},
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {"results.outcome": {"$in": [True, False]}}},
             {"$group": {
                 "_id": {
@@ -207,7 +208,7 @@ def build_quantum_accuracy_router(db) -> APIRouter:
         }
         pipeline = [
             match_stage,
-            {"$unwind": "$results"},
+            {"$unwind": "$results"}, {"$match": hidden_row_filter()},
             {"$match": {
                 "results.outcome": {"$in": [True, False]},
                 "results.league_name": {"$ne": None, "$nin": ["", "Unknown"]},
