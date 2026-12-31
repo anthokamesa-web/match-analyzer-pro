@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import { toast } from "sonner";
 import { useAuth } from "../context/AuthContext";
+import TopNav from "../components/TopNav";
 import { API, errorText, fmtDate, money, TIER_NAMES } from "../lib/billing";
 
 export default function AdminBillingPage() {
   const { user } = useAuth();
   if (!user?.is_admin) return <p className="p-10 text-zinc-400" data-testid="admin-only">Admins only.</p>;
-  return <AdminBilling />;
+  return <><TopNav /><AdminBilling /></>;
 }
 
 function AdminBilling() {
@@ -63,7 +64,7 @@ function AdminBilling() {
             <li key={m.user_id} className="flex flex-wrap items-center gap-3 p-4" data-testid={`member-row-${m.user_id}`}>
               <span className="min-w-[180px] text-white">{m.email}</span>
               <span>{TIER_NAMES[m.tier] || "—"} · {m.status}</span>
-              <span className="text-zinc-400">until {fmtDate(m.current_period_end)}</span>
+              <span className="text-zinc-400">{["active", "trialing"].includes(m.status) ? `until ${fmtDate(m.current_period_end)}` : `ended${m.refunded_at ? ` ${fmtDate(m.refunded_at)}` : ""}`}</span>
               {m.status !== "refunded" && (
                 <button data-testid={`member-refund-${m.user_id}`} className="ml-auto rounded-md border border-zinc-600 px-3 py-1 hover:border-white"
                         onClick={() => window.confirm(`Refund ${m.email}'s last payment and end access now?`)

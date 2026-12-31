@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { Sparkles } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import GoldSubNav from "./GoldSubNav";
@@ -31,7 +32,7 @@ export default function GoldSectionLayout({
         <Sparkles className="w-14 h-14 mb-3 text-amber-400" />
         <h1 className="text-3xl font-display font-black tracking-widest mb-2">GOLD MEMBERSHIP</h1>
         <p className="text-amber-500/70 text-sm mb-4">
-          This is a premium tier. Ask an admin to activate GOLD on your account.
+          This is a premium tier. <Link to="/pricing?plan=gold" data-testid="gold-locked-pricing-link" className="underline text-amber-300">See the Gold plan</Link>
         </p>
       </div>
     );

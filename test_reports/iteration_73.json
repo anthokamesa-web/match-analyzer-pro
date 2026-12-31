@@ -1,0 +1,44 @@
+{
+  "summary": "Billing/Stripe membership feature tested with billing OFF. Backend: 21/21 new API tests pass (plus 30/30 existing unit tests in test_billing.py). Frontend: every requested flow works. Logged-out public home shows nav, hero CTA, a text-only featured match (Leeds vs Everton, Premier League, from /api/public/featured-match, no images), 5 plan cards with Pro marked RECOMMENDED, FAQ, the no-guarantee note and no made-up stats. Logged-out /pricing shows the banner, and plan-cta-pro goes to /auth?next=%2Fpricing%3Fplan%3Dpro. For testuser1, plan CTAs show the 'billing hasn't launched' toast and send no checkout request; /halftime, /asian-handicap and /autopilot render normally (no upgrade prompt); /gold shows the old Gold gate because testuser1 is not Gold; /admin/billing shows 'Admins only' and the token is kept. The account page shows Pro · Refunded, the renewal date and 2 paid invoices ($39 and $0). For admin, the Basic trial dialog shows Jan 5, 2027, '$9 every 30 days' and the Account → Membership → Cancel text. The confirm button is disabled until the box is ticked, 'Not now' closes the dialog, and confirming goes to checkout.stripe.com in Sandbox mode ('5 days free, then $9.00 every 30 days starting January 5, 2027'). The request body is only tier/origin_url/accept_terms (no amount). Élite apply worked, the account then showed 'pending', and admin Reject worked. The admin billing page shows billing OFF, the Élite requests list and testuser1 as Pro · refunded. Admin badge is Élite with 'Admin accounts have full access' and Gold nav links are present. /payment/cancel and /payment/success (no session_id, or cs_test_unknown) show the right states. No unexpected logouts.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/billing/elite/apply", "issue": "No _may_buy check, so a non-admin can send an Élite request through the API while billing is off (the UI blocks it with a toast). Harmless but inconsistent."},
+      {"endpoint": "GET /api/billing/status/{session_id}", "issue": "Unauthenticated and returns 'tier' as well as session_id/status/payment_status (the playbook expects only those 3). Low risk."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "MembershipPanel (refunded/ended subscription)", "issue": "A refunded sub still says 'Renews on Jan 30, 2027' and shows an 'Update card' button. For refunded/canceled it should say Ended/Refunded, hide the renewal date and offer 'See plans'. AdminBillingPage also shows 'until Jan 30, 2027' for the refunded row.", "selector": "[data-testid='account-renewal-date'], [data-testid='account-portal-button']", "priority": "MEDIUM"}
+    ],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "PublicHomePage (logged out)", "issues": ["Two footers: the new public footer (logo, no-guarantee note, Privacy) is followed by the app's global footer (Daily slips, Language, Preferences). Hide the global footer on public pages."]},
+      {"screen": "PublicNav mobile (390px)", "issues": ["'Log in' and 'Get started' wrap onto 2 lines, and the logo tagline wraps.", "The Pricing/Help links are hidden on mobile and there is no menu button."]},
+      {"screen": "/admin/billing", "issues": ["There is no app header/nav at the top of the page (other pages such as /account have it), so there is no in-page way back."]},
+      {"screen": "/gold for a non-Gold user", "issues": ["The old copy 'Ask an admin to activate GOLD on your account' doesn't fit now that Gold can be bought. Consider linking to /pricing?plan=gold (fine while billing is off)."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_billing_api.py", "/app/backend/tests/test_billing.py", "/app/test_reports/pytest/billing_api.xml"],
+  "action_items": [
+    "MembershipPanel: for status refunded/canceled, hide 'Renews on' and 'Update card', and show an ended state with a link to /pricing",
+    "Hide the global app footer on PublicHomePage (and on /pricing when logged out) so there aren't two footers",
+    "Make PublicNav responsive on mobile (no wrapping buttons, add a way to reach Pricing/Help)",
+    "Add the app header/nav to /admin/billing",
+    "Optional: add the _may_buy check to /billing/elite/apply"
+  ],
+  "critical_code_review_comments": [
+    "Webhook: when STRIPE_WEBHOOK_SECRET is unset it re-fetches the event from Stripe by id, so forged bodies get 400 (checked). Idempotency through billing_events is fine.",
+    "RequirePlan caches a failed /billing/plans call as billing_enabled=false for the whole session. The server still enforces access, but once billing is live a single network error opens the UI gate until reload.",
+    "charge.refunded revokes access on any refund, including partial ones. This matches the owner's 'refund ends access' choice, but note it.",
+    "admin_refund refunds only the latest charge.",
+    "Each checkout click creates a real Stripe session and sets billing_trial.pending on the user. This is handled correctly: the next checkout takes over the claim, and the expired webhook releases it."
+  ],
+  "updated_files": ["/app/backend/tests/test_billing_api.py"],
+  "success_rate": {"backend": "100% (21/21 + 30/30 unit)", "frontend": "100% of requested flows; 1 medium UX bug + 4 design notes"},
+  "seed_data_creation": "One Élite application created as admin (message 'TEST_ elite request from testing agent'), rejected through the UI, then deleted by user_id+message. The admin checkout test (stopped at checkout.stripe.com) left a payment_transactions record (session cs_test_a0uPFHYC..., initiated/pending) and admin.billing_trial={state: pending, session_id}. I couldn't expire it with the .env key (AuthenticationError: the backend uses the process-env key). It will be released by the checkout.session.expired webhook within 24h, and a new basic checkout takes over the claim anyway. No card details were entered.",
+  "test_credentials": "testuser1@ndakubet.com / TESTUSER1_PASSWORD, admin@ndakubet.com / ADMIN_PASSWORD (from backend .env); tokens injected into localStorage ndaku_token",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Billing OFF (BILLING_ENABLED unset). testuser1: membership status refunded (Pro), billing_trial used, 2 paid invoices. Admin: is_admin+is_gold, trial still available (pending claim from a test checkout). Run pytest tests/test_billing_api.py -p no:xdist. Do not complete Stripe checkouts."
+}

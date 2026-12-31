@@ -318,7 +318,7 @@ def build_billing(db):
                     rec = await db.payment_transactions.find_one({"session_id": session_id}, {"_id": 0})
             except stripe.StripeError:
                 pass
-        return {k: rec.get(k) for k in ("session_id", "status", "payment_status", "tier")}
+        return {k: rec.get(k) for k in ("session_id", "status", "payment_status")}
 
     # ── signed-in member ───────────────────────────────────────
     @router.get("/billing/me")
@@ -494,6 +494,7 @@ def build_billing(db):
 
     @router.post("/billing/elite/apply")
     async def elite_apply(body: EliteIn, user=Depends(current_user)):
+        _may_buy(user)
         app = await _elite_app(user["id"])
         if app and app["status"] in ("pending", "approved"):
             raise HTTPException(409, "You already have an Élite request.")

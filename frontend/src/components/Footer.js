@@ -6,6 +6,7 @@ import ThemeToggle from "./ThemeToggle";
 import DesignModeToggle from "./terminal/DesignModeToggle";
 import { BUILD_VERSION, BUILD_SHA, BUILD_TIME_ISO } from "../lib/buildInfo";
 import { hasGold } from "../lib/billing";
+import { useLocation } from "react-router-dom";
 
 /**
  * Site-wide footer rendered below every page.
@@ -16,11 +17,16 @@ import { hasGold } from "../lib/billing";
  * admins only).  The top rail keeps only the primary nav so the
  * search bar and Place Parlay CTA breathe on 1440-1920px screens.
  */
+const PUBLIC_PATHS = ["/pricing", "/payment/success", "/payment/cancel"];
+
 export const Footer = () => {
   const { t } = useTranslation();
-  const { user } = useAuth();
+  const { user, token } = useAuth();
+  const { pathname } = useLocation();
   const year = new Date().getFullYear();
   const showGold = hasGold(user);
+  // Public marketing pages carry their own footer.
+  if (PUBLIC_PATHS.includes(pathname) || (pathname === "/" && !token)) return null;
 
   return (
     <footer

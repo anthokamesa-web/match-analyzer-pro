@@ -7,7 +7,7 @@ export const Logo = () => (
     <span className="text-xl font-extrabold tracking-tight text-white">
       NDAKU<span className="text-[#dc2626]">BET</span>
     </span>
-    <span className="mt-1 text-[10px] font-semibold uppercase tracking-[0.25em] text-zinc-500">Predict · Analyze · Win</span>
+    <span className="mt-1 hidden text-[10px] font-semibold uppercase tracking-[0.25em] text-zinc-500 sm:block">Predict · Analyze · Win</span>
   </Link>
 );
 
@@ -39,13 +39,19 @@ export const PublicNav = ({ active }) => {
           ) : (
             <>
               <Link to="/auth" data-testid="nav-btn-login"
-                    className="rounded-md border border-zinc-600 px-4 py-2 text-sm text-white hover:border-white">Log in</Link>
+                    className="whitespace-nowrap rounded-md border border-zinc-600 px-3 py-2 text-sm text-white hover:border-white sm:px-4">Log in</Link>
               <Link to="/auth?next=/pricing" data-testid="nav-btn-get-started"
-                    className="rounded-md bg-[#dc2626] px-4 py-2 text-sm font-semibold text-white hover:bg-[#b91c1c]">Get started</Link>
+                    className="whitespace-nowrap rounded-md bg-[#dc2626] px-3 py-2 text-sm font-semibold text-white hover:bg-[#b91c1c] sm:px-4">Get started</Link>
             </>
           )}
         </div>
       </div>
+      <nav className="flex gap-5 overflow-x-auto border-t border-[#1f1f23] px-5 py-2 text-sm md:hidden" data-testid="mobile-public-nav">
+        {LINKS.map(([label, to, id]) => (
+          <a key={id} href={to} data-testid={`${id}-mobile`}
+             className={active === label ? "whitespace-nowrap text-white" : "whitespace-nowrap text-zinc-400"}>{label}</a>
+        ))}
+      </nav>
     </header>
   );
 };

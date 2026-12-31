@@ -58,7 +58,13 @@ export const MembershipPanel = () => {
         <p className="mt-3 text-sm text-zinc-400" data-testid="account-legacy-gold">You’re an existing Gold member — Gold stays free for you.</p>
       )}
       {me.source === "admin" && <p className="mt-3 text-sm text-zinc-400">Admin accounts have full access.</p>}
-      {sub ? (
+      {sub && !live && (
+        <p className="mt-4 text-sm text-zinc-400" data-testid="account-plan-ended">
+          {TIER_NAMES[sub.tier] || "Plan"} · {STATUS[sub.status] || sub.status}. You won’t be charged.{" "}
+          <Link to="/pricing" data-testid="account-see-plans-link" className="text-[#dc2626] hover:underline">See plans</Link>
+        </p>
+      )}
+      {live ? (
         <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3">
           <div><dt className="text-zinc-500">Plan</dt><dd className="text-white">{TIER_NAMES[sub.tier] || "—"} · {STATUS[sub.status] || sub.status}</dd></div>
           <div><dt className="text-zinc-500">{sub.status === "trialing" ? "Trial ends" : sub.cancel_at_period_end ? "Access until" : "Renews on"}</dt>
@@ -67,7 +73,7 @@ export const MembershipPanel = () => {
           <div><dt className="text-zinc-500">Price</dt><dd className="font-mono tabular-nums text-white">
             {sub.amount_cents ? `${money(sub.amount_cents)} / 30 days` : "—"}</dd></div>
         </dl>
-      ) : !me.tier && (
+      ) : !sub && !me.tier && (
         <p className="mt-3 text-sm text-zinc-400">You don’t have a membership yet. <Link to="/pricing" className="text-[#dc2626] hover:underline">See plans</Link></p>
       )}
       {live && sub.cancel_at_period_end && (
@@ -81,7 +87,7 @@ export const MembershipPanel = () => {
           <button data-testid="account-resume-sub-button" disabled={busy} onClick={() => act(resumePlan, "Your plan will keep renewing")}
                   className="rounded-md bg-[#dc2626] px-4 py-2 text-sm font-semibold text-white">Keep my plan</button>)}
         {live && <Link to="/pricing" data-testid="account-change-plan-link" className="rounded-md border border-zinc-600 px-4 py-2 text-sm hover:border-white">Change plan</Link>}
-        {sub && <button data-testid="account-portal-button" disabled={busy} onClick={() => openPortal().catch((e) => toast.error(errorText(e)))}
+        {live && <button data-testid="account-portal-button" disabled={busy} onClick={() => openPortal().catch((e) => toast.error(errorText(e)))}
                         className="rounded-md border border-zinc-600 px-4 py-2 text-sm hover:border-white">Update card</button>}
       </div>
       {app && (

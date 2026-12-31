@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import axios from "axios";
 import { CheckCircle2, Loader2, XCircle } from "lucide-react";
-import { API, TIER_NAMES } from "../lib/billing";
+import { API } from "../lib/billing";
 
 const Shell = ({ children, testId }) => (
   <div className="flex min-h-screen items-center justify-center bg-[#09090b] px-5 text-zinc-200">
@@ -13,14 +13,12 @@ const Shell = ({ children, testId }) => (
 export function PaymentSuccessPage() {
   const [params] = useSearchParams();
   const [state, setState] = useState("checking");
-  const [tier, setTier] = useState(null);
   useEffect(() => {
     const id = params.get("session_id");
     let tries = 0, timer;
     const poll = async () => {
       try {
         const { data } = await axios.get(`${API}/billing/status/${id}`);
-        setTier(data.tier);
         if (data.status === "completed") return setState("paid");
         if (["failed", "expired"].includes(data.payment_status)) return setState("failed");
       } catch { return setState("failed"); }
@@ -35,7 +33,7 @@ export function PaymentSuccessPage() {
         <p className="mt-4" data-testid="payment-status-checking">Confirming your payment with Stripe…</p></>}
       {state === "paid" && <><CheckCircle2 className="mx-auto h-10 w-10 text-[#22c55e]" />
         <h1 className="mt-4 text-xl font-semibold text-white" data-testid="payment-status-paid">
-          Welcome to {TIER_NAMES[tier] || "your plan"}</h1>
+          Welcome aboard</h1>
         <p className="mt-2 text-sm text-zinc-400">Your membership is active. Manage it any time from your account.</p></>}
       {state === "pending" && <p data-testid="payment-status-pending">Still confirming — refresh this page in a minute.</p>}
       {state === "failed" && <><XCircle className="mx-auto h-10 w-10 text-[#f43f5e]" />

@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import { useAuth } from "../context/AuthContext";
@@ -151,7 +152,7 @@ export default function GoldMembershipPage() {
       <div className="min-h-screen bg-black text-amber-300 flex flex-col items-center justify-center p-8" data-testid="gold-locked">
         <Sparkles className="w-14 h-14 mb-3 text-amber-400" />
         <h1 className="text-3xl font-display font-black tracking-widest mb-2">GOLD MEMBERSHIP</h1>
-        <p className="text-amber-500/70 text-sm mb-4">This is a premium tier. Ask an admin to activate GOLD on your account.</p>
+        <p className="text-amber-500/70 text-sm mb-4">This is a premium tier. <Link to="/pricing?plan=gold" data-testid="gold-locked-pricing-link" className="underline text-amber-300">See the Gold plan</Link></p>
       </div>
     );
   }
