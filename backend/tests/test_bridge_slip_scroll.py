@@ -15,7 +15,10 @@ if str(BACKEND) not in sys.path:
 import betway_bridge  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_bridge_over_under_line import STAKE, SlipBetway, _sel, run  # noqa: E402,F401
+import test_bridge_over_under_line as _ou  # noqa: E402
+
+STAKE, SlipBetway, _sel = _ou.STAKE, _ou.SlipBetway, _ou._sel
+run = _ou.run          # shared fixture
 
 LEG = "Arsenal v Chelsea Total Goals Over 2.5 1.85"
 

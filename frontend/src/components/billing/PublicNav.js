@@ -1,6 +1,7 @@
 import React from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
+import { NoGuaranteeNote } from "./PlanCards";
 
 export const Logo = () => (
   <Link to="/" data-testid="brand-logo" className="flex flex-col leading-none">
@@ -9,6 +10,16 @@ export const Logo = () => (
     </span>
     <span className="mt-1 hidden text-[10px] font-semibold uppercase tracking-[0.25em] text-zinc-500 sm:block">Predict · Analyze · Win</span>
   </Link>
+);
+
+export const PublicFooter = () => (
+  <footer className="border-t border-[#1f1f23]" data-testid="public-footer">
+    <div className="mx-auto flex max-w-7xl flex-col gap-6 px-5 py-10 lg:flex-row lg:items-start lg:justify-between lg:px-8">
+      <Logo />
+      <NoGuaranteeNote className="max-w-xl" />
+      <Link to="/privacy" data-testid="public-footer-privacy" className="text-xs text-zinc-500 hover:text-white">Privacy</Link>
+    </div>
+  </footer>
 );
 
 const LINKS = [

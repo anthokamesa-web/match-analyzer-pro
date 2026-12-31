@@ -2,8 +2,8 @@ import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowRight, CalendarDays, Clock, ShieldCheck, BarChart3, Layers, PlayCircle } from "lucide-react";
 import axios from "axios";
-import { PublicNav, Logo } from "../components/billing/PublicNav";
-import { PlanCards, NoGuaranteeNote } from "../components/billing/PlanCards";
+import { PublicNav, PublicFooter } from "../components/billing/PublicNav";
+import { PlanCards } from "../components/billing/PlanCards";
 import { API, getPlans } from "../lib/billing";
 
 const HERO_IMG = "https://images.pexels.com/photos/28827841/pexels-photo-28827841.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=900&w=1600";
@@ -156,13 +156,7 @@ export default function PublicHomePage() {
         </dl>
       </section>
 
-      <footer className="border-t border-[#1f1f23]">
-        <div className="mx-auto flex max-w-7xl flex-col gap-6 px-5 py-10 lg:flex-row lg:items-start lg:justify-between lg:px-8">
-          <Logo />
-          <NoGuaranteeNote className="max-w-xl" />
-          <Link to="/privacy" className="text-xs text-zinc-500 hover:text-white">Privacy</Link>
-        </div>
-      </footer>
+      <PublicFooter />
     </div>
   );
 }

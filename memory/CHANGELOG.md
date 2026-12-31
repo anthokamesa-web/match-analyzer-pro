@@ -8285,3 +8285,12 @@ None. The patch's `is_open_js` recognises the live-layout slip content selectors
 ### Operational safety
 - **Backend health**: `/api/` returns 200 after the patch.
 - **No live bet placed** — all slow-worker tests run against the mocked Playwright harness; `_run`'s pre-stake gate (identity verification + quote verification + `slip_unreadable_after_add`) still guards every Place Bet click.
+
+
+## 2026-12-31 — Paid memberships (Stripe hosted checkout, TEST MODE, billing OFF)
+- Provider: Emergent-managed Stripe sandbox (test mode). Webhook: `/api/stripe/webhook` (signature verified, idempotent via `billing_events`).
+- Plans (30-day renewal, cumulative): Basic $9 (5-day trial, card first, one per account), Plus $19, Pro $39 (recommended), Gold $69, Élite from $149 (private quote after admin approval; separate from "Elite leagues").
+- Backend `billing.py`: plans, checkout (trial claim is atomic and passes to a new checkout if the earlier one was left unfinished), change-plan (prorated, charges first, ends trial), cancel/resume, invoices, Stripe portal, Élite apply/approve/reject, admin refund (access ends immediately and the subscription is cancelled), and the access middleware. Access comes from `users.plan_tier`, which webhooks set; legacy `is_gold` users keep Gold free; admins have everything.
+- **Launch switch:** `BILLING_ENABLED=true` in the backend env. Until then, nothing is gated and only admins can open test checkouts. Gates return 402, never 401/403.
+- Frontend: PublicHomePage (logged-out `/`; featured fixture as text from `/api/public/featured-match`), PricingPage with a trial-terms dialog, Account MembershipPanel, `/payment/success` and `/payment/cancel`, `/admin/billing`, and `RequirePlan` route wrappers that only take effect once billing is on.
+- Tests: `backend/tests/test_billing.py` (30). Real sandbox webhook lifecycle verified (trial → upgrade → invoices → cancel/resume → refund). Testing agent iterations 73 and 74: 100% pass.

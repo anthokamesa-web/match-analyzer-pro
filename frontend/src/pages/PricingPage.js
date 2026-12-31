@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useAuth } from "../context/AuthContext";
-import { PublicNav } from "../components/billing/PublicNav";
-import { PlanCards, NoGuaranteeNote } from "../components/billing/PlanCards";
+import { PublicNav, PublicFooter } from "../components/billing/PublicNav";
+import { PlanCards } from "../components/billing/PlanCards";
 import { CheckoutTermsDialog } from "../components/billing/CheckoutTermsDialog";
 import { EliteApplyDialog } from "../components/billing/EliteApplyDialog";
 import { getPlans, getMe, startCheckout, changePlan, errorText, TIER_NAMES } from "../lib/billing";
@@ -89,8 +89,8 @@ export default function PricingPage() {
                                  current={active ? me.subscription.tier : null}
                                  trialAvailable={me ? me.trial_available : true} />}
         </div>
-        <NoGuaranteeNote className="mt-10 max-w-3xl" />
       </main>
+      <PublicFooter />
       <CheckoutTermsDialog plan={chosen} trial={trial} trialDays={catalog?.trial_days || 5} busy={busy}
                            open={!!chosen} onOpenChange={(o) => !o && setChosen(null)} onConfirm={confirm} />
       <EliteApplyDialog open={eliteOpen} onOpenChange={setEliteOpen} status={me?.elite_application?.status}

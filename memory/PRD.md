@@ -9041,3 +9041,11 @@ real user input).
 - A fake native-host `bridge.status.result` frame sent between pings refreshed Mongo `last_seen_at` within 1s.
 - Known issue: `tests/test_x5_rollover_dry.py` has 2 tests failing for missing asyncio markers. These failures existed before this work.
 
+
+
+## Memberships (2026-12-31)
+Paid tiers Basic/Plus/Pro/Gold/Élite run on Stripe in test mode, and billing is OFF until the owner approves launch (set `BILLING_ENABLED=true`, then claim the Stripe sandbox). See CHANGELOG 2026-12-31.
+Backlog:
+- P1: Launch checklist: claim Stripe, set the flag, deploy.
+- P1: Email receipts and trial-ending reminders.
+- P2: Annual plans; Élite quote emails.

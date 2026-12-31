@@ -1,0 +1,29 @@
+{
+  "summary": "Retested the 6 fixes and the trial-dialog regression with billing OFF. No Stripe checkout was completed. All 6 fixes pass. FIX1: /account for testuser1 shows 'Pro · Refunded. You won’t be charged. See plans', and the link goes to /pricing. There is no account-renewal-date, no account-portal-button and no 'Update card'. The invoice list still has the 2 paid invoices ($39 and $0). FIX2: logged out, /, /pricing and /payment/cancel have no site-footer; / shows only the public footer, and /account shows site-footer. FIX3: at 390px, 'Log in' and 'Get started' each fit on one line, the tagline is hidden, the page does not scroll sideways, and mobile-public-nav shows Predictions, Pricing, Track Record and Help. nav-link-pricing-mobile goes to /pricing. FIX4: /admin/billing has TopNav at the top, and the testuser1 row says 'Pro · refunded  ended Dec 31, 2026' (no 'until Jan 30, 2027'). FIX5: /gold for testuser1 shows gold-locked with no 'Ask an admin' text, and gold-locked-pricing-link has href /pricing?plan=gold. The page reads the param and removes it from the URL, as designed. FIX6: elite/apply as testuser1 returns 409; the status route returns exactly session_id, status and payment_status. /payment/success shows the failed state for cs_test_unknown and for a real expired session. Regression: the admin Basic trial dialog shows Jan 5, 2027 and '$9 every 30 days', the confirm button is disabled until the box is ticked, and Esc closes it. No checkout request was sent.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "GET /api/billing/plans (ingress)", "issue": "Returned 502 once in 2 full runs. The backend event loop stalls 2-3s under cron and prediction load (cron_jobs loop-lag warnings), and logins took over 30s in the first run. This is a load problem, not a billing bug."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "/pricing", "issues": ["Because of PUBLIC_PATHS the page has no footer at all, logged in or out: only the disclaimer paragraph, no Privacy link. The public home has a proper public footer; consider reusing it on /pricing.", "Logged-in users on /pricing see PublicNav ('Open app') rather than the app TopNav. Acceptable, but different from the other signed-in pages."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/test_billing_api.py", "/app/test_reports/pytest/billing_api_iter74.xml"],
+  "action_items": ["Optional: add the public footer (with the Privacy link) to /pricing and /payment/* pages", "Optional: look into the event-loop stalls that cause slow logins and the occasional 502"],
+  "critical_code_review_comments": [
+    "AdminBillingPage: a 'canceled' membership with no refunded_at shows just 'ended' with no date. Consider falling back to current_period_end.",
+    "'Welcome aboard' could not be checked in a browser: there is no completed session in payment_transactions and completing a checkout is not allowed. Code review: PaymentResultPage switches to 'paid' when status === 'completed' and does not depend on the removed tier field."
+  ],
+  "updated_files": ["/app/backend/tests/test_billing_api.py (added TestIter74; timeouts raised from 30s to 90s)"],
+  "success_rate": {"backend": "100% of the new checks (22/23 overall; the 1 failure is a flaky ingress 502 on /billing/plans, which passed in the previous run)", "frontend": "100%"},
+  "flaky_tests": ["TestPublic::test_plans: 502 in 1 of 2 runs (backend load)"],
+  "seed_data_creation": "None. elite/apply returned 409, so no record was created.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Billing OFF. testuser1 has a Pro membership with status refunded (refunded_at Dec 31, 2026) and 2 paid invoices. payment_transactions holds only basic sessions with status expired or pending, none completed. Run: pytest tests/test_billing_api.py -p no:xdist (the backend is slow; timeouts are 90s). Do not complete Stripe checkouts."
+}
