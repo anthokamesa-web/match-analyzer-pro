@@ -9049,3 +9049,6 @@ Backlog:
 - P1: Launch checklist: claim Stripe, set the flag, deploy.
 - P1: Email receipts and trial-ending reminders.
 - P2: Annual plans; Élite quote emails.
+
+## Hidden picks (Dec 2026)
+- Platform-wide hidden picks: Half-Time Under 0.5, Half-Time BTTS Yes, Under 2.5 Goals. Hidden by default everywhere (feeds, slips, automation, accuracy); admin switch in /admin/engines. Placed-bet records untouched. See CHANGELOG 2026-12-31.

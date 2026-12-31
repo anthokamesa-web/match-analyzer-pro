@@ -1,0 +1,34 @@
+{
+  "summary": "Tested the Hidden Picks feature (HT Under 0.5, HT BTTS Yes, FT Under 2.5) on backend and frontend. Admin API works: GET returns 3 picks, all hidden by default. Unauthenticated and non-admin calls get 401/403. Unknown key returns 404 and a missing body returns 422. Toggles are saved. Unhiding ft_under_25 brings back 94 Under 2.5 picks on schedule/day; hiding it again removes them. Unhiding ht_under_05 brings back HT Under 0.5. HT BTTS Yes did not reappear in feeds when unhidden, most likely because the engine is not producing it now (likely a separate yes-side veto); it did reappear in accuracy. With the defaults, schedule/day (today, tomorrow, 2027-01-01), top15, top20-elite, x5-elite, halftime-betslip, daily-double today/history, gold daily-picks/schedule/feed and match analysis are clean. Allowed picks still show: HT BTTS No, HT Over 0.5, Over 2.5, FT BTTS Yes. accuracy/stats, track_record, by_league, the quantum equivalents and gold accuracy/overview are clean, and accuracy by_market toggles with the switch. A scan of 106 GET endpoints found 3 accuracy endpoints that still show hidden markets: the calibration endpoints. Betway history, autopilot history and parlays are not scrubbed, but the DB has no placed bets with hidden legs, so the case where a placed bet has a hidden leg could not be checked with real data. Frontend: the admin /admin/engines Hidden picks card shows 3 rows. The switches update the status text ('Shown' / 'Hidden everywhere'), show a toast, and keep their state after a reload. The user pages /schedule and / show no hidden picks, but /accuracy shows the calibration rows 'OVER/UNDER 2.5 - UNDER' (from the leak above). All three picks were left hidden=true at the end (checked in the DB).",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "/api/accuracy/calibration, /api/quantum/accuracy/calibration, /api/admin/calibration/status", "issue": "Hidden markets are still shown in calibration accuracy: by_market keys and rows with market_type 'HT BTTS - Yes', 'HT O/U 0.5 - Under', 'Over/Under 2.5 - Under' (admin per_market too). Visible to users on the /accuracy page as 'OVER/UNDER 2.5 - UNDER'. RCA: hidden_picks.scrub only drops (a) dicts that have both a market key AND a pick key, and (b) dict-valued entries whose key classifies as hidden. Here the side is in the market_type label (no prediction field), so _is_pick_dict is False, and the by_market values are lists, not dicts, so the key check is skipped. classify('HT O/U 0.5 - Under','') already returns the right key. Fix: in scrub, also drop entries where is_hidden(k,'') and v is a list, and drop rows where market_type alone classifies as hidden (or filter in the calibration route builders).", "priority": "HIGH"}
+    ],
+    "minor": [
+      {"endpoint": "/api/accuracy/loss_insights", "issue": "Shows country x 'Over/Under 2.5' accuracy aggregated at market level. It is unclear whether Under 2.5 rows are excluded from that number; check that the source pipeline applies mongo_row_filter."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [
+      {"flow": "User /accuracy page", "issue": "The calibration table shows 'OVER/UNDER 2.5 - UNDER' (and possibly HT BTTS - Yes / HT O/U 0.5 - Under) because of the backend calibration leak", "affected_selectors": []}
+    ],
+    "design_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_hidden_picks_api.py", "/app/backend/tests/test_hidden_picks.py", "/app/test_reports/pytest/hidden_picks.xml"],
+  "action_items": [
+    "Scrub hidden markets from the calibration endpoints (/api/accuracy/calibration, /api/quantum/accuracy/calibration, /api/admin/calibration/status). Either make hidden_picks.scrub drop list-valued dict entries whose key is hidden and rows whose market_type label alone classifies as hidden, or filter in the calibration builders.",
+    "Optionally check that loss_insights aggregates exclude hidden rows."
+  ],
+  "critical_code_review_comments": [
+    "Middleware _hide_hidden_picks buffers and re-serialises every JSON /api response that contains 'nder'/'BTTS'. It works, but it is a broad catch-all. Engines use the in-process _state cache, so this only holds with --workers 1; separate cron processes would always use the default (hidden) state.",
+    "Bet records are protected only if the dict has stake/placed_at/bet_id keys. Nested leg containers that lack these keys (for example autopilot 'failed' entries without stake) could have legs scrubbed. Consider skipping paths like /api/autopilot/history and /api/betway/parlays.",
+    "parlay_engine._validate_leg also rejects hidden legs in manually built user parlays. This matches 'hide everywhere', but note that it blocks user choice."
+  ],
+  "updated_files": ["/app/backend/tests/test_hidden_picks_api.py"],
+  "success_rate": {"backend": "92% (33/36)", "frontend": "90%"},
+  "seed_data_creation": "None. Only the hidden_picks_settings toggles were changed, and all three were restored to hidden=true.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: REACT_APP_BACKEND_URL=... pytest tests/test_hidden_picks_api.py -n 0 (toggle tests must not run in parallel with feed tests). The login page is /auth (testids auth-tab-login, auth-email, auth-password, auth-submit). Setting a token in localStorage does not log you in. Gold endpoints return 403 for testuser1, so the test retries them as admin. The only remaining failures are the 3 calibration endpoints."
+}

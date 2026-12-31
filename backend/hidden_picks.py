@@ -112,13 +112,16 @@ _BET_RECORD_KEYS = ("stake", "placed_at", "bet_id_betway", "betway_bet_id")
 
 
 def _is_pick_dict(d: Dict[str, Any]) -> bool:
-    return any(k in d for k in _MARKET_KEYS) and any(k in d for k in _PICK_KEYS)
+    # A pick row names a market; the side may sit in the pick field or in the label ("HT BTTS - Yes").
+    return any(k in d for k in _MARKET_KEYS)
 
 
 def scrub(obj: Any) -> Any:
     """Remove hidden picks from any nested JSON payload (bet records are left intact)."""
     if isinstance(obj, list):
-        return [scrub(x) for x in obj if not (isinstance(x, dict) and _is_pick_dict(x) and is_hidden_row(x))]
+        return [scrub(x) for x in obj if not (
+            isinstance(x, dict) and _is_pick_dict(x) and not any(b in x for b in _BET_RECORD_KEYS)
+            and is_hidden_row(x))]
     if not isinstance(obj, dict) or any(k in obj for k in _BET_RECORD_KEYS):
         return obj
     out = {}
@@ -129,7 +132,7 @@ def scrub(obj: Any) -> Any:
             if not any(m in v for m in _MARKET_KEYS) and any(p in v for p in _PICK_KEYS) \
                     and is_hidden(k, v.get("prediction") or v.get("pick")):
                 continue
-        if isinstance(k, str) and isinstance(v, dict) and k not in _MARKET_KEYS and is_hidden(k, ""):
+        if isinstance(k, str) and isinstance(v, (dict, list)) and k not in _MARKET_KEYS and is_hidden(k, ""):
             continue
         out[k] = scrub(v)
     return out

@@ -8294,3 +8294,17 @@ None. The patch's `is_open_js` recognises the live-layout slip content selectors
 - **Launch switch:** `BILLING_ENABLED=true` in the backend env. Until then, nothing is gated and only admins can open test checkouts. Gates return 402, never 401/403.
 - Frontend: PublicHomePage (logged-out `/`; featured fixture as text from `/api/public/featured-match`), PricingPage with a trial-terms dialog, Account MembershipPanel, `/payment/success` and `/payment/cancel`, `/admin/billing`, and `RequirePlan` route wrappers that only take effect once billing is on.
 - Tests: `backend/tests/test_billing.py` (30). Real sandbox webhook lifecycle verified (trial → upgrade → invoices → cancel/resume → refund). Testing agent iterations 73 and 74: 100% pass.
+
+
+## 2026-12-31 — Bet history leg recovery
+- `/api/betway/history` Bet Slip legs recover match_id/fixture_id from `kept_selections`/`selections` (by idx, else teams+market+pick); numeric match_id → fixture_id. `parlay_tracker` retries numeric match_id as fixture_id. New slips store match_id/fixture_id/kickoff_utc in placed_selections. Tests: `tests/test_betway_history_leg_recovery.py`.
+
+## 2026-12-31 — Hidden picks (HT Under 0.5, HT BTTS Yes, FT Under 2.5)
+- `backend/hidden_picks.py`: classifier, admin settings (`hidden_picks_settings`, hidden by default), response scrubber, Mongo $match filter.
+- Hidden from: every /api JSON response (middleware in server.py; skips betway history/parlays, autopilot history, auth, billing, and any dict with stake/placed_at), schedule day, all compilers (daily slips, daily double, halftime, Gold, Top 20, X5, target payout), automation (autopilot, auto-bet, auto-parlay, X5/T20 rollover, progressive), accuracy (summary, track record, by_league, streaks, quantum, Gold accuracy, trust score, league accuracy).
+- Admin switch: `/admin/engines` → Hidden picks card; API GET/PUT `/api/admin/hidden-picks[/{key}]` (toggle triggers an accuracy rebuild).
+- Known: admin-only `/api/admin/calibration/status` still lists the names in its `underperforming_markets` string list.
+- Tests: `tests/test_hidden_picks.py`, `tests/test_hidden_picks_api.py`; testing agent iteration 75.
+
+## 2026-12-31 — Featured match logos
+- `/api/public/featured-match` returns `home_logo`/`away_logo`; home page card shows round logos with two-letter fallback on missing/broken images.

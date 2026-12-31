@@ -294,12 +294,15 @@ def build_billing(db):
         big = [39, 140, 135, 78, 61, 2, 3, 94, 88, 203, 253, 71, 262]
         q = {"status": "NS", "timestamp": {"$gte": int(now().timestamp())}}
         proj = {"_id": 0, "home_team.name": 1, "away_team.name": 1, "league.name": 1,
+                "home_team.logo": 1, "away_team.logo": 1,
                 "league.country": 1, "date": 1, "timestamp": 1, "league.id": 1}
         doc = await db.matches.find_one({**q, "league.id": {"$in": big}}, proj, sort=[("timestamp", 1)])
         doc = doc or await db.matches.find_one(q, proj, sort=[("timestamp", 1)])
         if not doc:
             return {"match": None}
         return {"match": {"home": doc["home_team"]["name"], "away": doc["away_team"]["name"],
+                          "home_logo": doc["home_team"].get("logo"),
+                          "away_logo": doc["away_team"].get("logo"),
                           "league": (doc.get("league") or {}).get("name"),
                           "country": (doc.get("league") or {}).get("country"),
                           "kickoff": doc.get("date")}}

@@ -79,3 +79,16 @@ def test_gold_extractors_never_swap_sides():
     assert _extract_ht_btts_pick({"markets": {"half_time_btts": {"yes": 0.6, "no": 0.4}}}) is None
     pick = _extract_ht_pick({"markets": {"first_half_goals": {"over_0_5": 0.2, "over_1_5": 0.1}}})
     assert pick == ("HT Over/Under 1.5", "Under 1.5", 90.0)
+
+
+def test_scrub_calibration_rows_with_side_in_label():
+    payload = {
+        "rows": [{"market_type": "HT BTTS - Yes", "n": 3}, {"market_type": "HT BTTS - No", "n": 4},
+                 {"market_type": "Over/Under 2.5 - Under", "n": 5}, {"market_type": "Over/Under 2.5 - Over", "n": 6},
+                 {"market_label": "Over/Under 2.5", "pick": "Under 2.5", "stake": 5}],
+        "by_market": {"HT O/U 0.5 - Under": [1, 2], "HT O/U 0.5 - Over": [3]},
+    }
+    out = hp.scrub(payload)
+    assert [r.get("market_type") or r.get("market_label") for r in out["rows"]] == [
+        "HT BTTS - No", "Over/Under 2.5 - Over", "Over/Under 2.5"]
+    assert list(out["by_market"]) == ["HT O/U 0.5 - Over"]

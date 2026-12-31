@@ -8364,7 +8364,8 @@ async def _hide_hidden_picks(request, call_next):
                     media_type="application/json", background=response.background)
 
 
-_HIDDEN_PICKS_SKIP = ("/api/betway/history", "/api/admin/hidden-picks", "/api/auth", "/api/billing")
+_HIDDEN_PICKS_SKIP = ("/api/betway/history", "/api/betway/parlays", "/api/autopilot/history",
+                      "/api/admin/hidden-picks", "/api/auth", "/api/billing")
 
 
 # Iter 107 — Security headers middleware.

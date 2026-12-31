@@ -9,6 +9,20 @@ import { API, getPlans } from "../lib/billing";
 const HERO_IMG = "https://images.pexels.com/photos/28827841/pexels-photo-28827841.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=900&w=1600";
 const BALL_IMG = "https://images.pexels.com/photos/16826134/pexels-photo-16826134.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940";
 
+function TeamLogo({ src, name, testId }) {
+  const [failed, setFailed] = useState(false);
+  const base = "h-10 w-10 shrink-0 rounded-full border border-[#1f1f23] sm:h-12 sm:w-12";
+  if (!src || failed) {
+    return (
+      <div data-testid={testId} className={`${base} flex items-center justify-center bg-[#18181b] text-xs font-bold text-zinc-300`}>
+        {(name || "").slice(0, 2).toUpperCase()}
+      </div>
+    );
+  }
+  return <img data-testid={testId} src={src} alt="" onError={() => setFailed(true)}
+              className={`${base} bg-white/5 object-contain p-1`} />;
+}
+
 function FeaturedMatch() {
   const [m, setM] = useState(undefined);
   useEffect(() => {
@@ -30,9 +44,17 @@ function FeaturedMatch() {
             {[m.country, m.league].filter(Boolean).join(" · ")}
           </p>
           <div className="mt-4 grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-center">
-            <span className="text-xl font-bold text-white" data-testid="featured-match-home">{m.home}</span>
+            <div className="flex min-w-0 flex-col items-center gap-2">
+              <TeamLogo src={m.home_logo} name={m.home} testId="featured-match-home-logo" />
+              <span className="max-w-full truncate text-lg font-bold text-white sm:text-xl" title={m.home}
+                    data-testid="featured-match-home">{m.home}</span>
+            </div>
             <span className="text-sm text-[#dc2626]">VS</span>
-            <span className="text-xl font-bold text-white" data-testid="featured-match-away">{m.away}</span>
+            <div className="flex min-w-0 flex-col items-center gap-2">
+              <TeamLogo src={m.away_logo} name={m.away} testId="featured-match-away-logo" />
+              <span className="max-w-full truncate text-lg font-bold text-white sm:text-xl" title={m.away}
+                    data-testid="featured-match-away">{m.away}</span>
+            </div>
           </div>
           {k && (
             <div className="mt-5 flex items-center justify-center gap-4 border-t border-[#1f1f23] pt-4 text-sm text-zinc-300">
