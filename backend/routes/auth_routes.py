@@ -16,6 +16,7 @@ import logging
 import re
 from typing import Dict, Any
 
+from billing import user_tier as _user_tier
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
@@ -78,6 +79,8 @@ async def _user_to_public(db, user: Dict[str, Any]) -> UserPublic:
         has_betway_account=has_betway,
         is_admin=bool(user.get("is_admin")),
         is_gold=bool(user.get("is_gold")),
+        plan_tier=user.get("plan_tier"),
+        member_tier=_user_tier(user),
         language=(user.get("language") or "en"),
         currency=(user.get("currency") or "USD").upper(),
         tv_country=(user.get("tv_country") or None),

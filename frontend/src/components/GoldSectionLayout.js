@@ -1,6 +1,7 @@
 import { Sparkles } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import GoldSubNav from "./GoldSubNav";
+import { hasGold } from "../lib/billing";
 
 // Iter 273 — Shared shell used by every /gold/* page.  Owns the GOLD
 // gate check, the hero band and the sub-navigation.  Children render
@@ -21,7 +22,7 @@ export default function GoldSectionLayout({
       </div>
     );
   }
-  if (!user.is_gold && !user.is_admin) {
+  if (!hasGold(user)) {
     return (
       <div
         className="min-h-screen bg-black text-amber-300 flex flex-col items-center justify-center p-8"

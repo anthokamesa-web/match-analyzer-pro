@@ -23,7 +23,8 @@ logger = logging.getLogger("gold_routes")
 
 
 def _require_gold(user):
-    if not (user.get("is_gold") or user.get("is_admin")):
+    from billing import has_tier
+    if not has_tier(user, "gold"):     # admin, legacy is_gold, or a paid Gold/Élite plan
         raise HTTPException(status_code=403, detail="GOLD Membership required")
     return user
 

@@ -78,6 +78,8 @@ class UserPublic(BaseModel):
     has_betway_account: bool = False
     is_admin: bool = False
     is_gold: bool = False   # Iter 251 — GOLD Membership premium tier
+    plan_tier: Optional[str] = None   # paid membership tier (Stripe webhooks)
+    member_tier: Optional[str] = None  # effective tier incl. admin / legacy Gold
     language: str = "en"
     currency: str = "USD"
     # Iter 136 — preferred country for "Where to Watch" TV broadcaster

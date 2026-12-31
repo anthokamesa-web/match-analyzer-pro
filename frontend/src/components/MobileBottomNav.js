@@ -19,6 +19,7 @@ import {
   LayoutGrid, Clock, ShieldCheck, Target, X, Sparkles,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { hasGold } from "../lib/billing";
 
 const TABS = [
   { kind: "link",   to: "/",         label: "Home",     icon: Home,         match: (p) => p === "/" || p === "" },
@@ -66,7 +67,7 @@ export default function MobileBottomNav() {
       {/* Iter 251 — GOLD Membership floating chip (mobile).
           Visible above the bottom-nav when user is GOLD or admin (admins are implicitly GOLD).
           Direct link to /gold — no need to open Markets sheet. */}
-      {(user?.is_gold || user?.is_admin) && (
+      {hasGold(user) && (
         <Link
           to="/gold"
           data-testid="gold-mobile-chip"

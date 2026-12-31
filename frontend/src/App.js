@@ -11,7 +11,6 @@ import StyleguideV2Page from "./pages/StyleguideV2Page";
 import StyleguideV3Page from "./pages/StyleguideV3Page";
 import BetwayLeaguesPage from "./pages/BetwayLeaguesPage";
 import TeamAliasesPage from "./pages/TeamAliasesPage";
-import LandingPage from "./pages/LandingPage";
 import { useAuth } from "./context/AuthContext";
 import MatchDetailsPage from "./pages/MatchDetailsPage";
 import HalftimePage from "./pages/HalftimePage";
@@ -69,6 +68,11 @@ import TerminalChrome from "./components/terminal/TerminalChrome";
 import { BetSlipProvider } from "./context/BetSlipContext";
 import { LiveSnapshotProvider } from "./context/LiveSnapshotContext";
 import { BetSlipDrawer } from "./components/BetSlipDrawer";
+import PublicHomePage from "./pages/PublicHomePage";
+import PricingPage from "./pages/PricingPage";
+import AdminBillingPage from "./pages/AdminBillingPage";
+import { PaymentSuccessPage, PaymentCancelPage } from "./pages/PaymentResultPage";
+import { RequirePlan } from "./components/billing/RequirePlan";
 import Footer from "./components/Footer";
 import { Toaster } from "@/components/ui/sonner";
 
@@ -130,35 +134,39 @@ function App() {
                   <Route path="/styleguide-v2" element={<StyleguideV2Page />} />
                   <Route path="/styleguide-v3" element={<StyleguideV3Page />} />
                   <Route path="/betway-leagues" element={<RequireAuth><BetwayLeaguesPage /></RequireAuth>} />
-                  <Route path="/target-payout" element={<RequireAuth><TargetPayoutPage /></RequireAuth>} />
+                  <Route path="/target-payout" element={<RequireAuth><RequirePlan tier="elite"><TargetPayoutPage /></RequirePlan></RequireAuth>} />
                   <Route path="/team-aliases" element={<RequireAuth><TeamAliasesPage /></RequireAuth>} />
-                  <Route path="/gold" element={<RequireAuth><GoldOverviewPage /></RequireAuth>} />
-                  <Route path="/gold/daily-picks" element={<RequireAuth><GoldDailyPicksPage /></RequireAuth>} />
-                  <Route path="/gold/schedule" element={<RequireAuth><GoldSchedulePage /></RequireAuth>} />
-                  <Route path="/gold/dossier" element={<RequireAuth><GoldDossierPage /></RequireAuth>} />
-                  <Route path="/gold/accuracy" element={<RequireAuth><GoldAccuracyPage /></RequireAuth>} />
-                  <Route path="/gold/miss-analyzer" element={<RequireAuth><GoldMissAnalyzerPage /></RequireAuth>} />
-                  <Route path="/gold/expert" element={<RequireAuth><GoldExpertPage /></RequireAuth>} />
-                  <Route path="/match/:matchId" element={<RequireAuth><MatchDetailsPage /></RequireAuth>} />
+                  <Route path="/gold" element={<RequireAuth><RequirePlan tier="gold"><GoldOverviewPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/daily-picks" element={<RequireAuth><RequirePlan tier="gold"><GoldDailyPicksPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/schedule" element={<RequireAuth><RequirePlan tier="gold"><GoldSchedulePage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/dossier" element={<RequireAuth><RequirePlan tier="gold"><GoldDossierPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/accuracy" element={<RequireAuth><RequirePlan tier="gold"><GoldAccuracyPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/miss-analyzer" element={<RequireAuth><RequirePlan tier="elite"><GoldMissAnalyzerPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/gold/expert" element={<RequireAuth><RequirePlan tier="gold"><GoldExpertPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/match/:matchId" element={<RequireAuth><RequirePlan tier="basic"><MatchDetailsPage /></RequirePlan></RequireAuth>} />
                   <Route path="/live" element={<RequireAuth><LiveNowPage /></RequireAuth>} />
                   <Route path="/live/:fixtureId" element={<RequireAuth><LiveMatchPage /></RequireAuth>} />
-                  <Route path="/live-ai" element={<RequireAuth><LiveNextGoalPage /></RequireAuth>} />
-                  <Route path="/live-ai/:fixtureId" element={<RequireAuth><LiveNextGoalPage /></RequireAuth>} />
-                  <Route path="/coach" element={<RequireAuth><CoachPage /></RequireAuth>} />
-                  <Route path="/coach/:slipId" element={<RequireAuth><CoachPage /></RequireAuth>} />
-                  <Route path="/asian-handicap" element={<RequireAuth><AsianHandicapPage /></RequireAuth>} />
-                  <Route path="/goal-timing" element={<RequireAuth><GoalTimingPage /></RequireAuth>} />
-                  <Route path="/halftime" element={<RequireAuth><HalftimePage /></RequireAuth>} />
-                  <Route path="/double-chance" element={<RequireAuth><DoubleChancePage /></RequireAuth>} />
-                  <Route path="/schedule" element={<RequireAuth><SchedulePage /></RequireAuth>} />
+                  <Route path="/live-ai" element={<RequireAuth><RequirePlan tier="pro"><LiveNextGoalPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/live-ai/:fixtureId" element={<RequireAuth><RequirePlan tier="pro"><LiveNextGoalPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/coach" element={<RequireAuth><RequirePlan tier="elite"><CoachPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/coach/:slipId" element={<RequireAuth><RequirePlan tier="elite"><CoachPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/asian-handicap" element={<RequireAuth><RequirePlan tier="pro"><AsianHandicapPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/goal-timing" element={<RequireAuth><RequirePlan tier="pro"><GoalTimingPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/halftime" element={<RequireAuth><RequirePlan tier="plus"><HalftimePage /></RequirePlan></RequireAuth>} />
+                  <Route path="/double-chance" element={<RequireAuth><RequirePlan tier="plus"><DoubleChancePage /></RequirePlan></RequireAuth>} />
+                  <Route path="/schedule" element={<RequireAuth><RequirePlan tier="basic"><SchedulePage /></RequirePlan></RequireAuth>} />
                   <Route path="/world-cup" element={<RequireAuth><WorldCupPage /></RequireAuth>} />
                   <Route path="/accuracy" element={<RequireAuth><AccuracyPage /></RequireAuth>} />
                   <Route path="/history" element={<RequireAuth><HistoryPage /></RequireAuth>} />
                   <Route path="/auth" element={<AuthPage />} />
+                  <Route path="/pricing" element={<PricingPage />} />
+                  <Route path="/payment/success" element={<PaymentSuccessPage />} />
+                  <Route path="/payment/cancel" element={<PaymentCancelPage />} />
+                  <Route path="/admin/billing" element={<RequireAuth><AdminBillingPage /></RequireAuth>} />
                   <Route path="/account" element={<RequireAuth><AccountPage /></RequireAuth>} />
-                  <Route path="/auto-bet" element={<RequireAuth><AutoBetPage /></RequireAuth>} />
-                  <Route path="/autopilot" element={<RequireAuth><AutopilotPage /></RequireAuth>} />
-                  <Route path="/account/betslips" element={<RequireAuth><DailyBetslipsPage /></RequireAuth>} />
+                  <Route path="/auto-bet" element={<RequireAuth><RequirePlan tier="elite"><AutoBetPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/autopilot" element={<RequireAuth><RequirePlan tier="elite"><AutopilotPage /></RequirePlan></RequireAuth>} />
+                  <Route path="/account/betslips" element={<RequireAuth><RequirePlan tier="elite"><DailyBetslipsPage /></RequirePlan></RequireAuth>} />
                   <Route path="/account/earnings" element={<RequireAuth><EarningsPage /></RequireAuth>} />
                   <Route path="/account/slip-history" element={<RequireAuth><SlipHistoryPage /></RequireAuth>} />
                   <Route path="/admin/health" element={<RequireAuth><AdminHealthPage /></RequireAuth>} />
@@ -167,10 +175,10 @@ function App() {
                   <Route path="/admin/sponsors" element={<RequireAuth><AdminSponsorsPage /></RequireAuth>} />
                   <Route path="/admin/data-gaps" element={<RequireAuth><AdminDataGapsPage /></RequireAuth>} />
                   <Route path="/admin/autopilot-slips" element={<RequireAuth><AdminAutopilotSlipsPage /></RequireAuth>} />
-                  <Route path="/analytics/confidence-trend" element={<RequireAuth><AnalyticsConfidenceTrendPage /></RequireAuth>} />
+                  <Route path="/analytics/confidence-trend" element={<RequireAuth><RequirePlan tier="elite"><AnalyticsConfidenceTrendPage /></RequirePlan></RequireAuth>} />
                   <Route path="/search" element={<RequireAuth><SearchPage /></RequireAuth>} />
                   <Route path="/team/:slug" element={<RequireAuth><TeamPage /></RequireAuth>} />
-                  <Route path="/weekend" element={<RequireAuth><WeekendPage /></RequireAuth>} />
+                  <Route path="/weekend" element={<RequireAuth><RequirePlan tier="plus"><WeekendPage /></RequirePlan></RequireAuth>} />
                   <Route path="/tournaments" element={<RequireAuth><TournamentHubPage /></RequireAuth>} />
                   <Route path="/my-teams" element={<RequireAuth><MyTeamsPage /></RequireAuth>} />
                   <Route path="/share/:date" element={<TrackRecordSharePage />} />
@@ -208,5 +216,5 @@ function RootGate() {
       </div>
     );
   }
-  return token ? <HomePage /> : <LandingPage />;
+  return token ? <HomePage /> : <PublicHomePage />;
 }

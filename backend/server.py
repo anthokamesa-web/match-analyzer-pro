@@ -8239,6 +8239,17 @@ try:
 except Exception as _gold_err:
     logger.exception("[gold] failed to mount routes: %s", _gold_err)
 
+# Paid memberships (Stripe hosted checkout).  Gating is enforced by the
+# middleware only when BILLING_ENABLED=true.
+import billing as _billing
+app.include_router(_billing.build_billing(db))
+_billing.install_access_middleware(app, db)
+
+
+@app.on_event("startup")
+async def _billing_catalog_sync():
+    await _billing.sync_catalog_on_startup()
+
 
 # Iter 110 — WebSocket endpoint for real-time live-match events
 # (goal / kickoff / HT / FT / red-card).  No auth required — the feed

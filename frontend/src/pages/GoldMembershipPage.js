@@ -15,6 +15,7 @@ import {
   Flag, MapPin, CloudSun, CalendarClock, Brain, Layers, Users, LineChart,
   Zap, Award, Trophy, Eye,
 } from "lucide-react";
+import { hasGold } from "../lib/billing";
 
 const API = process.env.REACT_APP_BACKEND_URL;
 
@@ -145,7 +146,7 @@ export default function GoldMembershipPage() {
       </div>
     );
   }
-  if (!user.is_gold && !user.is_admin) {
+  if (!hasGold(user)) {
     return (
       <div className="min-h-screen bg-black text-amber-300 flex flex-col items-center justify-center p-8" data-testid="gold-locked">
         <Sparkles className="w-14 h-14 mb-3 text-amber-400" />

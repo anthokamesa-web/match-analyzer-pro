@@ -1,64 +1,79 @@
 {
-  "theme": "Dark / High-Frequency Tactical Command Desk",
+  "theme": "Dark Sportsbook Analytics / Tactical Command",
   "palette": {
-    "background_base": "#06080d",
-    "surface_panel": "#0d121d",
-    "surface_elevated": "#141b2a",
-    "border_hairline": "#1b2738",
-    "border_accent": "#0ea5e9",
-    "text_primary": "#f8fafc",
-    "text_muted": "#64748b",
-    "accent_primary": "#0ea5e9",
-    "accent_mint": "#10b981",
-    "accent_crimson": "#ff3b30",
-    "accent_warning": "#f59e0b"
+    "canvas": "#09090b",
+    "surface_card": "#111113",
+    "surface_raised": "#17171a",
+    "border_hairline": "#1f1f23",
+    "border_highlight": "#dc2626",
+    "brand_yellow": "#FACC15",
+    "accent_red": "#dc2626",
+    "accent_red_hover": "#b91c1c",
+    "text_primary": "#fafafa",
+    "text_secondary": "#a1a1aa",
+    "text_muted": "#71717a",
+    "win_green": "#22c55e",
+    "loss_red": "#f43f5e"
   },
   "typography": {
     "headings": {
-      "family": "Outfit, sans-serif",
-      "weights": [600, 700, 900],
-      "tracking": "tracking-tight"
+      "family": "Inter, ui-sans-serif, sans-serif",
+      "scale": "H1: text-4xl sm:text-5xl lg:text-6xl tracking-tight font-bold; H2: text-2xl sm:text-3xl font-semibold; H3: text-xl font-semibold",
+      "hero_highlight": "Text in white with keyword 'Predictions' in brand-yellow (#FACC15)"
     },
     "body": {
-      "family": "Plus Jakarta Sans, sans-serif",
-      "weights": [400, 500, 600]
+      "family": "Inter, ui-sans-serif, sans-serif",
+      "sizes": "text-sm sm:text-base leading-relaxed"
     },
     "numeric": {
-      "family": "IBM Plex Mono, monospace",
-      "weights": [400, 500, 600]
+      "family": "IBM Plex Mono, ui-monospace, monospace",
+      "classes": "font-mono tabular-nums font-semibold"
     }
   },
-  "visual_enhancers": {
-    "glassmorphism": "backdrop-blur-xl bg-[#0d121d]/80 border border-[#1b2738]",
-    "card_personality": "Tactical sharp-cornered precision panels with 1px hairline border, subtle top glowing edge highlight, and monospace confidence badges.",
-    "glow_effects": "drop-shadow-[0_0_12px_rgba(14,165,233,0.2)]"
+  "surfaces_and_visual_enhancers": {
+    "header": "backdrop-blur-xl bg-[#09090b]/95 border-b border-[#1f1f23] sticky top-0 z-50 (never fully transparent)",
+    "cards": "bg-[#111113] border border-[#1f1f23] rounded-xl p-6 transition-all duration-200 hover:border-[#27272a]",
+    "featured_pro_card": "relative bg-[#111113] border-2 border-[#dc2626] rounded-xl p-6 shadow-[0_0_24px_-8px_rgba(220,38,38,0.4)]",
+    "dialog_and_overlays": "bg-[#09090b]/80 backdrop-blur-md for overlay; modal container bg-[#111113] border border-[#1f1f23] rounded-xl shadow-2xl",
+    "badges": "rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider inline-flex items-center gap-1.5"
   },
-  "layout_and_grids": {
-    "mode": "High Density Tactical Grid (Mode B)",
-    "container_padding": "p-4 md:p-8",
-    "gap": "gap-4 md:gap-6"
+  "pages_and_components": {
+    "prelogin_home": {
+      "file": "src/pages/LandingPage.js",
+      "nav": "TopNav with links: Predictions, Pricing, Track Record, Help, Log In button, and Red 'Get Started' CTA (bg-[#dc2626] hover:bg-[#b91c1c])",
+      "hero": "Hero section with 'Predict • Analyze • Win' eyebrow pill, H1 'Smarter Football <span className='text-[#FACC15]'>Predictions</span>', subtitle, 5-day trial CTA",
+      "featured_match": "Live fixture card strictly TEXT-ONLY from actual API (match kickoff, league, team names, odds, model pick). NO club logos, NO player faces/stock images",
+      "membership_grid": "5 tier cards: Basic ($9/mo), Plus ($19/mo), Pro ($39/mo - Red 'Most Popular' badge & border), Gold ($69/mo), Élite (From $149/mo by private quote)",
+      "trust_strip": "Data-backed strip using real API stats or verified methodology markers. NO fabricated marketing stats (e.g. '85% win rate' forbidden)",
+      "disclaimer": "Prominent responsible gambling box: 'Predictions are statistical models and do not guarantee profit. 18+ only. Bet responsibly.'"
+    },
+    "pricing_page": {
+      "file": "src/pages/PricingPage.js",
+      "trial_modal": "Confirmation dialog triggered before Stripe redirect: explicitly displays trial end date (5 days from now), first billing date, charge amount ($9/mo), exact cancellation terms, and a mandatory checkbox [data-testid='trial-terms-checkbox'] before proceeding"
+    },
+    "account_membership": {
+      "file": "src/pages/AccountPage.js",
+      "panel": "Active plan badge, next renewal or trial expiration date, card brand/last4, invoice download table, cancel/resume buttons, and Élite quote status"
+    }
   },
-  "components": {
-    "navigation": "Top fixed glass header with glowing active cyan underline indicators and live system status badge",
-    "match_pick_card": "Dense 3-column layout: Left kickoff & league badge, Center matchup + market pick pill, Right quantum confidence percentage meter + bookmaker odds delta",
-    "data_table": "Compact, high-contrast monospace table with alternating subtle dark zebra rows, crisp border separators, and click-to-copy odd chips",
-    "stat_tile": "Tactical metric tile with laser cyan border accent, mini trend sparkline indicator, and bold monospaced value display"
+  "data_testid_conventions": {
+    "nav": ["nav-link-predictions", "nav-link-pricing", "nav-link-track-record", "nav-link-help", "nav-btn-login", "nav-btn-get-started"],
+    "hero": ["hero-trial-cta-button", "hero-featured-match-card", "hero-odds-display"],
+    "plans": ["plan-card-basic", "plan-card-plus", "plan-card-pro", "plan-card-gold", "plan-card-elite", "plan-cta-basic", "plan-cta-pro", "plan-cta-elite"],
+    "trial_modal": ["trial-terms-dialog", "trial-end-date-text", "trial-charge-amount-text", "trial-terms-checkbox", "trial-confirm-stripe-button", "trial-cancel-button"],
+    "account": ["account-plan-badge", "account-renewal-date", "account-cancel-sub-button", "account-resume-sub-button", "account-invoices-list", "account-elite-quote-status"],
+    "upgrade_prompt": ["upgrade-prompt-banner", "upgrade-prompt-button"]
   },
-  "motion": {
-    "hover": "transition-all duration-200 ease-out hover:-translate-y-0.5 hover:border-[#0ea5e9]/50",
-    "click": "active:scale-[0.99]",
-    "reduced_motion": "respects prefers-reduced-motion"
-  },
-  "accessibility": {
-    "apca_contrast": "Exceeds 4.5:1 ratio across all text levels",
-    "data_testid": "Mandatory on all interactive elements"
-  },
-  "image_urls": [],
-  "instructions_to_main_agent": "Implement Design Proposal v2 on route `/styleguide-v2` in frontend/src/pages/StyleguideV2Page.js. Ensure v1 at `/styleguide` remains untouched. Add a clear top toggle/link on both `/styleguide` and `/styleguide-v2` allowing the user to seamlessly switch between v1 and v2 for direct side-by-side comparison.",
+  "instructions_to_main_agent": [
+    "Use existing React (.js files), Tailwind CSS, and shadcn UI primitives with lucide-react icons.",
+    "Do NOT use stock soccer player photos or copyrighted team badges — keep the featured fixture card purely textual and typographic.",
+    "Never use fully transparent backgrounds for nav bars, dropdowns, or modals. Always use solid or glassmorphic backgrounds (min bg-[#09090b]/90).",
+    "Ensure the Pro tier is highlighted with red accent border and badge matching user's screenshot.",
+    "Ensure all buttons, inputs, plan cards, and confirmation controls include the specified data-testid attributes."
+  ],
   "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
-    "Do not use default Inter for headings - use Outfit for display and headings, Plus Jakarta Sans for body, IBM Plex Mono for numbers.",
-    "Use generous spacing but high-density tactical layout.",
-    "Ensure all interactive elements have data-testid attributes.",
-    "Never use generic centered layouts or plain gradients without purpose."
+    "Avoid AI slop: no generic centered text, no neon gradients, no fabricated metrics.",
+    "Odds, prices, percentages, and timestamps must always use IBM Plex Mono font with tabular numbers (font-mono tabular-nums).",
+    "All interactive elements must feature distinct hover and active states with proper contrast."
   ]
 }

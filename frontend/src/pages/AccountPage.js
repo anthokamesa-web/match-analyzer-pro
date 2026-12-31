@@ -1,3 +1,4 @@
+import { MembershipPanel } from "../components/billing/MembershipPanel";
 // Iter 131 — Account page restructured into a tabbed layout.
 //
 // Previously this page stacked 10 full-width cards vertically (3,629px
@@ -234,6 +235,7 @@ const AccountPage = () => {
           </div>
         </div>
       </header>
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-6"><MembershipPanel /></div>
 
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Iter 145be — Admin panel quick-links, shown only to admins. */}

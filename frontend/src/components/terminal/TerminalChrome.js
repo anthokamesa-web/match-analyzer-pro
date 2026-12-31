@@ -18,6 +18,7 @@ import { useDesignMode } from "../../context/DesignModeContext";
 import { useTheme } from "../../context/ThemeContext";
 import { useAuth } from "../../context/AuthContext";
 import DesignModeToggle from "./DesignModeToggle";
+import { hasGold } from "../../lib/billing";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -377,7 +378,7 @@ function CommandBar() {
           pathname={pathname}
           testId="terminal-nav-performance"
         />
-        {(user?.is_gold || user?.is_admin) && (
+        {hasGold(user) && (
           <Link
             to="/gold"
             data-testid="terminal-nav-gold"

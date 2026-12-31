@@ -5,6 +5,7 @@ import { LanguageSwitcher } from "./LanguageSwitcher";
 import ThemeToggle from "./ThemeToggle";
 import DesignModeToggle from "./terminal/DesignModeToggle";
 import { BUILD_VERSION, BUILD_SHA, BUILD_TIME_ISO } from "../lib/buildInfo";
+import { hasGold } from "../lib/billing";
 
 /**
  * Site-wide footer rendered below every page.
@@ -19,7 +20,7 @@ export const Footer = () => {
   const { t } = useTranslation();
   const { user } = useAuth();
   const year = new Date().getFullYear();
-  const showGold = !!(user?.is_gold || user?.is_admin);
+  const showGold = hasGold(user);
 
   return (
     <footer
