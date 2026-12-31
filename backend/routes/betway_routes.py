@@ -43,6 +43,9 @@ class BetwayCredsIn(BaseModel):
 
 class BetwaySelection(BaseModel):
     match_id: Optional[str] = None
+    # Carried through to placed_selections so history can find the match.
+    fixture_id: Optional[int] = None
+    kickoff_utc: Optional[str] = None
     home_team: str
     away_team: str
     market_label: str
@@ -171,6 +174,56 @@ def _canonical_selection_hash(stake: float, selections: List[Any],
         ])
     raw = _json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _norm_key(*parts: Any) -> tuple:
+    return tuple(str(p or "").strip().lower() for p in parts)
+
+
+def _find_source_selection(leg: Dict[str, Any], doc: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Find the requested selection a placed leg came from (by idx, then by teams+market+pick)."""
+    kept = doc.get("kept_selections") or []
+    requested = doc.get("selections") or []
+    key = _norm_key(leg.get("home_team"), leg.get("away_team"), leg.get("market_label"), leg.get("pick"))
+    idx = leg.get("idx")
+    if isinstance(idx, int) and idx >= 0:
+        # The worker indexes into the kept subset when pre-flight trimmed the slip.
+        for pool in (kept, requested):
+            if idx < len(pool):
+                cand = pool[idx]
+                same_teams = _norm_key(cand.get("home_team"), cand.get("away_team")) == key[:2]
+                if same_teams or not any(key[:2]):
+                    return cand
+    for pool in (kept, requested):
+        for cand in pool:
+            if _norm_key(cand.get("home_team"), cand.get("away_team"),
+                         cand.get("market_label"), cand.get("pick")) == key:
+                return cand
+    return None
+
+
+def _normalise_slip_legs(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    legs = (doc.get("placed_selections") or []) or (doc.get("selections") or [])
+    out = []
+    for lg in legs:
+        src = _find_source_selection(lg, doc) or {}
+        match_id = lg.get("match_id") or src.get("match_id")
+        fixture_id = lg.get("fixture_id") or src.get("fixture_id")
+        if fixture_id is None and isinstance(match_id, str) and match_id.strip().isdigit():
+            fixture_id = int(match_id.strip())
+        out.append({
+            "match_id": match_id,
+            "fixture_id": fixture_id,
+            "home_team": lg.get("home_team") or src.get("home_team"),
+            "away_team": lg.get("away_team") or src.get("away_team"),
+            "league": lg.get("league") or src.get("league"),
+            "country": lg.get("country") or src.get("country"),
+            "market_label": lg.get("market_label") or src.get("market_label"),
+            "pick": lg.get("pick") or src.get("pick"),
+            "odds": lg.get("odds") or lg.get("clicked_button_odds") or src.get("odds"),
+            "kickoff_utc": lg.get("kickoff_utc") or src.get("kickoff_utc"),
+        })
+    return out
 
 
 def build_betway_router(db) -> APIRouter:
@@ -1557,22 +1610,7 @@ def build_betway_router(db) -> APIRouter:
             # Prefer the legs Betway actually accepted; fall back to the
             # whole requested slip if the worker didn't record a partial
             # set (e.g. early failure before the slip was read).
-            legs = (doc.get("placed_selections") or []) or (doc.get("selections") or [])
-            # Normalise placed_selections → tracker-friendly shape.
-            norm_legs = []
-            for lg in legs:
-                norm_legs.append({
-                    "match_id": lg.get("match_id"),
-                    "fixture_id": lg.get("fixture_id"),
-                    "home_team": lg.get("home_team"),
-                    "away_team": lg.get("away_team"),
-                    "league": lg.get("league"),
-                    "country": lg.get("country"),
-                    "market_label": lg.get("market_label"),
-                    "pick": lg.get("pick"),
-                    "odds": lg.get("odds") or lg.get("clicked_button_odds"),
-                    "kickoff_utc": lg.get("kickoff_utc"),
-                })
+            norm_legs = _normalise_slip_legs(doc)
             rows.append({
                 "source": "slip",
                 "id": doc["id"],

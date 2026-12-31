@@ -9517,6 +9517,9 @@ async def _run(
                     "clicked_outcome_label": result.get("clicked_outcome_label"),
                     "clicked_button_text": result.get("clicked_button_text"),
                     "clicked_button_odds": result.get("clicked_button_odds"),
+                    "match_id": sel_item.get("match_id"),
+                    "fixture_id": sel_item.get("fixture_id"),
+                    "kickoff_utc": sel_item.get("kickoff_utc"),
                 })
                 # 2026-11 (speed) — mark click_ms from the start of this leg
                 # through the outcome-button click (match page + click work).

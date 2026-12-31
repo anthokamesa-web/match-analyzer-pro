@@ -83,6 +83,18 @@ async def _load_match(db, match_id: Optional[str],
             m = await db.matches.find_one({"fixture_id": fid}, {"_id": 0})
             if m:
                 return m
+    numeric_mid = _numeric_id(match_id)
+    if numeric_mid is not None and numeric_mid != _numeric_id(fixture_id):
+        return await db.matches.find_one({"fixture_id": numeric_mid}, {"_id": 0})
+    return None
+
+
+def _numeric_id(value: Any) -> Optional[int]:
+    """Betway selections carry match_id = str(fixture_id); return it as an int."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
     return None
 
 
@@ -103,6 +115,11 @@ async def _load_outcome(db, match_id: Optional[str],
     if not doc and match_id:
         doc = await db.prediction_results.find_one(
             {"match_id": match_id}, {"_id": 0, "results": 1},
+        )
+    numeric_mid = _numeric_id(match_id)
+    if not doc and numeric_mid is not None and numeric_mid != fid_int:
+        doc = await db.prediction_results.find_one(
+            {"fixture_id": numeric_mid}, {"_id": 0, "results": 1},
         )
     rows = (doc or {}).get("results") or []
     row = _match_result_row(rows, market_label, pick)
