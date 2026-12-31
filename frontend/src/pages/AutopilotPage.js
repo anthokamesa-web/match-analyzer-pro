@@ -1441,13 +1441,14 @@ export default function AutopilotPage() {
               </CardHeader>
               <CardContent className="grid grid-cols-2 md:grid-cols-4 gap-4">
                 <FormNum
-                  label="Legs per slip (2–4)"
+                  label={draft?.parlay_fixed_legs ? "Legs per slip (3–4)" : "Legs per slip (2–4)"}
                   value={draft?.parlay_legs}
                   step={1}
-                  min={2}
+                  min={draft?.parlay_fixed_legs ? 3 : 2}
                   max={4}
                   onChange={v => {
-                    const n = Math.max(2, Math.min(4, Math.round(Number(v) || 3)));
+                    const lo = draft?.parlay_fixed_legs ? 3 : 2;
+                    const n = Math.max(lo, Math.min(4, Math.round(Number(v) || 3)));
                     setDraft({ ...draft, parlay_legs: n });
                   }}
                   testid="cfg-parlay-legs"
@@ -1461,6 +1462,31 @@ export default function AutopilotPage() {
                   testid="cfg-parlay-stake"
                   disabled={!draft?.parlay_mode_enabled}
                 />
+                <FormNum
+                  label="Target combined odds"
+                  value={draft?.parlay_target_odds}
+                  step={0.1}
+                  min={1.01}
+                  onChange={v => setDraft({ ...draft, parlay_target_odds: v })}
+                  testid="cfg-parlay-target-odds"
+                  disabled={!draft?.parlay_mode_enabled || !!draft?.parlay_fixed_legs}
+                />
+                <div className="flex items-center gap-3 pt-6" data-testid="cfg-parlay-fixed-legs">
+                  <Switch
+                    id="cfg-parlay-fixed-legs-switch"
+                    checked={!!draft?.parlay_fixed_legs}
+                    disabled={!draft?.parlay_mode_enabled}
+                    onCheckedChange={v => setDraft({
+                      ...draft,
+                      parlay_fixed_legs: !!v,
+                      parlay_legs: v ? Math.max(3, Number(draft?.parlay_legs) || 3) : draft?.parlay_legs,
+                    })}
+                    data-testid="cfg-parlay-fixed-legs-switch"
+                  />
+                  <Label htmlFor="cfg-parlay-fixed-legs-switch" className="text-slate-300 text-sm cursor-pointer">
+                    Fixed leg count <span className="text-slate-500">(ignore target odds)</span>
+                  </Label>
+                </div>
               </CardContent>
             </Card>
 

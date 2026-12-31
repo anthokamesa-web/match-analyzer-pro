@@ -17,6 +17,11 @@ betting / settlement collection.  Safe to call on every list refresh.
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+import logging
+
+from double_chance import classify_double_chance, grade_double_chance
+
+logger = logging.getLogger(__name__)
 
 LIVE_STATUSES = {"1H", "2H", "HT", "ET", "LIVE", "P", "BT"}
 FINISHED_STATUSES = {"FT", "AET", "PEN", "FINISHED"}
@@ -56,13 +61,15 @@ def _match_result_row(rows: List[Dict[str, Any]],
     pk = (pick or "").strip().lower()
     # exact match first
     for r in rows:
-        if (r.get("market_label") or "").strip().lower() == ml and \
+        if (r.get("market_label") or r.get("market_type") or "").strip().lower() == ml and \
            (r.get("prediction") or r.get("pick") or "").strip().lower() == pk:
             return r
     # loose contains fallback
     for r in rows:
-        rml = (r.get("market_label") or "").strip().lower()
+        rml = (r.get("market_label") or r.get("market_type") or "").strip().lower()
         rpk = (r.get("prediction") or r.get("pick") or "").strip().lower()
+        if rml.startswith("ht ") != ml.startswith("ht "):
+            continue  # never grade a full-time leg from a half-time row (or vice versa)
         if ml and ml in rml and pk and pk in rpk:
             return r
     return None
@@ -87,6 +94,10 @@ async def _load_match(db, match_id: Optional[str],
     if numeric_mid is not None and numeric_mid != _numeric_id(fixture_id):
         return await db.matches.find_one({"fixture_id": numeric_mid}, {"_id": 0})
     return None
+
+
+def _team_name(team: Any) -> Optional[str]:
+    return team.get("name") if isinstance(team, dict) else team
 
 
 def _numeric_id(value: Any) -> Optional[int]:
@@ -129,7 +140,9 @@ async def _load_outcome(db, match_id: Optional[str],
 def _judge_from_score(hg: Optional[int], ag: Optional[int],
                       market_label: str, pick: str,
                       ht_hg: Optional[int] = None,
-                      ht_ag: Optional[int] = None) -> Optional[bool]:
+                      ht_ag: Optional[int] = None,
+                      home_team: Optional[str] = None,
+                      away_team: Optional[str] = None) -> Optional[bool]:
     """Last-resort grader when ``prediction_results`` has no matching row.
 
     Mirrors ``prediction_outcomes._judge`` for the markets the autopilot
@@ -140,7 +153,7 @@ def _judge_from_score(hg: Optional[int], ag: Optional[int],
     HT markets grade from ``ht_hg`` / ``ht_ag`` as soon as those are
     known (match reached half-time or beyond).  Double Chance never
     returns None — the three valid picks (1X, X2, 12) always resolve
-    once the final result is in.
+    once the final result is in; Draw No Bet is the only market that voids on a draw.
     """
     ml = (market_label or "").strip().lower()
     pk_raw = (pick or "").strip().lower()
@@ -177,24 +190,11 @@ def _judge_from_score(hg: Optional[int], ag: Optional[int],
     # variations like "1 X", "home/draw", "DC 1X", "home or draw", etc.
     if ("double chance" in ml or ml == "dc" or ml.startswith("dc ")
         or " dc " in f" {ml} "):
-        norm = (pk_raw.replace(" ", "").replace("/", "")
-                       .replace("-", "").replace("or", ""))
-        home_covers = any(k in norm for k in ("1x", "x1", "homedraw", "drawhome"))
-        away_covers = any(k in norm for k in ("x2", "2x", "awaydraw", "drawaway"))
-        both_wins = any(k in norm for k in ("12", "21", "homeaway", "awayhome", "nodraw"))
-        if home_covers:
-            return winner in ("home", "draw")
-        if away_covers:
-            return winner in ("draw", "away")
-        if both_wins:
-            return winner in ("home", "away")
-        # Unrecognised DC pick spelling → fall back to common tokens
-        if "1" in norm and "x" in norm:
-            return winner in ("home", "draw")
-        if "2" in norm and "x" in norm:
-            return winner in ("draw", "away")
-        if "1" in norm and "2" in norm:
-            return winner in ("home", "away")
+        code = classify_double_chance(pick, home_team, away_team)
+        if code is None:
+            logger.warning(f"[parlay-tracker] unreadable Double Chance pick {pick!r}")
+            return None
+        return grade_double_chance(code, shg, sag)
 
     # ── Draw No Bet ───────────────────────────────────────────
     if "dnb" in ml or "draw no bet" in ml:
@@ -285,8 +285,11 @@ async def enrich_leg(db, leg: Dict[str, Any]) -> Dict[str, Any]:
     settled_by_ht = is_ht_market and status_up in HT_SETTLED_STATUSES
     settled_by_ft = status_up in FINISHED_STATUSES
     if outcome is None and (settled_by_ht or settled_by_ft):
-        outcome = _judge_from_score(hg, ag, market_label, pick,
-                                    ht_hg=ht_hg, ht_ag=ht_ag)
+        outcome = _judge_from_score(
+            hg, ag, market_label, pick, ht_hg=ht_hg, ht_ag=ht_ag,
+            home_team=leg.get("home_team") or _team_name((match or {}).get("home_team")),
+            away_team=leg.get("away_team") or _team_name((match or {}).get("away_team")),
+        )
 
     if outcome is True:
         tracker = "hit"

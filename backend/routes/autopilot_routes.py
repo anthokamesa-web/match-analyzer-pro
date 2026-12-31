@@ -757,6 +757,10 @@ async def _run_parlay_tick(
     PARLAY_HARD_CAP_LEGS = 8
     parlay_target = float(cfg.parlay_target_odds or 2.0)
     parlay_max = float(cfg.parlay_max_odds or 100.0)
+    # Fixed leg count: exactly ``parlay_legs`` (3 or 4) legs, target odds ignored.
+    fixed_legs = bool(cfg.parlay_fixed_legs)
+    if fixed_legs:
+        parlay_min_legs = max(3, parlay_min_legs)
 
     # Ticket 314737 — apply the user's per-leg odds band at SELECTION
     # time.  The risk gate (``parlay_engine._validate_leg``) rejects any
@@ -832,6 +836,8 @@ async def _run_parlay_tick(
         local_fps.add(fp)
         seen_match_ids_in_slip.add(c.match_id)
         running_combined = trial_combined
+        if fixed_legs and len(picks) >= parlay_min_legs:
+            break
         # Stop once we have the minimum legs AND hit the target.
         if len(picks) >= parlay_min_legs and running_combined >= parlay_target:
             break
@@ -856,6 +862,7 @@ async def _run_parlay_tick(
         "parlay_min_legs": parlay_min_legs,
         "parlay_target": parlay_target,
         "parlay_max": parlay_max,
+        "parlay_fixed_legs": fixed_legs,
     }
 
     confirmed_true_count = sum(1 for c in picks if c in available_true)
@@ -906,7 +913,7 @@ async def _run_parlay_tick(
         return envelope
     # Case (b) — we have ≥ parlay_min_legs but either hit the hard
     # cap or exhausted candidates WITHOUT reaching the target odds.
-    if running_combined < parlay_target:
+    if not fixed_legs and running_combined < parlay_target:
         envelope["skip_reason"] = (
             f"parlay_mode: combined odds {running_combined:.2f} did not "
             f"reach target {parlay_target:.2f} after {len(picks)} legs "
@@ -1324,6 +1331,7 @@ class AutopilotConfigIn(BaseModel):
     # explicit fields now so the client always sees validation.
     parlay_target_odds: Optional[float] = Field(default=None, ge=1.01, le=10000.0)
     parlay_max_odds: Optional[float] = Field(default=None, ge=1.01, le=10000.0)
+    parlay_fixed_legs: Optional[bool] = None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1689,6 +1697,8 @@ def build_autopilot_router(db) -> APIRouter:
                 d[k] = v
         if d["min_stake"] > d["max_stake"]:
             raise HTTPException(400, "min_stake must be ≤ max_stake")
+        if d.get("parlay_fixed_legs") and int(d.get("parlay_legs") or 3) not in (3, 4):
+            raise HTTPException(400, "Fixed leg count needs 3 or 4 legs")
         # 2026-12-III — the checklist is now the SOURCE OF TRUTH for
         # which canonical markets are allowed.  Rebuild
         # ``allowed_markets`` from ``AVAILABLE_AUTOPILOT_MARKETS``
@@ -2569,6 +2579,9 @@ def build_autopilot_router(db) -> APIRouter:
                 parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
                 parlay_target = float(cfg.parlay_target_odds or 2.0)
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
+                fixed_legs = bool(cfg.parlay_fixed_legs)
+                if fixed_legs:
+                    parlay_min_legs = max(3, parlay_min_legs)
                 # 2026-12 — mirror the live tick's 8-leg hard cap
                 # (`_run_parlay_tick` line ~437: PARLAY_HARD_CAP_LEGS = 8).
                 # Without this break the diagnostic would keep stacking
@@ -2659,6 +2672,8 @@ def build_autopilot_router(db) -> APIRouter:
                     local_fps.add(fp)
                     seen_ids.add(c.match_id)
                     running = trial
+                    if fixed_legs and len(picks_sim) >= parlay_min_legs:
+                        break
                     if len(picks_sim) >= parlay_min_legs and running >= parlay_target:
                         break
                     if len(picks_sim) >= PARLAY_HARD_CAP_LEGS:
@@ -2673,6 +2688,7 @@ def build_autopilot_router(db) -> APIRouter:
                     "parlay_min_legs": parlay_min_legs,
                     "parlay_target": parlay_target,
                     "parlay_max": parlay_max,
+                    "parlay_fixed_legs": fixed_legs,
                     "hard_cap_legs": PARLAY_HARD_CAP_LEGS,
                     "picks_chosen": picks_sim,
                     "unique_fixtures_in_slip": len({p["match_id"] for p in picks_sim}),
@@ -2690,13 +2706,13 @@ def build_autopilot_router(db) -> APIRouter:
                     "would_place": (
                         None if context_errors else (
                             len(picks_sim) >= parlay_min_legs
-                            and running >= parlay_target
+                            and (fixed_legs or running >= parlay_target)
                         )
                     ),
                     "block_reason": (
                         "context_unavailable" if context_errors else (
                             None if (len(picks_sim) >= parlay_min_legs
-                                     and running >= parlay_target)
+                                     and (fixed_legs or running >= parlay_target))
                             else ("not_enough_legs" if len(picks_sim) < parlay_min_legs
                                   else "target_not_reached")
                         )

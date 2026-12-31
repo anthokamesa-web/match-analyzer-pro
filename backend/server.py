@@ -7015,6 +7015,12 @@ async def startup_tv_indexes():
 
 
 @app.on_event("startup")
+async def startup_dc_void_resettle():
+    from autopilot_leg_settler import resettle_void_double_chance_once
+    _bg(lambda: resettle_void_double_chance_once(db), "dc_void_resettle")
+
+
+@app.on_event("startup")
 async def startup_hidden_picks():
     import hidden_picks
     _bg(lambda: hidden_picks.refresh(db, force=True), "hidden_picks")

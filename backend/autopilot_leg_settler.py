@@ -203,3 +203,43 @@ async def persist_settled_outcomes(
     except Exception as e:
         logger.exception(f"[leg-settler] pass failed: {e}")
         return {"ok": False, "error": str(e)[:200]}
+
+
+_DC_LEG = {"market_label": {"$regex": "double chance", "$options": "i"}, "outcome": "void"}
+_DC_MARKER = "dc_void_resettle_v1"
+
+
+async def resettle_void_double_chance(db) -> Dict[str, Any]:
+    """Clear Double Chance legs wrongly settled as void, then settle them again."""
+    reset_legs = 0
+    resettled = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async for slip in db.auto_parlay_slips.find({"legs": {"$elemMatch": _DC_LEG}},
+                                               {"_id": 0, "id": 1, "legs": 1}):
+        unset: Dict[str, str] = {}
+        mark: Dict[str, Any] = {}
+        for idx, leg in enumerate(slip.get("legs") or []):
+            if leg.get("outcome") == "void" and "double chance" in (leg.get("market_label") or "").lower():
+                for f in ("outcome", "tracker", "settled_at", "settled_score_home", "settled_score_away"):
+                    unset[f"legs.{idx}.{f}"] = ""
+                mark[f"legs.{idx}.resettled_from_void_at"] = now_iso
+                reset_legs += 1
+        if not unset:
+            continue
+        await db.auto_parlay_slips.update_one({"id": slip["id"]}, {"$unset": unset, "$set": mark})
+        fresh = await db.auto_parlay_slips.find_one(
+            {"id": slip["id"]},
+            {"_id": 0, "id": 1, "legs": 1, "state": 1, "settled_at": 1, "placed_at": 1})
+        n, _ = await _settle_single_slip(db, fresh)
+        resettled += n
+    logger.info(f"[leg-settler] Double Chance void re-settle: reset={reset_legs} resettled={resettled}")
+    return {"legs_reset": reset_legs, "legs_resettled": resettled}
+
+
+async def resettle_void_double_chance_once(db) -> None:
+    if await db.system_config.find_one({"_id": _DC_MARKER}):
+        return
+    result = await resettle_void_double_chance(db)
+    await db.system_config.update_one(
+        {"_id": _DC_MARKER}, {"$set": {**result, "ran_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)

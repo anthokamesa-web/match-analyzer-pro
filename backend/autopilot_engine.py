@@ -370,6 +370,8 @@ class AutopilotConfig:
     # on leg count is fixed at 8 to limit risk regardless of target.
     parlay_target_odds: float = 2.0
     parlay_max_odds: float = 100.0
+    # Fixed leg count: build exactly ``parlay_legs`` legs and ignore the target odds.
+    parlay_fixed_legs: bool = False
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "AutopilotConfig":
@@ -405,6 +407,7 @@ class AutopilotConfig:
             # 2026-11 (grow-till-target parlay) — clamped to sane ranges.
             parlay_target_odds=max(1.01, min(10000.0, float(d.get("parlay_target_odds", 2.0)))),
             parlay_max_odds=max(1.01, min(10000.0, float(d.get("parlay_max_odds", 100.0)))),
+            parlay_fixed_legs=bool(d.get("parlay_fixed_legs", False)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -433,6 +436,7 @@ class AutopilotConfig:
             "parlay_stake": self.parlay_stake,
             "parlay_target_odds": self.parlay_target_odds,
             "parlay_max_odds": self.parlay_max_odds,
+            "parlay_fixed_legs": self.parlay_fixed_legs,
         }
 
 

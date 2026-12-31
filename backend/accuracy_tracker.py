@@ -14,6 +14,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any
 from hidden_picks import is_hidden, refresh as refresh_hidden
+from double_chance import classify_double_chance, grade_double_chance
 
 import requests
 
@@ -216,6 +217,8 @@ def _evaluate_prediction(
     ht_away: Optional[int] = None,
     stats: Optional[Dict[str, int]] = None,
     events: Optional[list] = None,
+    home_team: Optional[str] = None,
+    away_team: Optional[str] = None,
 ) -> Optional[bool]:
     mt = market.get("market_type", "")
     pred = (market.get("prediction") or "").lower()
@@ -311,17 +314,10 @@ def _evaluate_prediction(
         if "away" in pred:
             return away_goals > home_goals
     elif "Double Chance" in mt:
-        # Long form: "home win or draw" / "away win or draw" / "home or away"
-        # Quantum shorthand: "(1X)" / "(12)" / "(X2)" appended.
-        is_1x = ("home win or draw" in pred or "1x" in pred or "(1x)" in pred)
-        is_12 = ("home or away" in pred or " 12 " in f" {pred} " or "(12)" in pred)
-        is_x2 = ("away win or draw" in pred or "draw or away" in pred or "x2" in pred or "(x2)" in pred)
-        if is_12:
-            return home_goals != away_goals
-        if is_1x:
-            return home_goals >= away_goals
-        if is_x2:
-            return away_goals >= home_goals
+        code = classify_double_chance(
+            pred, home_team or market.get("home_team"), away_team or market.get("away_team"))
+        if code:
+            return grade_double_chance(code, home_goals, away_goals)
     elif "BTTS" in mt or "Both Teams to Score" in mt:
         btts = home_goals > 0 and away_goals > 0
         if "yes" in pred:

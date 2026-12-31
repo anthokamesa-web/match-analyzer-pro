@@ -8308,3 +8308,14 @@ None. The patch's `is_open_js` recognises the live-layout slip content selectors
 
 ## 2026-12-31 — Featured match logos
 - `/api/public/featured-match` returns `home_logo`/`away_logo`; home page card shows round logos with two-letter fallback on missing/broken images.
+
+## 2026-12-31 — Double Chance grading fix
+- New `backend/double_chance.py` (token classifier → 1X / X2 / 12, team-name fallback). Used by `parlay_tracker._judge_from_score` and `accuracy_tracker._evaluate_prediction`. DNB is the only market that voids on a draw.
+- `parlay_tracker._match_result_row` compares `market_label or market_type` (FT/HT rows never cross-match).
+- `autopilot_leg_settler.resettle_void_double_chance` resets and re-settles DC legs stored as void; runs once on startup (marker `system_config._id=dc_void_resettle_v1`). Preview had 0 such legs.
+- Tests: `tests/test_double_chance_grading.py` (30).
+
+## 2026-12-31 — Autopilot parlay fixed leg count
+- `AutopilotConfig.parlay_fixed_legs` (default False). When on, the live builder and simulation stop at `parlay_legs` (3 or 4) and skip the target-odds check; the max-odds ceiling and per-leg odds band still apply. Save rejects fixed mode with 2 legs.
+- UI: Autopilot → Daily → Parlay card has a "Fixed leg count (ignore target odds)" switch and a "Target combined odds" input (disabled in fixed mode).
+- Tests: `tests/test_autopilot_fixed_legs.py` (5; calls the real `_run_parlay_tick`).
