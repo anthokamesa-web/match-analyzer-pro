@@ -88,3 +88,11 @@ def test_config_round_trip():
     cfg = AutopilotConfig.from_dict({"parlay_fixed_legs": True, "parlay_legs": 4})
     assert cfg.parlay_fixed_legs is True and cfg.to_dict()["parlay_fixed_legs"] is True
     assert AutopilotConfig.from_dict({}).parlay_fixed_legs is False
+
+
+def test_empty_target_means_no_minimum(patched):
+    assert AutopilotConfig.from_dict({"parlay_target_odds": None}).parlay_target_odds is None
+    assert AutopilotConfig.from_dict({}).parlay_target_odds == 2.0
+    cfg = AutopilotConfig(parlay_mode_enabled=True, parlay_legs=3, parlay_target_odds=None)
+    env = _tick(cfg, [_cand(i) for i in range(6)])
+    assert len(env["candidate"]["legs"]) == 3  # no minimum: stops at the leg count

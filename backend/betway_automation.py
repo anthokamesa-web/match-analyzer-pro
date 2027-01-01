@@ -1892,16 +1892,48 @@ SELECTORS = {
 # Bridge runner (``betway_bridge.run_bridge_parlay``) uses the same
 # gate math and produces the same stage/message strings.  Both sites
 # call these; no second copy exists.
+def stored_leg_product(selections: List[Dict[str, Any]],
+                       idxs: Optional[List[int]] = None) -> Optional[float]:
+    """Product of the slip's stored decimal leg odds (only the legs in
+    ``idxs`` when given); None if any leg has no usable odds."""
+    legs = selections if idxs is None else [
+        selections[i] for i in idxs if isinstance(i, int) and 0 <= i < len(selections)]
+    if not legs:
+        return None
+    prod = 1.0
+    for s in legs:
+        try:
+            o = float(s.get("odds"))
+        except (TypeError, ValueError):
+            return None
+        if o <= 1.0:
+            return None
+        prod *= o
+    return round(prod, 4)
+
+
 def check_odds_band(
     combined: Optional[float],
     min_odds: Optional[float] = None,
     max_odds: Optional[float] = None,
+    stored_product: Optional[float] = None,
 ) -> Optional[Tuple[str, str]]:
     """Return ``(stage, message)`` if the slip's combined decimal odds
     fall outside the caller-supplied ``[min, max]`` band (or if the
     odds could not be read).  ``None`` means "ok, place the bet".
+
+    With only a max ceiling (no minimum) and unreadable slip odds, the
+    product of the slip's stored leg odds is checked against the max.
     """
     if min_odds is None and max_odds is None:
+        return None
+    if combined is None and min_odds is None and stored_product:
+        if stored_product > float(max_odds) + 1e-9:
+            return (
+                "odds_rejected",
+                f"odds_rejected: slip odds unreadable; stored leg product "
+                f"{stored_product:.3f} > max_odds {float(max_odds):.3f}; refusing to place.",
+            )
         return None
     if combined is None:
         return (
@@ -11046,9 +11078,11 @@ async def _run(
         result["slip_odds"] = slip_odds
         result["slip_odds_source"] = odds_source
         combined = slip_odds.get("combined_decimal")
+        _stored_prod = (stored_leg_product(selections, [p.get("idx") for p in placed_selections])
+                        if combined is None else None)
         # 2026-12-19 — band math shared with Session Bridge runner via
         # ``check_odds_band``; message strings are identical.
-        _band = check_odds_band(combined, min_odds, max_odds)
+        _band = check_odds_band(combined, min_odds, max_odds, _stored_prod)
         if _band is not None:
             _stage, reason = _band
             logger.warning(reason)
@@ -11058,7 +11092,7 @@ async def _run(
             return result
         if (min_odds is not None or max_odds is not None):
             logger.info(
-                f"Slip odds {combined:.3f} within band "
+                f"Slip odds {combined if combined is not None else _stored_prod} within band "
                 f"[min={min_odds}, max={max_odds}] — proceeding to place."
             )
 

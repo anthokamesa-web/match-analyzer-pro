@@ -8319,3 +8319,9 @@ None. The patch's `is_open_js` recognises the live-layout slip content selectors
 - `AutopilotConfig.parlay_fixed_legs` (default False). When on, the live builder and simulation stop at `parlay_legs` (3 or 4) and skip the target-odds check; the max-odds ceiling and per-leg odds band still apply. Save rejects fixed mode with 2 legs.
 - UI: Autopilot → Daily → Parlay card has a "Fixed leg count (ignore target odds)" switch and a "Target combined odds" input (disabled in fixed mode).
 - Tests: `tests/test_autopilot_fixed_legs.py` (5; calls the real `_run_parlay_tick`).
+
+## 2027-01-01 — Autopilot slips use Autopilot's odds band at Betway
+- `routes/auto_parlay_routes.placement_odds_band`: `source == "autopilot"` → (None if `parlay_fixed_legs` else `parlay_target_odds`, `parlay_max_odds`); standalone parlays keep `auto_parlay_config` 1.80/25.
+- `parlay_target_odds` may be null (= no minimum): AutopilotConfig.from_dict, POST /api/autopilot/config, builder/simulation treat null as 1.0; UI box can be left empty ("No minimum").
+- `betway_automation.check_odds_band(..., stored_product)` + `stored_leg_product`: unreadable slip odds with no minimum and a max → product of the placed legs' stored decimal odds checked against max. Used by the CDP runner (after its own clicked-odds fallback) and `betway_bridge` (legs not skipped).
+- Tests: `tests/test_autopilot_fixed_legs_placement.py` (8, bridge mock slip), `tests/test_autopilot_fixed_legs.py` (+1).

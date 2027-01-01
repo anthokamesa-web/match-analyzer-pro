@@ -64,6 +64,7 @@ from betway_automation import (
     build_outcome_locators,
     check_odds_band,
     check_require_all_legs,
+    stored_leg_product,
 )
 
 logger = logging.getLogger("betway.bridge")
@@ -1342,7 +1343,11 @@ async def _run_bridge_parlay(
         # Check 5: combined odds via SELECTORS["slip_odds_display"],
         # then the SHARED band helper.
         combined = await cli.read_float(SELECTORS["slip_odds_display"])
-        _band = check_odds_band(combined, min_odds, max_odds)
+        _skipped_idx = {s.get("idx") for s in skipped}
+        _stored_prod = (stored_leg_product(
+            selections, [i for i in range(len(selections)) if i not in _skipped_idx])
+            if combined is None else None)
+        _band = check_odds_band(combined, min_odds, max_odds, _stored_prod)
         if _band is not None:
             stage, reason = _band
             logger.warning(reason)

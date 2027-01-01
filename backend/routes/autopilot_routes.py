@@ -755,7 +755,8 @@ async def _run_parlay_tick(
     # by re-using its same ``dedup_key`` + fingerprint checks here.
     parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
     PARLAY_HARD_CAP_LEGS = 8
-    parlay_target = float(cfg.parlay_target_odds or 2.0)
+    # No target (None) = no minimum: stop as soon as the minimum legs are in.
+    parlay_target = float(cfg.parlay_target_odds) if cfg.parlay_target_odds is not None else 1.0
     parlay_max = float(cfg.parlay_max_odds or 100.0)
     # Fixed leg count: exactly ``parlay_legs`` (3 or 4) legs, target odds ignored.
     fixed_legs = bool(cfg.parlay_fixed_legs)
@@ -1695,6 +1696,8 @@ def build_autopilot_router(db) -> APIRouter:
         for k, v in body.items():
             if v is not None:
                 d[k] = v
+        if "parlay_target_odds" in body and body["parlay_target_odds"] is None:
+            d["parlay_target_odds"] = None  # empty box = no minimum
         if d["min_stake"] > d["max_stake"]:
             raise HTTPException(400, "min_stake must be ≤ max_stake")
         if d.get("parlay_fixed_legs") and int(d.get("parlay_legs") or 3) not in (3, 4):
@@ -2577,7 +2580,8 @@ def build_autopilot_router(db) -> APIRouter:
                     context_errors.append(f"daily_leg_blacklist: {_e}")
 
                 parlay_min_legs = max(2, min(4, int(cfg.parlay_legs or 3)))
-                parlay_target = float(cfg.parlay_target_odds or 2.0)
+                parlay_target = (float(cfg.parlay_target_odds)
+                                 if cfg.parlay_target_odds is not None else 1.0)
                 parlay_max = float(cfg.parlay_max_odds or 100.0)
                 fixed_legs = bool(cfg.parlay_fixed_legs)
                 if fixed_legs:

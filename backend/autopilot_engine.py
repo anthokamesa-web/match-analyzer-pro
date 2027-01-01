@@ -368,7 +368,7 @@ class AutopilotConfig:
     # running combined ever strictly exceeds it, we reject the tick
     # rather than place a dangerously-long-shot slip.  The hard cap
     # on leg count is fixed at 8 to limit risk regardless of target.
-    parlay_target_odds: float = 2.0
+    parlay_target_odds: Optional[float] = 2.0   # None = no minimum
     parlay_max_odds: float = 100.0
     # Fixed leg count: build exactly ``parlay_legs`` legs and ignore the target odds.
     parlay_fixed_legs: bool = False
@@ -405,7 +405,10 @@ class AutopilotConfig:
             parlay_legs=max(2, min(4, int(d.get("parlay_legs", 3)))),
             parlay_stake=float(d.get("parlay_stake", 1.0)),
             # 2026-11 (grow-till-target parlay) — clamped to sane ranges.
-            parlay_target_odds=max(1.01, min(10000.0, float(d.get("parlay_target_odds", 2.0)))),
+            parlay_target_odds=(
+                None if d.get("parlay_target_odds", 2.0) in (None, "")
+                else max(1.01, min(10000.0, float(d.get("parlay_target_odds", 2.0))))
+            ),
             parlay_max_odds=max(1.01, min(10000.0, float(d.get("parlay_max_odds", 100.0)))),
             parlay_fixed_legs=bool(d.get("parlay_fixed_legs", False)),
         )

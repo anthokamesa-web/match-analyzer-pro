@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -335,9 +335,7 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         # Playwright worker so a parlay whose live Betway price falls
         # outside the user's tolerance is rejected in-flight (parallels
         # the single-bet worker at ``auto_bet_routes._place_worker``).
-        _parlay_cfg_doc = await db.auto_parlay_config.find_one({"user_id": user_id}) or {}
-        from parlay_engine import ParlayConfig as _ParlayConfig
-        _parlay_cfg = _ParlayConfig.from_dict(_parlay_cfg_doc)
+        _band_min, _band_max = await placement_odds_band(db, user_id, doc)
         # Support #335223 - Booking code only mode: guest slip + code, no login.
         _ab_doc = await db.auto_bet_config.find_one({"user_id": user_id}) or {}
         _parlay_action = "booking_code" if AutoBetConfig.from_dict(_ab_doc).placement_mode == "booking_code" else "place"
@@ -388,10 +386,10 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
                                 betway_url=account.get("betway_url"),
                                 action=_parlay_action,
                                 require_all_legs=require_all_legs,
-                                # Phase A6 — enforce the parlay-config
-                                # combined-odds band at Betway placement.
-                                min_odds=_parlay_cfg.min_combined_odds,
-                                max_odds=_parlay_cfg.max_combined_odds,
+                                # Phase A6 — enforce the combined-odds band
+                                # of whichever feature built the slip.
+                                min_odds=_band_min,
+                                max_odds=_band_max,
                                 on_stage=_on_stage,
                                 app_user_id=doc.get("user_id"),
                             ),
@@ -622,6 +620,23 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
 # ─────────────────────────────────────────────────────────────
 # Router factory
 # ─────────────────────────────────────────────────────────────
+async def placement_odds_band(db, user_id: str, doc: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+    """Combined-odds (min, max) enforced at Betway for this slip.
+
+    Autopilot slips use the user's Autopilot settings (fixed-leg mode has no
+    minimum; the max ceiling always applies).  Standalone parlays keep the
+    parlay page's own min/max."""
+    if doc.get("source") == "autopilot":
+        from autopilot_engine import AutopilotConfig
+        ap = AutopilotConfig.from_dict(
+            await db.autopilot_config.find_one({"user_id": user_id}, {"_id": 0}) or {})
+        min_odds = None if ap.parlay_fixed_legs else ap.parlay_target_odds
+        return min_odds, ap.parlay_max_odds
+    from parlay_engine import ParlayConfig
+    cfg = ParlayConfig.from_dict(await db.auto_parlay_config.find_one({"user_id": user_id}) or {})
+    return cfg.min_combined_odds, cfg.max_combined_odds
+
+
 def build_auto_parlay_router(db) -> APIRouter:
     router = APIRouter(prefix="/auto-parlay", tags=["auto-parlay"])
     get_current_user = build_auth_deps(db)

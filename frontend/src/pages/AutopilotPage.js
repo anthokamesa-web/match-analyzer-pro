@@ -1463,11 +1463,12 @@ export default function AutopilotPage() {
                   disabled={!draft?.parlay_mode_enabled}
                 />
                 <FormNum
-                  label="Target combined odds"
+                  label="Target combined odds (empty = no minimum)"
                   value={draft?.parlay_target_odds}
                   step={0.1}
                   min={1.01}
-                  onChange={v => setDraft({ ...draft, parlay_target_odds: v })}
+                  placeholder="No minimum"
+                  onChange={v => setDraft({ ...draft, parlay_target_odds: Number.isFinite(v) ? v : null })}
                   testid="cfg-parlay-target-odds"
                   disabled={!draft?.parlay_mode_enabled || !!draft?.parlay_fixed_legs}
                 />
@@ -2020,7 +2021,7 @@ const ModeStatusCard = ({ icon, title, on, onLabel, offLabel, detail, testid }) 
   </Card>
 );
 
-const FormNum = ({ label, value, onChange, step = 0.5, testid, min, max, disabled }) => (
+const FormNum = ({ label, value, onChange, step = 0.5, testid, min, max, disabled, placeholder }) => (
   <div>
     <Label className="text-slate-400 text-xs mb-1 block">{label}</Label>
     <Input
@@ -2030,6 +2031,7 @@ const FormNum = ({ label, value, onChange, step = 0.5, testid, min, max, disable
       max={max}
       disabled={!!disabled}
       value={value ?? ""}
+      placeholder={placeholder}
       onChange={e => onChange(parseFloat(e.target.value))}
       className="bg-slate-950 border-slate-700 text-white disabled:opacity-50"
       data-testid={testid}
