@@ -8325,3 +8325,10 @@ None. The patch's `is_open_js` recognises the live-layout slip content selectors
 - `parlay_target_odds` may be null (= no minimum): AutopilotConfig.from_dict, POST /api/autopilot/config, builder/simulation treat null as 1.0; UI box can be left empty ("No minimum").
 - `betway_automation.check_odds_band(..., stored_product)` + `stored_leg_product`: unreadable slip odds with no minimum and a max → product of the placed legs' stored decimal odds checked against max. Used by the CDP runner (after its own clicked-odds fallback) and `betway_bridge` (legs not skipped).
 - Tests: `tests/test_autopilot_fixed_legs_placement.py` (8, bridge mock slip), `tests/test_autopilot_fixed_legs.py` (+1).
+
+## 2027-01-01 — Bridge slip check (null count) + live balance via extension
+- Check 3b (`betway_bridge`): null count → `slip_state {expand:true}` opens a collapsed slip (≤3 clicks) and re-reads; still null → `_read_all_slip_legs` + `_slip_legs_problem`: exactly one leg per pick, each matched on teams, market kind, half/full time, selection and line (`_slip_leg_is_pick`: totals, BTTS, Double Chance, 1X2, DNB). Anything else → `slip_mismatch`, nothing placed; result carries `slip_state` {count, source, roots, deletes}, `slip_text`, `slip_legs`, saved on auto_parlay_slips / betway_bets.
+- Screenshot fix: `_result` stripped only the PNG prefix but the extension sends JPEG data URLs (saved value was unusable); large captures (>1 MiB frame) never crossed the native host. Now any `data:image/*;base64,` prefix is stripped and the extension shrinks captures to ≤700 KB (`fitScreenshot`).
+- Balance: extension `read_balance` action; `run_bridge_parlay` adds `account_balance` after every attempt; `action:"read_balance"` request; POST /api/autopilot/balance/refresh uses the extension for bridge-mode users (`refresh_balance_via_companion`, remote pods via dispatch_to_owner). Unreadable/0 never saved (`capture_balance_from_result` rejects ≤0); old value + date returned with `stale: true`. Bet Slip worker now calls capture too.
+- Extension build `2027-01-01.slipcheck.1` = `EXT_MIN_BUILD`.
+- Tests: `tests/test_bridge_slip_check_balance.py` (19).

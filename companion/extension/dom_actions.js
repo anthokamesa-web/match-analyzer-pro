@@ -594,8 +594,10 @@ export function pageInfo() {
 // ── Betway bet slip (Browserless parity: _read_slip_state / _clear_betslip) ──
 // Legs on Betway's own slip: header text ("3 Pick Parlay", "Singles (2)",
 // "Bet Slip (1)"), else visible delete-item rows, else quickbet singles.
-// count is null when the slip can't be read.  v marks this build.
-export function slipState() {
+// count is null when the slip can't be read; with expand, a collapsed
+// slip is opened (one click) so the bridge can read it again.  text is
+// the slip's own text, saved with the slip record when the check fails.
+export function slipState({ expand = false } = {}) {
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -633,7 +635,52 @@ export function slipState() {
     const m = txt.match(/wager\s*\(x\s*(\d+)\s*\)/i);
     if (m) { count = parseInt(m[1], 10); source = "wager_x"; }
   }
-  return { v: 1, count, deletes, source, roots: roots.length };
+  const out = { v: 1, count, deletes, source, roots: roots.length, text: txt };
+  if (count == null && expand) {
+    const qb = document.querySelector("[data-testid='quickbet']");
+    const va = qb && visible(qb) && (
+      Array.from(qb.querySelectorAll("*")).find(
+        (e) => visible(e) && !e.childElementCount && /^\s*view\s+all\s*$/i.test(e.textContent || ""))
+      || Array.from(qb.querySelectorAll("button, a, [role='button']")).find(
+        (e) => visible(e) && /^\s*view\s+all\b/i.test(e.innerText || e.textContent || "")));
+    if (va) { va.click(); return { ...out, expanded: "view_all" }; }
+    for (const sel of ["[data-testid='multi-betslip-bar']", "[data-testid='betslip-bar']",
+                       "[data-testid='bet-slip-bar']", "[data-testid='open-betslip']",
+                       "[data-testid='betslip-toggle']", "[data-testid='bet-slip-button']",
+                       "[data-testid='bet-slip-trigger']"]) {
+      const el = document.querySelector(sel);
+      if (el && visible(el)) { el.click(); return { ...out, expanded: sel }; }
+    }
+  }
+  return out;
+}
+
+// Balance shown in Betway's header ("$50.00"), read in the user's own
+// tab.  raw is null when no balance is shown (logged out, hidden "****").
+export function readBalance() {
+  const visible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== "none" && s.visibility !== "hidden";
+  };
+  const MONEY = /(?:[A-Z]{1,3}\s?)?(?:C\$|\$|R|£|€)\s?\d[\d,]*(?:\.\d{2})?/;
+  const SELS = ["[data-testid='account-balance']", "[data-testid='header-balance']",
+                "[data-testid*='balance' i]", "[aria-label*='balance' i]", "[class*='Balance' i]"];
+  const scopes = Array.from(document.querySelectorAll("header, [data-testid*='header' i], [role='banner']"))
+    .filter(visible);
+  for (const scope of [...scopes, document]) {
+    for (const s of SELS) {
+      for (const el of scope.querySelectorAll(s)) {
+        if (!visible(el)) continue;
+        const t = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+        const m = t.match(MONEY);
+        if (m) return { v: 1, raw: m[0], source: s };
+      }
+    }
+  }
+  return { v: 1, raw: null, source: null };
 }
 
 // Text of each leg on Betway's slip (match, market, selection), so the
@@ -804,9 +851,10 @@ export function placementStatus() {
 // Which copy of the extension is loaded (the manifest version never
 // changes, so the app cannot tell an old folder apart otherwise).
 export function extInfo() {
-  return { v: 1, build: "2026-12-29.t347646.2",
+  return { v: 1, build: "2027-01-01.slipcheck.1",
            features: ["period_tab_ids", "slip_event_header", "slip_expand_bar",
-                      "section_period_guard", "singles_expand", "whole_slip_stake"] };
+                      "section_period_guard", "singles_expand", "whole_slip_stake",
+                      "slip_state_expand", "read_balance", "small_screenshot"] };
 }
 
 export const DOM_ACTIONS = Object.freeze({
@@ -825,4 +873,5 @@ export const DOM_ACTIONS = Object.freeze({
   slip_legs: slipLegs,
   clear_slip_step: clearSlipStep,
   placement_status: placementStatus,
+  read_balance: readBalance,
 });

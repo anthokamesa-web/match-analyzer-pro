@@ -65,6 +65,32 @@ function startRoundTripWait() {
   }, ROUNDTRIP_TIMEOUT_MS);
 }
 
+// Keep a screenshot data URL under SHOT_MAX_CHARS (well inside the 1 MiB
+// native-messaging frame): scale it down and lower the JPEG quality.
+const SHOT_MAX_CHARS = 700 * 1024;
+async function fitScreenshot(dataUrl) {
+  if (!dataUrl || dataUrl.length <= SHOT_MAX_CHARS) return dataUrl;
+  try {
+    const bmp = await createImageBitmap(await (await fetch(dataUrl)).blob());
+    let scale = Math.min(1, 1280 / bmp.width);
+    for (const quality of [0.5, 0.4, 0.3]) {
+      const w = Math.max(1, Math.round(bmp.width * scale));
+      const h = Math.max(1, Math.round(bmp.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      const buf = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality })).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+      const out = "data:image/jpeg;base64," + btoa(bin);
+      if (out.length <= SHOT_MAX_CHARS) return out;
+      scale *= 0.75;
+    }
+  } catch (e) {
+    log("screenshot shrink failed: " + e);
+  }
+  return null;
+}
+
 async function loadState() {
   const s = await chrome.storage.session.get(["attachedTabId", "paused", "pausedReason"]);
   attachedTabId = s.attachedTabId || null;
@@ -193,9 +219,10 @@ async function onNativeMessage(msg) {
         if (!attachedTabId)   return reply({ type: "bridge.error", code: "no_tab" });
         const tab = await safeGetTab(attachedTabId);
         if (!tab)             return reply({ type: "bridge.error", code: "tab_closed" });
-        // JPEG q60 keeps the frame under the 1 MiB native-messaging limit.
+        // A frame over the native host's 1 MiB limit never arrives (the slip
+        // record then saves no screenshot): shrink large captures first.
         const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 60 });
-        return reply({ type: "bridge.screenshot.result", data_url: data });
+        return reply({ type: "bridge.screenshot.result", data_url: await fitScreenshot(data) });
       }
 
       case "bridge.resume":

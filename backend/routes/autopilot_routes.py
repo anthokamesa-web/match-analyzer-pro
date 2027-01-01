@@ -1661,6 +1661,34 @@ def _parse_iso(s: Optional[str]) -> Optional[datetime]:
 # ─────────────────────────────────────────────────────────────
 # Router factory
 # ─────────────────────────────────────────────────────────────
+async def _kept_balance(db, user_id: str, message: str) -> Dict[str, Any]:
+    """The last saved balance and its date, unchanged, with why it wasn't refreshed."""
+    old = await db.betway_balance.find_one({"user_id": user_id}, {"_id": 0}) or {}
+    return {"user_id": user_id, "balance": old.get("balance"), "currency": old.get("currency"),
+            "raw": old.get("raw"), "updated_at": old.get("updated_at"), "source": old.get("source"),
+            "stale": True, "message": message}
+
+
+async def refresh_balance_via_companion(db, user_id: str, betway_url: Optional[str]) -> Dict[str, Any]:
+    """Read the Betway header balance through the user's extension (on the
+    pod holding their companion link).  An unreadable balance keeps the old
+    value and date; 0 or a guess is never saved."""
+    import routes.companion_routes as cr
+    from balance_capture import capture_balance_from_result
+    from betway_bridge import run_bridge_parlay
+    req = {"action": "read_balance", "betway_url": betway_url, "selections": []}
+    route, owner = await cr.companion_route(user_id)
+    if route == "remote":
+        res = await cr.dispatch_to_owner(user_id, owner, req, None, runner="bridge")
+    else:
+        async with cr.user_lock(user_id):
+            res = await run_bridge_parlay(None, user_id, req)
+    if await capture_balance_from_result(db, user_id, res, source="companion_refresh"):
+        doc = await db.betway_balance.find_one({"user_id": user_id}, {"_id": 0}) or {}
+        return {**doc, "stale": False, "message": "ok"}
+    return await _kept_balance(db, user_id, (res or {}).get("message") or "Balance could not be read.")
+
+
 def build_autopilot_router(db) -> APIRouter:
     router = APIRouter(prefix="/autopilot", tags=["autopilot"])
     get_current_user = build_auth_deps(db)
@@ -3760,6 +3788,15 @@ def build_autopilot_router(db) -> APIRouter:
         """
         user_id = user["id"] if isinstance(user, dict) else user.id
         account = await db.betway_accounts.find_one({"user_id": user_id})
+        import routes.companion_routes as _cr
+        if await _cr.companion_mode(user_id) == "bridge":
+            # Companion users: read the header in their own Betway tab.
+            try:
+                return await asyncio.wait_for(
+                    refresh_balance_via_companion(db, user_id, (account or {}).get("betway_url")),
+                    timeout=50)
+            except asyncio.TimeoutError:
+                return await _kept_balance(db, user_id, "Reading the balance through the extension timed out.")
         if not account:
             raise HTTPException(status_code=400, detail="No Betway account linked")
         try:

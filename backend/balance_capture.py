@@ -44,6 +44,9 @@ async def capture_balance_from_result(
                 and isinstance(acct_bal, dict)
                 and acct_bal.get("balance") is not None):
             return False
+        if float(acct_bal["balance"]) <= 0:
+            # A 0 is what an unhydrated header shows: keep the last real balance.
+            return False
         await db.betway_balance.update_one(
             {"user_id": user_id},
             {"$set": {

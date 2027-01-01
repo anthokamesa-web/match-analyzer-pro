@@ -217,7 +217,8 @@ class _Cli:
     ({"v": 1, "build": "2026-12-20.x"}, True),
     ({"v": 1}, True),
     ({"v": 1, "build": "2026-12-29.t347646"}, True),     # 29 Dec morning copy: 1st Half 1X2
-    ({"v": 1, "build": "2026-12-29.t347646.2"}, False),
+    ({"v": 1, "build": "2026-12-29.t347646.2"}, True),   # before the slip check / balance read
+    ({"v": 1, "build": "2027-01-01.slipcheck.1"}, False),
 ])
 def test_old_extension_copy_is_refused(reply, outdated):
     assert asyncio.run(bb._extension_outdated(_Cli(reply))) is outdated

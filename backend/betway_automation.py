@@ -4091,28 +4091,28 @@ async def _read_account_balance(page) -> Optional[Dict[str, Any]]:
                 return null;
             }"""
         )
-        if not raw:
-            return None
-        s = str(raw).replace("\\u00a0", " ").strip()
-        # Extract currency symbol & numeric value
-        m = re.search(r"([A-Z]{0,3}\$?|R)\s*([\d.,]+)", s)
-        if not m:
-            return None
-        sym = (m.group(1) or "").strip() or "$"
-        num_s = m.group(2).replace(",", "")
-        try:
-            bal = float(num_s)
-        except Exception:
-            return None
-        cur_map = {"$": "CAD", "C$": "CAD", "R": "ZAR", "£": "GBP", "€": "EUR"}
-        return {
-            "balance": round(bal, 2),
-            "currency": cur_map.get(sym, "CAD"),
-            "raw": s,
-        }
+        return parse_balance_text(raw)
     except Exception as e:
         logger.warning(f"_read_account_balance failed: {e}")
         return None
+
+
+def parse_balance_text(raw: Any) -> Optional[Dict[str, Any]]:
+    """{'balance', 'currency', 'raw'} from Betway's header balance text
+    ("$50.00", "C$50.00", "R 120.50"), or None when it can't be read."""
+    if not raw:
+        return None
+    s = str(raw).replace("\\u00a0", " ").replace("\u00a0", " ").strip()
+    m = re.search(r"([A-Z]{0,3}\$?|R)\s*([\d.,]+)", s)
+    if not m:
+        return None
+    sym = (m.group(1) or "").strip() or "$"
+    try:
+        bal = float(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
+    cur_map = {"$": "CAD", "C$": "CAD", "R": "ZAR", "£": "GBP", "€": "EUR"}
+    return {"balance": round(bal, 2), "currency": cur_map.get(sym, "CAD"), "raw": s}
 
 
 def _american_to_decimal(american: Any) -> float:

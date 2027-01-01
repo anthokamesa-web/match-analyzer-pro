@@ -94,6 +94,9 @@ KEY_TAP_INTERVAL_S = 0.15
 # Betway slip hygiene + placement confirmation (Browserless parity:
 # _clear_betslip 1s per removal, 20s confirmation window).
 SLIP_SETTLE_S = 6.0
+SLIP_REOPEN_SETTLE_S = 2.0    # re-read after opening a collapsed slip
+BALANCE_READ_TIMEOUT_S = 8.0
+BALANCE_RETRY_S = 1.5
 SLIP_CLEAR_STEP_S = 1.0
 SLIP_CLEAR_MAX = 40
 PLACE_CONFIRM_TIMEOUT_S = 20.0
@@ -796,7 +799,7 @@ def _unknown(e: BridgeError) -> bool:
 
 # Oldest extension build allowed to place a slip (Ticket 347646): copies
 # before it pick 1X2 from the 1st Half table and cannot read Bet Builder+.
-EXT_MIN_BUILD = "2026-12-29.t347646.2"
+EXT_MIN_BUILD = "2027-01-01.slipcheck.1"
 EXT_OUTDATED_MSG = (
     "The NDAKUBET extension loaded in Chrome is an older copy, so nothing was "
     "placed. Replace the companion folder on this computer with the one from the "
@@ -966,9 +969,9 @@ async def _check_slip_totals(cli: BridgeClient, sels: List[Dict[str, Any]]) -> O
     return None
 
 
-async def _slip_state(cli: BridgeClient) -> Optional[Dict[str, Any]]:
+async def _slip_state(cli: BridgeClient, expand: bool = False) -> Optional[Dict[str, Any]]:
     try:
-        r = await cli.exec("slip_state", {})
+        r = await cli.exec("slip_state", {"expand": True} if expand else {})
     except BridgeError as e:
         if _unknown(e):
             return None
@@ -1050,6 +1053,225 @@ async def _wait_placement(cli: BridgeClient) -> Optional[Dict[str, Any]]:
         waited += PLACE_POLL_S
 
 
+async def _slip_count_after_open(cli: BridgeClient, expected: int) -> Optional[int]:
+    """The count is unreadable: open a collapsed slip (up to 3 clicks) and
+    read the count again."""
+    for _ in range(3):
+        st = await _slip_state(cli, expand=True)
+        if st is None:
+            return None
+        if isinstance(st.get("count"), int):
+            return await _slip_count_settled(cli, expected, timeout=SLIP_REOPEN_SETTLE_S)
+        if not st.get("expanded"):
+            return None
+        await _sleep(RETRY_INTERVAL_S)
+        sc = await _slip_count_settled(cli, expected, timeout=SLIP_REOPEN_SETTLE_S)
+        if sc is not None:
+            return sc
+    return None
+
+
+async def _read_all_slip_legs(cli: BridgeClient) -> Optional[List[str]]:
+    """Every leg on Betway's slip (opening it and scrolling through a long
+    slip), or None when this extension can't read legs."""
+    try:
+        r = await cli.exec("slip_legs", {"expand": True})
+        rounds = 0
+        while isinstance(r, dict) and r.get("expanded") and rounds < 3:
+            rounds += 1
+            await _sleep(RETRY_INTERVAL_S)
+            r = await cli.exec("slip_legs", {"expand": rounds < 3})
+    except BridgeError as e:
+        if _unknown(e):
+            return None
+        raise
+    if not isinstance(r, dict):
+        return None
+    legs = [str(x) for x in (r.get("legs") or []) if x]
+    prev_h: Any = None
+    stable = 0
+    for _ in range(SLIP_SCROLL_MAX_TRIES):
+        try:
+            h = await cli.exec("scroll_page", {})
+            await _sleep(RETRY_INTERVAL_S)
+            r = await cli.exec("slip_legs", {"expand": False})
+        except BridgeError:
+            break
+        new_legs = [str(x) for x in ((r or {}).get("legs") or []) if x]
+        grew = [x for x in new_legs if x not in legs]
+        legs += grew
+        if h == prev_h and not grew:
+            stable += 1
+            if stable >= 3:
+                break
+        else:
+            stable, prev_h = 0, h
+    return legs
+
+
+def _padded(text: str) -> tuple:
+    low = _strip_accents_lc(text or "")
+    return (" " + re.sub(r"[^a-z0-9.]+", " ", low) + " ",
+            " " + re.sub(r"[^a-z0-9]+", " ", low) + " ")
+
+
+def _side_count(side: Dict[str, Any], teams_txt: str) -> int:
+    names = [a for a in (side.get("alts") or [side.get("full")]) if a]
+    names += [t for t in (side.get("tokens") or []) if t]
+    return max((teams_txt.count(f" {n} ") for n in names), default=0)
+
+
+def _sel_kind(sel: Dict[str, Any]) -> Optional[str]:
+    market = str(sel.get("market_label") or sel.get("market") or "")
+    if _totals_pick(sel):
+        return "totals"
+    kind = _market_kind(market)
+    if kind:
+        return kind
+    if re.search(r"winner|moneyline|match odds|full ?time result|^\s*(ht\s+)?1x2\s*$", market, re.I):
+        return "result"
+    return None
+
+
+def _result_side(sel: Dict[str, Any]) -> Optional[str]:
+    """'home' | 'draw' | 'away' for a 1X2 / Draw No Bet pick."""
+    p = _strip_accents_lc(str(sel.get("pick") or "")).strip()
+    if re.fullmatch(r"(home( win)?|1)", p):
+        return "home"
+    if re.fullmatch(r"(away( win)?|2)", p):
+        return "away"
+    if re.fullmatch(r"(draw|x)", p):
+        return "draw"
+    for key, name in (("home", sel.get("home_team")), ("away", sel.get("away_team"))):
+        n = _strip_accents_lc(str(name or "")).strip()
+        if n and (p == n or p == f"{n} win"):
+            return key
+    return None
+
+
+def _dc_code_in_leg(text: str, sel: Dict[str, Any]) -> Optional[str]:
+    """Double Chance selection printed on a slip leg ("Chelsea or Draw",
+    "Home or Draw", "1X"): the shortest "<a> or <b>" phrase that reads."""
+    from double_chance import classify_double_chance
+    home, away = sel.get("home_team"), sel.get("away_team")
+    words = _strip_accents_lc(text or "").replace("|", " ").split()
+    codes = set()
+    for i, w in enumerate(words):
+        if w != "or":
+            continue
+        found = None
+        for n in range(1, 5):
+            for m in range(1, 5):
+                phrase = " ".join(words[max(0, i - n):i] + ["or"] + words[i + 1:i + 1 + m])
+                found = classify_double_chance(phrase, home, away)
+                if found:
+                    break
+            if found:
+                break
+        if found:
+            codes.add(found)
+    t, _ = _padded(text)
+    for code in ("1x", "x2"):
+        if f" {code} " in t:
+            codes.add(code.upper())
+    if " chance 12 " in t:
+        codes.add("12")
+    return codes.pop() if len(codes) == 1 else None
+
+
+def _slip_leg_is_pick(text: str, sel: Dict[str, Any]) -> bool:
+    """True when one slip leg shows this pick: both teams, market, half or
+    full time, selection and (for Over/Under) the line."""
+    t, teams_txt = _padded(text)
+    sides = _distinct_sides(str(sel.get("home_team") or ""), str(sel.get("away_team") or ""))
+    if len(sides) != 2 or not all(_side_in_text(s, teams_txt) for s in sides):
+        return False
+    market = str(sel.get("market_label") or sel.get("market") or "")
+    half_shown = bool(re.search(r" (1st half|first half|half time|halftime|ht|1h) ", t))
+    if half_shown != _is_half_market(market):
+        return False
+    kind = _sel_kind(sel)
+    leg_kind = "totals" if re.search(r" (total goals|over under|o u) ", t) else _market_kind(text)
+    if kind is None or leg_kind != kind:
+        return False
+    if kind == "totals":
+        tp = _totals_pick(sel) or {}
+        return bool(tp.get("side") and tp.get("line")) and _slip_leg_matches(text, sel, tp)
+    if kind == "btts":
+        p = _strip_accents_lc(str(sel.get("pick") or ""))
+        want = "yes" if re.search(r"\byes\b", p) else "no" if re.search(r"\bno\b", p) else None
+        other = {"yes": "no", "no": "yes"}.get(want)
+        return bool(want) and f" {want} " in t and f" {other} " not in t
+    if kind == "dc":
+        from double_chance import classify_double_chance
+        want = classify_double_chance(str(sel.get("pick") or ""), sel.get("home_team"), sel.get("away_team"))
+        return bool(want) and _dc_code_in_leg(text, sel) == want
+    if kind in ("result", "dnb"):
+        side = _result_side(sel)
+        h, a = (_side_count(s, teams_txt) for s in sides)
+        labels_out = teams_txt.replace(" win draw win ", " ").replace(" draw no bet ", " ")
+        draw = " draw " in labels_out
+        if side == "draw":
+            return kind == "result" and draw and h == 1 and a == 1
+        if side == "home":
+            return not draw and h >= 2 and a == 1
+        if side == "away":
+            return not draw and a >= 2 and h == 1
+    return False
+
+
+def _slip_legs_problem(legs: List[str], sels: List[Dict[str, Any]]) -> Optional[str]:
+    """None when the slip holds exactly these picks (one leg per pick);
+    otherwise what is missing, extra or unclear."""
+    if len(legs) != len(sels):
+        return (f"Betway's bet slip shows {len(legs)} leg(s) but this slip has {len(sels)} "
+                f"(slip shows: {'; '.join(legs) or 'nothing readable'}).")
+    options = [[j for j, x in enumerate(legs) if _slip_leg_is_pick(x, s)] for s in sels]
+
+    def assign(i: int, used: set) -> bool:
+        if i == len(sels):
+            return True
+        return any(j not in used and assign(i + 1, used | {j}) for j in options[i])
+
+    if assign(0, set()):
+        return None
+    missing = next((s for s, o in zip(sels, options) if not o), None)
+    what = (f"does not show {_selection_name(missing)} ({missing.get('market_label') or ''})"
+            if missing else "does not match this slip's picks one for one")
+    return f"Betway's bet slip {what} (slip shows: {'; '.join(legs)})."
+
+
+async def _slip_diagnostics(cli: BridgeClient, legs: Optional[List[str]] = None) -> Dict[str, Any]:
+    """slip_state (count, source, roots, deletes) and the slip text, saved
+    with the slip record when the slip check fails."""
+    try:
+        st = await _slip_state(cli) or {}
+    except BridgeError:
+        st = {}
+    out: Dict[str, Any] = {
+        "slip_state": {k: st.get(k) for k in ("count", "source", "roots", "deletes")},
+        "slip_text": str(st.get("text") or "")[:2000],
+    }
+    if legs is not None:
+        out["slip_legs"] = legs
+    return out
+
+
+async def _read_balance(cli: BridgeClient) -> Optional[Dict[str, Any]]:
+    """Betway header balance via the extension; None when unreadable
+    (never 0 or a guess, so the last saved balance stays)."""
+    from betway_automation import parse_balance_text
+    try:
+        r = await cli.exec("read_balance", {}, timeout=BALANCE_READ_TIMEOUT_S)
+    except BridgeError as e:
+        logger.info("bridge balance read failed: %s %s", e.kind, e.detail)
+        return None
+    bal = parse_balance_text((r or {}).get("raw")) if isinstance(r, dict) else None
+    if not bal or not bal.get("balance") or bal["balance"] <= 0:
+        return None
+    return bal
+
+
 # ─── Result shape helper ──────────────────────────────────────────
 async def _emit(on_stage: Any, stage: str, detail: Optional[str] = None) -> None:
     """Report a step to the UI.  on_stage(stage, detail) is the Bet Slip
@@ -1077,17 +1299,18 @@ def _result(
     slip_odds: Optional[float] = None,
     slip_count: Optional[int] = None,
     uncertain: bool = False,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     return {
+        **(diagnostics or {}),
         "uncertain": uncertain,
         "success": success,
         "stage": stage,
         "message": message,
         "booking_code": booking_code,
         "bet_id": bet_id,
-        "screenshot_b64": (screenshot_b64 or "").replace(
-            "data:image/png;base64,", ""
-        ),
+        # The extension sends a JPEG data URL; callers store bare base64.
+        "screenshot_b64": re.sub(r"^data:image/[a-z]+;base64,", "", screenshot_b64 or ""),
         "skipped_selections": skipped_selections or [],
         "slip_odds": slip_odds,
         "slip_count": slip_count,
@@ -1104,6 +1327,8 @@ async def run_bridge_parlay(
     """Run the slip (on_stage(stage, detail) gets each step for the live
     Bet Slip status), then clear Betway's slip after any run that did not
     place (or share) it, so its picks never ride along with the next."""
+    if str(request.get("action") or "").lower() == "read_balance":
+        return await _run_read_balance(user_id, request)
     res = await _run_bridge_parlay(db, user_id, request, on_stage)
     msg = str(res.get("message") or "")
     if (not res.get("success") and res.get("stage") not in ("no_selections", "stake_missing", "needs_review", "extension_outdated")
@@ -1114,7 +1339,39 @@ async def run_bridge_parlay(
                 res["slip_cleared"] = n
         except Exception as e:  # noqa: BLE001 — never mask the run's own result
             logger.warning("bridge slip: clearing after a failed slip did not finish: %s", e)
+    if res.get("stage") != "no_selections" and not msg.startswith("transport"):
+        try:
+            bal = await _read_balance(BridgeClient(user_id))
+        except Exception as e:  # noqa: BLE001 — a balance read never changes the bet result
+            logger.warning("bridge balance read after the slip failed: %s", e)
+            bal = None
+        if bal:
+            res["account_balance"] = bal
     return res
+
+
+async def _run_read_balance(user_id: str, request: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /autopilot/balance/refresh for companion users: read the header
+    balance in the user's own Betway tab (opening Betway if it isn't)."""
+    cli = BridgeClient(user_id)
+    try:
+        bal = await _read_balance(cli)
+        if bal is None and request.get("betway_url"):
+            await cli.navigate(request["betway_url"])
+            if not await _extension_outdated(cli):
+                for _ in range(3):
+                    bal = await _read_balance(cli)
+                    if bal:
+                        break
+                    await _sleep(BALANCE_RETRY_S)
+    except BridgeError as e:
+        return {"success": False, "stage": "bridge_error", "message": f"{e.kind}: {e.detail}",
+                "account_balance": None}
+    if not bal:
+        return {"success": False, "stage": "balance_unreadable", "account_balance": None,
+                "message": "Could not read the balance in Betway's header (update the extension "
+                           "and stay logged in to Betway)."}
+    return {"success": True, "stage": "balance", "message": "ok", "account_balance": bal}
 
 
 async def _run_bridge_parlay(
@@ -1245,16 +1502,33 @@ async def _run_bridge_parlay(
         # ── Check 3b: Betway's slip holds exactly this slip's picks ─
         if smart:
             sc = await _slip_count_settled(cli, added)
-            if sc != added:
+            if sc is None:
+                sc = await _slip_count_after_open(cli, added)
+            legs_read: Optional[List[str]] = None
+            problem: Optional[str] = None
+            if sc is None:
+                # Count still unreadable: continue only when the slip's legs
+                # are exactly this slip's picks, one leg per pick.
+                legs_read = await _read_all_slip_legs(cli)
+                problem = (_slip_legs_problem(legs_read, added_sels) if legs_read is not None
+                           else "This browser extension can't read the Betway slip's legs.")
+                if problem is None:
+                    logger.info("bridge slip: count unreadable, %d legs match this slip: %s",
+                                added, legs_read)
+            if (sc is not None and sc != added) or problem:
+                diag = await _slip_diagnostics(cli, legs_read)
+                logger.warning("bridge slip check failed: count=%s problem=%s state=%s",
+                               sc, problem, diag.get("slip_state"))
                 return _result(
                     success=False, stage="slip_mismatch",
                     message=(f"Betway's bet slip holds {sc} pick(s) but this slip has {added}, "
                              f"so nothing was placed." if sc is not None else
-                             f"Could not read Betway's bet slip to confirm it holds only this "
-                             f"slip's {added} pick(s), so nothing was placed."),
+                             f"Could not read Betway's bet slip count, and its legs could not "
+                             f"confirm it holds only this slip's {added} pick(s): {problem} "
+                             f"Nothing was placed."),
                     skipped_selections=skipped,
                     screenshot_b64=(await cli.screenshot()) or "",
-                    slip_count=sc,
+                    slip_count=sc, diagnostics=diag,
                 )
 
         # ── Branch A: booking_code action ────────────────────────

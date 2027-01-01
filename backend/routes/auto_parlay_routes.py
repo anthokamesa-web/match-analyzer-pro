@@ -464,6 +464,10 @@ async def _parlay_worker(db, slip_id: str, user_id: str) -> None:
         # (<home> vs <away>, market=<..>, pick=<..>) failed with
         # <reason>".
         doc["skipped_selections"] = result.get("skipped_selections") or []
+        # Companion slip check failures: what Betway's slip showed.
+        for _k in ("slip_state", "slip_text", "slip_legs"):
+            if result.get(_k) is not None:
+                doc[_k] = result[_k]
         # Capture live Betway balance so the Autopilot widget updates
         # in real time after a parlay slip is placed — mirrors the
         # single-bet path in auto_bet_routes.

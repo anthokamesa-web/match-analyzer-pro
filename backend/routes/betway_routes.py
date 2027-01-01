@@ -877,8 +877,17 @@ def build_betway_router(db) -> APIRouter:
                     "placed_selections": result.get("placed_selections", []) or [],
                     "settled_at": _iso_now(),
                     "updated_at": _iso_now(),
+                    # Companion slip check failures: what Betway's slip showed.
+                    **{k: result[k] for k in ("slip_state", "slip_text", "slip_legs")
+                       if result.get(k) is not None},
                 }},
             )
+            try:
+                from balance_capture import capture_balance_from_result
+                await capture_balance_from_result(db, user["id"], result, source="bet_slip_placement",
+                                                  last_bet_id=bet_id_)
+            except Exception as bal_err:  # noqa: BLE001 — never affects the bet record
+                logger.warning(f"bet slip: balance capture failed: {bal_err}")
 
         # Iter 288 fix — spawn the worker as a tracked task so the
         # shutdown hook can cancel it (uvicorn no longer waits 30s on
